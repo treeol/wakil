@@ -226,11 +226,24 @@ func (a *App) startDetachedBackground(ctx context.Context, de exec.DetachedExece
 // startDetachedReaper drives the journal wait to the bound exit, then
 // publishes exactly through the same paths as the legacy reaper (async
 // op / inbox notice / tab Done), and marks the record terminal.
+// The wait context is a per-exec child of the executor's session epoch
+// (when the executor offers one): session teardown (Close / Reset /
+// BindChat) cancels it, and the reaper then marks the record `lost` in
+// its final SaveSession — every exec reaches exactly one terminal
+// state (finished | signalled | lost) and that state is persisted, so
+// no exec is ever lost silently.
 func (a *App) startDetachedReaper(de exec.DetachedExecer, entry *bgEntry, done chan struct{}, startedAt time.Time) {
 	rec := entry.detachedExec
 	bgID := entry.id
 	safe.Go("detached-reaper", func() {
 		bgCtx := context.Background()
+		if ec, ok := de.(interface{ EpochContext() context.Context }); ok {
+			if epoch := ec.EpochContext(); epoch != nil {
+				var cancel context.CancelFunc
+				bgCtx, cancel = context.WithCancel(epoch)
+				defer cancel()
+			}
+		}
 		reaperStart := startedAt
 		if reaperStart.IsZero() {
 			reaperStart = time.Now()
