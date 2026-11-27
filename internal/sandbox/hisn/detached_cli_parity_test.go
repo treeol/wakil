@@ -32,24 +32,31 @@ type cliCase struct {
 
 func cliParityCases() []cliCase {
 	return []cliCase{
-		{"exec-detach", []string{"exec", "--session", "test-session-1", "--detach", "--client", "wakil", "--", "true"}},
+		{"exec-detach", []string{"exec", "--session", "test-session-1", "--detach", "--client", "wakil", "--cwd", "/tmp", "--", "true"}},
 		{"exec-status", []string{"exec-status", "--session", "test-session-1", "--exec", "e-1", "--incarnation", "1", "--json"}},
 		{"exec-output", []string{"exec-output", "--session", "test-session-1", "--exec", "e-1", "--incarnation", "1", "--json"}},
 		{"exec-output-offset", []string{"exec-output", "--session", "test-session-1", "--exec", "e-1", "--incarnation", "1", "--offset", "8", "--json"}},
 		{"exec-signal", []string{"exec-signal", "--session", "test-session-1", "--exec", "e-1", "--incarnation", "1", "--signal", "TERM"}},
 		{"journal-cursor", []string{"journal", "--info", "--workspace", "/tmp/wakil-parity-probe"}},
 		{"journal-wait", []string{"journal", "--after-wseq", "0", "--wait", "0", "--session", "test-session-1", "--json"}},
-		{"journal-wait-workspace", []string{"journal", "--after-wseq", "0", "--wait", "0", "--workspace", "/tmp/wakil-parity-probe", "--json"}},
+		{"journal-wait-workspace", []string{"journal", "--after-wseq", "0", "--wait", "0", "--workspace", "/tmp/wakil-parity-probe", "--session", "test-session-1", "--json"}},
 		{"journal-info-session", []string{"journal", "--info", "--session", "test-session-1"}}, // must be REJECTED by the parser
 		{"journal-wait-no-wseq", []string{"journal", "--wait", "0"}},                             // must be REJECTED
 		{"exec-json", []string{"exec", "--session", "test-session-1", "--detach", "--client", "wakil", "--json", "--", "true"}}, // must be REJECTED
+		{"capabilities", []string{"capabilities", "--json"}},
 	}
 }
 
 func TestCLIParity_RealHIsnParserAcceptsWakilCalls(t *testing.T) {
-	bin, err := filepath.Abs(filepath.Join("..", "..", "..", ".tmp", "hisn-0.6.7", "hisn-x86_64-linux-gnu"))
-	if err != nil {
-		t.Skip("cannot resolve binary path")
+	var bin string
+	if override := os.Getenv("WAKIL_HISN_BIN"); override != "" {
+		bin = override
+	} else {
+		abs, err := filepath.Abs(filepath.Join("..", "..", "..", ".tmp", "hisn-0.6.7", "hisn-x86_64-linux-gnu"))
+		if err != nil {
+			t.Skip("cannot resolve binary path")
+		}
+		bin = abs
 	}
 	if _, err := os.Stat(bin); err != nil {
 		t.Skip("0.6.7 binary not present (download into .tmp/hisn-0.6.7 to run the parity test)")
@@ -68,10 +75,14 @@ func TestCLIParity_RealHIsnParserAcceptsWakilCalls(t *testing.T) {
 		runErr := cmd.Run()
 		cancel()
 		combined := (out.String() + serr.String())
-		// clap-style rejection markers (exit 2 shapes).
-		rejected := strings.Contains(combined, "cannot be used with") ||
-			strings.Contains(combined, "unexpected argument") ||
-			strings.Contains(combined, "required arguments were not provided")
+		// clap-style rejection: exit status 2 plus an error: prefix.
+		exitCode := 0
+		if ee, ok := runErr.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		}
+		rejected := exitCode == 2 &&
+			(strings.HasPrefix(strings.TrimSpace(serr.String()), "error:") ||
+				strings.Contains(serr.String(), "required arguments were not provided"))
 		switch tc.name {
 		case "journal-info-session", "journal-wait-no-wseq", "exec-json":
 			if !rejected {
@@ -82,6 +93,5 @@ func TestCLIParity_RealHIsnParserAcceptsWakilCalls(t *testing.T) {
 		if rejected {
 			t.Errorf("%s: real parser REJECTED a Wakil call shape: %s", tc.name, combined)
 		}
-		_ = runErr
 	}
 }

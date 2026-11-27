@@ -324,6 +324,10 @@ func (a *App) startDetachedReaper(de exec.DetachedExecer, entry *bgEntry, done c
 func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx context.Context, start time.Time, bound time.Duration) (int, string, string, error) {
 	rec := entry.detachedExec
 	cursor := entry.detachedCursor
+	// resetStreak counts consecutive exit-3 resets with no probe outcome;
+	// beyond a cap the loop stops rather than spin (B2 fix: the old code
+	// re-issued the same --after-wseq as fast as it could fork).
+	resetStreak := 0
 	for {
 		if time.Since(start) >= bound {
 			return 0, "", "", fmt.Errorf("reaper abandoned after 24h")
@@ -387,18 +391,20 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			return 0, "", "", fmt.Errorf("session ended while waiting")
 		}
 		if gapErr := asGapError(err); gapErr != nil {
-			// Gap: re-check exec-status before declaring anything.
+			// Gap: re-base first (read the newest wseq), THEN probe
+			// exec-status, so an exit recorded between the two is
+			// caught by the probe instead of being skipped by the
+			// new cursor.
+			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
+				cursor = nc
+				a.bgMu.Lock()
+				entry.detachedCursor = cursor
+				a.bgMu.Unlock()
+			}
 			running, code, serr := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
 			if serr == nil {
 				if !running {
 					return code, "", "", nil
-				}
-				// Still running: re-base from journal --info and resume.
-				if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
-					cursor = nc
-					a.bgMu.Lock()
-					entry.detachedCursor = cursor
-					a.bgMu.Unlock()
 				}
 				continue
 			}
@@ -410,7 +416,18 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 		// re-base is unconditional (F2 fix: `nc > cursor` could never
 		// hold); the exec-status probe that follows (F9) catches an
 		// exit written before the reset, which the re-base skipped.
+		// A delay keeps the loop from forking CLIs in a tight spin and
+		// a streak cap ends it as lost (B2 fix).
 		if strings.Contains(err.Error(), "journal reset") {
+			resetStreak++
+			if resetStreak > 10 {
+				return 0, "", "", fmt.Errorf("journal repeatedly reset (cursor %d ahead of the newest record) — exec lost", cursor)
+			}
+			select {
+			case <-ctx.Done():
+				return 0, "", "", fmt.Errorf("wait cancelled")
+			case <-time.After(2 * time.Second):
+			}
 			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
 				cursor = nc
 				a.bgMu.Lock()
@@ -421,12 +438,24 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 				if !running {
 					return code, "", "", nil
 				}
+				resetStreak = 0
 				continue
 			}
-			// Status failed — the journal is reset and status can't be
-			// verified: re-base returned nothing usable; try again
-			// from the new cursor rather than declare lost.
-			continue
+			// Status failed after a reset: recheck once, then lost —
+			// never keep spinning a dead journal (B2 fix).
+			select {
+			case <-ctx.Done():
+				return 0, "", "", fmt.Errorf("wait cancelled")
+			case <-time.After(2 * time.Second):
+			}
+			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
+				if !running {
+					return code, "", "", nil
+				}
+				resetStreak = 0
+				continue
+			}
+			return 0, "", "", fmt.Errorf("lost (exec-status failed after journal reset, recheck failed)")
 		}
 		return 0, "", "", err
 	}

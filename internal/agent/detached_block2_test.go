@@ -14,6 +14,24 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
+// waitRecordTerminal polls the durable record until terminal (or the
+// timeout), tolerating a reaper that finished before the entry was
+// captured in bgProcs (the entry is then already removed from the
+// registry — waitForBgExit's happy-path lookup is racy for instantly
+// finishing reapers).
+func waitRecordTerminal(t *testing.T, app *App, id string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		rec := app.detachedRecord(id)
+		if rec != nil && isDetachedTerminal(rec.State) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("record %s still non-terminal after %s", id, timeout)
+}
+
 // TestReaper_DeadSessionNoStopRecordIsLostExactlyOnce (F8): a session
 // that dies without writing a session/stop record is invisible to the
 // wait itself — the wait only ever sees timeout slices. The exec-status
@@ -27,7 +45,7 @@ func TestReaper_DeadSessionNoStopRecordIsLostExactlyOnce(t *testing.T) {
 	if strings.Contains(res.text, "ERROR") {
 		t.Fatalf("start: %s", res.text)
 	}
-	waitForBgExit(t, app, "bg1", 20*time.Second)
+	waitRecordTerminal(t, app, "bg1", 20*time.Second)
 	rec := app.detachedRecord("bg1")
 	if rec == nil {
 		t.Fatal("no durable record")
@@ -58,7 +76,7 @@ func TestReaper_TimeoutProbeExitedReturnsCode(t *testing.T) {
 	if strings.Contains(res.text, "ERROR") {
 		t.Fatalf("start: %s", res.text)
 	}
-	waitForBgExit(t, app, "bg1", 10*time.Second)
+	waitRecordTerminal(t, app, "bg1", 10*time.Second)
 	rec := app.detachedRecord("bg1")
 	if rec == nil {
 		t.Fatal("no durable record")
@@ -89,7 +107,7 @@ func TestReaper_ResetReBasesAndProbes(t *testing.T) {
 	f.mu.Lock()
 	f.cursor = 5
 	f.mu.Unlock()
-	waitForBgExit(t, app, "bg1", 10*time.Second)
+	waitRecordTerminal(t, app, "bg1", 10*time.Second)
 	rec := app.detachedRecord("bg1")
 	if rec == nil {
 		t.Fatal("no durable record")
@@ -155,11 +173,9 @@ func TestWaitLoop_GapNamesCursorAndReBases(t *testing.T) {
 	// a running exec keeps waiting. Then simulate it binding.
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		f.mutate("ex-1", func(st *fakeExecState) { st.WaitMode = "" })
-		// Make the next wait bind.
-		f.execs["ex-1"].WaitMode = "bind"
+		f.mutate("ex-1", func(st *fakeExecState) { st.WaitMode = "bind" })
 	}()
-	waitForBgExit(t, app, "bg1", 10*time.Second)
+	waitRecordTerminal(t, app, "bg1", 10*time.Second)
 	rec := app.detachedRecord("bg1")
 	if rec == nil {
 		t.Fatal("no durable record")
@@ -179,7 +195,7 @@ func TestWaitLoop_GapWithDeadStatusIsLost(t *testing.T) {
 	if strings.Contains(res.text, "ERROR") {
 		t.Fatalf("start: %s", res.text)
 	}
-	waitForBgExit(t, app, "bg1", 10*time.Second)
+	waitRecordTerminal(t, app, "bg1", 10*time.Second)
 	rec := app.detachedRecord("bg1")
 	if rec.State != "lost" {
 		t.Errorf("state = %q, want lost", rec.State)

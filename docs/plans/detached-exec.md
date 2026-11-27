@@ -707,7 +707,7 @@ binary's `--help` for that subcommand:
 | `execOutput` (detached.go:220) | `exec-output --session S --exec I --incarnation N [--offset N] --json` | yes, but **`data` is base64** in JSON mode (help: "data as base64"). The parser must decode; the fake must serve base64. |
 | `execSignal` (detached.go:254) | `exec-signal --session S --exec I --incarnation N --signal X` | yes — all flags in help. |
 | `journalWait` (detached.go:338) | `journal --after-wseq N --wait SECS --session S --json` | yes — "--wait … Requires --after-wseq. Works with --json and --session". SECS always a bounded slice (30 today). |
-| `journalInfo` (detached.go:298) | `journal --info --json --session S` | **NO the combination** — `--info` cannot be used with `--session` (exit 2, the host failure). Replaced by `journal --info --workspace <procCwd>` (always JSON; `--json` dropped as redundant or kept harmless). |
+| `journalInfo` (detached.go:298) | `journal --info --workspace <procCwd>` | **fixed** — `--info` cannot be used with `--session` (exit 2, the host failure). The wait names the same workspace (round-2 fix) so cursor and wait read the same journal. `journal_cursor_empty` state serves null wseqs in the fake. |
 | `detachedCapabilities` (detached.go:265) | `capabilities --json` | yes. |
 
 No other `journal`/`exec --detach` call sites exist in `internal/`
@@ -843,13 +843,24 @@ successfully; left as is).
   `incarnation` and refuses to guess `incarnation == 1` — if the real
   reply names the field differently, the start fails loudly (never
   silently), and the host run will show it.
-- `exec-output --json` `data` base64 decoding: a canonical
-  round-trip check distinguishes base64 from plain text, but if some
-  hisn build returns plain text that happens to be canonical base64,
-  decoding would corrupt output. The fake will serve real-hisn-shaped
-  base64 so the decoded path is tested.
+- The round-trip heuristic (removed per 6.5.1) left no trace in §6.6
+  beyond this note; base64 is unconditional now.
+- `exec-output --json` `data` base64 decoding: unconditional, and
+  invalid base64 is an error rather than a pass-through. The fake
+  serves real-hisn-shaped base64 so the decoded path is tested.
 - One residual from Act 1: the host integration test cannot run
   sessions on this box (no userns) — but the CLI table above now
   covers every parser rejection class the test could hit before
   session-touching code, and dry `--wait 0` / empty-journal `--info`
   invocations exercise the same flags against the real parser.
+- Round 2 (implementation review, BLOCKING only work): all three
+  panels found no parser rejections in the new code. They found,
+  now fixed: the wait also names `--workspace` (cursor and wait read
+  the same journal, guaranteed); the reset branch has a 2s backoff
+  plus a 10-cycle streak cap ending lost; a failed status probe after
+  a reset rechecks once then lost; a test data race was fixed. Left
+  open (environment-limited, named gate for rubin): real-session
+  acceptance of the exec reply shape, the workspace derivation, and
+  the incident where a session's own journal is read through the
+  combined `--workspace`+`--session` wait (parity-verified as a
+  parser shape only).

@@ -305,6 +305,18 @@ func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// journalWorkspace returns the workspace argument for every journal
+// call: b.procCwd(), symlink-resolved when possible. It is the
+// supervisory process's cwd — the path hisn itself used to derive the
+// workspace — never Wakil's own cwd.
+func (b *Backend) journalWorkspace() string {
+	ws := b.procCwd()
+	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = resolved
+	}
+	return ws
+}
+
 // JournalCursor exposes journalInfo as the DetachedBackend cursor
 // accessor (the executor's DetachedJournalCursor asserts it).
 func (b *Backend) JournalCursor(ctx context.Context) (int64, error) {
@@ -324,10 +336,7 @@ func (b *Backend) JournalCursor(ctx context.Context) (int64, error) {
 // hisn's own derivation; the CLI's own cwd (Wakil's cwd) is never used
 // for this. An empty journal reports null wseqs, decoded as 0.
 func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
-	ws := b.procCwd()
-	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
-		ws = resolved
-	}
+	ws := b.journalWorkspace()
 	args := []string{"journal", "--info", "--workspace", ws}
 	out, err := b.output(ctx, false, args...)
 	if err != nil {
@@ -363,7 +372,12 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 	if sessionID == "" {
 		return journalWaitResult{}, detachedLost("no active session")
 	}
-	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--session", sessionID, "--json"}
+	// Both cursor (journalInfo) and wait name the workspace explicitly:
+	// the cursor and the wait must read the SAME journal. Whether
+	// --session alone resolves to the same journal is undetermined from
+	// the docs, so name it on both (combined --workspace + --session
+	// parses on 0.6.7; verified dry).
+	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--workspace", b.journalWorkspace(), "--session", sessionID, "--json"}
 	// Go-side bound so a wedged hisn CLI cannot hang the caller beyond
 	// the hisn-side slice: hisn's own --wait SECS is the primary bound;
 	// this is the backstop.

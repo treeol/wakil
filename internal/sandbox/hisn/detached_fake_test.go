@@ -357,6 +357,8 @@ func fakeExecSignal(state string, args []string) int {
 // parser rejects it with exit 2 and "error: the argument '--session
 // <SESSION>' cannot be used with '--info'" (verified against the 0.6.7
 // binary). The fake does the same so the mistake cannot hide again.
+// With state/detached/journal_empty set, the reply carries null wseqs
+// (an empty journal), matching the real 0.6.7 shape.
 func fakeJournalInfo(state string, args []string) int {
 	detLog(state, "journal --info "+strings.Join(args, " "))
 	if detRead(state, "session_mode", "") == "gone" {
@@ -366,6 +368,10 @@ func fakeJournalInfo(state string, args []string) int {
 	if hasFlag(args, "--session") {
 		fmt.Fprintln(os.Stderr, "error: the argument '--session <SESSION>' cannot be used with '--info'")
 		return 2
+	}
+	if detRead(state, "journal_empty", "") == "1" {
+		fmt.Println(`{"bytes":0,"files":1,"first_wseq":null,"last_wseq":null,"schema":"hisn-journal-info/v1","unreadable":0}`)
+		return 0
 	}
 	first := int64(1)
 	last := int64(100)
