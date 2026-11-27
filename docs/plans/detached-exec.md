@@ -999,3 +999,226 @@ spurious runtime OOM (58 MB in use at the time). All runs below used
   `WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu go test
   -count=1 -v -timeout 10m -run TestIntegrationDetached
   ./internal/sandbox/hisn/`
+
+## 8. Real reply shapes (host finding, 2026-11-28)
+
+### 8.1 Host finding
+
+User ran on rubin, 2026-11-28, HEAD `183cf56`:
+`WAKIL_HISN_REQUIRE=1 WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu
+go test -count=1 -v -timeout 10m -run TestIntegrationDetached
+./internal/sandbox/hisn/` → all three tests failed at start with:
+
+```
+hisn: detached start outcome unknown — the command may be running: unparseable exec --detach reply: {"exec_id":"e-1","incarnation":"20261127T231343Z-b25d","pid":4,"schema":"hisn-exec-start/v1"}
+```
+
+That line is the real 0.6.7 reply to `exec --detach`. The fail-safe
+behaved correctly; the parser's allowlist and the fake were built from
+a guessed shape. Root cause: the parser (`startDetached`,
+`internal/sandbox/hisn/detached.go:99-113`) declared `Incarnation int`,
+so `json.Unmarshal` — correctly, per Go — failed on the real string
+value and the `<= 0` guard flagged it "no incarnation". Incarnation is
+a **string** (`<compact-RFC3339>-<4hex>`, e.g.
+`"20261122T101500Z-9f3a"`, `execlog.rs:35-39`). This is the third
+guessed-shape mismatch (1: `--info` with `--session`, 2: `--json` on
+`exec --detach`, 3: this reply). No shape is guessed from now on:
+every shape below is taken from the hisn repo at tag **v0.6.7**
+(`.tmp/hisn-src/`, shallow clone, read-only) — exact sources per row.
+
+### 8.2 Authoritative shape table
+
+`Incarnation` is **always** `incarnation: string`. Its format is
+`<compact-RFC3339>-<4hex>` (`incarnation_from`, `src/execlog.rs:35-39`).
+
+| Call | Schema | Required fields (types) | Optional / conditional | Source (hisn tag v0.6.7) |
+|---|---|---|---|---|
+| `exec --detach` | `hisn-exec-start/v1` | `exec_id: string`, `incarnation: string`, `pid: int`. All three required, all top-level. **No `started` field** — Wakil's parser declared one (always empty); delete it. | none | `src/execcli.rs:293-301` (`json!` print); `docs/EXTERNAL-CALLERS.md:131` example shows the same line |
+| `exec-status --json` | `hisn-exec-state/v1` | `schema: string`, `incarnation: string`, `exec_id: string`, `state: string` ∈ {`running`,`exited`,`signalled`,`lost`}, `argv0: string`, `started: string` (RFC3339), `pid: int` (**absent when `state != running`**), `stdout: {total:int, base:int}`, `stderr: {total:int, base:int}` | `seat: string\|null`, `ended?: string`, `exit_code?: int`, `signal?: int`, `signal_name?: string`, `cause?: string` ∈ {`exit`,`signal`,`exec-signal`,`session-stop`}, `output_open: bool` (always present; true while a pump has not seen EOF, `src/execlog.rs:111`), `supervisor_pid?: int`, `supervisor_start?: int` (stripped by `status_json`, `src/execlog.rs:566-574` — **not present on the CLI path, carried only in state files**) | `src/execlog.rs:90-122` (`ExecState`, `skip_serializing_if` on `Option`s); `src/execlog.rs:566-574` (`status_json` drops supervisor fields + `pid` when not running); CLI prints the supervisor reply unchanged (`src/execcli.rs:386-392` `without_ok`+`println!("{st}")`); `docs/CONTROL-PROTOCOL.md:247-252`; state set at `src/execlog.rs:99` |
+| `exec-output --json` | **none** — bare reply object, **no `schema` field** | `data_b64: string` (base64 of output bytes), `offset: int`, `next: int`, `total: int`, `oldest: int`, `rotated_away: bool`, `eof: bool`, `state: string` | none | supervisor `do_execoutput`, `src/supervisor.rs:2242-2251` (`ok(json!{…})`); CLI prints the reply unchanged after `without_ok` (`src/execcli.rs:455-458`): no renaming, no `schema` added |
+| `exec-signal` | **no stdout** on success | exit 0, no reply. Error → `hisn-error/v1` on **stderr** (via `exec_query`, `eprintln!`, `src/execcli.rs:350-354,497`), exit **125** (`EXIT_INTERNAL`), regardless of `--json` | — | `run_exec_signal`, `src/execcli.rs:481-500`; `exec_query` `src/execcli.rs:333-357`; `json!` on stdout is only for `--json` output states |
+| `journal --info --workspace` | `hisn-journal-info/v1` | `schema: string`, `first_wseq: int\|null`, `last_wseq: int\|null` (null on empty journal), `files: int`, `bytes: int`, `unreadable: int` | none | `journal_info_json`, `src/main.rs:1477-1486`; `JournalInfo` struct `src/journal.rs:1276-1287` (`Option<u64>` = null) |
+| `journal --after-wseq --wait … --json` | NDJSON journal records; errors as `hisn-error/v1` | see journal-record rows | — | `src/main.rs:1488-1502` (`cursor_failure`/`error_object`); exit codes 3/4/6/7: `src/main.rs:1112-1135` + `src/journal/wait.rs:50-53` |
+| journal record, envelope | n/a (NDJSON line) | `v: int` (record version), `ts: string`, `wseq: int`, `session: string`, `kind: string`, `data: JSON object` | `client?: {uid:int, label:string, label_source:string, req_id?:string, seat?:string, role?:string}` | `JournalRecord`, `src/journal.rs:122-131`; `JournalClient` `src/journal.rs:140-157` |
+| journal record `exec/request` | n/a | (envelope, above) | `data.op: string`, `data.stage: "request"`, `data.argv: [...]`, `data.seq: int`, `data.authz: {allow:bool}`, `data.detach: true` (detached), `data.cwd?: string` | `journal_exec_request_record`, `src/supervisor.rs:154-181` |
+| journal record `exec/exit` (detached) | n/a | envelope (above) + `data.op: string`, `data.stage?: string`, `data.seq: int`, `data.exec_id: string` (`"e-N"`), `data.duration_ms: int`, `data.cancelled: bool`, `data.lost: bool` | `data.pid: int`, `data.attach: bool`, `data.incarnation?: string`, `data.seat?: string\|null`, `data.cause?: string` ∈ {`exit`,`signal`,`exec-signal`,`session-stop`}, `data.exit_code?: int` (or `exit_code` absent when signalled), `data.signal?: int`, `data.signal_name?: string` | `journal_exec_exit_record` + `exit_record_data`, `src/supervisor.rs:131-152` + `198-219`; detached fields conditional on `DetachedIdent` (`src/supervisor.rs:141-148`: `data.incarnation`/`seat`/`cause` only when `detached` is `Some`), absent on plain execs (`detach: false` record keeps v0.6.3 shape, `supervisor.rs:173-175`) |
+| journal record `session/stop` | n/a | (envelope, above) | `data.workspace: string`, `data.cause: string`, `data.duration_ms: int`, `data.detached_execs_ended?: [string]` (exec ids, present only when non-empty), `data.exit_code?`, `data.signal?`, `data.signal_name?`, `data.oom_kill_delta?` | `journal_session_with`, `src/supervisor.rs:1135-1149`; stop construction `src/supervisor.rs:4355-4380` (`detached_execs_ended` set at `stop_data["detached_execs_ended"]` when non-empty, then `journal_session_with("stop", stop_data)`); `session/stop` printing `src/journal.rs:1827-1838` |
+| `capabilities --json` | `hisn-capabilities/v1` | `schema: string`, `version: string`, `protocol_revision: int`, `declared_protocol_version: int`, `features: [{name:string, available:bool, reason?:string}]` | — | `capabilities()`, `src/check.rs:677-717`; docs `EXTERNAL-CALLERS.md:173-178` |
+| error (CLI errors, `--json` only) | `hisn-error/v1` | `schema: string`, `code: string`, `message: string` | — | **Narrowed per round-2:** `--json` CLI failures are `hisn-error/v1` on **stderr** — exit 125 for revision-4 exec verbs; exit 3/4/6/7 for journal waits. Codes: `E_CURSOR_RESET` (exit 3), `E_CURSOR_GAP` (exit 4), `E_WAIT_TIMEOUT` (exit 6), `E_WAIT_SESSION_ENDED` (exit 7) — `src/main.rs:1112-1182,1194-1216`, `src/journal/wait.rs:50-53`; exec verbs: `E_UNSUPPORTED` (older session, `docs/CONTROL-PROTOCOL.md:95`, `src/execcli.rs:340-343`), `E_BAD_REQUEST` (bad `exec_id`/string, `src/supervisor.rs:2135,2141`), `E_NOT_FOUND` (no exec, `src/supervisor.rs:2165-2168`), `E_BUSY` (32 execs, `docs/CONTROL-PROTOCOL.md:96`), `E_INTERNAL`/`E_TOO_LARGE` (`src/execcli.rs:254-256,665,807`). **Without `--json`, errors are plain text** (e.g. `hisn: …` from `json_errors` in `src/main.rs:1433-1443`; clap exit 2 for bad flags — out of scope). Wakil classifies `hisn-error/v1` codes by substring as before; `E_NOT_FOUND`/`E_BAD_REQUEST`-incarnation → **lost** (terminal), `E_BUSY`/`E_UNSUPPORTED`/**`E_UNAUTHORIZED`** and non-hisn errors → **retry with backoff** (never lost — §8.4 Block 5). |
+
+Wakil-side strictness (existing, kept): `startDetached` requires
+non-empty `exec_id` and non-empty `incarnation` and refuses to guess
+`"1"` (fail-safe stays "outcome unknown"). Exec-status `state` handling
+must cover all four states + `cause`/`signal`/supervisor fields per the
+table; `signalled` binds via the reaper (current code maps `exited`
+→ code, `running` → running, other → verbose error — must accept
+`signalled` and `lost` without calling it "unknown" while still never
+fabricating a code. `exec-output` must read `data_b64` (current code
+reads a `data` field — **wrong field name**, confirmed against
+`src/supervisor.rs:2242`), `offset`/`next`/`total`/`oldest`/
+`rotated_away`/`eof`/`state`, plus `--stream` default `stdout`
+(clamp `next` at EOF per the EXTERNAL-CALLERS text "an offset beyond
+total returns empty data with offset = next = total").
+
+Unknown-field policy, from the docs (no guess required): the supervisor
+dispatch is **strict** on requests (`deny_unknown_fields` —
+`docs/CONTROL-PROTOCOL.md:67-72`); replies are built with `serde_json`
+`json!` and the Go side reads by name, so extra fields are ignored
+(Go `json.Unmarshal` default). The same docs describe additive
+evolution for 0.5-era fields; Wakil performs this permissively — it
+ignores unknown extra fields and refuses only wrong types / wrong
+schema values. (Subclaim about docs removed: this is a stated
+assumption, not a documented invariant.)
+
+**Journal bind must check the envelope `session`.** The journal is
+workspace-wide (one journal per workspace directory). A `--session`
+filter scopes the *query*, not the *bind*: record `session` fields
+(`src/journal.rs:121-131` envelope) name the session that wrote them,
+and Wakil's bind keys on `data.exec_id` **plus** the envelope
+`session` (or at minimum skips a `session/stop` for a different
+session). Otherwise a sibling session's `e-1` exit or `session/stop`
+in the same workspace binds to this exec (fable-latest (b)1 + (b)3
+range point). Block 2 must branch on `rec.Session == sessionID`
+before any terminal interpretation.
+
+**`data.incarnation` on `exec/exit`.** The attached-exit record
+carries `data.incarnation?: string` (see `exec/exit` row,
+`src/supervisor.rs:145-148`). §6.5.1 F4 previously assumed it was
+absent — it is not. The bind only matches on `exec_id` (wrong
+incarnation would be a re-used `e-N` from a sibling session), and
+`data.incarnation` is cross-checked only when present in the record
+(see 8.4 Block 2). If `data.incarnation` is non-empty and differs
+from the awaited incarnation, the record is **not** bound and is
+recorded as a foreign exit (never as our exit).
+
+**Exec-status `state` × `exit_code` coherence.**
+`exec-status` maps `signalled`/`lost` to correct exit semantics:
+`exited` → `*exit_code` (required when `state == "exited"` — refuse
+`exited` with nil `exit_code` rather than rendering 0);
+`signalled` → `*signal` (required when `state == "signalled"` —
+refuse `signalled` with nil `signal` rather than computing
+`128 + 0 = 128`); `lost` → no code, `*int == nil`; `running` → no
+code. Wakil's old zero-code default is removed (§8.4 Block 2). Go
+`int` zero values must not render a signalled or lost exec as
+"exit 0". Parser fields use `*int` for `exit_code`/`signal`; absence
+is never a code. Tests pin `signalled`/`lost` replies with absent
+`exit_code`.
+
+**Envelope `session` bind domain.**
+`rec.Session` (JournalRecord.session) is the session **name** that
+Wakil passes as `--session <name>` (a supervisor's `self.session`
+name; resolved from the journal directory, not a numeric id).
+`sessionID` in Wakil's bind is the same name. This must be confirmed
+by a captured journal line from Block 3's wait (§8.4 Block 3);
+without that capture the `rec.Session == sessionID` rule is source-
+derived but unverified against a real journal line.
+
+### 8.3 Real exec-start line (host fixture)
+
+Verbatim from §8.1 (real 0.6.7):
+
+```json
+{"exec_id":"e-1","incarnation":"20261127T231343Z-b25d","pid":4,"schema":"hisn-exec-start/v1"}
+```
+
+### 8.4 Changes, tests, open risks (this session)
+
+- **Block 2 (parsers + fakes):** `startDetached` takes `incarnation:string`
+  from `hisn-exec-start/v1` (required non-empty) and drops the
+  `started` field; `execStatus` parses `hisn-exec-state/v1` and handles
+  `signalled`/`lost` with `*int` exit codes (never fabricated `0`);
+  `execOutput` reads `data_b64` + `next` + `oldest` + `state` (not
+  `data`), `next` is the returned next-offset, `rotated_away` maps to
+  the "output rotated" log line; journal-record parsing per the table
+  (exit 3/4/6/7 with `E_CURSOR_RESET`/`E_CURSOR_GAP`/`E_WAIT_TIMEOUT`/
+  `E_WAIT_SESSION_ENDED` typed as before); the journal bind also checks
+  the envelope `session` and `data.incarnation` (cross-check only when
+  present — required by §8.2 "Journal bind must check"); fakes emit
+  exactly the table shapes; the real exec-start line is a fixture.
+  Failing tests first: real start line, each table entry,
+  missing-required/wrong-schema refusals, `signalled`/`lost` with
+  absent `exit_code`, envelope-session bind, `incarnation`
+  cross-check, fake→parser round-trip. `pid` from the exec-start reply
+  is parse-then-ignore (asserted in the test).
+- **Block 3 (host capture):** `scripts/capture_hisn_detached_shapes.sh`
+  — throwaway session in a temp workspace via `$WAKIL_HISN_BIN`, runs
+  each detached-path call once, saves raw stdout/stderr/exit to
+  `.tmp/hisn-shapes/<call>.json`, stops the session. Calls covered in
+  addition to the wait: `exec-status` while running and after exit,
+  `exec-output` plain and `--json`, `exec-signal` against a second
+  `sleep 30`, `journal --info --workspace`, one
+  `journal --after-wseq --wait 5 --workspace --session --json`.
+  A Go test, when `.tmp/hisn-shapes/` exists, checks every captured
+  reply against Wakil's parsers (skips cleanly without the
+  directory). Under `WAKIL_HISN_REQUIRE=1` the capture test **fails**
+  if the directory is absent. Cleanup is via `trap` so a failed run
+  never leaves a session. Host command in §8.5. The script does not
+  yet capture `session/stop`, signalled/lost status, error objects, or
+  rotated output — those remain uncaptured table entries, named
+  openly in Open points.
+- **Block 4 (backoff + bounded fake):** reaper/wait loop:
+  a wait that returns in <1s without progress (no matching record **and**
+  no cursor advance) backs off 1s → 2→4→…→30s, reset on progress. In
+  addition, every loop iteration that re-spawns the CLI — including
+  exit 0 with foreign records and exit 6 with a successful running
+  probe — passes a minimum delay gate (250ms, injectable clock) at the
+  loop top, so no iteration can re-spawn faster than the gate
+  regardless of branch; a tight loop is impossible even when unrelated
+  journal records keep advancing the cursor. **Streak caps preserved from
+  round 2:** exit-3 → 10-streak cap (§7.2); exit-4 (gap) → new 10-streak
+  cap. Exit-4 re-base also passes the 250ms gate. `calls`-log on disk in
+  the hisn fake is capped at 10,000 lines (line count checked on each
+  `detLog`; exceeding fails immediately and detaches the child
+  reaper goroutine via `panic`-with-cleanup or `t.Error` + loop-abort,
+  never `t.Fatalf` from a non-test goroutine). Agent-fake `calls`
+  slice similarly capped. Tests use an injectable clock (no real
+  sleeps in unit tests). The exit-6 "recheck once" delay is 2s
+  (existing `detached_start.go:377-381`, now pinned by test).
+- **Block 5 (error classification):** probe failures → lost only on
+  `E_NOT_FOUND`/`E_BAD_REQUEST`-incarnation/session-gone patterns;
+  `E_BUSY`/`E_UNSUPPORTED`/`E_UNAUTHORIZED` and non-hisn errors → retry
+  with the same 250ms gate + backoff (never lost). `E_UNAUTHORIZED` is
+  retryable, not terminal. Any failed probe twice → lost only when the
+  error class stayed in the terminal set; transient classes keep
+  retrying under the 24h bound.
+- **Open risks:**
+  - The `lost` state's `exit_code` absence is inferred from the
+    `Option` shape (`src/execlog.rs:100-102`), not observed on a host.
+  - `detached_execs_ended` on `session/stop` is observed from docs, not
+    from a captured record; Block 3's capture does not target it and the
+    table entry remains documented-only.
+  - Workspace derivation (`procCwd`) is still the 6.5.1 F3 question —
+    loud failure mode, not a silent bind; Block 3 does not resolve it.
+  - The journal `--after-wseq` contiguous-read invariant under a
+    `--session` filter remains the §6.2 open point; Block 3 does not
+    exercise cross-session record traffic.
+  - `output_open` is parsed but its semantic effect on "truncated final
+    tail" reporting is not specified further than the table entry.
+  - `pid` is required by the table, parsed then ignored (§2.3 keeps
+    pid/pgid semantics out of detached), and asserted as ignored by
+    test.
+  - Envelope `session` bind semantics depend on Block 3 capturing a real
+    journal line; until then the bind rule is source-derived only.
+  - `output_open` semantic effect is open (table entry only).
+  - `exec-output` next-offset pagination is guarded by `next > offset`
+    and a bound; the "offset beyond total → offset = next = total"
+    clamp is sourced to EXTERNAL-CALLERS (documented behavior).
+  - No other guessed shape remains in the detached path after Block 2,
+    but the host capture (Block 3) is the last gate for the shapes it
+    covers; `session/stop`, signalled/lost statuses, error objects,
+    and rotated output are **not** covered by the Block 3 script and
+    remain open table entries.
+
+### 8.5 Host commands (for the user to run on rubin)
+
+Capture first (one real run of each call, raw replies saved):
+
+```sh
+WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu bash scripts/capture_hisn_detached_shapes.sh
+```
+
+Then run the integration test (parses every captured reply):
+
+```sh
+WAKIL_HISN_REQUIRE=1 WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu go test -count=1 -v -timeout 10m -run 'TestIntegrationDetached|TestCapturedShapes' ./internal/sandbox/hisn/
+```
