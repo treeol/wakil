@@ -25,6 +25,64 @@ func openDetachedChat(t *testing.T) (*Backend, *fakeEnv) {
 	return b, fe
 }
 
+// readCalls returns the fake's calls.log (every detached verb call).
+func readCalls(t *testing.T, fe *fakeEnv) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(detachedDir(fe.state), "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestJournalCursorUsesWorkspaceAndNotSession pins the fix for the host
+// failure: hisn 0.6.7 rejects `journal --info` with `--session` (exit 2),
+// so the cursor query must pass `--workspace <procCwd>` and never
+// `--session`, and the workspace value must be b.procCwd() (the
+// supervisor's cwd — hisn's own derivation input), not Wakil's cwd.
+func TestJournalCursorUsesWorkspaceAndNotSession(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	last, err := b.journalInfo(ctx)
+	if err != nil {
+		t.Fatalf("journalInfo: %v", err)
+	}
+	if last != 100 {
+		t.Errorf("cursor = %d, want 100", last)
+	}
+	calls := readCalls(t, fe)
+	want := "journal --info --workspace " + b.procCwd()
+	if !strings.Contains(calls, want) {
+		t.Errorf("calls lack %q:\n%s", want, calls)
+	}
+	for _, line := range strings.Split(calls, "\n") {
+		if strings.HasPrefix(line, "journal --info") && strings.Contains(line, "--session") {
+			t.Errorf("journal --info must not carry --session: %s", line)
+		}
+	}
+}
+
+// TestExecDetachCarriesNoJSON pins that `exec --detach` carries no
+// --json: the real 0.6.7 parser rejects it (exit 2).
+func TestExecDetachCarriesNoJSON(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	// The fake child echoes "hi" and exits 0 quickly; poll status until it
+	// settles, then read output.
+	if _, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"}); err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	calls := readCalls(t, fe)
+	for _, line := range strings.Split(calls, "\n") {
+		if strings.HasPrefix(line, "exec --detach") && strings.Contains(line, "--json") {
+			t.Errorf("exec --detach must not carry --json: %s", line)
+		}
+	}
+	if !strings.Contains(calls, "exec --detach --session test-session-1 --detach --client wakil") {
+		t.Errorf("calls lack the expected exec --detach shape:\n%s", calls)
+	}
+}
+
 func writeState(t *testing.T, fe *fakeEnv, name, val string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(detachedDir(fe.state), name), []byte(val), 0o600); err != nil {

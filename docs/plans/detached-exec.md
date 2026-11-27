@@ -745,15 +745,95 @@ unchanged.
   probe); exit 4.
 - **Block 3 — faithful fake.** The fake rejects every flag combination
   real 0.6.7 rejects in the calls Wakil makes — at least `--info` with
-  `--session`, and `--wait` without `--after-wseq` — with real hisn's
-  exit status 2 and the `error: the argument ...` stderr shape. It also
-  serves base64 for `exec-output --json`. A test, active when
+  `--session`, `--wait` without `--after-wseq`, and `--json` on `exec`
+  — with real hisn's exit status 2 and the `error: the argument ...`
+  stderr shape. It also returns exit 0 at once when records exist past
+  the cursor (including the exec's own `exec/request`), exit 3 when the
+  cursor is ahead, `null` wseqs on an empty journal, and serves base64
+  for `exec-output --json`. A test, active when
   `.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu` exists, runs each produced
   flag combination (the detached-path argv table) against the real
   binary's argument parser via cheap dry invocations (empty-workspace
   `--info`, `--wait 0` slices, session refs that don't exist) and
   fails if the real binary would reject with a clap error; it skips
   cleanly without the binary.
+
+### 6.5.1 Mashūra round 1 (BLOCKING findings, folded)
+
+All 9 blocking findings were verified against the code cited; the
+ones that are plain code facts are fixed in the blocks below.
+
+- **F1 (busy-loop):** `WaitDetached` discarded `res.Cursor` on error
+  (`return 0, cursor, err`) — the waiter's `newCursor > cursor` was
+  always false, so any other exec's record re-spawned the CLI in a
+  tight fork loop for 24h. Fix: return `res.Cursor` through
+  `WaitDetached`; the fake's "exit 0 at once when records exist"
+  (Block 3) now exercises it.
+- **F2 (exit-3 spin):** the reset branch only re-based `if nc > cursor`,
+  but reset means `cursor > nc` — the cursor never moved and the loop
+  spun. Fix: re-base unconditionally (`cursor = nc` after reading it),
+  then probe.
+- **F3 (workspace derivation unproven):** `--workspace <path>` is an
+  accepted form (no-journal error prints a hex id), but whether hisn
+  uses the supervisor's cwd (our construction) vs `--cwd` (the project
+  dir) is not confirmable from the no-userns box. The rejected
+  alternative (relying on CLI cwd derivation) left the *same* ambiguity
+  and added Wakil's own cwd — forbidden by the brief. Note the failure
+  mode of picking the wrong path is loud, not silent: `--info` returns
+  "no journal for workspace" (every start fails as `lost` at
+  `JournalCursor`, never a wrong bind), and a too-high cursor lands on
+  the reset path (F2 fix now probes before continuing). The named gate
+  for a real host is in 6.6, unchanged in status.
+- **F4 (session identity not carried):** every `DetachedBackend`
+  method took `sessionID` and ignored it, using `b.ActiveID()`;
+  `DetachedExecRecord.SessionID` was never set; a replaced session
+  (same chat id, new session) could receive an old exec's verbs and
+  `e-N` reuse could bind an exit to the wrong exec. Fix: populate
+  `SessionID` at start in the agent start path; the wrapper exposes
+  its ambient session id via a new `DetachedSessionID()` accessor;
+  `ResumeDetached` and the wait loop compare the record's SessionID
+  against the ambient one and report `lost` (never probe or reattach)
+  on mismatch. The hisn verbs keep using the wrapper's (ambient)
+  session — which is what `sessionID` already receives — and the
+  `journalWait` bind stays exec_id-based (incarnation is not in the
+  bound journal record; every exec-* verb is incarnation-guarded, so
+  a rotation ends the exec as `lost` rather than binding wrongly).
+  Backwards-compat: records with an empty SessionID (pre-fix) are
+  accepted as before.
+- **F5 (session/stop dropped):** a `session/stop` in an exit-0 batch
+  was silently skipped (blocking the next wait via hisn's pre-stop
+  blind spot). Fix: `journalWait` returns `DetachedSessionEndedError`
+  if any parsed record in the batch is `session/stop` and no bound
+  exit for this exec was already found.
+- **F6 (no Go-side bound):** `journalWait` relied on hisn honouring
+  `--wait`; tool-path tail reads used `context.Background()`. Fix:
+  the wait CLI call carries a `context.WithTimeout(ctx, waitSecs+15s)`
+  and the tool-path tail read path keeps `WithTimeout` (the `Background`
+  uses in `detached_start.go` are on the other, already bounded,
+  paths — no `Background` remains on the detached tool-result path:
+  `readDetachedTail*` take the caller's ctx, which is deadline-bound
+  by the tool timeout).
+- **F7 (fake incomplete):** `exec --json` rejection + behaviour
+  (exit-0-at-once with records, exit 3 ahead, null wseqs) added to
+  Block 3 per above. Errors are emitted on stderr through `detLog`,
+  matching the real flag-error stream.
+- **F8 (timeout probe incomplete):** on exit-6 the loop now probes
+  `exec-status` and if the exec is exited returns its exit code at
+  once (an exit written before the wait began is otherwise missed —
+  the 24h hang). A failed probe rechecks once after a short delay
+  then `lost`.
+- **F9 (exit-3 probe missing):** same-class as F8 but for reset; the
+  existing comment promised the probe; it is now implemented.
+
+Non-blocking findings adopted: base64 decoded unconditionally (fail on
+invalid base64; the round-trip heuristic removed); `DetachedOutput`
+returns the decoded length as the next offset; the stale
+`req_id` comment corrected (ReqID is now learned from the bind
+and stored); the `sessionId` field now populated at start (F4). Not
+adopted: `isSessionEnded` "session ended while waiting" mismatch —
+the typed errors are matched with `errors.As`, the substring check is
+dead-fallback only (a wait-exit-7 today classifies via `errors.As`
+successfully; left as is).
 
 ### 6.6 Open risks
 

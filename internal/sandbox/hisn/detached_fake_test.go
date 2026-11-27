@@ -23,6 +23,7 @@ package hisn
 // tests can assert the exact argv that reached hisn.
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -294,11 +295,14 @@ func fakeExecOutput(state string, args []string) int {
 	body := out[start:]
 	eof := detExecState(state, id) == "exited"
 	if detHas(args, "--json") {
+		// 0.6.7: --json data is base64-encoded output bytes (help:
+		// "data as base64"). The fake serves the same shape so the
+		// production decode is exercised (Block 3 faithful-fake work).
 		doc := map[string]any{
 			"schema": "hisn-exec-output/v1", "exec_id": id,
 			"stream": "stdout", "offset": offset, "total": total,
 			"eof": eof, "rotated": false,
-			"data": body,
+			"data": base64.StdEncoding.EncodeToString([]byte(body)),
 		}
 		b, _ := json.Marshal(doc)
 		fmt.Println(string(b))

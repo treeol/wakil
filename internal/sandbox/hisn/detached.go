@@ -2,9 +2,11 @@ package hisn
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -75,12 +77,16 @@ func detachedWaitExit(code int, stderr string, cursor int64, sessionID string) e
 // The reply's exec id + incarnation is the ONLY start-time identity; there
 // is no journal scan and no argv matching. An ambiguous start (CLI failed
 // after hisn may have accepted) is ErrDetachedAmbiguous via ambiguousStart.
+//
+// 0.6.7 note: --json is NOT an `exec` flag (the real parser rejects it,
+// exit 2; `exec --detach` prints the JSON object by itself). Verified
+// against the 0.6.7 binary's `exec --help` and a dry invocation.
 func (b *Backend) startDetached(ctx context.Context, argv []string) (string, string, error) {
 	sessionID := b.ActiveID()
 	if sessionID == "" {
 		return "", "", sandbox.ErrNoSession
 	}
-	args := []string{"exec", "--session", sessionID, "--detach", "--client", "wakil", "--json"}
+	args := []string{"exec", "--session", sessionID, "--detach", "--client", "wakil"}
 	if cwd := b.opts.HostCwd; cwd != "" {
 		args = append(args, "--cwd", cwd)
 	}
@@ -212,6 +218,10 @@ func detachedClassifyErr(err error, out, execID string) error {
 // form returns the bytes. Both streams are merged by hisn on this path
 // (documented for the user-facing text). Rotated offsets restart at the
 // newest kept byte and say so; the caller surfaces that note.
+//
+// 0.6.7 note: in --json mode, `data` is base64-encoded output bytes
+// (exec-output --help: "data as base64"). It is decoded here and the
+// decode failure is an error, never a pass-through.
 func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, offset, limit int64) (data string, eof bool, rotated bool, err error) {
 	sessionID := b.ActiveID()
 	if sessionID == "" {
@@ -238,7 +248,13 @@ func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, of
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &ow); err != nil {
 		return "", false, false, fmt.Errorf("hisn exec-output: unparseable reply: %w", err)
 	}
-	data = ow.Data
+	// 0.6.7: --json data is base64. Decode unconditionally (the help
+	// guarantees it); never return the encoded form as if it were output.
+	raw, derr := base64.StdEncoding.DecodeString(ow.Data)
+	if derr != nil {
+		return "", false, false, fmt.Errorf("hisn exec-output: data is not base64: %w", derr)
+	}
+	data = string(raw)
 	if limit > 0 && int64(len(data)) > limit {
 		data = data[:limit]
 	}
@@ -292,15 +308,24 @@ func (b *Backend) JournalCursor(ctx context.Context) (int64, error) {
 	return b.journalInfo(ctx)
 }
 
-// journalInfo asks `hisn journal --info --json` for the newest wseq, which
-// becomes the start cursor (read before the exec starts) and the re-base
-// target on a journal reset.
+// journalInfo asks `hisn journal --info --workspace <procCwd>` for the
+// newest wseq, which becomes the start cursor (read before the exec
+// starts) and the re-base target on a journal reset.
+//
+// 0.6.7 note: --info cannot be combined with --session (the real parser
+// rejects it, exit 2) — the host run that motivated this whole fix died
+// here. The workspace is named instead: Wakil passes no --workspace at
+// `run` time (sessionArgs), so hisn derives the workspace from the
+// supervisor process's canonical cwd, which is b.procCwd() (cmd.Dir at
+// startSupervisor, profile.go:491). Passing that path reconstructs
+// hisn's own derivation; the CLI's own cwd (Wakil's cwd) is never used
+// for this. An empty journal reports null wseqs, decoded as 0.
 func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
-	sessionID := b.ActiveID()
-	args := []string{"journal", "--info", "--json"}
-	if sessionID != "" {
-		args = append(args, "--session", sessionID)
+	ws := b.procCwd()
+	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = resolved
 	}
+	args := []string{"journal", "--info", "--workspace", ws}
 	out, err := b.output(ctx, false, args...)
 	if err != nil {
 		return 0, fmt.Errorf("hisn journal --info: %w: %s", err, strings.TrimSpace(out))
