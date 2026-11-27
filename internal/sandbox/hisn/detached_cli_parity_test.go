@@ -11,6 +11,7 @@ package hisn
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,7 +78,7 @@ func TestCLIParity_RealHIsnParserAcceptsWakilCalls(t *testing.T) {
 		combined := (out.String() + serr.String())
 		// clap-style rejection: exit status 2 plus an error: prefix.
 		exitCode := 0
-		if ee, ok := runErr.(*exec.ExitError); ok {
+		if ee := new(exec.ExitError); errors.As(runErr, &ee) {
 			exitCode = ee.ExitCode()
 		}
 		rejected := exitCode == 2 &&
