@@ -864,3 +864,138 @@ successfully; left as is).
   the incident where a session's own journal is read through the
   combined `--workspace`+`--session` wait (parity-verified as a
   parser shape only).
+
+## 7. Wrap-up after interrupted session
+
+Session D (2026-11-28) resumed from `4f659dd` after a desktop memory
+event killed an application (culprit unknown — Wakil, `go test`, or a
+hisn process; `58eda14` fixed a tight fork loop that respawned
+`journal --after-wseq` before the fix landed). Baseline `4f659dd` on
+`work/0.8.14`, plus one uncommitted test fix committed as `de4dad8`
+(this section is pending that fix's docs update; the section is being
+written now, so the docs tree is dirty until it lands).
+
+### 7.1 Leftover from the interrupted session
+
+`internal/agent/detached_test.go` was modified in the working tree
+(unstaged) at session start; `git stash push` that one file, then:
+
+- Committed version (`4f659dd`): `go test -count=1 -run
+  TestDetachedStatusOutputAndSignal ./internal/agent/` FAILS. The fake
+  composite's `DetachedWait` in "cont" mode returns an immediate
+  timeout error with no sleep, so the reaper goroutine (`detachedWaitLoop`,
+  `detached_start.go:336`) spins at native speed, filling the fake's
+  unbounded `calls` slice (`detached_fake_exec_test.go:46-49 record`)
+  until `record` runs out of memory (fatal error at slice growth,
+  `0x10cc060` elements) — the exact runaway shape behind the desktop
+  memory event, reproduced here in the unit test.
+- Stashed version: passes (`ok ... 0.233s`). The reorder kills the
+  still-running exec first (exercising signal isolation), then scripts
+  the finished state.
+
+Why the reorder is correct: once `f.mutate` scripts `Running=false`,
+the reaper's probe-on-timeout path ends the record terminal almost
+immediately, and `read_process_log` then reads the terminal record;
+killing first keeps the exec running while the kill runs, so the
+reaper cannot end it inside the kill window, and the later scripted
+finish is seen only after the kill completes. Mashūra round-1 on the
+fix (decide, 3 panels): 2× "reorder logically correct", 1× "incomplete —
+masks kill-on-finished hang." Verified against
+`tool_handlers.go:1677-1705`: detached `kill_process` sends TERM, then
+polls exec-status with a **5s deadline** (`200ms` ticks) and always
+returns ("terminated (SIGTERM)" or "killed (SIGKILL after 5s
+timeout)") — no unbounded hang exists; the "forever" observation was a
+test-fake accounting artefact (no new failing-test-first case is
+warranted for that shape, and no code change was made to the kill
+path). The reorder commit message records the reason.
+
+### 7.2 Block 1 verification (against §6.5 Blocks 1–3 + §6.5.1 F1–F9)
+
+| Planned item | Status | Evidence |
+|---|---|---|
+| `journalInfo` uses `--workspace <procCwd>`, never `--session` | done | `internal/sandbox/hisn/detached.go:340` `args := []string{"journal", "--info", "--workspace", ws}` (no `--session` anywhere on that call) |
+| `exec --detach` drops `--json` | done | `detached.go:85` (from `bf19da1` diff) args no `--json` |
+| base64-decode `exec-output --json` data, fail on invalid | done | `detached.go` `execOutput` (from `bf19da1`) |
+| Every `journal --wait` bounded SECS + Go-side timeout | done | `detached_start.go:336` `DetachedWait(..., 30)`; `detached.go:384-388` `context.WithTimeout(ctx, waitSecs+15s)` |
+| Cursor advances through `WaitDetached` (F1) | done | `detached.go` `WaitDetached` returns `res.Cursor` on error |
+| Session/stop in batch = terminal (F5) | done | `detached.go:402-415` (`session/stop` → `DetachedSessionEndedError`) |
+| Exit 3 re-base unconditional + probe (F2/F9) | done | `detached_start.go:421-458` |
+| Exit 4 re-base before probe | done | `detached_start.go:393-413` (re-base at 398, probe at 404) |
+| Exit 6 timeout → probe exec-status, recheck once, then lost (F8) | done | `detached_start.go:354-389` |
+| Exit 7 = session ended (F5) | done | `detached_start.go:390-392` |
+| Session identity carried (F4) | done | `detached_start.go:47` `SessionID: detachedSessionID(de)`; `detachedProbeStatus` mismatch guard; `detached_resume.go:50` |
+| Faithful fake + real-binary parser parity (Block 3) | done | `detached_fake_test.go` exit-2 rejections (`--info`+`--session`, `exec --json`, `--wait` w/o `--after-wseq`); `detached_cli_parity_test.go` (skips cleanly without the binary) |
+| Wait names `--workspace` too (round-2) | done | `detached.go:380` `--workspace b.journalWorkspace()` alongside `--session` |
+| Reset branch backoff + streak cap (round-2 B2) | done | `detached_start.go:421-458` 2s backoff, `resetStreak > 10` cap, failed-probe recheck |
+| Test data race fixed (round-2) | done | `detached_block2_test.go` `waitRecordTerminal` replaces racy lookup |
+| gofmt / errorlint on new test files | done | `e2fa94f`, `4f659dd` |
+
+### 7.3 Bounded-wait checklist (quoted)
+
+```
+internal/agent/detached_start.go:336: exitCode, newCursor, err := de.DetachedWait(ctx, rec.ExecID, rec.Incarnation, cursor, 30)
+internal/sandbox/hisn/detached.go:380: args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--workspace", b.journalWorkspace(), "--session", sessionID, "--json"}
+internal/sandbox/hisn/detached.go:386: ctx, cancel = context.WithTimeout(ctx, time.Duration(waitSecs+15)*time.Second)
+internal/sandbox/hisn/detached.go:340: args := []string{"journal", "--info", "--workspace", ws}  // cursor call, never --session
+```
+
+- Bounded SECS: `30` at the wait-loop call site; hisn-side primary bound
+  plus the Go-side `waitSecs+15s` backstop (30+15=45s) per CLI call.
+- No tight respawn: exit-3 branch has a 2s backoff and a 10-cycle streak
+  cap; exit-6/4 branches always advance or terminate (timeout branch
+  advances the cursor, or returns on failed-probe ×2); exit-7 returns;
+  other errors return immediately. No branch loops back without
+  progress or a backoff.
+- Cursor call: `journal --info --workspace <procCwd>` — `--workspace`
+  present, `--session` absent.
+
+### 7.4 Memory-safe test runs (this box, sandbox)
+
+`systemd-run --user --scope` is unusable here (`Failed to connect to
+bus: No medium found`), so `ulimit -v` was tried first: **rejected** —
+Go's memory allocator reserves far more address space than its heap,
+so `ulimit -v 2097152` (2 GiB) kills every Go test binary with a
+spurious runtime OOM (58 MB in use at the time). All runs below used
+`timeout` (outer wall-clock kill) plus `-p 1/-p 2`, no address-space cap.
+
+- **Detached tests, alone:** `timeout 300 go test -count=1 -timeout
+  5m -run 'Detached|JournalWait|CLIParity'
+  ./internal/sandbox/hisn/ ./internal/agent/ ./internal/exec/` →
+  `ok hisn 14.25s`, `ok agent 0.44s`, `ok exec [no tests to run]`
+  (the committed `4f659dd` fake test crashed OOM here before the
+  `de4dad8` fix — see §7.1; after the fix the block is clean).
+- **Gates:** `git ls-files '*.go' | xargs gofmt -l` empty (exit 0);
+  `go vet ./...` exit 0; `golangci-lint run` 0 issues;
+  `scripts/check_config_docs.sh` exit 0; `scripts/bench.sh --self-test`
+  exit 0.
+- **Full suite:** `timeout 1800 go test -p 2 -count=1 -timeout 30m
+  ./...` — all 44 packages ok, no flakes, EXIT:0 (agent 174s,
+  hisn 147s, tui 100s).
+- **Race:** `timeout 900 go test -p 1 -race -count=1 -timeout 15m
+  ./internal/agent/ ./internal/exec/ ./internal/sandbox/hisn/` →
+  all three ok (agent 326s, hisn 145s, exec 10s), EXIT:0.
+- **Modules-off identity:** `go test -count=1 -v -run
+  TestContextModules ./internal/agent/` — all five tests PASS
+  (byte-identical tool array + preamble, default is off).
+
+### 7.5 Leftover processes / sessions (read-only, approved)
+
+- `pgrep -af 'hisn.test|go-build|wakil-it|detached'` → only the probe
+  shell itself (no hisn.test/go-build/wakil-it/detached matches). Nothing
+  killed.
+- `./.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu ls --json` →
+  `{"schema":"hisn-ls/v2","sessions":[]}` (no sessions at all). Nothing
+  stopped.
+
+### 7.6 Residuals
+
+- The fake's unbounded `calls` recording (`record`) is what turned the
+  committed `4f659dd` test into a memory bomb; the test now avoids
+  that shape, but the fake itself is still unbounded — future tests
+  that drive the reaper through long timeout loops should avoid
+  scripting a finished state mid-test, or cap the recording.
+- Host gate from §6.6 remains open: real-session acceptance of the
+  exec reply shape + workspace derivation still needs a rubin run:
+  `WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu go test
+  -count=1 -v -timeout 10m -run TestIntegrationDetached
+  ./internal/sandbox/hisn/`
