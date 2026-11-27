@@ -1,0 +1,589 @@
+# Wakil 0.8.14 — background processes via hisn exec --detach and journal --wait
+
+Branch: `work/0.8.14` from v0.8.13 tag (`1b4b296c0421c5fb4effafb004c4db401b77a1e5`).
+Live hisn on host is 0.6.1; integration target is the 0.6.7 binary in
+`.tmp/hisn-0.6.7/` (already present; never installed, never run as the
+live binary). Local only; signed commits, one per block, staging by
+explicit path.
+
+Intent class: implement. Tier: 3 (multi-file, cross-cutting process
+lifecycle, data-loss/orphan risk). Mashūra: 1 plan review + 1
+post-implementation review, max 2 rounds per gate.
+
+## 1. Verified findings — how it works today
+
+### 1.1 Tool surface (unchanged in this work)
+
+| Tool | Schema | Handler |
+|---|---|---|
+| `run_shell` | `{command}` | `internal/agent/tool_handlers.go:39` `handleRunShell` |
+| `run_background` | `{command, label, notify_on_exit}` | `internal/agent/tool_handlers.go:1432` `handleRunBackground` |
+| `kill_process` | `{id}` | `internal/agent/tool_handlers.go:1605` `handleKillProcess` |
+| `read_process_log` | `{id}` | `internal/agent/tool_handlers.go:1705` `handleReadProcessLog` |
+
+Dispatch: `internal/agent/app.go:3541-3554` `ExecuteToolCall` switch.
+Tool descriptions live in `internal/tools/tools.go:56-66,182-212`
+(`run_shell` documents the shell_timeout_sec auto-background behaviour).
+
+### 1.2 Long-running commands today (both backends)
+
+`handleRunShell` (tool_handlers.go:39-101): if `ShellTimeoutSec > 0`
+(configured default 10s; `internal/config/config.go:331`, key
+`shell_timeout_sec`), the command goes through
+`runShellWithDeadline` (tool_handlers.go:117-536); otherwise it runs
+synchronously via `a.Exec.RunShell`.
+
+`runShellWithDeadline`:
+- Enforces the shared 5-live limit (bgMu; counts entries of the
+  current `Exec.Generation()` that are still group-alive), then
+  `StartBackground(ctx, wrapped, logPath)` with an exit-marker wrapper
+  (`exec.WrapExitMarker`) so the exit code lands in the log.
+- Registers a `bgEntry` (`internal/agent/app.go:684-746`) and starts a
+  reaper goroutine polling `IsProcessGroupAlive` every 200ms (24h
+  bound). Within the deadline it returns the tail inline; past the
+  deadline it flips to detached mode: `registerAsyncOp`,
+  `notifyOnExit=true`, `detached=true`, and the turn suspends (async
+  inbox delivery) until the reaper publishes completion.
+
+`handleRunBackground` (tool_handlers.go:1432-1602): same registry,
+same 5-live limit, `notify_on_exit=true` registers an async op so
+the turn suspends until completion; default `false` jobs only append
+to the async inbox on completion.
+
+`handleKillProcess` (tool_handlers.go:1605-1687): generation check,
+`KillPgid` SIGTERM, 5s poll, SIGKILL escalation, entry retired
+silently (notify disarmed). `handleReadProcessLog` (1705-1762):
+pins the entry, 8KB hard cap on the tail, exit marker parses to
+`exited(code N)`.
+
+### 1.3 Executor layer
+
+`Executor.StartBackground(ctx, command, logPath) (pid, pgid, err)`
+(`internal/exec/exec.go:133`) plus `KillPgid`, `IsProcessAlive`,
+`IsProcessGroupAlive` (exec.go:134-146, sandbox-namespace pids).
+
+- **Docker backend** (`internal/exec/exec_ops.go:390-405`, adapter
+  `internal/exec/docker_backend.go:33`): `setsid nohup sh -c … >log
+  2>&1 & echo $!` inside the container; pgid = child pid; kill/check
+  via `kill -sig -pgid` and `/proc` scans. The Docker `Backend`
+  adapter has no background or detach concept — backgrounding is
+  purely an executor-level shell trick.
+- **Hisn backend** (`internal/exec/backend_executor.go:628-644`):
+  the SAME `setsid nohup …` script, run through the sandbox's
+  control-socket `Backend.Exec` (`internal/sandbox/hisn/exec.go:51`
+  `execCtl`; CLI path `execCLI` when `sandbox.hisn.exec_via_cli`).
+  No `exec --detach` is used anywhere today. Kill/liveness are
+  `kill -sig -pgid` / `ps` probes inside the sandbox
+  (backend_executor.go:647-666).
+
+All hisn invocations go through `Backend.command()`
+(`internal/sandbox/hisn/cmd.go:67-77`, sole `exec.Command` factory,
+scrubbed env) / `Backend.output()` (cmd.go:92-109). A test enforces
+that no other code in the package calls `exec.Command`.
+
+### 1.4 Session-state and lifecycle today
+
+- `bgEntry` (app.go:684-746): `id, pid, pgid, label, logPath,
+  exitNonce, startedAt, generation, notifyOnExit/notified, asyncOp,
+  cmdDigest, readOnly, tabStarted/DoneSent, originChatID, toolName,
+  done, detached, readers, retired, logSize…`. The registry
+  (`internal/agent/bg_registry.go:22-225`) keeps `bgProcs`,
+  `bgFinished` (retired, 32 entries / 64MiB cap), monotonic
+  `bgCounter`; logs are flat `/tmp/wakil-bg-<pid>-<hex>-<n>.log`
+  files inside the sandbox.
+- **Nothing about bg processes is persisted.** `Session`
+  (`internal/agent/session.go:22-60`): `chat_id, model, conv,
+  collapsed, keep, prune_*, cost_rows, loaded_modules` — all
+  `omitempty` for back-compat. `/resume` therefore cannot see
+  processes started before a restart: on Wakil restart the
+  in-memory registry is empty, the reapers are gone, the
+  `setsid nohup` processes keep running inside the hisn session
+  orphaned, and their completion notices never arrive. That is the
+  gap this work closes for the hisn backend.
+- `/new` (`NewConversationTransition`, app.go:1196-1226): fires
+  session-end hooks, resets transcript/turn state, rotates chat_id
+  via `setChatID` → `Exec.(exec.ChatBinder).BindChat` (app.go:1172),
+  which ends the previous chat's hisn session (sandbox session
+  belongs to the chat) and starts a fresh one lazily. It does NOT
+  touch `bgProcs` — entries die with the App-side registry while
+  their sandbox processes die with the old session. Current
+  user-visible semantics: a bg job started in chat A is killed
+  (indirectly) when the user runs `/new`; no report is produced.
+- Session end (Wakil exit): `StopAllBackgroundProcs` waits on the
+  reaper `done` channels; hisn sessions are per-chat and are stopped
+  by the backend lifecycle. Again, no report.
+
+### 1.5 What hisn 0.6.7 offers (checked against the binary's `--help`)
+
+- `exec --session <S> --detach -- <CMD>…` (0.6.4, protocol rev 4):
+  starts with no client stdio, keeps running after the client exits,
+  prints the exec id + incarnation as one JSON object. Conflicts
+  with `--stdin-limit`/`--tty`; `--no-tty` refused with `--detach`
+  (0.6.5). Output rotation keeps stderr/stdout tails; log pruning
+  never deletes a file whose output pump is still running.
+- `exec-status --session <S> --exec <ID> [--incarnation] --json`
+  prints the `hisn-exec-state/v1` object (running/exited + exit).
+- `exec-output --session <S> --exec <ID> [--stream stdout|stderr]
+  [--offset N] [--json]` (base64 data in JSON form) reads output
+  from a byte offset; an offset older than the kept tail restarts at
+  the newest kept byte and says so. (Round-2 check: `--help` for
+  all three verbs shows `--incarnation` on each, so incarnation is
+  passed on every call; if a future hisn drops it, the plan falls
+  back to status-verified incarnation.)
+- `exec-signal --session <S> --exec <ID> --signal TERM|INT|KILL|HUP`
+  (same `--incarnation` note as above).
+- `journal --session <S> --json [--after-wseq N] [--wait [SECS]]`:
+  one JSON record per line. `--after-wseq N` prints records with
+  wseq > N (exit 3 when N is ahead of the newest — journal reset;
+  exit 4 on a gap). `--wait [SECS]` (0.6.7) blocks until a matching
+  record arrives (exit 0), gives up after SECS (exit 6
+  `E_WAIT_TIMEOUT`), and with `--session` a `session/stop` ends the
+  wait (exit 0 if records arrived, else exit 7
+  `E_WAIT_SESSION_ENDED`). A stop record written before the wait
+  began is NOT detected — the wait then ends only by timeout.
+  inotify with bounded poll fallback; no session lock; survives
+  rotation. Capabilities confirm `detached-exec`, `journal-cursor`,
+  `journal-wait` are available. `journal --info` prints
+  `{"schema":"hisn-journal-info/v1","first_wseq","last_wseq",
+  "files","bytes"}` (help text), which is how the start cursor and
+  the reset re-base are obtained.
+- Record shapes (recorded fixtures,
+  `internal/sandbox/hisn/integration_test.go:1687-1691`):
+  `exec/request` carries `client.req_id` + `data.argv` (the argv is
+  never on the exit record); `exec/exit` carries
+  `client.req_id` + `data.exec_id` + `data.exit_code`. Correlation
+  is `client.req_id` (equivalently `data.seq`) — never argv
+  matching. 0.6.7: a late `exec-signal` arriving during a detached
+  exec's drain is recorded in the journal `cause`, so a signalled
+  exec's exit record says so.
+
+## 2. Design
+
+### 2.1 Principle
+
+On the hisn backend (flag on), background/long-running work becomes a
+**detached exec** owned by the hisn session, and the **journal** is
+the completion channel. Wakil stores a small durable record per
+exec in the session file; everything else (status, output, exit) is
+queried live from hisn. Docker backend: untouched. Flag off: today's
+path, byte-for-byte behaviour (same `StartBackground` script, same
+kill/liveness probes, same exit-marker log).
+
+### 2.2 Data model — what Wakil stores per detached exec, and where
+
+New `Session.DetachedExecs []DetachedExecRecord` (`omitempty`, so
+v0.8.13 session files are unaffected). The full struct is defined
+after the bullets below (with `SessionID`/`Generation`); the two
+must not drift.
+
+- Stored in the session JSON via the existing `SaveSession` path
+  (app.go:969-1069): saves are fully serialized (`saveMu` acquired
+  before snapshotting; snapshot under `stateMu`+`convMu`; snapshot
+  deep-copies `Conv`), so a reaper calling `SaveSession` on a
+  terminal transition can never overwrite newer `Conv` with a stale
+  snapshot, and a turn save can never resurrect a terminal state —
+  both go through the same serialized save (Gemini #7: there is no
+  separate `WriteSession` call from waiter goroutines; `app.go`
+  `SaveSession` is the single writer). Survives save/load, collapse
+  (collapse only projects `Conv`), and `/resume`.
+- `SessionID` (hisn session id) and `Generation` are stored with
+  the record (reviewers' B3): after a resume, lazy session start
+  can create a fresh session where `e-N` is reused, so exec-id
+  alone is not an identity. Every status/output/signal/wait call
+  carries session id + incarnation; a mismatch is `lost`, never a
+  guess.
+- `Cursor` (journal wseq at start) binds the wait **by
+  `data.exec_id` only** (the round-1 fix): the waiter advances the
+  cursor over other execs' records and binds only the `exec/exit`
+  whose `data.exec_id` equals `ExecID`. `ReqID` is stored when the
+  bound exit record reveals it (cross-check only). How the cursor
+  is obtained at start: `journal --info` (`last_wseq`) is read
+  BEFORE the exec starts, and its exit-3 semantics give the live
+  re-base path — a cursor ahead of the newest re-bases from
+  `journal --info` and re-checks exec-status, never fabricates an
+  exit.
+
+```go
+type DetachedExecRecord struct {
+    ID          string    `json:"id"`          // Wakil-side bgN id (stable across resume)
+    ExecID      string    `json:"exec_id"`     // hisn exec id (e-N); "" while starting
+    SessionID   string    `json:"session_id"`  // hisn session id (B3 identity)
+    Incarnation string    `json:"incarnation"` // hisn incarnation at start
+    ReqID       string    `json:"req_id"`      // learned from the bound exit (cross-check only)
+    Generation  int       `json:"generation"`  // executor generation at start
+    ChildRoot   string    `json:"child_root,omitempty"` // worktree child root ("" = parent session)
+    Command     string    `json:"command"`     // user command (display + lost-report)
+    Label       string    `json:"label"`
+    Notify      bool      `json:"notify,omitempty"` // notify_on_exit / auto-bg-detached
+    OriginChat  string    `json:"origin_chat,omitempty"` // chat that owned the start
+    StartedAt   time.Time `json:"started_at"`
+    Cursor      int64     `json:"cursor"`      // journal wseq cursor at start
+    State       string    `json:"state"`       // starting|running|finished|signalled|lost
+}
+```
+
+The struct is defined once, here; the bullets above must not
+drift from it (round-2 item: worktree `ChildRoot`, `Notify` and
+`OriginChat` are fields, not prose).
+- `State` starts `starting`, becomes `running` once the exec id
+  lands, and transitions exactly once to a terminal reported
+  state (`finished`, `signalled`, `lost`). A terminal record is
+  what guarantees "never lost silently": resume re-checks every
+  non-terminal record and reports it once, then marks it
+  terminal. Terminal records are kept with an explicit bound
+  (32, matching `bgFinished` app.go retention) so a re-check
+  after restart can't double-report and the session JSON cannot
+  grow unboundedly. All `DetachedExecs` mutations happen under
+  `stateMu` (round-2 item 5: the save is serialized but the
+  mutation site is pinned too).
+- Crash window (B4) — DECIDED (round-2 item 1): a pre-start
+  `starting` record is adopted. At start, the agent persists a
+  record with `State = "starting"` (no exec id yet) via the
+  serialized `SaveSession`; the CLI reply then fills `ExecID`/
+  `Incarnation` and the state becomes `running` in the same save
+  cadence. On resume, a `starting` record (crash before the id
+  landed) is reported as `lost` with its command and a
+  "may have started" note, then marked terminal — never silently
+  dropped. This removes the contradiction between §2.2, §2.6 and
+  §3: there is no enumeration claim anywhere (hisn exposes no
+  per-session exec listing), and no window in which a started
+  exec is unrecorded. (`bgCounter` is restored to max+1 in
+  `InstallSession` so resumed `bgN` ids cannot collide — B4.)
+- Resume reports are written into the persisted transcript AND
+  marked terminal in the same `SaveSession` (Fable non-blocking):
+  a report in the in-memory-only async inbox that fires before the
+  user quits would otherwise be lost and never repeated.
+
+### 2.3 Hisn-backend changes
+
+New file `internal/sandbox/hisn/detached.go` (package hisn):
+
+- `startDetached(ctx, spec) (execID, incarnation string, err error)`
+  — `hisn exec --session <id> --detach --client wakil --cwd …
+  --env … -- <argv>`, parses the one-JSON-object reply. The reply's
+  exec id (+ incarnation) is the ONLY start-time identity. There is
+  NO journal scan at start and NO argv matching anywhere: the
+  Mashūra round-1 review (all three reviewers) showed the planned
+  req_id scan creates a cross-bind where two identical concurrent
+  commands each reject their own exit. `ReqID` survives in the data
+  model only as an optional cross-check learned later from the
+  bound exit record, never as a precondition.
+- Ambiguous start: if the CLI call fails after hisn may have
+  accepted (client killed, ctx cancelled mid-call, unparseable
+  reply), start returns `ErrDetachedAmbiguous` whose text says the
+  command "may be running" (round-2 item: the model must not
+  assume it did not start and retry blindly). The agent NEVER
+  falls back to sync `RunShell` for a detached start failure (that
+  would run the command twice — the legacy `StartBackground`
+  fallback in `runShellWithDeadline` is legacy-path-only). The
+  `starting` record (persisted before the CLI call) is marked
+  `lost` with the command named. If the exec id IS known (reply
+  parsed) but a later step fails, the caller signals it
+  (`exec-signal KILL`) or keeps tracking it; it is never dropped
+  silently.
+- `execStatus`, `execOutput` (both streams, `--offset` windows,
+  capped by the existing tool-result caps: 1MB inline tail for
+  run_shell, 8KB for read_process_log), `execSignal` — thin
+  wrappers over `Backend.output` with the same scrubbed-env factory.
+  Every call passes `--session <sessionID> --exec <execID>
+  --incarnation <inc>` (he reviewers' B3: incarnation is checked
+  on every call, mismatch → `lost`).
+- `journalWait(ctx, cursor, execID, timeoutSecs)` — loops
+  `journal --after-wseq <cursor> --wait <secs> --json --session
+  <id>`, advancing the cursor over every record seen; binds only an
+  `exec/exit` whose `data.exec_id` equals the awaited exec id, and
+  cross-checks `client.req_id` when present. Exit 6 →
+  `ErrWaitTimeout` (re-loop with a fresh SECS slice, bounded by the
+  existing 24h reaper bound + `BgShellTimeoutSeconds` watchdog,
+  never forever); exit 7 → `ErrWaitSessionEnded` (terminal: record
+  marked, async op released via `cancelBgAsyncOp`); exit 0 with a
+  `session/stop` among the records → same terminal handling;
+  exit 4 → gap error naming the cursor AND an exec-status re-check
+  (exited → deliver the real result; running → re-base from
+  `journal --info` and resume); exit 3 (journal reset) → same
+  exec-status re-check + re-base, never fabricate an exit.
+- Cancellation: each journal waiter runs under a context derived
+  from a **per-exec child** of a session-epoch context (round-2
+  item: `kill_process` cancels only its own exec's waiter, never
+  the epoch — cancelling the epoch would kill every waiter). The
+  epoch context is cancelled on `BindChat`, `ResetSandbox` and
+  `Close`; per-exec contexts on `kill_process`. Either way the
+  `journal` CLI child dies with its context. One journal waiter
+  per session fanning out by exec id is the design (each
+  `journal --wait` is a hisn CLI child process; up to five of
+  them per session is the Block 2 implementation, unified in
+  Block 3 if the fan-out proves simple).
+- Command construction (pinned): argv is exactly what today's path
+  runs — `exec.UserCommand` output (NOT re-wrapped with the
+  exit-marker shell wrapper: the journal exit record is the
+  exit-code carrier on the detached path; wrapping would change
+  the recorded exit semantics), `sh -c` semantics preserved (a
+  pipeline behaves identically flag on/off; test required). `--cwd`
+  is `e.root` (worktree child root included), `--env` carries
+  `e.signingEnv()` (F9 GIT_CONFIG_* injection,
+  backend_executor.go:424-431) so a background `git commit`
+  cannot bypass enforced signing. `--detach` forcing /dev/null
+  stdin (0.6.4) is accepted and documented: detached execs never
+  read stdin today (`setsid nohup … &` already detaches stdin on
+  the legacy path).
+- Capability gate (B5): `BackendExecutor` offers `DetachedExecer`
+  ONLY when the hisn capabilities probe reports `detached-exec`
+  AND `journal-wait` AND `journal-cursor`. Hisn below 0.6.7 (live
+  host binary is 0.6.1; `MinHisnVersion` is 0.6.1) never gets the
+  interface, so those users stay on the legacy path with no
+  warning and no per-command failure. A fake-0.6.1 test pins this.
+- Config: `HisnConfig.DetachedExec *bool
+  \`json:"hisn_detached_exec,omitempty"\`` (pointer, like
+  `CachePrompt`/`CacheControl` config.go:65,82 — a plain bool
+  cannot distinguish unset from explicit false after unmarshal).
+  Resolved in `validateSandboxConfig`: nil → true; explicit false
+  → legacy path. Key name `hisn_detached_exec` (per the 0.8.14
+  brief; not renamed).
+
+`BackendExecutor` gets the detached path behind an interface check
+(the agent/exec layer must not import the concrete backend —
+`internal/agent/no_backend_import_test.go`): a new optional
+capability interface in `internal/exec/capabilities.go` (the file
+that already holds optional capability interfaces), e.g.
+`DetachedExecer`. Go cannot make one concrete type satisfy an
+interface conditionally, so the gate is a **wrapper**: the wiring
+layer returns a `detachedExecutor` wrapper around the
+`BackendExecutor` ONLY when flag-on AND capabilities-present (one
+merged gate: config resolved true AND probe reports the three
+capabilities); otherwise it returns the plain `BackendExecutor`,
+which does not implement `DetachedExecer`, and everything falls
+through to today's `StartBackground` — zero behavioural change.
+`hisn.Options` receives the **resolved** bool (nil→true applied in
+`validateSandboxConfig`), never the raw pointer (round-2 item:
+wiring cannot see through `*bool`).
+
+Config plumbing: the three hops follow `ExecViaCLI`: config field
+→ `hisn.Options` (backend.go:82-86) → `wiring/hisn_executor.go:48-95`
+`hisnOptionsWith` → use site.
+`config.example.json` + `docs/configuration.md` rows so
+`scripts/check_config_docs.sh` stays green; the key is documented
+as "default true; set false to keep the 0.8.13 background path for
+one release".
+
+Agent layer: `bgEntry` gains `detachedExec *DetachedExecRecord`
+(or the executor's equivalent handle). `handleRunBackground` and
+`runShellWithDeadline` branch: when the executor offers
+`DetachedExecer`, start through it, persist the record into
+`Session.DetachedExecs` via the serialized `SaveSession` (at start
+and on each terminal transition), and drive status/output/kill/
+wait through the new methods. The exit-marker/log-file machinery
+stays for the legacy path only. Tool-result caps unchanged.
+
+Zero-pgid branch (B8): detached entries have no pgid. Every
+`e.pgid` use site is branched — both 5-live count loops
+(tool_handlers.go:126-131, 1462-1466), `handleKillProcess`,
+`handleReadProcessLog`, both reapers, `StopAllBackgroundProcs` —
+and a test asserts no `KillPgid(ctx, 0, …)` / `kill -15 -0` call
+is ever made for a detached entry. The 5-live count for detached
+entries uses the entry's terminal state, not a subprocess probe
+held under `bgMu`.
+
+Kill semantics (pinned): `kill_process` on a detached entry means
+`exec-signal TERM`, a 5s poll of exec-status, then `exec-signal
+KILL` — mirroring today's SIGTERM→poll→SIGKILL escalation.
+Whether exec-signal reaches descendants is verified by a real-0.6.7
+test (B7): `sh -c 'sleep 300 & exit 0'` (leader exits, child
+survives) and a TERM-trapping child. If hisn reports the exec
+exited while a child survives, the record is NOT marked finished
+until exec-status confirms the exec is gone, and the surviving
+child is counted as still live — if hisn cannot express that, the
+flag defaults to legacy until it can. The `signalled` state derives
+from the journal `cause` (0.6.7 records a late exec-signal during
+drain) cross-checked with exec-status; `kill_process` stays silent
+(intendional kills produce no inbox notice), but the record's
+`signalled` state prevents a resume re-report.
+
+User-visible output (pinned, so flag on/off cannot silently
+diverge): `run_background` returns `exec_id:` instead of `pid:`/
+`log:` for detached entries — never a fake `/tmp` log path (the
+model would `read_file` it and loop). `read_process_log` prints
+`exec=<id>` instead of `pid=` and merges the two streams as
+stdout-then-stderr with a header (today's `>log 2>&1` interleave
+is lost — disclosed in the docs, and `--stream` offsets are kept
+per stream in memory only). `run_shell` inline tail stays 1MB;
+hisn retention of at least 1MB is a Block 4 integration
+assertion, and a rotated tail surfaces the "output rotated" note
+from the exec-output reply.
+
+/new and session end: SAME semantics as today, stated explicitly —
+the hisn session belongs to the chat; `BindChat` ends it
+(`BackendExecutor` BindChat: stop previous session, `gen++`),
+so detached execs die with the old session exactly as today's
+`setsid nohup` processes do. The difference: on `/new` the order
+is pinned (round-2 item 5): cancel waiters → mark every
+non-terminal record `signalled` (the session stop is what ends
+them; `lost` is reserved for resume-time unknowns) → `SaveSession`
+into the OLD chat's file → `BindChat`. Marking into the old file
+before rotation prevents the new chat's save from resurrecting
+`running` states, and a late waiter can no longer save into the
+new chat (its epoch is cancelled). The "reported once" is the
+terminal state + a notice line appended to the old session's
+persisted transcript in that same save. On clean exit the same
+order runs before `BackendExecutor.Close()` stops the session
+(`Close`: `s.closed = true`, `gen++`, `s.b.Close`,
+backend_executor.go:281-298): cancel → mark `signalled` →
+save → close. Block 3's "running → reattach" is therefore
+crash-recovery only: a hard kill leaves the hisn session alive,
+but `Reconcile`'s owner-record pass kills sessions whose owner
+process is provably gone (session.go:1123-1150), so resume after
+a crash reports `lost` with the command named. **Reattach
+reachability is stated plainly (round-2 item 4)**: reattach is
+reachable only when the previous Wakil process is still alive —
+i.e. `/resume` inside the same process after a coordinator
+rotation, or a second Wakil adopting the session via the
+instance token (session.go:334-339). After a full process exit,
+reattach does not happen and the feature delivers `lost` reports;
+the plan does not claim otherwise. Block 3's reattach test is
+therefore a same-process rotation test, not a restart test. No
+new kill behaviour is introduced.
+
+Lifecycle paths covered explicitly (B3): `/new` (`BindChat` →
+stop), `/rewind` (`ResetSandbox`, backend_executor.go:264-279 →
+stop), supervisor death (session replacement → new epoch), and
+`BindChat` during `/resume`. All bump the generation and cancel
+epoch-scoped waiters; records bound to the old session can only
+resolve to terminal reports, never to a fresh session's execs.
+
+Worktree/subagent ownership (Fable): worktree child executors
+share the session (`BackendExecutor` with `child=true`, same
+`shared`); detached records started by a child are stored in the
+parent session's `DetachedExecs` with the child root recorded, so
+resume re-binds them against the shared session. A child-owned
+record is never enumerated or re-bound by a foreign session.
+
+Block 3 (restart/resume): `InstallSession` (app.go:1118) re-checks
+every non-terminal `DetachedExecs` record via exec-status, after
+restoring `bgCounter` to max+1: running → reattach (status,
+output, wait work; reapers resume under a fresh epoch context);
+finished → report exit code + output once in the persisted
+transcript, mark terminal in the same save; session gone or
+incarnation mismatch → report `lost` with the command once, mark
+terminal. Persisted-transcript reports only (never a model call
+on resume).
+
+### 2.4 Blocks and tests
+
+| Block | Change | Tests (fake hisn outputs, recorded 0.6.7 shapes) |
+|---|---|---|
+| 1 | Start/track/stop: `detached.go` start/status/output/signal; capability interface + wrapper gate; config `*bool` flag + docs; agent branch (all pgid/pid/logPath sites); Session field + persistence via `SaveSession`; leader-exits-child pre-check vs real 0.6.7 (gates the default) | start → exec_id stored; two identical concurrent commands each bind their own exit (round-1 B1/B2 regression); ambiguous start never re-runs the command and says "may be running"; status/output parse (both streams, offset windows); signal reaches the right exec (argv asserted); no pgid/pid call for detached entries; save/load round-trip; `bgCounter` restored to max+1; flag false or capabilities absent (fake 0.6.1) → legacy path, no warning; pipeline behaves identically flag on/off |
+| 2 | Wait through journal: `journalWait` loop; exit 6/7/4/3 mapping; epoch-bound cancellation; off-TUI | right exit binds; other exec's exit ignored (cursor advances); timeout re-loops then reports; session ended terminalises record + releases async op; gap names cursor + status re-check; cursor advance across rotation (exit 3 re-base); concurrent turn save + waiter save cannot lose a terminal transition |
+| 3 | Restart/resume: `InstallSession` re-check; terminal-state reporting; /new old-file marking; /rewind + supervisor-death paths | running → reattach (same-process rotation only — reachable condition stated in §2.3); finished-while-away → exit+output once in persisted transcript; session gone → lost with command once; incarnation mismatch (same e-N, new session) → lost; /new then /resume of old chat → no second report; second resume → no double report |
+| 4 | Integration vs real 0.6.7 + docs + CHANGELOG | `sleep 2; echo done` → exit 0 + "done"; second exec killed via signal and reported signalled; 1s timeout wait on 5s sleep returns timeout; leader-exits-child-survives + TERM-trapping child (B7); journal reset (exit 3) + stopped-before-wait blind spot against the real binary; 1MB tail retention. Skips without hisn; fails with `WAKIL_HISN_REQUIRE=1` |
+
+### 2.5 Modules-off identity
+
+No tool description, name, or schema changes are planned; the
+`context_modules`-off tool array and system prompt must stay
+byte-identical to v0.8.13. If a description must change, the exact
+bytes and reason go in the final report and the identity tests
+(`TestContextModulesOff_ByteIdentical`,
+`TestContextModulesOff_PreambleByteIdentical`) are the gate.
+
+### 2.6 Open risks
+
+1. **Start-time binding (round-1 fix)**: no journal scan at start;
+   the CLI reply's exec id + incarnation is the only identity, and
+   the exit binds on `data.exec_id`. The `starting` record is
+   persisted before the CLI call, so the reply-to-save window is
+   closed by design (a crash there reports `lost` with the
+   command and a "may have started" note). There is no per-session
+   exec enumeration anywhere — hisn exposes none; the plan does
+   not depend on one. Two identical concurrent commands are safe
+   by construction (distinct exec ids) and are pinned by a test.
+2. **Journal reset/rotation (exit 3)**: cursor ahead of newest.
+   Handled as an error naming the cursor + re-base from
+   `journal --info` + exec-status re-check. Never fabricate an exit.
+3. **Session stopped before the wait began (exit 7 blind spot)**:
+   hisn documents it; the wait then ends only by timeout. Our
+   timeout mapping covers it; on timeout we re-check exec-status
+   before declaring anything.
+4. **Output truncation**: exec-output keeps only a tail; offsets
+   older than the kept tail restart at the newest kept byte. We
+   surface the "output rotated" note from the reply instead of
+   pretending the read is complete.
+5. **48h+ waits**: journal `--wait` without SECS waits forever —
+   always pass SECS, loop, respect epoch cancellation (the user
+   cancel path is the existing context cancellation; the epoch
+   context additionally cancels on /new, /rewind and Close).
+6. **Losing the session while Wakil is down**: covered by
+   Block 3's `lost` report; the record persists in the session
+   file, so the report survives even if the user never resumes
+   (it is in the saved record).
+
+## 3. Mashūra round 1 (plan review) — folded in
+
+Prompt: "What breaks if Wakil runs background work as detached hisn
+execs and waits through the journal: lost processes, wrong results,
+hangs, leaks, or behaviour changes users would notice?" Blocking =
+process lost/orphaned, wait hang or wrong-exec result, Docker
+change, modules-off byte change without reason. Verdict from all
+three reviewers: not ready as first written. Folded in (each item
+maps to an edit above):
+
+- **B1/B2 (all three)**: the req_id scan creates double-execution
+  (StartBackground fallback re-runs the command) and a cross-bind
+  where neither waiter matches its own exit. Removed: bind on
+  `data.exec_id` from the start reply; no scan, no argv matching;
+  ambiguous start never falls back to sync.
+- **B3/B5 session+incarnation identity**: records now carry
+  `SessionID` + `Generation`; incarnation passed on every call;
+  mismatch → `lost`.
+- **B5 capability gate**: `DetachedExecer` is offered only when the
+  capabilities probe reports `detached-exec` + `journal-wait` +
+  `journal-cursor`, so hisn < 0.6.7 (live 0.6.1) never attempts a
+  detached start. Fake-0.6.1 test.
+- **B6 exit/resume contradiction**: stated — clean exit stops the
+  session and persists terminal marks; "running → reattach" is
+  crash-recovery only; `Reconcile` kills provably-ownerless
+  sessions, so post-crash resume reports `lost` with the command.
+- **B4 crash window + `WriteSession` race**: single serialized
+  `SaveSession` writer (app.go:969); `bgCounter` restored to
+  max+1 in `InstallSession`; resume reports go to the persisted
+  transcript.
+- **B7 process-group semantics**: pinned kill escalation plus
+  real-binary tests for leader-exits-child-survives and
+  TERM-trapping child. The gate is now explicit (round-2 item 2):
+  a Block 1 pre-check runs the leader-exits-child test against the
+  real 0.6.7 binary BEFORE the flag can default to true; if hisn
+  reports the exec exited while a child survives, the default
+  stays legacy until the liveness story is expressible — the
+  remaining `detached-exec`/`journal-wait`/`journal-cursor`
+  capability gate does not cover descendants (round-2 item 3).
+- **B8 zero-pgid sites**: every `e.pgid` use site listed and
+  branched; a test asserts no `KillPgid(ctx, 0, …)` call.
+  Zero-`pid`/`logPath` sites (`logSize`, the 64MiB retention cap,
+  `readers`) are branched on the same `detachedExec != nil`
+  condition (round-2 caveat).
+- **Config `*bool`**: pointer-typed `hisn_detached_exec` so
+  unset (true) and explicit false are distinguishable; the
+  resolved bool (never the pointer) is plumbed onward.
+- **Command construction pinned**: `exec.UserCommand` argv, `e.root`
+  cwd, `e.signingEnv()` F9 env, `/dev/null` stdin documented.
+- **User-visible output pinned**: `exec_id:`/`exec=` instead of
+  fake pid/log paths; stdout+stderr merge disclosed; silent-kill
+  contract preserved with a `signalled` record state.
+
+Not adopted: renaming `hisn_detached_exec` (the brief names the
+key); removing the cursor from the record (`ReqID` cross-check
+kept, cursor kept for the wait loop's own advancement).
+
+## 4. Mashūra round 2 (re-review) — folded in, then STOP
+
+Round-2 verdicts: Gemini PASS WITH MINOR FIXES; the other two
+reviewers still blocked, on items fixed in text above (crash
+window decided as a pre-start `starting` record; `--incarnation`
+confirmed on all three verbs from `--help`; interface gating as a
+wrapper; per-exec cancellation contexts; worktree/notify/origin
+fields added to the struct; leader-exits-child pre-check moved
+before Block 1; reattach reachability stated; zero-pid/logPath
+sites branched; wait bound = 24h reaper bound + the existing
+`BgShellTimeoutSeconds` watchdog, SECS slice = 30s, re-base
+before status re-check on exit 3/4 so an exit cannot fall between
+the two). The user's cap is 2 rounds per gate, so no round 3 is
+run. Implementation proceeds block by block; any residual
+disagreement is recorded in the final report, not chased.
