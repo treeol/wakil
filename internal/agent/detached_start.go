@@ -44,6 +44,7 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 		Cursor:     cursor,
 		State:      "starting",
 		OriginChat: a.chatID(),
+		SessionID:  detachedSessionID(de),
 	}
 	a.bgMu.Lock()
 	a.upsertDetachedLocked(rec)
@@ -142,6 +143,16 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 
 func startedAt(e *bgEntry) time.Time { return e.startedAt }
 
+// detachedSessionID returns the ambient session id for a record, so a
+// resumed or rotated session never acts on another session's exec
+// (Mashūra F4). "" when the executor offers none (fake, tests).
+func detachedSessionID(de exec.DetachedExecer) string {
+	if s, ok := de.(interface{ DetachedSessionID() string }); ok {
+		return s.DetachedSessionID()
+	}
+	return ""
+}
+
 // startDetachedBackground is the run_background detached path.
 func (a *App) startDetachedBackground(ctx context.Context, de exec.DetachedExecer, command, label string, notifyOnExit bool, bgID string) string {
 	cursor, err := de.DetachedJournalCursor(ctx)
@@ -158,6 +169,7 @@ func (a *App) startDetachedBackground(ctx context.Context, de exec.DetachedExece
 		Cursor:     cursor,
 		State:      "starting",
 		OriginChat: a.chatID(),
+		SessionID:  detachedSessionID(de),
 	}
 	a.bgMu.Lock()
 	a.upsertDetachedLocked(rec)
@@ -302,10 +314,13 @@ func (a *App) startDetachedReaper(de exec.DetachedExecer, entry *bgEntry, done c
 	})
 }
 
-// detachedWaitLoop runs the journal wait: exit 6 → re-loop; exit 7 →
-// session-ended (terminal); exit 4 → gap error; exit 3 (reset) → re-base
-// from journal --info and re-check exec-status. Returns (exitCode,
-// signName, reqID, nil) on the bound exit, or an error for lost.
+// detachedWaitLoop runs the journal wait: exit 6 → probe exec-status and
+// re-loop; exit 7 → session-ended (terminal); exit 4 → gap error naming
+// the cursor; exit 3 (reset) → re-base unconditionally from journal
+// --info and probe exec-status. Returns (exitCode, signName, reqID, nil)
+// on the bound exit, or an error for lost. Every slice is a bounded 30s
+// `--wait <secs>` — a dead session is detected within one slice plus
+// one recheck probe, never by an unbounded wait.
 func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx context.Context, start time.Time, bound time.Duration) (int, string, string, error) {
 	rec := entry.detachedExec
 	cursor := entry.detachedCursor
@@ -313,6 +328,7 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 		if time.Since(start) >= bound {
 			return 0, "", "", fmt.Errorf("reaper abandoned after 24h")
 		}
+		// Mashūra B1: the advanced cursor comes back through the wait.
 		exitCode, newCursor, err := de.DetachedWait(ctx, rec.ExecID, rec.Incarnation, cursor, 30)
 		if err == nil {
 			// Bound exit.
@@ -332,14 +348,40 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			return 0, "", "", fmt.Errorf("wait cancelled")
 		}
 		if isWaitTimeout(err) {
-			// No record in this slice: re-loop with the advanced cursor.
+			// No record in this slice. Advance and probe exec-status
+			// before waiting again (F8): a session that died without
+			// writing a stop record, or a stop written before this wait
+			// began, is invisible to the wait itself (6.2 blind spot) —
+			// exec-status is the only signal. Exited → the real exit
+			// code, at once (an exit written before the wait began would
+			// otherwise be missed for 24h). Failed → recheck once after
+			// a short delay; a second failure is lost (exactly once).
 			if newCursor > cursor {
 				cursor = newCursor
 				a.bgMu.Lock()
 				entry.detachedCursor = cursor
 				a.bgMu.Unlock()
 			}
-			continue
+			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
+				if !running {
+					return code, "", "", nil
+				}
+				continue
+			}
+			// A failed first probe is rechecked once after a short
+			// delay; then lost. Never wait on faith after a dead probe.
+			select {
+			case <-ctx.Done():
+				return 0, "", "", fmt.Errorf("wait cancelled")
+			case <-time.After(2 * time.Second):
+			}
+			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
+				if !running {
+					return code, "", "", nil
+				}
+				continue
+			}
+			return 0, "", "", fmt.Errorf("lost (exec-status failed: recheck failed)")
 		}
 		if isSessionEnded(err) {
 			return 0, "", "", fmt.Errorf("session ended while waiting")
@@ -352,7 +394,7 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 					return code, "", "", nil
 				}
 				// Still running: re-base from journal --info and resume.
-				if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil && nc > cursor {
+				if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
 					cursor = nc
 					a.bgMu.Lock()
 					entry.detachedCursor = cursor
@@ -364,17 +406,45 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			return 0, "", "", gapErr
 		}
 		// Unknown error (including journal reset): re-base + re-check.
+		// Exit 3 means the cursor is AHEAD of the newest record, so the
+		// re-base is unconditional (F2 fix: `nc > cursor` could never
+		// hold); the exec-status probe that follows (F9) catches an
+		// exit written before the reset, which the re-base skipped.
 		if strings.Contains(err.Error(), "journal reset") {
-			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil && nc > cursor {
+			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
 				cursor = nc
 				a.bgMu.Lock()
 				entry.detachedCursor = cursor
 				a.bgMu.Unlock()
 			}
+			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
+				if !running {
+					return code, "", "", nil
+				}
+				continue
+			}
+			// Status failed — the journal is reset and status can't be
+			// verified: re-base returned nothing usable; try again
+			// from the new cursor rather than declare lost.
 			continue
 		}
 		return 0, "", "", err
 	}
+}
+
+// detachedProbeStatus probes exec-status for rec once (F8/F9 recheck
+// surface). A mismatch between the record's SessionID and the ambient
+// session means the exec belongs to another session: never probe or
+// bind across sessions (F4) — report the mismatch as a lost error so
+// the caller treats it terminally, exactly once.
+func (a *App) detachedProbeStatus(ctx context.Context, de exec.DetachedExecer, rec *DetachedExecRecord) (exitCode int, running bool, err error) {
+	if s, ok := de.(interface{ DetachedSessionID() string }); ok {
+		if rec.SessionID != "" && s.DetachedSessionID() != "" && rec.SessionID != s.DetachedSessionID() {
+			return 0, false, fmt.Errorf("exec belongs to session %q, current session is %q", rec.SessionID, s.DetachedSessionID())
+		}
+	}
+	running, exitCode, err = de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+	return exitCode, running, err
 }
 
 // readDetachedTail reads the bounded tail for a detached run_shell that
@@ -437,7 +507,9 @@ func isWaitTimeout(err error) bool {
 }
 
 func isSessionEnded(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "session ended while waiting")
+	// DetachedSessionEndedError renders `session "<id>" ended while
+	// waiting` — match the distinguishing tail.
+	return err != nil && strings.Contains(err.Error(), "ended while waiting")
 }
 
 func asGapError(err error) error {

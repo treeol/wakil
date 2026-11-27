@@ -47,6 +47,13 @@ func (a *App) ResumeDetached() {
 			a.reportDetachedLost(rec, "the executor no longer offers detached exec")
 			continue
 		}
+		// Mashūra F4: never probe a session that replaced the exec's own.
+		// A SessionID on the record that disagrees with the ambient
+		// session means this executor cannot see this exec at all.
+		if sessionID := detachedSessionID(de); rec.SessionID != "" && sessionID != "" && rec.SessionID != sessionID {
+			a.reportDetachedLost(rec, "exec belongs to session "+rec.SessionID+" (current session is "+sessionID+")")
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		running, exitCode, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
 		cancel()

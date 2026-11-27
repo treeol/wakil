@@ -153,11 +153,14 @@ func (b *Backend) SignalDetached(ctx context.Context, sessionID, execID, incarna
 	return b.execSignal(ctx, execID, incarnation, signal)
 }
 
-// WaitDetached implements sandbox.DetachedBackend.
+// WaitDetached implements sandbox.DetachedBackend. The cursor returned
+// on error is the advanced one (the wait moved past other execs'
+// records): dropping it would re-run the same --after-wseq in a tight
+// fork loop (Mashūra B1 fix).
 func (b *Backend) WaitDetached(ctx context.Context, sessionID, execID, incarnation string, cursor int64, waitSecs int) (int, int64, error) {
 	res, err := b.journalWait(ctx, cursor, execID, waitSecs)
 	if err != nil {
-		return 0, cursor, err
+		return 0, res.Cursor, err
 	}
 	return res.ExitCode, res.Cursor, nil
 }
@@ -361,6 +364,14 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 		return journalWaitResult{}, detachedLost("no active session")
 	}
 	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--session", sessionID, "--json"}
+	// Go-side bound so a wedged hisn CLI cannot hang the caller beyond
+	// the hisn-side slice: hisn's own --wait SECS is the primary bound;
+	// this is the backstop.
+	if waitSecs > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(waitSecs+15)*time.Second)
+		defer cancel()
+	}
 	out, waitErr := b.output(ctx, false, args...)
 	// b.output returns stdout on success; on error it returns combined
 	// stdout+stderr. A successful wait prints records; an exit 6/7/4/3
@@ -370,8 +381,12 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 		return journalWaitResult{}, detachedWaitExit(code, out, cursor, sessionID)
 	}
 	// Parse NDJSON records; advance the cursor over every record, bind
-	// only an exec/exit for this exec id.
+	// only an exec/exit for this exec id. A session/stop in the batch
+	// (with no bound exit for ours) is terminal: if we advanced past it
+	// the next wait is in hisn's pre-stop blind spot and death would be
+	// undetectable (Mashūra B5 fix).
 	var bound *journalWaitResult
+	sawStop := false
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -396,9 +411,15 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 		if rec.Kind == "exec/exit" && rec.Data.ExecID == execID {
 			bound = &journalWaitResult{ExecID: rec.Data.ExecID, ExitCode: rec.Data.ExitCode, ReqID: rec.Client.ReqID, Cursor: cursor}
 		}
+		if rec.Kind == "session/stop" {
+			sawStop = true
+		}
 	}
 	if bound != nil {
 		return *bound, nil
+	}
+	if sawStop {
+		return journalWaitResult{Cursor: cursor}, DetachedSessionEndedError{SessionID: sessionID}
 	}
 	// Records arrived but none for this exec: the caller re-loops with the
 	// advanced cursor (bounded by the 24h reaper bound + watchdog).

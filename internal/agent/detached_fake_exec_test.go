@@ -16,11 +16,12 @@ import (
 
 // fakeDetachedExecer is the scripted DetachedExecer state. One per test.
 type fakeDetachedExecer struct {
-	mu     sync.Mutex
-	cursor int64
-	nextID int
-	execs  map[string]*fakeExecState
-	calls  []string
+	mu        sync.Mutex
+	cursor    int64
+	nextID    int
+	execs     map[string]*fakeExecState
+	calls     []string
+	sessionID string
 }
 
 type fakeExecState struct {
@@ -114,7 +115,7 @@ func (c *composite) DetachedStart(ctx context.Context, argv []string) (string, s
 	}
 	// A pre-registered script for the id we are about to mint wins
 	// (tests script the wait before the handler starts the exec).
-	if pre, ok := c.f.execs[fmt.Sprintf("ex-%d", c.f.nextID)]; ok && pre.WaitMode != "" {
+	if pre, ok := c.f.execs[fmt.Sprintf("ex-%d", c.f.nextID)]; ok {
 		id := pre.ID
 		c.f.nextID++
 		return id, pre.Incarnation, pre.StartErr
@@ -182,6 +183,12 @@ func (c *composite) DetachedWait(ctx context.Context, execID, incarnation string
 		return 0, cursor, st.WaitErr
 	}
 	return 0, cursor + 1, fmt.Errorf("hisn: journal wait timed out (cursor %d)", cursor)
+}
+
+func (c *composite) DetachedSessionID() string {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	return c.f.sessionID
 }
 
 func (c *composite) BindChat(ctx context.Context, chatID string) error { return nil }

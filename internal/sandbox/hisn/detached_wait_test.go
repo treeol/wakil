@@ -114,6 +114,43 @@ func TestJournalWait_CursorAdvancesAcrossRecords(t *testing.T) {
 	}
 }
 
+// TestWaitDetachedReturnsAdvancedCursor pins the busy-loop fix (Mashūra
+// F1): the advancing cursor must come back through WaitDetached on a
+// timeout, or the waiter re-runs the same --after-wseq forever.
+func TestWaitDetachedReturnsAdvancedCursor(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	writeEntries(t, fe,
+		rec("exec/exit", "ex-other", "req-x", 21, nil),
+		rec("exec/request", "ex-other", "req-x", 22, nil),
+	)
+	_, nc, err := b.WaitDetached(ctx, "test-session-1", "ex-mine", "1", 20, 1)
+	var to DetachedTimeoutError
+	if !errors.As(err, &to) {
+		t.Fatalf("want timeout, got %v", err)
+	}
+	if nc != 22 {
+		t.Errorf("WaitDetached cursor = %d, want 22 (advanced over other records)", nc)
+	}
+}
+
+// TestJournalWait_SessionStopInBatchIsTerminal pins the missed-session-
+// death fix (Mashūra F5): a session/stop arriving in an exit-0 batch
+// with records of others must NOT be skipped.
+func TestJournalWait_SessionStopInBatchIsTerminal(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	writeEntries(t, fe,
+		rec("exec/request", "ex-other", "req-x", 21, nil),
+		rec("session/stop", "", "", 22, nil),
+	)
+	_, err := b.journalWait(ctx, 20, "ex-mine", 1)
+	var se DetachedSessionEndedError
+	if !errors.As(err, &se) {
+		t.Fatalf("want DetachedSessionEndedError from in-batch stop, got %v", err)
+	}
+}
+
 func TestJournalWait_ResetReBases(t *testing.T) {
 	b, fe := openDetachedChat(t)
 	writeState(t, fe, "wait_mode", "rotate")

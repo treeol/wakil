@@ -144,6 +144,15 @@ func (w *detachedExecutor) sessionID() string {
 	return ""
 }
 
+// DetachedSessionID exposes the ambient session id so a caller can
+// compare a stored DetachedExecRecord's SessionID against the session
+// it is about to act on: acting across sessions (probing exec-status
+// against a session that replaced the exec's own) is a wrong-exec
+// binding (Mashūra F4 fix).
+func (w *detachedExecutor) DetachedSessionID() string {
+	return w.sessionID()
+}
+
 // BindChat implements exec.ChatBinder by forwarding and cancelling the
 // epoch context so journal waiters bound to the old session die.
 func (w *detachedExecutor) BindChat(ctx context.Context, chatID string) error {
