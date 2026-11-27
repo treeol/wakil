@@ -84,10 +84,11 @@ func TestDetachedStatusOutputAndSignal(t *testing.T) {
 		t.Fatalf("start: %s", res.text)
 	}
 	// Script the exec to have finished with output.
-	st := f.state("ex-1")
-	st.Running = false
-	st.ExitCode = 0
-	st.Output = "hello\n"
+	f.mutate("ex-1", func(st *fakeExecState) {
+		st.Running = false
+		st.ExitCode = 0
+		st.Output = "hello\n"
+	})
 	// read_process_log reports exited (code 0) + the output tail.
 	got := app.handleToolCall(context.Background(), detachedTC("read_process_log", `{"id":"bg1"}`))
 	if !strings.Contains(got.text, "exited (code 0)") {
@@ -105,11 +106,11 @@ func TestDetachedStatusOutputAndSignal(t *testing.T) {
 	if !strings.Contains(k.text, "terminated (SIGTERM)") {
 		t.Errorf("kill: %s", k.text)
 	}
-	signals := f.state("ex-1").Signals
+	signals := f.signals("ex-1")
 	if len(signals) != 1 || signals[0] != "TERM" {
 		t.Errorf("ex-1 signals = %v, want [TERM]", signals)
 	}
-	if got := f.state("ex-2").Signals; len(got) != 0 {
+	if got := f.signals("ex-2"); len(got) != 0 {
 		t.Errorf("ex-2 signalled wrongly: %v", got)
 	}
 }
@@ -217,13 +218,10 @@ func TestDetachedWait_BindsOnlyOwnExit(t *testing.T) {
 	if strings.Contains(rA.text, "ERROR") || strings.Contains(rB.text, "ERROR") {
 		t.Fatalf("starts: %s / %s", rA.text, rB.text)
 	}
-	// Script B to bind exit 7 and A to bind exit 3 (in order).
-	f.mu.Lock()
-	f.execs["ex-2"].WaitMode = "bind"
-	f.execs["ex-2"].ExitCode = 7
-	f.execs["ex-1"].WaitMode = "bind"
-	f.execs["ex-1"].ExitCode = 3
-	f.mu.Unlock()
+	// Script B to bind exit 7 and A to bind exit 3 (in order). Mutate
+	// under the fake's mutex (the reapers may already be reading).
+	f.mutate("ex-2", func(st *fakeExecState) { st.WaitMode = "bind"; st.ExitCode = 7 })
+	f.mutate("ex-1", func(st *fakeExecState) { st.WaitMode = "bind"; st.ExitCode = 3 })
 	// The reapers run async; poll for the terminal records.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {

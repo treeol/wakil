@@ -54,10 +54,35 @@ func (f *fakeDetachedExecer) GetCalls() []string {
 	return append([]string(nil), f.calls...)
 }
 
+// state returns a snapshot COPY of the exec state so callers never race
+// with the reaper goroutines that read/write the live state.
 func (f *fakeDetachedExecer) state(id string) *fakeExecState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.execs[id]
+	st := f.execs[id]
+	if st == nil {
+		return nil
+	}
+	cp := *st
+	cp.Signals = append([]string(nil), st.Signals...)
+	return &cp
+}
+
+// mutate runs fn on the live state under the mutex (the only way tests
+// should change a state once a reaper may be reading it).
+func (f *fakeDetachedExecer) mutate(id string, fn func(*fakeExecState)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st := f.execs[id]; st != nil {
+		fn(st)
+	}
+}
+
+// signals returns the recorded signals for exec id.
+func (f *fakeDetachedExecer) signals(id string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.execs[id].Signals...)
 }
 
 // composite wraps a *fakeExecutor and the scripted state into an Executor
@@ -134,8 +159,9 @@ func (c *composite) DetachedOutput(ctx context.Context, execID, incarnation stri
 
 func (c *composite) DetachedSignal(ctx context.Context, execID, incarnation, signal string) error {
 	c.f.record("signal " + execID + " " + signal)
-	st := c.f.state(execID)
-	if st != nil {
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	if st := c.f.execs[execID]; st != nil {
 		st.Signals = append(st.Signals, signal)
 		st.Running = false
 		st.ExitCode = 143
@@ -145,7 +171,9 @@ func (c *composite) DetachedSignal(ctx context.Context, execID, incarnation, sig
 
 func (c *composite) DetachedWait(ctx context.Context, execID, incarnation string, cursor int64, waitSecs int) (int, int64, error) {
 	c.f.record("wait " + execID)
-	st := c.f.state(execID)
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+	st := c.f.execs[execID]
 	if st != nil && st.WaitMode == "bind" {
 		st.Running = false
 		return st.ExitCode, cursor + 1, nil

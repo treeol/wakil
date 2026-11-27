@@ -88,13 +88,19 @@ func (a *App) markTerminal(id, state string) {
 	a.bgMu.Unlock()
 }
 
-// detachedRecord returns the record for id, or nil. Lock-free read of the
-// map header; the record pointer itself is stable after creation and its
-// fields are only mutated under bgMu.
+// detachedRecord returns a snapshot COPY of the record for id, or nil.
+// The reaper mutates record fields under bgMu, so returning the live
+// pointer would race with a reader. Callers that need the live record
+// (the handlers, which hold bgMu) use detachedRecs directly.
 func (a *App) detachedRecord(id string) *DetachedExecRecord {
 	a.bgMu.RLock()
 	defer a.bgMu.RUnlock()
-	return a.detachedRecs[id]
+	rec := a.detachedRecs[id]
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	return &cp
 }
 
 // installDetachedFromSession restores the detached records from a loaded
