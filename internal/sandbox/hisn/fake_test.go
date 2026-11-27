@@ -19,6 +19,9 @@ import (
 
 // TestMain dispatches the fake hisn and its detach041 child supervisor.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "__run_child__" {
+		os.Exit(detachedChildMain(os.Getenv("HISN_FAKE_STATE"), os.Args[2:]))
+	}
 	if st := os.Getenv("HISN_FAKE_STATE"); st != "" {
 		if supervisor := os.Getenv("HISN_FAKE_SUPERVISOR"); supervisor != "" {
 			os.Exit(fakeSupervisorMain(supervisor, st, os.Args[1:]))
@@ -103,6 +106,19 @@ func fakeMain(state string, args []string) int {
 		return fakeStop(state, args[1:])
 	case "exec":
 		return fakeExec(state, args[1:])
+	case "exec-status":
+		return fakeExecStatus(state, args[1:])
+	case "exec-output":
+		return fakeExecOutput(state, args[1:])
+	case "exec-signal":
+		return fakeExecSignal(state, args[1:])
+	case "capabilities":
+		return fakeCapabilities(state, args[1:])
+	case "journal":
+		if len(args) > 1 && args[1] == "--info" {
+			return fakeJournalInfo(state, args[2:])
+		}
+		return fakeJournalWait(state, args[1:])
 	case "grant", "revoke":
 		return fakeGrant(state, args[0], args[1:])
 	}
@@ -659,6 +675,9 @@ func fakeGrant(state, op string, args []string) int {
 }
 
 func fakeExec(state string, args []string) int {
+	if hasFlag(args, "--detach") {
+		return fakeExecDetach(state, args)
+	}
 	id := fakeResolve(state, flagVal(args, "--session"))
 	dir := filepath.Join(sessRoot(state), id)
 	if !exists(dir) {
@@ -694,8 +713,15 @@ func fakeExec(state string, args []string) int {
 	if len(cmdline) == 0 {
 		return 125
 	}
+	if cmdline[0] == "__detach_sleep" {
+		// Detached-exec mode is handled above; this argv is the Block 4
+		// integration's `sh -c 'sleep …; echo …'` — let it run for real below.
+	}
 	if cmdline[0] == "__lost" {
 		return 125 // v0.2.0: a lost exec exits 125 with no diagnostic
+	}
+	if cmdline[0] == "__detach_sleep" {
+		cmdline = cmdline[1:]
 	}
 	c := exec.Command(cmdline[0], cmdline[1:]...)
 	c.Dir = cwd

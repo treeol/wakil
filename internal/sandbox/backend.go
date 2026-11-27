@@ -44,6 +44,11 @@ var (
 	// has exited (crash, OOM, external kill). The session is gone for good: the
 	// caller must start a fresh one before the next tool call.
 	ErrSessionDead = errors.New("sandbox: session is dead")
+	// ErrDetachedLost is returned by detached-exec verbs when the exec or its
+	// session is gone (incarnation mismatch, E_NO_EXEC, E_NO_SESSION): the
+	// command may have run but Wakil can no longer bind an exit to it.
+	// Callers must report it as lost, never fabricate an exit.
+	ErrDetachedLost = errors.New("sandbox: detached exec lost")
 	// ErrNoHostPath is returned by MapPath for a path that is visible inside
 	// the sandbox but has no host representation (e.g. the private /tmp).
 	ErrNoHostPath = errors.New("sandbox: path has no host representation")
@@ -173,4 +178,33 @@ type NetworkGetter interface {
 // choice that wins over it.
 type ProjectNetworkGetter interface {
 	ProjectNetworkMode() string
+}
+
+// DetachedBackend is an optional Backend capability: the backend can run
+// commands as detached execs owned by the session (hisn 0.6.7's
+// `exec --detach`), with liveness/output/signal through the exec-* verbs
+// and completion through the journal wait. It is the only detached surface
+// the tool layer knows; the executor layer implements it on top of the
+// `Backend` it wraps. Every method carries the session id and the
+// incarnation recorded at start; a mismatch is ErrDetachedLost, never a
+// guess.
+type DetachedBackend interface {
+	// StartDetached starts argv as a detached exec in the session and
+	// returns its exec id and incarnation. The reply's exec id is the only
+	// start-time identity.
+	StartDetached(ctx context.Context, sessionID string, argv []string) (execID, incarnation string, err error)
+	// DetachedStatus reports whether execID (at incarnation) is still
+	// running, and its exit code when it has exited.
+	DetachedStatus(ctx context.Context, sessionID, execID, incarnation string) (running bool, exitCode int, err error)
+	// DetachedOutput reads up to limit bytes of execID's output from
+	// offset, returning the bytes and the offset one past the last byte read.
+	DetachedOutput(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, err error)
+	// SignalDetached delivers signal ("TERM", "INT", "KILL", "HUP") to execID.
+	SignalDetached(ctx context.Context, sessionID, execID, incarnation, signal string) error
+	// WaitDetached blocks until the exec's exec/exit record arrives on the
+	// journal (cursor is the wseq to read after), returns the exit code and
+	// the advanced cursor, and binds only to this exec's record. Timeout is
+	// DetachedTimeoutError; session end is DetachedSessionEndedError; a
+	// journal gap is DetachedGapError naming the cursor.
+	WaitDetached(ctx context.Context, sessionID, execID, incarnation string, cursor int64, waitSecs int) (exitCode int, newCursor int64, err error)
 }

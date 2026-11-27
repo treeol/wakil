@@ -32,6 +32,10 @@ type bgRegistry struct {
 	// also advances for declined and failed launches). Both guarded by bgMu.
 	bgFinished []*bgEntry
 	bgEvicted  map[string]struct{}
+
+	// detachedRecs holds the durable detached-exec records by bgN id.
+	// Guarded by bgMu; persisted via SaveSession into Session.DetachedExecs.
+	detachedRecs map[string]*DetachedExecRecord
 }
 
 // Retention bounds for finished jobs (T2, 0.4.4). Variables so tests can shrink

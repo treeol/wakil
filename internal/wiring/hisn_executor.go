@@ -91,6 +91,7 @@ func hisnOptionsWith(cfg config.Config, surface hisn.Surface) (hisn.Options, err
 		Surface:     surface,
 		KVR:         kvrOptions(cfg, h),
 		Network:     h.NetworkMode,
+		DetachedExec: h.HisnDetachedExec(),
 	}, nil
 }
 
@@ -141,6 +142,14 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 			diag.Printf("hisn: orphan reconcile: %v\n", err)
 		}
 	})
+	// Detached-exec gate (one merged gate): config resolved true AND the
+	// live hisn reports the three capabilities. When either is false the
+	// plain BackendExecutor is returned, which does not implement
+	// exec.DetachedExecer, and every background path falls through to the
+	// legacy setsid/nohup route — zero behavioural change.
+	if h.HisnDetachedExec() && b.DetachedCaps(ctx) {
+		return exec.WrapDetachedExecer(be, b), nil
+	}
 	return be, nil
 }
 

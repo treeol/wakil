@@ -743,6 +743,24 @@ type bgEntry struct {
 	readers      int
 	logSize      int64
 	logSizeKnown bool
+
+	// detachedExec is non-nil only when the executor offered
+	// exec.DetachedExecer (hisn + flag on + capabilities). Detached
+	// entries have no pid/pgid/logPath — every use site branches on
+	// this. Guarded by bgMu for state transitions; the record pointer
+	// is stable after creation.
+	detachedExec *DetachedExecRecord
+	// detachedState mirrors detachedExec.State under bgMu for the
+	// live-count and liveness branches (which cannot touch hisn while
+	// holding bgMu).
+	detachedState string
+	// detachedCursor / detachedReqID are the in-memory wait state; the
+	// durable record carries the same fields.
+	detachedCursor int64
+	detachedReqID  string
+	// detachedSignalled is set by kill_process so the reaper reports
+	// `signalled`, never `finished`.
+	detachedSignalled bool
 }
 
 // CounselCallsCount returns how many auto-counsel calls have fired this session.
@@ -1055,6 +1073,12 @@ func (a *App) SaveSession() {
 			snap.LoadedModules = names
 		}
 	}
+	// Persist detached-exec records (guarded by bgMu; copied under the
+	// same lock so a terminal transition can never be overwritten by a
+	// stale snapshot — saveMu serializes the writes).
+	if recs := a.detachedSnapshotLocked(); len(recs) > 0 {
+		snap.DetachedExecs = recs
+	}
 
 	a.convMu.RUnlock()
 	a.stateMu.RUnlock()
@@ -1156,6 +1180,9 @@ func (a *App) InstallSession(s *Session) {
 	if a.Modules != nil && len(s.LoadedModules) > 0 {
 		a.resumedModules = append([]string(nil), s.LoadedModules...)
 	}
+	// Detached execs: restore the durable records and bgCounter so
+	// resumed bgN ids cannot collide (Block 3 re-attach works from here).
+	a.installDetachedFromSession(s)
 	a.resetStyleGuides()
 	a.resetBackendConsent()
 	a.preambleDay = ""
@@ -3668,8 +3695,24 @@ func (a *App) StopAllBackgroundProcs() {
 		done  chan struct{}
 	}
 	var live []liveProc
+	var detachedLive []*bgEntry
 	for _, entry := range entries {
 		if entry.generation != a.Exec.Generation() {
+			continue
+		}
+		if entry.detachedExec != nil {
+			// Detached: signal via exec-signal, never a pgid probe.
+			// Newline teardown semantics are unchanged (the session is
+			// stopped by the backend lifecycle after this).
+			if de, ok := a.Exec.(exec.DetachedExecer); ok {
+				running, _, err := de.DetachedStatus(bg, entry.detachedExec.ExecID, entry.detachedExec.Incarnation)
+				if err == nil && running {
+					_ = de.DetachedSignal(bg, entry.detachedExec.ExecID, entry.detachedExec.Incarnation, "TERM")
+					live = append(live, liveProc{entry: entry, done: entry.done})
+				}
+			} else {
+				detachedLive = append(detachedLive, entry)
+			}
 			continue
 		}
 		if a.Exec.IsProcessGroupAlive(bg, entry.pgid) {
@@ -3677,6 +3720,7 @@ func (a *App) StopAllBackgroundProcs() {
 			live = append(live, liveProc{entry: entry, done: entry.done})
 		}
 	}
+	_ = detachedLive
 	if len(live) > 0 {
 		// Wait for all processes to exit, with a 2s ceiling. If the timeout
 		// expires, SIGKILL the remaining processes.
@@ -3699,6 +3743,15 @@ func (a *App) StopAllBackgroundProcs() {
 		if timedOut {
 			// Force-kill any processes that are still alive.
 			for _, p := range live {
+				if p.entry.detachedExec != nil {
+					if de, ok := a.Exec.(exec.DetachedExecer); ok {
+						running, _, err := de.DetachedStatus(bg, p.entry.detachedExec.ExecID, p.entry.detachedExec.Incarnation)
+						if err == nil && running {
+							_ = de.DetachedSignal(bg, p.entry.detachedExec.ExecID, p.entry.detachedExec.Incarnation, "KILL")
+						}
+					}
+					continue
+				}
 				if a.Exec.IsProcessGroupAlive(bg, p.entry.pgid) {
 					_ = a.Exec.KillPgid(bg, p.entry.pgid, 9) // SIGKILL
 				}

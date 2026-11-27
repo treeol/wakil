@@ -1475,6 +1475,20 @@ type HisnConfig struct {
 	// file (.wakil/sandbox.json hisn.network) may narrow to "open"; neither
 	// may widen. A change applies from the next session start.
 	NetworkMode string `json:"network_mode,omitempty"`
+	// DetachedExec enables the detached-exec transport for background work
+	// (hisn 0.6.7+: exec --detach + journal --wait). Pointer-typed so unset
+	// (default true) and explicit false are distinguishable. False restores
+	// the 0.8.13 background path (setsid/nohup) for one release as a
+	// fallback. The resolved bool is passed to hisn.Options.DetachedExec.
+	DetachedExec *bool `json:"hisn_detached_exec,omitempty"`
+}
+
+// HisnDetachedExec reports the resolved detached-exec switch: nil → true.
+func (h HisnConfig) HisnDetachedExec() bool {
+	if h.DetachedExec == nil {
+		return true
+	}
+	return *h.DetachedExec
 }
 
 // MCPServerConfig declares one MCP server. Transport is "stdio" or "http".

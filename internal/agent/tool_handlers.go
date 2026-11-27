@@ -124,6 +124,14 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 	}
 	live := 0
 	for _, e := range a.bgProcs {
+		if e.detachedExec != nil {
+			// Detached entries have no pgid: the live count uses the
+			// entry's terminal state, never a subprocess probe (B8).
+			if e.generation == a.Exec.Generation() && !isDetachedTerminal(e.detachedState) {
+				live++
+			}
+			continue
+		}
 		if e.generation == a.Exec.Generation() && a.Exec.IsProcessGroupAlive(ctx, e.pgid) {
 			live++
 		}
@@ -149,6 +157,14 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 	bgID := fmt.Sprintf("bg%d", n)
 
 	userCmd := exec.UserCommand(ctx, a.Exec, command)
+	// Detached path (hisn + flag on + capabilities): a detached exec, not
+	// the setsid/nohup script. Never fall back to sync on a detached start
+	// failure (that would run the command twice — the ambiguous-start
+	// error says so). The `starting` record is persisted BEFORE the CLI
+	// call so the reply-to-save window is closed by design.
+	if de, ok := a.Exec.(exec.DetachedExecer); ok {
+		return a.runDetachedShellWithDeadline(ctx, de, userCmd, command, readAction, bgID, n)
+	}
 	wrapped, nonce := exec.WrapExitMarker(userCmd, logPath)
 	pid, pgid, err := a.Exec.StartBackground(ctx, wrapped, logPath)
 	if err != nil {
@@ -1459,6 +1475,12 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 	// Count live processes (those matching the current generation).
 	live := 0
 	for _, e := range a.bgProcs {
+		if e.detachedExec != nil {
+			if e.generation == a.Exec.Generation() && !isDetachedTerminal(e.detachedState) {
+				live++
+			}
+			continue
+		}
 		if e.generation == a.Exec.Generation() && a.Exec.IsProcessGroupAlive(ctx, e.pgid) {
 			live++
 		}
@@ -1482,6 +1504,12 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 	if !a.Confirm("run_background", "Start background process?", detail, false) {
 		// No counter rollback: IDs stay monotonic (no future bgN collision).
 		return "[declined by user]"
+	}
+	// Detached path (hisn + flag on + capabilities): start a detached
+	// exec instead of the setsid/nohup script. The `starting` record is
+	// persisted BEFORE the CLI call (crash window closed by design).
+	if de, ok := a.Exec.(exec.DetachedExecer); ok {
+		return a.startDetachedBackground(ctx, de, args.Command, args.Label, args.NotifyOnExit, bgID)
 	}
 	wrapped, nonce := exec.WrapExitMarker(exec.UserCommand(ctx, a.Exec, args.Command), logPath)
 	pid, pgid, err := a.Exec.StartBackground(ctx, wrapped, logPath)
@@ -1629,8 +1657,52 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("[%s] process lost (container restarted)", args.ID)
 	}
 	detail := fmt.Sprintf("kill_process %s (%s) pgid=%d\n  (%s)", args.ID, entry.label, entry.pgid, a.Exec.Describe())
+	if entry.detachedExec != nil {
+		rec := entry.detachedExec
+		detail = fmt.Sprintf("kill_process %s (%s) exec_id=%s\n  (%s)", args.ID, entry.label, rec.ExecID, a.Exec.Describe())
+	}
 	if !a.Confirm("kill_process", "Kill background process?", detail, false) {
 		return "[declined by user]"
+	}
+	if entry.detachedExec != nil {
+		// Detached kill: exec-signal TERM, 5s poll of exec-status, then
+		// exec-signal KILL — the same escalation as SIGTERM→SIGKILL.
+		a.bgMu.Lock()
+		entry.notifyOnExit = false
+		entry.detachedSignalled = true
+		asyncOp := entry.asyncOp
+		a.bgMu.Unlock()
+		de, _ := a.Exec.(exec.DetachedExecer)
+		rec := entry.detachedExec
+		_ = de.DetachedSignal(ctx, rec.ExecID, rec.Incarnation, "TERM")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return "ERROR: kill_process cancelled: " + ctx.Err().Error()
+			case <-time.After(200 * time.Millisecond):
+			}
+			running, _, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+			if err == nil && !running {
+				a.bgMu.Lock()
+				a.retireBgLocked(args.ID)
+				a.bgMu.Unlock()
+				a.trimBgFinished()
+				if asyncOp != nil {
+					a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGTERM)")
+				}
+				return fmt.Sprintf("[%s] terminated (SIGTERM)", args.ID)
+			}
+		}
+		_ = de.DetachedSignal(ctx, rec.ExecID, rec.Incarnation, "KILL")
+		a.bgMu.Lock()
+		a.retireBgLocked(args.ID)
+		a.bgMu.Unlock()
+		a.trimBgFinished()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGKILL after 5s timeout)")
+		}
+		return fmt.Sprintf("[%s] killed (SIGKILL after 5s timeout)", args.ID)
 	}
 	if !a.Exec.IsProcessGroupAlive(ctx, entry.pgid) {
 		a.bgMu.Lock()
@@ -1736,6 +1808,31 @@ func (a *App) handleReadProcessLog(ctx context.Context, tc proxy.ToolCall) strin
 		status = "exited"
 	}
 	const maxLogBytes = 8 * 1024
+	if entry.detachedExec != nil {
+		// Detached entries have no log file: status via exec-status,
+		// output via exec-output (both capped by the 8KB read cap below).
+		rec := entry.detachedExec
+		if d, ok := a.Exec.(exec.DetachedExecer); ok {
+			running, code, err := d.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+			if err != nil {
+				status = "exited (code unknown)"
+			} else if running {
+				status = "running"
+			} else {
+				status = fmt.Sprintf("exited (code %d)", code)
+			}
+			body, _, err := d.DetachedOutput(ctx, rec.ExecID, rec.Incarnation, 0, maxLogBytes)
+			if err != nil {
+				body = "(output not yet available)"
+			}
+			header := fmt.Sprintf("[%s %s] %s exec_id=%s\n", args.ID, entry.label, status, rec.ExecID)
+			result := header + body
+			if len(result) > maxLogBytes+256 {
+				result = result[:maxLogBytes+256]
+			}
+			return result
+		}
+	}
 	tail, err := a.Exec.ReadFileTail(ctx, entry.logPath, maxLogBytes)
 	if err != nil {
 		header := fmt.Sprintf("[%s %s] %s pid=%d\n", args.ID, entry.label, status, entry.pid)

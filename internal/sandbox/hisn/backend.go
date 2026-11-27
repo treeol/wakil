@@ -84,6 +84,12 @@ type Options struct {
 	// (ctl path). The browser always uses the CLI transport (ExecCLI) for its
 	// ownership marker, whatever this is set to.
 	ExecViaCLI bool
+	// DetachedExec enables the detached-exec transport for background work
+	// (hisn 0.6.7+: exec --detach + journal --wait). Resolved from
+	// sandbox.hisn.hisn_detached_exec (default true). When false the backend
+	// never offers the detached transport and the executor keeps the legacy
+	// setsid/nohup path.
+	DetachedExec bool
 	// Surface is the per-project request from .wakil/sandbox.json (services,
 	// forwards, env, mounts, risk_ack, named profile). Zero = nothing extra.
 	Surface Surface

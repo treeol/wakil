@@ -46,7 +46,8 @@
       "shm_size_mb": 64,
       "kvr_binary": "",
       "exec_via_cli": false,
-      "network_mode": "host"
+      "network_mode": "host",
+      "hisn_detached_exec": true
     },
     "docker": {
       "allow_userns": false

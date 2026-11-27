@@ -57,6 +57,31 @@ type Session struct {
 	// (saved by v0.8.10, which did not persist them) and when the switch is
 	// off; a resumed session with the switch on then behaves as before.
 	LoadedModules []string `json:"loaded_modules,omitempty"`
+
+	// DetachedExecs persists the detached-exec records (hisn backend,
+	// hisn_detached_exec on) so a detached exec survives save/load,
+	// collapse and /resume. Empty on legacy sessions and when the flag
+	// is off. Terminal records are bounded to 32 (the bgFinished bound).
+	DetachedExecs []DetachedExecRecord `json:"detached_execs,omitempty"`
+}
+
+// DetachedExecRecord is the durable per-exec record (docs/plans/detached-exec.md
+// §2.2). State transitions exactly once to a terminal reported state.
+type DetachedExecRecord struct {
+	ID          string    `json:"id"`          // Wakil-side bgN id (stable across resume)
+	ExecID      string    `json:"exec_id"`     // hisn exec id (e-N); "" while starting
+	SessionID   string    `json:"session_id"`  // hisn session id (B3 identity)
+	Incarnation string    `json:"incarnation"` // hisn incarnation at start
+	ReqID       string    `json:"req_id,omitempty"` // learned from the bound exit (cross-check only)
+	Generation  int       `json:"generation"`  // executor generation at start
+	ChildRoot   string    `json:"child_root,omitempty"` // worktree child root ("" = parent session)
+	Command     string    `json:"command"`     // user command (display + lost-report)
+	Label       string    `json:"label"`
+	Notify      bool      `json:"notify,omitempty"` // notify_on_exit / auto-bg-detached
+	OriginChat  string    `json:"origin_chat,omitempty"` // chat that owned the start
+	StartedAt   time.Time `json:"started_at"`
+	Cursor      int64     `json:"cursor"` // journal wseq cursor at start
+	State       string    `json:"state"`  // starting|running|finished|signalled|lost
 }
 
 // sessionsDir is where transcripts live: $WAKIL_SESSIONS_DIR, else

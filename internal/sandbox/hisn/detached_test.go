@@ -1,0 +1,266 @@
+package hisn
+
+// Block 1 tests for the detached-exec verbs against the fake hisn (0.6.7
+// shapes). State files live under <fake-state>/detached/; the helpers in
+// detached_fake_test.go serve the verbs.
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// startChatDetached starts a session (session id "test-session-1") against
+// the fake and returns the backend.
+func openDetachedChat(t *testing.T) (*Backend, *fakeEnv) {
+	t.Helper()
+	b, fe := openFake(t)
+	if err := startChat(t, b, fe, "test-session-1"); err != nil {
+		t.Fatal(err)
+	}
+	return b, fe
+}
+
+func detState(t *testing.T, fe *fakeEnv) string { return fe.state }
+
+func writeState(t *testing.T, fe *fakeEnv, name, val string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(detachedDir(fe.state), name), []byte(val), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDetachedStart_StoresExecIDAndIncarnation(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, inc, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"})
+	if err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	if id == "" {
+		t.Fatal("empty exec id")
+	}
+	if inc == "" {
+		t.Fatal("empty incarnation")
+	}
+	// The argv that reached hisn must carry --detach and the command.
+	calls, err := os.ReadFile(filepath.Join(detachedDir(fe.state), "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "exec --detach") {
+		t.Errorf("calls: %s", calls)
+	}
+	if !strings.Contains(string(calls), "--session test-session-1") {
+		t.Errorf("calls (session): %s", calls)
+	}
+}
+
+func TestDetachedStatusAndOutputParse(t *testing.T) {
+	b, _ := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, inc, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fake child echoes "hi" and exits 0 quickly; poll status until it
+	// settles, then read output.
+	var st string
+	var running bool
+	for i := 0; i < 50; i++ {
+		var exit int
+		st, exit, running, err = b.execStatus(ctx, id, inc)
+		if err != nil {
+			t.Fatalf("execStatus: %v", err)
+		}
+		if !running {
+			if exit != 0 {
+				t.Errorf("exit = %d, want 0", exit)
+			}
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if running || st != "exited" {
+		t.Errorf("status = %q running=%v, want exited", st, running)
+	}
+	out, eof, rotated, err := b.execOutput(ctx, id, inc, 0, 4096)
+	if err != nil {
+		t.Fatalf("execOutput: %v", err)
+	}
+	if out != "hi\n" {
+		t.Errorf("output = %q, want %q", out, "hi\n")
+	}
+	if !eof {
+		t.Error("eof = false, want true after exit")
+	}
+	if rotated {
+		t.Error("rotated = true, want false")
+	}
+}
+
+func TestDetachedSignalReachesRightExec(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id1, inc1, err := b.startDetached(ctx, []string{"sh", "-c", "sleep 30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, _, err := b.startDetached(ctx, []string{"sh", "-c", "sleep 30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.execSignal(ctx, id1, inc1, "TERM"); err != nil {
+		t.Fatalf("execSignal: %v", err)
+	}
+	n, _ := os.ReadFile(filepath.Join(detachedDir(fe.state), "signal_count-"+id1))
+	if strings.TrimSpace(string(n)) != "1" {
+		t.Errorf("signal count for %s = %s, want 1", id1, n)
+	}
+	n2, _ := os.ReadFile(filepath.Join(detachedDir(fe.state), "signal_count-"+id2))
+	if len(strings.TrimSpace(string(n2))) != 0 {
+		t.Errorf("signal reached wrong exec: %s got %s", id2, n2)
+	}
+}
+
+func TestDetachedWait_BindsOnlyOwnExit(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo done"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Journal entries: other exec exits first, then ours.
+	entries := jsonl(map[string]any{
+		"kind": "exec/exit",
+		"data": map[string]any{"exec_id": otherID, "exit_code": 7},
+		"client": map[string]any{"req_id": "r-other"},
+		"wseq": 101,
+	}) + jsonl(map[string]any{
+		"kind": "exec/exit",
+		"data": map[string]any{"exec_id": id, "exit_code": 3},
+		"client": map[string]any{"req_id": "r-mine"},
+		"wseq": 102,
+	})
+	if err := os.WriteFile(filepath.Join(detachedDir(fe.state), "journal_entries.ndjson"), []byte(entries), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = fe
+	got, err := b.journalWait(ctx, 100, id, 1)
+	if err != nil {
+		t.Fatalf("journalWait: %v", err)
+	}
+	if got.ExitCode != 3 {
+		t.Errorf("exit = %d, want 3 (other exec's 7 must not bind)", got.ExitCode)
+	}
+	if got.ExecID != id {
+		t.Errorf("exec id = %q, want %q", got.ExecID, id)
+	}
+	if got.ReqID != "r-mine" {
+		t.Errorf("req id = %q, want r-mine", got.ReqID)
+	}
+}
+
+func TestDetachedWait_Timeout(t *testing.T) {
+	b, _ := openDetachedChat(t)
+	_, err := b.journalWait(ctxT(t), 100, "ex-1", 1)
+	var to DetachedTimeoutError
+	if !errors.As(err, &to) {
+		t.Fatalf("want DetachedTimeoutError, got %v", err)
+	}
+}
+
+func TestDetachedWait_SessionEnded(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "wait_mode", "closed")
+	_, err := b.journalWait(ctxT(t), 100, "ex-1", 1)
+	var se DetachedSessionEndedError
+	if !errors.As(err, &se) {
+		t.Fatalf("want DetachedSessionEndedError, got %v", err)
+	}
+}
+
+func TestDetachedWait_GapNamesCursor(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "wait_mode", "gap")
+	_, err := b.journalWait(ctxT(t), 12345, "ex-1", 1)
+	if err == nil || !strings.Contains(err.Error(), "12345") {
+		t.Fatalf("want gap error naming cursor 12345, got %v", err)
+	}
+}
+
+func TestDetachedCapabilities_OldVersionGatesOut(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "cap_mode", "old")
+	ok, err := b.detachedCapabilities(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Error("capabilities old must not offer detached exec")
+	}
+	writeState(t, fe, "cap_mode", "new")
+	ok, err = b.detachedCapabilities(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("capabilities new must offer detached exec")
+	}
+}
+
+func TestDetachedJournalInfoRebasesCursor(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "journal_last", "42")
+	cursor, err := b.journalInfo(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cursor != 42 {
+		t.Errorf("journalInfo = %d, want 42", cursor)
+	}
+	_ = fe
+}
+
+func TestDetachedExecStatus_SessionGoneIsLost(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "session_mode", "gone")
+	_, _, _, err := b.execStatus(ctxT(t), "ex-1", "1")
+	if err == nil || !strings.Contains(err.Error(), "lost") {
+		t.Fatalf("want lost error, got %v", err)
+	}
+}
+
+func TestDetachedCommandConstruction_NoExitMarkerWrap(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	_, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := os.ReadFile(filepath.Join(detachedDir(fe.state), "calls.log"))
+	if strings.Contains(string(calls), "WAKIL_EXIT") || strings.Contains(string(calls), "exit_marker") {
+		t.Errorf("detached argv must not carry the exit-marker wrapper: %s", calls)
+	}
+	// --no-tty is refused with --detach by the fake (matching 0.6.5+).
+	_ = b // the wrapper never passes --no-tty; see startDetached's args
+}
+
+func TestDetachedRecordRoundTrip(t *testing.T) {
+	rec := detachedRecordForTest()
+	doc, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), `"exec_id"`) {
+		t.Errorf("marshalled record missing exec_id: %s", doc)
+	}
+}
