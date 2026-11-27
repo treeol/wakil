@@ -144,6 +144,12 @@ func fakeCapabilities(state string, args []string) int {
 // --incarnation I [--env K=V]... -- argv...`.
 func fakeExecDetach(state string, args []string) int {
 	detLog(state, "exec --detach "+strings.Join(args, " "))
+	// 0.6.7 parity: --json is not an `exec` flag (the real parser
+	// rejects it, exit 2). The fake does the same.
+	if hasFlag(args, "--json") {
+		fmt.Fprintln(os.Stderr, "error: unexpected argument '--json' found")
+		return 2
+	}
 	if hasFlag(args, "--no-tty") {
 		fmt.Fprintln(os.Stderr, "hisn error E_BAD_REQUEST exec --detach refuses --no-tty")
 		return 125
@@ -346,11 +352,20 @@ func fakeExecSignal(state string, args []string) int {
 }
 
 // fakeJournalInfo handles `hisn journal --info [--session S] --json`.
+//
+// 0.6.7 parity: `--info` cannot be combined with `--session` — the real
+// parser rejects it with exit 2 and "error: the argument '--session
+// <SESSION>' cannot be used with '--info'" (verified against the 0.6.7
+// binary). The fake does the same so the mistake cannot hide again.
 func fakeJournalInfo(state string, args []string) int {
 	detLog(state, "journal --info "+strings.Join(args, " "))
 	if detRead(state, "session_mode", "") == "gone" {
 		fmt.Fprintln(os.Stderr, "hisn error E_NO_SESSION session not found")
 		return 125
+	}
+	if hasFlag(args, "--session") {
+		fmt.Fprintln(os.Stderr, "error: the argument '--session <SESSION>' cannot be used with '--info'")
+		return 2
 	}
 	first := int64(1)
 	last := int64(100)
@@ -388,8 +403,13 @@ func fakeJournalWait(state string, args []string) int {
 	detLog(state, "journal --wait "+strings.Join(args, " "))
 	cursor := detArg(args, "--after-wseq")
 	if cursor == "" {
-		fmt.Fprintln(os.Stderr, "hisn: --after-wseq required")
-		return 125
+		// 0.6.7 parity: --wait requires --after-wseq; the real parser
+		// rejects it with exit 2 ("the following required arguments
+		// were not provided: --after-wseq <N>"). The fake does the
+		// same (the shape differs in wording but the exit and class
+		// match the real CLI).
+		fmt.Fprintln(os.Stderr, "error: the following required arguments were not provided:\n  --after-wseq <N>")
+		return 2
 	}
 	if detRead(state, "session_mode", "") == "gone" {
 		fmt.Fprintln(os.Stderr, "hisn error E_NO_SESSION session not found")
