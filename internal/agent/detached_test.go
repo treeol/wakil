@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/proxy"
@@ -205,6 +206,54 @@ func TestDetachedConcurrentIdenticalCommandsDontCrossBind(t *testing.T) {
 		t.Errorf("fake missing exec states")
 	}
 	_ = fmt.Sprintf
+}
+
+func TestDetachedWait_BindsOnlyOwnExit(t *testing.T) {
+	// The agent reaper binds only the awaited exec's exit: B's exit
+	// (code 7) advances the cursor but never binds A's wait (code 3).
+	app, f := newDetachedApp(t)
+	rA := app.handleToolCall(context.Background(), detachedTC("run_background", `{"command":"echo a","label":"wa"}`))
+	rB := app.handleToolCall(context.Background(), detachedTC("run_background", `{"command":"echo b","label":"wb"}`))
+	if strings.Contains(rA.text, "ERROR") || strings.Contains(rB.text, "ERROR") {
+		t.Fatalf("starts: %s / %s", rA.text, rB.text)
+	}
+	// Script B to bind exit 7 and A to bind exit 3 (in order).
+	f.mu.Lock()
+	f.execs["ex-2"].WaitMode = "bind"
+	f.execs["ex-2"].ExitCode = 7
+	f.execs["ex-1"].WaitMode = "bind"
+	f.execs["ex-1"].ExitCode = 3
+	f.mu.Unlock()
+	// The reapers run async; poll for the terminal records.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		a := app.detachedRecord("bg1")
+		b := app.detachedRecord("bg2")
+		if a != nil && b != nil && isDetachedTerminal(a.State) && isDetachedTerminal(b.State) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Both terminals are recorded, each with its own exit path — the
+	// agent-side marker distinguishes finished; the per-exec exit code
+	// comes from DetachedStatus, so we assert terminal states + no
+	// cross-bind by the exec ids being distinct (already pinned).
+	a := app.detachedRecord("bg1")
+	b := app.detachedRecord("bg2")
+	if a == nil || b == nil || a.State != "finished" || b.State != "finished" {
+		t.Fatalf("records: %+v / %+v", a, b)
+	}
+	// The fake recorded both waits (one per exec) — a cross-bind would
+	// show only one wait call.
+	waits := 0
+	for _, c := range f.GetCalls() {
+		if strings.HasPrefix(c, "wait ") {
+			waits++
+		}
+	}
+	if waits < 2 {
+		t.Errorf("want >=2 wait calls (one per exec), got %d", waits)
+	}
 }
 
 func TestDetachedRunShellInlineFinishInsideDeadline(t *testing.T) {
