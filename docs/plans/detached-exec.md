@@ -613,3 +613,163 @@ Host command for the integration test:
 
 (`.tmp/hisn-0.6.7/` is already present; download and checksum the
 `hisn-x86_64-linux-gnu` 0.6.7 asset into it if missing.)
+
+## 6. Host result and CLI fix
+
+### 6.1 Host finding (user ran it on rubin, 2026-11-27, HEAD `00e6d5e`)
+
+`WAKIL_HISN_REQUIRE=1 WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu
+go test -count=1 -v -timeout 10m -run TestIntegrationDetached ./internal/sandbox/hisn/`
+→ all three tests failed at the first step:
+
+```
+JournalCursor: hisn journal --info: exit status 2: error: the argument '--info' cannot be used with '--session <SESSION>'
+```
+
+The unit tests passed because the fake hisn accepted this combination.
+
+### 6.2 hisn 0.6.7 CLI facts (`hisn journal --help`, re-read from the 0.6.7
+binary; the binary wins)
+
+- `--workspace <WORKSPACE>`: a workspace name or id; without it, the
+  workspace is derived from the current directory's canonical path.
+- `--session <SESSION>`: session id or name.
+- `--info`: prints `{"schema":"hisn-journal-info/v1","first_wseq",`
+  `"last_wseq","files","bytes"}` **for the workspace** and exits; always
+  JSON. It can't be combined with `--session`.
+- `--after-wseq <N>`: records with wseq > N, checked to be contiguous.
+  Exit 3 when N is ahead of the newest record (journal reset), exit 4 on
+  a hole, exit 5 unused.
+- `--wait [SECS]`: requires `--after-wseq`; works with `--json` and
+  `--session`. Exit 6 E_WAIT_TIMEOUT after SECS. With `--session`, a
+  `session/stop` for that session ends the wait (exit 0 if records
+  arrived, else exit 7 E_WAIT_SESSION_ENDED). **A stop record written
+  before the wait began, or a session that died without writing one, is
+  not detected; the wait then ends only by timeout.**
+
+Also verified against the 0.6.7 binary (dry invocations that fail before
+touching any session):
+- `exec --json --session x --detach -- true` → `error: unexpected
+  argument '--json' found` (exit 2): `exec --detach` prints the JSON
+  object by itself; `--json` is NOT an `exec` flag.
+- `journal --wait` (no `--after-wseq`) → `error: the following required
+  arguments were not provided: --after-wseq <N>` (exit 2).
+- `journal --after-wseq 0 --wait 0 --session x --json` → the parser
+  accepts, then `{"code":"E_WAIT_TIMEOUT",...}` (exit 6): a `--wait 0`
+  slice is a cheap, safe dry invocation.
+- `journal --info --json --workspace /tmp` → accepted; `--info` is always
+  JSON, `--json` is harmless with it.
+- `journal --info` on an empty journal prints `"first_wseq":null,`
+  `"last_wseq":null` (void JSON nulls, not 0) — Go int64 fields decode
+  nulls to 0.
+- `journal --workspace /nonexistent` → `hisn: no journal for workspace
+  <hex> (dir $XDG_STATE_HOME/hisn/workspaces/<hex>)`: the workspace id is
+  a hash of the canonical path; a path is an accepted `--workspace`
+  value and is canonicalized.
+- `exec-output --help`: `--json` prints the reply object with **`data` as
+  base64** (raw bytes are the non-JSON form). Our parser must decode.
+
+### 6.3 The workspace value source
+
+Wakil passes no `--workspace` at `run` time (`sessionArgs`,
+internal/sandbox/hisn/session.go:495-497: `--session-id --profile --cwd
+--ready-fd --name`, no `--workspace`), so hisn derives the workspace
+from the supervisor process's canonical cwd. The supervisor is started
+with `cmd.Dir = dir` (internal/sandbox/hisn/cmd.go:279) where
+`dir = b.procCwd()` in both modes (session.go:537 "named", :583
+"profile"), and `procCwd()` is `filepath.Join(b.opts.StateDir,
+"proc-cwd")` (internal/sandbox/hisn/profile.go:491). The workspace is
+therefore a function of `<StateDir>/proc-cwd` — Wakil's own state dir,
+**not** Wakil's process cwd (the CLI calls in `output()` inherit the
+Wakil cwd, cmd.go:92-94, which the brief forbids as a source).
+
+`journal --info --workspace <procCwd>` therefore reconstructs exactly
+the derivation hisn itself used, using the same path the supervisor ran
+from. No read surface maps a session to its workspace name/id:
+`ls --json` rows carry `id/name/state/dir/cwd` only (session.go:35-46)
+— no workspace field. `--session` + `--info` is rejected by the parser,
+so there is no other way to name the journal.
+
+Source: `b.procCwd()` (profile.go:491). No guessing: hisn's own
+hash-of-canonical-path rule (verified above: passing a path yields a
+hex workspace id and reads that workspace's journal) makes the path
+itself the identifier.
+
+### 6.4 The detached-path CLI-call table
+
+Every `hisn` CLI call in the detached path, checked against the 0.6.7
+binary's `--help` for that subcommand:
+
+| call site | argv | allowed per 0.6.7 help |
+|---|---|---|
+| `startDetached` (detached.go:83) | `exec --session S --detach --client wakil [--cwd C] --json -- <argv>` | **NO** — `--json` is not an `exec` flag (`error: unexpected argument '--json' found`, exit 2). Drop it; `--detach` prints the JSON by itself. |
+| `execStatus` (detached.go:167) | `exec-status --session S --exec I --incarnation N --json` | yes — all four flags in 0.6.7 help; `--json` prints `hisn-exec-state/v1`. |
+| `execOutput` (detached.go:220) | `exec-output --session S --exec I --incarnation N [--offset N] --json` | yes, but **`data` is base64** in JSON mode (help: "data as base64"). The parser must decode; the fake must serve base64. |
+| `execSignal` (detached.go:254) | `exec-signal --session S --exec I --incarnation N --signal X` | yes — all flags in help. |
+| `journalWait` (detached.go:338) | `journal --after-wseq N --wait SECS --session S --json` | yes — "--wait … Requires --after-wseq. Works with --json and --session". SECS always a bounded slice (30 today). |
+| `journalInfo` (detached.go:298) | `journal --info --json --session S` | **NO the combination** — `--info` cannot be used with `--session` (exit 2, the host failure). Replaced by `journal --info --workspace <procCwd>` (always JSON; `--json` dropped as redundant or kept harmless). |
+| `detachedCapabilities` (detached.go:265) | `capabilities --json` | yes. |
+
+No other `journal`/`exec --detach` call sites exist in `internal/`
+(grep-verified); the sync `exec` path (exec.go:156) is separate and
+unchanged.
+
+### 6.5 Blocks
+
+- **Block 1 — the cursor call.** `journalInfo` queries
+  `hisn journal --info --workspace <procCwd>` (source: `b.procCwd()`,
+  profile.go:491), never with `--session`. Drop `--json` from
+  `exec --detach`. Base64-decode `exec-output --json` `data` (with a
+  round-trip check so a non-base64 reply in some other build stays
+  usable, failing loudly on ambiguity). Tests: the cursor call passes
+  `--workspace` and not `--session` (asserted on the fake's calls.log
+  and on the recorded procCwd value); `exec --detach` carries no
+  `--json`; base64 data decodes to the real bytes.
+- **Block 2 — bounded waits and session death.** The slice stays 30s
+  (`DetachedWait(..., 30)`, detached_start.go:316): bounded so every
+  wait ends within 30s, short enough that a dead session is detected
+  within one slice plus one recheck, and comfortably under the
+  `BgShellTimeoutSeconds` watchdog. After each exit-6 timeout slice,
+  probe `exec-status` before waiting again; a failed probe is the only
+  signal for the two undetectable cases (stop before the wait, or a
+  session that died without writing `session/stop`), so a failed
+  probe is rechecked once after a short delay and then ends the exec
+  as `lost` (exactly once). Exit 3 (reset): re-base via
+  `--info --workspace` **and** probe `exec-status` (the existing
+  detached_start.go:305-306 comment already promises both; the code
+  only re-bases — an exit written before the reset would be missed
+  forever without the probe). Exit 4: error naming the cursor.
+  Exit 7: "session ended while waiting". Tests (fake): a session
+  dying with no stop record ends via the timeout + exec-status
+  recheck; a stop before the wait started; exit 3 re-base (+ status
+  probe); exit 4.
+- **Block 3 — faithful fake.** The fake rejects every flag combination
+  real 0.6.7 rejects in the calls Wakil makes — at least `--info` with
+  `--session`, and `--wait` without `--after-wseq` — with real hisn's
+  exit status 2 and the `error: the argument ...` stderr shape. It also
+  serves base64 for `exec-output --json`. A test, active when
+  `.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu` exists, runs each produced
+  flag combination (the detached-path argv table) against the real
+  binary's argument parser via cheap dry invocations (empty-workspace
+  `--info`, `--wait 0` slices, session refs that don't exist) and
+  fails if the real binary would reject with a clap error; it skips
+  cleanly without the binary.
+
+### 6.6 Open risks
+
+- The real 0.6.7 `exec --detach` reply schema is `hisn-exec-start/v1`
+  per the fake; the real shape was never seen on the host (the run
+  failed at the cursor first). The parser only needs `exec_id` +
+  `incarnation` and refuses to guess `incarnation == 1` — if the real
+  reply names the field differently, the start fails loudly (never
+  silently), and the host run will show it.
+- `exec-output --json` `data` base64 decoding: a canonical
+  round-trip check distinguishes base64 from plain text, but if some
+  hisn build returns plain text that happens to be canonical base64,
+  decoding would corrupt output. The fake will serve real-hisn-shaped
+  base64 so the decoded path is tested.
+- One residual from Act 1: the host integration test cannot run
+  sessions on this box (no userns) — but the CLI table above now
+  covers every parser rejection class the test could hit before
+  session-touching code, and dry `--wait 0` / empty-journal `--info`
+  invocations exercise the same flags against the real parser.
