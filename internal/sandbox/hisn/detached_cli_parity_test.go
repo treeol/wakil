@@ -40,8 +40,8 @@ func cliParityCases() []cliCase {
 		{"journal-cursor", []string{"journal", "--info", "--workspace", "/tmp/wakil-parity-probe"}},
 		{"journal-wait", []string{"journal", "--after-wseq", "0", "--wait", "0", "--session", "test-session-1", "--json"}},
 		{"journal-wait-workspace", []string{"journal", "--after-wseq", "0", "--wait", "0", "--workspace", "/tmp/wakil-parity-probe", "--session", "test-session-1", "--json"}},
-		{"journal-info-session", []string{"journal", "--info", "--session", "test-session-1"}}, // must be REJECTED by the parser
-		{"journal-wait-no-wseq", []string{"journal", "--wait", "0"}},                             // must be REJECTED
+		{"journal-info-session", []string{"journal", "--info", "--session", "test-session-1"}},                                  // must be REJECTED by the parser
+		{"journal-wait-no-wseq", []string{"journal", "--wait", "0"}},                                                            // must be REJECTED
 		{"exec-json", []string{"exec", "--session", "test-session-1", "--detach", "--client", "wakil", "--json", "--", "true"}}, // must be REJECTED
 		{"capabilities", []string{"capabilities", "--json"}},
 	}
