@@ -1167,6 +1167,11 @@ func (a *App) InstallSession(s *Session) {
 	a.restoreTurnStateLocked(s)
 
 	a.Session = s
+	// Detached execs: re-check every stored record against the live
+	// session (reattach running, report finished/lost once). Done
+	// synchronously in InstallSession so the reports are part of the
+	// installed transcript before the first turn.
+	a.ResumeDetached()
 	// Restore persisted cost totals as the resumed session's own rows,
 	// REPLACED (not merged, not carried over from the session before it).
 	// The tracker is independently mutex-guarded; ReplaceRows is nil-safe

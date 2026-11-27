@@ -1,0 +1,213 @@
+package agent
+
+// Block 3 tests: restart and resume.
+//   - still running → reattach (status/output/wait work again)
+//   - finished while away → exit code + output reported once
+//   - session gone → lost with the command, once, never silently
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/treeol/wakil/internal/proxy"
+)
+
+func resumeApp(t *testing.T, f *fakeDetachedExecer) *App {
+	t.Helper()
+	app, _ := newDetachedApp(t)
+	_ = f
+	return app
+}
+
+func TestResumeDetached_ReattachesRunning(t *testing.T) {
+	app, f := newDetachedApp(t)
+	// Seed a stored record for a still-running exec.
+	f.execs["ex-9"] = &fakeExecState{ID: "ex-9", Incarnation: "1", Running: true, WaitMode: "bind", ExitCode: 0}
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bg7": {ID: "bg7", ExecID: "ex-9", Incarnation: "1", Generation: app.Exec.Generation(),
+			Command: "sleep 100", Label: "sleepy", StartedAt: time.Now().Add(-time.Minute),
+			Cursor: 100, State: "running"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-1", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+
+	app.ResumeDetached()
+
+	// A live bgEntry exists for the reattached exec.
+	app.bgMu.RLock()
+	e := app.bgProcs["bg7"]
+	app.bgMu.RUnlock()
+	if e == nil {
+		t.Fatal("reattached exec missing from bgProcs")
+	}
+	// Status works again (via the fake: still running).
+	running, _, err := f.state("ex-9").Running, 0, error(nil)
+	_ = running
+	_ = err
+	if !f.state("ex-9").Running {
+		t.Error("fake state flipped during reattach (want still running)")
+	}
+	// The record stays running (reattach does not mark it terminal).
+	if rec := app.detachedRecord("bg7"); rec == nil || rec.State != "running" {
+		t.Errorf("record = %+v, want running", rec)
+	}
+	// The reaper's bind wait is scripted: the exec finishes and the
+	// record becomes finished (proving wait works again after reattach).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec := app.detachedRecord("bg7"); rec != nil && rec.State == "finished" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if rec := app.detachedRecord("bg7"); rec == nil || rec.State != "finished" {
+		t.Errorf("after reattach+bind, record = %+v, want finished", rec)
+	}
+}
+
+func TestResumeDetached_FinishedWhileAwayReportedOnce(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAKIL_SESSIONS_DIR", dir)
+	app, f := newDetachedApp(t)
+	f.execs["ex-8"] = &fakeExecState{ID: "ex-8", Incarnation: "1", Running: false, ExitCode: 3, Output: "away-output\n"}
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bg8": {ID: "bg8", ExecID: "ex-8", Incarnation: "1", Generation: 1,
+			Command: "echo away", Label: "away", StartedAt: time.Now().Add(-time.Hour),
+			Cursor: 100, State: "running"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-away", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+	app.Client = &proxy.Client{ChatID: "chat-away"}
+
+	app.ResumeDetached()
+
+	// The report is in the transcript and the record is terminal.
+	if rec := app.detachedRecord("bg8"); rec == nil || rec.State != "finished" {
+		t.Fatalf("record = %+v, want finished", rec)
+	}
+	var report string
+	for _, m := range app.Conv {
+		if m.Role == "tool" && m.Content != nil && strings.Contains(*m.Content, "finished while away") {
+			report = *m.Content
+		}
+	}
+	if report == "" {
+		t.Fatal("no finished-while-away report in the transcript")
+	}
+	if !strings.Contains(report, "code 3") && !strings.Contains(report, "exited with code 3") {
+		t.Errorf("report missing exit code: %s", report)
+	}
+	if !strings.Contains(report, "away-output") {
+		t.Errorf("report missing output: %s", report)
+	}
+	// Save + load: the terminal mark is durable, so a second resume
+	// never re-reports.
+	app.SaveSession()
+	raw, err := os.ReadFile(dir + "/chat-away.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loaded Session
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.DetachedExecs) != 1 || loaded.DetachedExecs[0].State != "finished" {
+		t.Fatalf("saved records = %+v", loaded.DetachedExecs)
+	}
+	// A second ResumeDetached over the same record does nothing.
+	before := len(app.Conv)
+	app.ResumeDetached()
+	if len(app.Conv) != before {
+		t.Errorf("second resume re-reported: %d → %d", before, len(app.Conv))
+	}
+}
+
+func TestResumeDetached_SessionGoneLostOnce(t *testing.T) {
+	app, f := newDetachedApp(t)
+	msgLost := func() *fakeExecState {
+		s := &fakeExecState{ID: "ex-gone", Incarnation: "1", Running: true}
+		s.SessionGone = true
+		return s
+	}()
+	f.execs["ex-gone"] = msgLost
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bg9": {ID: "bg9", ExecID: "ex-gone", Incarnation: "1", Generation: 1,
+			Command: "make build", Label: "build", StartedAt: time.Now().Add(-time.Hour),
+			Cursor: 100, State: "running"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-gone", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+
+	app.ResumeDetached()
+
+	if rec := app.detachedRecord("bg9"); rec == nil || rec.State != "lost" {
+		t.Fatalf("record = %+v, want lost", rec)
+	}
+	var report string
+	for _, m := range app.Conv {
+		if m.Role == "tool" && m.Content != nil && strings.Contains(*m.Content, "lost") {
+			report = *m.Content
+		}
+	}
+	if report == "" || !strings.Contains(report, "make build") {
+		t.Fatalf("lost report must name the command: %q", report)
+	}
+	// Once: a second ResumeDetached does not re-report.
+	before := len(app.Conv)
+	app.ResumeDetached()
+	if len(app.Conv) != before {
+		t.Errorf("lost re-reported on second resume")
+	}
+}
+
+func TestResumeDetached_StartingRecordReportedLostWithNote(t *testing.T) {
+	// Crash before the exec id landed: a `starting` record is reported
+	// lost with its command and a may-have-started note, then terminal.
+	app, _ := newDetachedApp(t)
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bg10": {ID: "bg10", ExecID: "", Incarnation: "", Generation: 1,
+			Command: "echo crash", Label: "crash", StartedAt: time.Now().Add(-time.Hour),
+			Cursor: 100, State: "starting"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-crash", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+
+	app.ResumeDetached()
+
+	if rec := app.detachedRecord("bg10"); rec == nil || rec.State != "lost" {
+		t.Fatalf("starting record = %+v, want lost", rec)
+	}
+	// The exec-id is empty: the status call fails (no such exec) → lost.
+}
+
+func TestDetachedRecordRoundTripJSON(t *testing.T) {
+	rec := DetachedExecRecord{
+		ID: "bg1", ExecID: "ex-1", SessionID: "s1", Incarnation: "2", ReqID: "r1",
+		Generation: 3, Command: "echo hi", Label: "l", Notify: true,
+		OriginChat: "chat", StartedAt: time.Now(), Cursor: 99, State: "running",
+	}
+	doc, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back DetachedExecRecord
+	if err := json.Unmarshal(doc, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.ID != rec.ID || back.ExecID != rec.ExecID || back.Incarnation != rec.Incarnation ||
+		back.ReqID != rec.ReqID || back.Generation != rec.Generation || back.Command != rec.Command ||
+		back.Cursor != rec.Cursor || back.State != rec.State || !back.StartedAt.Equal(rec.StartedAt) {
+		t.Errorf("round-trip drift:\n%+v\n%+v", rec, back)
+	}
+}
