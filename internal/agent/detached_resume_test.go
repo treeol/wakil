@@ -15,13 +15,6 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
-func resumeApp(t *testing.T, f *fakeDetachedExecer) *App {
-	t.Helper()
-	app, _ := newDetachedApp(t)
-	_ = f
-	return app
-}
-
 func TestResumeDetached_ReattachesRunning(t *testing.T) {
 	app, f := newDetachedApp(t)
 	// Seed a stored record for a still-running exec.

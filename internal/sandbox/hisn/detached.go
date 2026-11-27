@@ -176,7 +176,7 @@ func (b *Backend) execStatus(ctx context.Context, execID, incarnation string) (s
 		Incarnation int    `json:"incarnation"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
-		return "", 0, false, fmt.Errorf("hisn exec-status: unparseable reply: %v", err)
+		return "", 0, false, fmt.Errorf("hisn exec-status: unparseable reply: %w", err)
 	}
 	switch st.State {
 	case "running":
@@ -202,7 +202,7 @@ func detachedClassifyErr(err error, out, execID string) error {
 		return detachedLost("exec %q or its session is gone (%s)", execID, strings.TrimSpace(out))
 	}
 	if strings.TrimSpace(out) != "" {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(out))
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
 	}
 	return err
 }
@@ -236,7 +236,7 @@ func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, of
 		Data    string `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &ow); err != nil {
-		return "", false, false, fmt.Errorf("hisn exec-output: unparseable reply: %v", err)
+		return "", false, false, fmt.Errorf("hisn exec-output: unparseable reply: %w", err)
 	}
 	data = ow.Data
 	if limit > 0 && int64(len(data)) > limit {
@@ -264,7 +264,7 @@ func (b *Backend) execSignal(ctx context.Context, execID, incarnation, signal st
 func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 	out, err := b.output(ctx, false, "capabilities", "--json")
 	if err != nil {
-		return false, fmt.Errorf("hisn capabilities: %v: %s", err, strings.TrimSpace(out))
+		return false, fmt.Errorf("hisn capabilities: %w: %s", err, strings.TrimSpace(out))
 	}
 	var doc struct {
 		Schema   string `json:"schema"`
@@ -275,7 +275,7 @@ func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 		} `json:"features"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
-		return false, fmt.Errorf("hisn capabilities: unparseable reply: %v", err)
+		return false, fmt.Errorf("hisn capabilities: unparseable reply: %w", err)
 	}
 	for _, want := range []string{"detached-exec", "journal-wait", "journal-cursor"} {
 		f, ok := doc.Features[want]
@@ -303,7 +303,7 @@ func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
 	}
 	out, err := b.output(ctx, false, args...)
 	if err != nil {
-		return 0, fmt.Errorf("hisn journal --info: %v: %s", err, strings.TrimSpace(out))
+		return 0, fmt.Errorf("hisn journal --info: %w: %s", err, strings.TrimSpace(out))
 	}
 	var doc struct {
 		Schema    string `json:"schema"`
@@ -311,7 +311,7 @@ func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
 		LastWseq  int64  `json:"last_wseq"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
-		return 0, fmt.Errorf("hisn journal --info: unparseable reply: %v", err)
+		return 0, fmt.Errorf("hisn journal --info: unparseable reply: %w", err)
 	}
 	return doc.LastWseq, nil
 }

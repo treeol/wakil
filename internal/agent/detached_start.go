@@ -12,6 +12,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -314,7 +315,7 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			}
 			return exitCode, sign, rec.ReqID, nil
 		}
-		if err == ctx.Err() || ctx.Err() == context.Canceled {
+		if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return 0, "", "", fmt.Errorf("wait cancelled")
 		}
 		if isWaitTimeout(err) {
@@ -361,16 +362,6 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 		}
 		return 0, "", "", err
 	}
-}
-
-// detachedAlive reports whether a detached entry is still running,
-// without any pgid probe. Branch for handleReadProcessLog and the
-// liveness checks.
-func (a *App) detachedAlive(e *bgEntry) bool {
-	a.bgMu.RLock()
-	state := e.detachedState
-	a.bgMu.RUnlock()
-	return !isDetachedTerminal(state)
 }
 
 // readDetachedTail reads the bounded tail for a detached run_shell that

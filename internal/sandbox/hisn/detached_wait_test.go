@@ -128,7 +128,7 @@ func TestJournalWait_WaitSecsPassed(t *testing.T) {
 	ctx := ctxT(t)
 	id, _, _ := b.startDetached(ctx, []string{"sh", "-c", "true"})
 	writeEntries(t, fe,
-		rec("exec/exit", id, "req-" , 5, map[string]any{"data": map[string]any{"exec_id": id, "exit_code": 0}}),
+		rec("exec/exit", id, "req-", 5, map[string]any{"data": map[string]any{"exec_id": id, "exit_code": 0}}),
 	)
 	if _, err := b.journalWait(ctx, 4, id, 0); err != nil {
 		t.Fatalf("wait with secs 0 must still bind existing records: %v", err)

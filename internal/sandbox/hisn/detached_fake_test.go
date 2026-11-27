@@ -24,6 +24,7 @@ package hisn
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -226,13 +227,6 @@ func detExistingIDs(state string) []string {
 	return ids
 }
 
-// execStatusFor returns state|exit for exec <id> (used by signal to decide
-// whether the exec is still running).
-func detExecStatusFor(state, id string) (stateStr string, exit int) {
-	st := detExecState(state, id)
-	return st, detExecExit(state, id)
-}
-
 // fakeExecStatus handles `hisn exec-status --session S --exec ID
 // [--incarnation I] --json`.
 func fakeExecStatus(state string, args []string) int {
@@ -256,7 +250,7 @@ func fakeExecStatus(state string, args []string) int {
 	running := st == "running"
 	doc := map[string]any{
 		"schema": "hisn-exec-state/v1", "exec_id": id,
-		"state": map[bool]string{true: "running", false: "exited"}[running],
+		"state":       map[bool]string{true: "running", false: "exited"}[running],
 		"incarnation": detExecInc(state, id),
 	}
 	if !running {
@@ -363,7 +357,7 @@ func fakeJournalInfo(state string, args []string) int {
 		last, _ = strconv.ParseInt(v, 10, 64)
 	}
 	doc := map[string]any{
-		"schema": "hisn-journal-info/v1",
+		"schema":     "hisn-journal-info/v1",
 		"first_wseq": first, "last_wseq": last,
 		"size_bytes": 12345,
 	}
@@ -467,8 +461,11 @@ func detachedChildMain(state string, argv []string) int {
 	code := 125
 	if err == nil {
 		code = 0
-	} else if ee, ok := err.(*exec.ExitError); ok {
-		code = ee.ExitCode()
+	} else {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		}
 	}
 	// Mark the exec exited in the fake state (first ex-* whose child this is).
 	// The out file path encodes the exec id: exec-<id>.out.

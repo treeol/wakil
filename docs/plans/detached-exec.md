@@ -587,3 +587,29 @@ before status re-check on exit 3/4 so an exit cannot fall between
 the two). The user's cap is 2 rounds per gate, so no round 3 is
 run. Implementation proceeds block by block; any residual
 disagreement is recorded in the final report, not chased.
+
+## 5. Implementation state (blocks 1–4)
+
+- **Block 1** (`b25cdbe`): start/track/stop detached execs on the hisn
+  backend. `sandbox.DetachedBackend` + `exec.DetachedExecer`,
+  `hisn_detached_exec` (pointer-typed, resolved in wiring), durable
+  `Session.DetachedExecs`, every pgid/pid/logPath site branched, kill
+  via exec-signal TERM→poll→KILL. Fake-hisn + agent tests.
+- **Block 2** (`444f1d0`): journal wait binding pinned (fake journal
+  streams: own exit binds, other's ignored, timeout, session ended,
+  gap naming the cursor, cursor advance). Agent-side cross-bind test.
+- **Block 3** (`0fd544e`): restart and resume — reattach running,
+  report finished once, report lost once (incl. `starting` crash
+  records). `InstallSession` → `ResumeDetached`.
+- **Block 4**: integration tests against the real 0.6.7 binary
+  (skip cleanly without hisn / on a host that cannot run sessions;
+  FAIL with `WAKIL_HISN_REQUIRE=1`), docs (`docs/sandbox-backends.md`,
+  `docs/configuration.md`, `config.example.json`) and the CHANGELOG
+  entry above.
+
+Host command for the integration test:
+
+    WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu go test -count=1 -v -timeout 10m -run TestIntegrationDetached ./internal/sandbox/hisn/
+
+(`.tmp/hisn-0.6.7/` is already present; download and checksum the
+`hisn-x86_64-linux-gnu` 0.6.7 asset into it if missing.)

@@ -483,12 +483,34 @@ the same ID is a no-op; binding a different ID stops the current session
 and starts lazily on the next exec. The old session is stopped (record
 removed) and the new chat starts its own.
 
+### Detached execs (background work)
+
+On the hisn backend (hisn 0.6.7+, `sandbox.hisn.hisn_detached_exec` on
+— the default), `run_background` and long-running `run_shell` start as
+detached hisn execs (`exec --detach`) owned by the session. Status,
+output and signal go through `exec-status`, `exec-output` and
+`exec-signal`; completion comes through the journal wait
+(`journal --after-wseq <cursor> --wait`), binding only to the awaited
+exec's `exec/exit` record (`data.exec_id` from the start reply).
+The agent stores a durable record per exec in the session file
+(exec id, incarnation, session id, command, start time, journal
+cursor, state), so a detached exec survives collapse, /resume and a
+Wakil restart: running execs reattach, finished ones report their
+exit code and output once, and a gone session reports the command as
+lost — never silently, and never twice. With the key `false`, or when
+the hisn capability probe does not report the detached features, the
+backend keeps the legacy `setsid/nohup` path. The Docker backend is
+unchanged. The full design, data model and per-block rationale are in
+`docs/plans/detached-exec.md`.
+
 ### Reset (`SandboxResetter`, used by `/rewind`)
 
 After a fully successful rewind the session is stopped and the generation
 advances so bg-registry entries are marked "process lost"; the next call
 restarts lazily for the same chat once the id has disappeared from
-`hisn ls`. A refused rewind does not reset anything.
+`hisn ls`. A refused rewind does not reset anything. Detached execs
+belonging to the old session are likewise lost (reported, never
+silently dropped).
 
 ### Reconcile
 

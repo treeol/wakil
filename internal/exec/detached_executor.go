@@ -44,16 +44,17 @@ type DetachedExecer interface {
 type detachedExecutor struct {
 	Executor
 	backend sandbox.DetachedBackend
-	root    string
-	// root and signingEnv mirror the BackendExecutor this wraps: argv
-	// cwd is the executor's root (worktree child root included), and the
-	// F9 GIT_CONFIG_* env from BackendExecutor.signingEnv() is carried
-	// into each detached start so a background `git commit` cannot
-	// bypass enforced signing.
-	signingEnv func() map[string]string
-	mu         sync.Mutex
+	// root mirrors the BackendExecutor this wraps: argv cwd is the
+	// executor's root (worktree child root included). The F9
+	// GIT_CONFIG_* env from BackendExecutor.signingEnv() is carried
+	// into each detached start (via the backend's env allowlist) so a
+	// background `git commit` cannot bypass enforced signing.
+	root string
+	mu   sync.Mutex
 	// epochCtx is cancelled on BindChat/ResetSandbox/Close so journal
-	// waiters bound to the old session die with it.
+	// waiters bound to the old session die with it. Each journal waiter
+	// (agent reaper) derives a per-exec child of the epoch context, so
+	// kill_process cancels only its own waiter, never the epoch.
 	epochCtx    context.Context
 	epochCancel context.CancelFunc
 }
@@ -69,9 +70,7 @@ func WrapDetachedExecer(be Executor, db sandbox.DetachedBackend) Executor {
 	if be != nil {
 		root = be.WorkspaceRoot()
 	}
-	// signingEnv is wired by the caller when available (BackendExecutor).
-	w := &detachedExecutor{Executor: be, backend: db, root: root}
-	return w
+	return &detachedExecutor{Executor: be, backend: db, root: root}
 }
 
 // cursor is the journal-cursor accessor the leaf DetachedBackend surface
@@ -160,15 +159,31 @@ func (w *detachedExecutor) BindChat(ctx context.Context, chatID string) error {
 	return nil
 }
 
-// epochContext returns the current epoch context (cancelled on BindChat,
-// ResetSandbox and Close).
-func (w *detachedExecutor) epochContext() context.Context {
+// EpochContext returns the current epoch context (cancelled on BindChat,
+// ResetSandbox and Close). The agent reaper derives a per-exec child of
+// it for each journal waiter.
+func (w *detachedExecutor) EpochContext() context.Context {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.epochCtx == nil {
 		w.epochCtx, w.epochCancel = context.WithCancel(context.Background())
 	}
 	return w.epochCtx
+}
+
+// ResetSandbox implements exec.SandboxResetter: cancels the epoch so
+// journal waiters bound to the old session die, then forwards.
+func (w *detachedExecutor) ResetSandbox(ctx context.Context) error {
+	w.mu.Lock()
+	if w.epochCancel != nil {
+		w.epochCancel()
+	}
+	w.epochCtx, w.epochCancel = context.WithCancel(context.Background())
+	w.mu.Unlock()
+	if r, ok := w.Executor.(SandboxResetter); ok {
+		return r.ResetSandbox(ctx)
+	}
+	return nil
 }
 
 // Close implements Executor: cancels the epoch so journal waiters die,

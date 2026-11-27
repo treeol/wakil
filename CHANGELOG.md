@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Detached hisn execs for background work (hisn backend).** On the hisn backend (hisn 0.6.7+), `run_background` and long-running `run_shell` now start as detached hisn execs (`hisn exec --detach`) owned by the session, with status/output/signal through the `exec-status`/`exec-output`/`exec-signal` verbs and completion through the journal wait (`journal --after-wseq <cursor> --wait`). Wakil stores a small durable record per exec (`Session.DetachedExecs`: exec id, incarnation, session id, command, start time, journal cursor, state) in the session file, so detached execs survive collapse, /resume and a Wakil restart: after a restart, running execs reattach, finished ones report their exit code and output once, and a gone session reports the command as lost — never silently. The wait binds only to the awaited exec's exit record (`data.exec_id` from the start reply, never argv or timing); other execs' records advance the cursor and are otherwise ignored. Kill is `exec-signal TERM` → 5s status poll → `exec-signal KILL`, mirroring the legacy SIGTERM→SIGKILL escalation. The Docker backend is unchanged; the hisn backend keeps the legacy `setsid/nohup` path when the new `sandbox.hisn.hisn_detached_exec` key is `false` (default `true`), or when the live hisn reports the detached capabilities are unavailable (below 0.6.7). The key is a one-release fallback knob.
+
 ## [0.8.13] - 2026-11-27
 
 Upgrading from 0.8.12, in short (details below):

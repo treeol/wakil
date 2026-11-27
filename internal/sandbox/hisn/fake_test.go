@@ -713,10 +713,6 @@ func fakeExec(state string, args []string) int {
 	if len(cmdline) == 0 {
 		return 125
 	}
-	if cmdline[0] == "__detach_sleep" {
-		// Detached-exec mode is handled above; this argv is the Block 4
-		// integration's `sh -c 'sleep …; echo …'` — let it run for real below.
-	}
 	if cmdline[0] == "__lost" {
 		return 125 // v0.2.0: a lost exec exits 125 with no diagnostic
 	}

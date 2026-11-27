@@ -289,4 +289,3 @@ func TestDetachedRunShellInlineFinishInsideDeadline(t *testing.T) {
 		t.Errorf("exit code not surfaced: %s", res.text)
 	}
 }
-

@@ -25,8 +25,6 @@ func openDetachedChat(t *testing.T) (*Backend, *fakeEnv) {
 	return b, fe
 }
 
-func detState(t *testing.T, fe *fakeEnv) string { return fe.state }
-
 func writeState(t *testing.T, fe *fakeEnv, name, val string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(detachedDir(fe.state), name), []byte(val), 0o600); err != nil {
@@ -140,15 +138,15 @@ func TestDetachedWait_BindsOnlyOwnExit(t *testing.T) {
 	}
 	// Journal entries: other exec exits first, then ours.
 	entries := jsonl(map[string]any{
-		"kind": "exec/exit",
-		"data": map[string]any{"exec_id": otherID, "exit_code": 7},
+		"kind":   "exec/exit",
+		"data":   map[string]any{"exec_id": otherID, "exit_code": 7},
 		"client": map[string]any{"req_id": "r-other"},
-		"wseq": 101,
+		"wseq":   101,
 	}) + jsonl(map[string]any{
-		"kind": "exec/exit",
-		"data": map[string]any{"exec_id": id, "exit_code": 3},
+		"kind":   "exec/exit",
+		"data":   map[string]any{"exec_id": id, "exit_code": 3},
 		"client": map[string]any{"req_id": "r-mine"},
-		"wseq": 102,
+		"wseq":   102,
 	})
 	if err := os.WriteFile(filepath.Join(detachedDir(fe.state), "journal_entries.ndjson"), []byte(entries), 0o600); err != nil {
 		t.Fatal(err)
