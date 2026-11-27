@@ -83,21 +83,8 @@ func TestDetachedStatusOutputAndSignal(t *testing.T) {
 	if strings.Contains(res.text, "ERROR") {
 		t.Fatalf("start: %s", res.text)
 	}
-	// Script the exec to have finished with output.
-	f.mutate("ex-1", func(st *fakeExecState) {
-		st.Running = false
-		st.ExitCode = 0
-		st.Output = "hello\n"
-	})
-	// read_process_log reports exited (code 0) + the output tail.
-	got := app.handleToolCall(context.Background(), detachedTC("read_process_log", `{"id":"bg1"}`))
-	if !strings.Contains(got.text, "exited (code 0)") {
-		t.Errorf("status: %s", got.text)
-	}
-	if !strings.Contains(got.text, "hello") {
-		t.Errorf("output missing: %s", got.text)
-	}
-	// A second exec is not signalled when the first is killed.
+	// Kill the still-running exec first (the reaper would end it as soon
+	// as exec-status reports it exited — probe-on-timeout).
 	res2 := app.handleToolCall(context.Background(), detachedTC("run_background", `{"command":"sleep 30","label":"b3"}`))
 	if strings.Contains(res2.text, "ERROR") {
 		t.Fatalf("second start: %s", res2.text)
@@ -112,6 +99,20 @@ func TestDetachedStatusOutputAndSignal(t *testing.T) {
 	}
 	if got := f.signals("ex-2"); len(got) != 0 {
 		t.Errorf("ex-2 signalled wrongly: %v", got)
+	}
+	// Now script the first exec to have finished with output.
+	f.mutate("ex-1", func(st *fakeExecState) {
+		st.Running = false
+		st.ExitCode = 0
+		st.Output = "hello\n"
+	})
+	// read_process_log reports exited (code 0) + the output tail.
+	got := app.handleToolCall(context.Background(), detachedTC("read_process_log", `{"id":"bg1"}`))
+	if !strings.Contains(got.text, "exited (code 0)") {
+		t.Errorf("status: %s", got.text)
+	}
+	if !strings.Contains(got.text, "hello") {
+		t.Errorf("output missing: %s", got.text)
 	}
 }
 
