@@ -179,7 +179,8 @@ check_socket_path() {
 }
 
 list_sessions_now() {
-  $SSH $RUN_ENV $WAKIL_BIN ls --json 2>/dev/null | grep -o '"id": "[^"]*"' | sort -u || true
+  # Env assignments are remote-side; $SSH args after them would be local.
+  $SSH "$RUN_ENV $WAKIL_BIN ls --json" 2>/dev/null | grep -o '"id": "[^"]*"' | sort -u || true
 }
 
 do_go_test() {
@@ -243,7 +244,7 @@ do_capture() {
   sync_tree
   check_socket_path
   sessions_before="$(list_sessions_now)"
-  $SSH cd "$RUN_CHECKOUT" && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH="$HOME/.local/go/bin:$PATH" timeout 120 bash scripts/capture_hisn_detached_shapes.sh 2>&1 | tail -n 50
+  $SSH "cd $RUN_CHECKOUT && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH=/home/valon/.local/go/bin:$PATH timeout 120 bash scripts/capture_hisn_detached_shapes.sh" 2>&1 | tail -n 50
   scope_before="$sessions_before"
   # Fetch the shapes back (capture bench-local fixtures).
   $SSH "tar -c -C $RUN_CHECKOUT/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || true
