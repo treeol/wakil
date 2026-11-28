@@ -207,6 +207,13 @@ do_go_test() {
   sync_tree
   check_socket_path
   sessions_before="$(list_sessions_now)"
+  # TestCapturedShapes reads ../../../.tmp/hisn-shapes from the package
+  # dir — gitignored fixtures, shipped as with hisn-it.
+  if [ -d .tmp/hisn-shapes ]; then
+    $SSH "mkdir -p $RUN_CHECKOUT/.tmp/hisn-shapes"
+    tar -c -C .tmp/hisn-shapes . | $SSH "tar -xf - -C $RUN_CHECKOUT/.tmp/hisn-shapes"
+    red "shipped .tmp/hisn-shapes -> run checkout"
+  fi
   env_str="$(remote_env)"
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs" 2>&1 | tail -n 200
   report_sessions "$sessions_before"
