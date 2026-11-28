@@ -83,6 +83,12 @@ RUN_TMP="$RUN_DIR/tmp"
 # workspace.rs:50-52).
 RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 
+# Per-run short TMPDIR (Block 1 goal, task brief): /home/valon/wakil/t/<6-char
+# run id>. Created at run start by ensure_layout, removed with the run.
+# 6-char run id from RUN_ID: basename-collision-proof, not pid-only.
+TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
+RUN_TMPDIR="$WAKIL_HOME/t/$TID"
+
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
 
@@ -104,10 +110,23 @@ resolve_go() {
   printf '%s' "$path"
 }
 
-SHORT_TMP="/home/valon/wakil/.tmp"
-
 ensure_layout() {
-  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $SHORT_TMP && chmod 700 $WAKIL_HOME $SHORT_TMP 2>/dev/null || true"
+  # Per-run short TMPDIR: /home/valon/wakil/t/<6-char run id> (Block 1).
+  # Created here at run start, removed with the run by cleanup_run_tmp.
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR 2>/dev/null || true"
+}
+
+cleanup_run_tmp() {
+  # Remove this run's TMPDIR (chmod -R u+w first: Go's module cache is
+  # read-only) — but never a dir whose run dir is gone mid-run.
+  $SSH "chmod -R u+w $RUN_TMPDIR 2>/dev/null; rm -rf $RUN_TMPDIR" || true
+}
+
+prune_stale_t() {
+  # Block 1: keep-last-5 cleanup also removes stale /home/valon/wakil/t/*
+  # entries whose run dir (runs/<run-id>) no longer exists. A t/<id> with a
+  # live run dir is NOT touched (never delete another live run's TMPDIR).
+  $SSH "for d in $WAKIL_HOME/t/*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\"); if [ ! -e $WAKIL_RUNS_DIR/\$id ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale t: \$d\"; fi; done"
 }
 
 quota_gate() {
@@ -130,6 +149,7 @@ prune_runs() {
     $SSH "chmod -R u+w $path 2>/dev/null; rm -rf $path"
     red "pruned old run dir: $path"
   done
+  prune_stale_t
 }
 
 remote_env() {
@@ -141,13 +161,13 @@ remote_env() {
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
-  # TMPDIR: t.TempDir()-allocated unix-socket tests (kvr_test.go, via
-  # listenUnix) bind at <TMPDIR>/<test>/<sub>/wd/.wakil/kvr-*.sock — at
-  # a long run-dir base that hits the sun_path limit (108 incl. NUL;
+  # TMPDIR: the per-run short dir /home/valon/wakil/t/<6-char run id>
+  # (Block 1). t.TempDir()-allocated unix-socket tests (kvr_test.go)
+  # bind at <TMPDIR>/<test>/<sub>/wd/.wakil/kvr-*.sock — at a long
+  # run-dir base that hits the sun_path limit (108 incl. NUL;
   # src/session.rs:401) and the bind fails with "invalid argument".
-  # The short dir below keeps every nested socket path under the limit.
-  SHORT_TMP="/home/valon/wakil/.tmp"
-  printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$SHORT_TMP"
+  # The per-run dir keeps every nested socket path under the limit.
+  printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMPDIR"
 }
 
 sync_tree() {
@@ -182,14 +202,34 @@ copy_hisn_binary() {
 }
 
 check_socket_path() {
-  # hisn refuses socket paths >= 108 chars (src/session.rs:401).
-  # The longest control.sock path this run can produce:
+  # hisn refuses socket paths >= 108 chars (src/session.rs:401). Two
+  # families to measure before tests start (Block 1):
+  #  - the hisn control.sock under this run's XDG_RUNTIME_DIR
+  #  - the kvr sockets under this run's TMPDIR
+  # Both must be < 108 (107 usable incl. NUL; stop at >= 108).
+
+  # 1) control.sock under XDG_RUNTIME_DIR (NOT under TMPDIR).
   probe="$RUN_HISN_RUNTIME/hisn/wakil-it-000000000000000000/control.sock"
   len="$(printf '%s' "$probe" | wc -c)"
   if [ "$len" -ge 108 ]; then
     die "socket path too long: $probe is $len chars (>= 108; hisn refuses it, src/session.rs:401)"
   fi
-  red "socket path headroom ok ($len/107 chars for the longest realistic path)"
+  red "control.sock path: $probe ($len/107 chars)"
+
+  # 2) kvr sockets under TMPDIR. The longest is the 47-char test name plus
+  # t.TempDir's random suffix and the kvr-<inst>.sock tail.
+  # <TMPDIR>/<test><suffix>/<sub>/wd/.wakil/kvr-<inst>.sock, inst = 8 hex.
+  maxname="TestTwoBackendsOnOneWorkspaceKeepSeparateStores"
+  # Worst-case suffix: 10 decimal digits (observed on the testbed).
+  probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/wd/.wakil/kvr-0123abcd.sock"
+  len2="$(printf '%s' "$probe2" | wc -c)"
+  if [ "$len2" -ge 108 ]; then
+    die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401)"
+  fi
+  red "kvr socket path (longest): $probe2 ($len2/107 chars)"
+
+  red "socket path headroom ok (control.sock $len/107, kvr $len2/107)"
+  red "TMPDIR: $RUN_TMPDIR (per-run, $len2/107 longest socket)"
 }
 
 list_sessions_now() {
