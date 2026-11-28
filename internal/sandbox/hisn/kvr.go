@@ -100,8 +100,19 @@ func planKVR(cwd string, s Surface, o KVROptions, extraVisible []string, inst st
 		return off(fmt.Sprintf("kvr binary %s is not visible inside the sandbox: install it under /usr or /opt, or list its directory in hisn.mounts_ro", real))
 	}
 	sock := filepath.Join(dir, "kvr.sock")
+	// Block 2: the socket path must fit sockaddr_un.sun_path (107 usable
+	// bytes + NUL; src/session.rs:401). A long workspace path (e.g. under a
+	// long TMPDIR in tests) makes the bind fail with "invalid argument" and
+	// staging silently off. Shorten the instance name, and if the path is
+	// still too long, report it as staging off with the exact byte length
+	// rather than a silent "".
 	if inst != "" {
-		sock = filepath.Join(dir, "kvr-"+inst+".sock")
+		sock = filepath.Join(dir, "kvr-"+shortInst(inst)+".sock")
+	}
+	// If the full socket path is still too long for sun_path, turn staging
+	// off with a visible, byte-counted reason (the bind would fail anyway).
+	if sock != "" && len(sock) >= 108 {
+		return off(fmt.Sprintf("kvr socket path %q is %d bytes (>= 108; sockaddr_un limit)", sock, len(sock)))
 	}
 	args := []string{"/usr/bin/env",
 		"KVR_SOCKET_PATH=" + sock,
@@ -153,6 +164,17 @@ func GuardKVRSocket(cwd, sock string) error {
 // ErrKVRInUse means another process answers on the staging socket: it is not
 // stale and must not be unlinked.
 var ErrKVRInUse = errors.New("another process is serving this staging socket")
+
+// shortInst truncates an instance id to at most 4 chars for use in a socket
+// filename, keeping the total filename short enough for sockaddr_un.
+// src/session.rs:401 refuses paths >= 108; the filename tail is the only
+// part Wakil controls (the workspace prefix is the user's).
+func shortInst(inst string) string {
+	if len(inst) > 4 {
+		return inst[:4]
+	}
+	return inst
+}
 
 // PrepareKVRDir creates <cwd>/.wakil (plain directory, never through a
 // symlink) and removes a STALE socket file left by a previous session — hisn

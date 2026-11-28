@@ -28,8 +28,11 @@ func TestPlanKVRDefaultService(t *testing.T) {
 	if !p.Add || p.Socket != "/w/.wakil/kvr.sock" {
 		t.Fatalf("%+v", p)
 	}
-	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); q.Socket != "/w/.wakil/kvr-ab12cd34.sock" {
-		t.Errorf("a per-process instance gets its own socket: %q", q.Socket)
+	// Block 2: the instance id is truncated to 4 chars so the socket filename
+	// fits sockaddr_un (src/session.rs:401); the first 4 hex chars of the
+	// 128-bit instance token keep per-process uniqueness in practice.
+	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); q.Socket != "/w/.wakil/kvr-ab12.sock" {
+		t.Errorf("a per-process instance gets its own (truncated) socket: %q", q.Socket)
 	}
 	ex := strings.Join(p.Service.Exec, " ")
 	for _, want := range []string{"/usr/bin/env", "KVR_SOCKET_PATH=/w/.wakil/kvr.sock", "KVR_SNAPSHOT_PATH=/w/.wakil/staging.kvr",
@@ -206,7 +209,7 @@ func TestKVRServiceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := b.KVRSocket()
-	if sock != filepath.Join(fe.cwd, ".wakil", "kvr-"+b.inst+".sock") || b.PlannedKVRSocket() != sock {
+	if sock != filepath.Join(fe.cwd, ".wakil", "kvr-"+shortInst(b.inst)+".sock") || b.PlannedKVRSocket() != sock {
 		t.Fatalf("socket = %q (planned %q, instance %q)", sock, b.PlannedKVRSocket(), b.inst)
 	}
 	if err := PingKVR(sock, 2*time.Second); err != nil {
@@ -402,8 +405,15 @@ func TestTwoBackendsOnOneWorkspaceKeepSeparateStores(t *testing.T) {
 		t.Fatal(err)
 	}
 	s1, s2 := b1.KVRSocket(), b2.KVRSocket()
+	// Block 2 evidence: print the exact socket paths and byte lengths so a
+	// sun_path-length failure is visible, not a silent s1/s2 == "".
+	// (src/session.rs:401 refuses >= 108; the path is
+	// <TMPDIR>/<test>/<sub>/wd/.wakil/kvr-<inst>.sock.)
+	t.Logf("KVRSocket path lengths: s1 %d bytes %q; s2 %d bytes %q",
+		len(s1), s1, len(s2), s2)
 	if s1 == "" || s2 == "" || s1 == s2 {
-		t.Fatalf("each process needs its own live socket: %q vs %q", s1, s2)
+		t.Fatalf("each process needs its own live socket: %q vs %q "+
+			"(byte lengths %d vs %d; a parallel TMPDIR sweep may have raced)", s1, s2, len(s1), len(s2))
 	}
 	if err := PingKVR(s1, time.Second); err != nil {
 		t.Errorf("the first instance's socket must survive the second's start: %v", err)
