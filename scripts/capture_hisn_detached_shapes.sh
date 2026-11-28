@@ -81,15 +81,39 @@ run_capture "exec-status-signalled" exec-status --session "$SESSION" --exec "$EX
 run_capture "exec-status-bogus" exec-status --session "$SESSION" --exec e-999 --json
 run_capture "exec-status-wrong-incarnation" exec-status --session "$SESSION" --exec "$EXEC_ID" --incarnation 20990101T000000Z-0000 --json
 
-# 7. journal --info --workspace.
-run_capture "journal-info" journal --info --workspace "$WS"
+# 7-9. journal reads via the session (the workspace id is the SHA-256 over
+# the canonical cwd; --workspace takes a 16-hex id or a name, never a path:
+# hisn hashes a non-id value as a name, main.rs:998-1004, and a path can
+# never name the session's workspace). --session alone pins the journal
+# through session.json (main.rs:951-952), which is the same form Wakil's
+# journalWait uses (detached.go:509-518).
+# journal --info cannot be combined with --session (cli.rs:636-639
+# conflicts). The workspace id is read from the session's own session.json
+# (the runtime roots are the same ones hisn uses: detached.go:442-481), and
+# --info runs against that 16-hex id alone. The test runs the capture script
+# with XDG_RUNTIME_DIR + XDG_STATE_HOME pointing at the run dir, so the
+# lookup below always resolves.
+WSID=""
+for root in ${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/hisn} /tmp/hisn-"$(id -u)"; do
+  if [ -f "$root/$SESSION/session.json" ]; then
+    WSID=$(python3 -c "import json;print(json.load(open('$root/$SESSION/session.json'))['workspace']['id'])" 2>/dev/null || true)
+    break
+  fi
+done
+if [ -n "$WSID" ]; then
+  run_capture "journal-info" journal --info --workspace "$WSID"
+else
+  # Unresolvable session.json: keep the path shape (hashed as a name).
+  run_capture "journal-info" journal --info --workspace "$WS"
+fi
 
-# 8. One journal wait (5s) with --workspace + --session.
-run_capture "journal-wait" journal --after-wseq 0 --wait 5 --workspace "$WS" --session "$SESSION" --json
+# 8. One journal wait (5s) via --session ALONE (proves the env var is
+# wired; a timeout is the shape of an empty journal read, not a failure).
+run_capture "journal-wait" journal --after-wseq 0 --wait 5 --session "$SESSION" --json
 
 # 9. Stop the session, then a final journal read (session/stop) + status.
 run_capture "session-stop" stop --session "$SESSION"
-run_capture "journal-after-stop" journal --after-wseq 0 --workspace "$WS" --json
+run_capture "journal-after-stop" journal --after-wseq 0 --session "$SESSION" --json
 run_capture "exec-status-after-stop" exec-status --session "$SESSION" --exec "$EXEC_ID" --json
 
 echo "captured:"
