@@ -1493,6 +1493,46 @@ record.
 | 3 — journal workspace fix | (a) `journalWait` drops `--workspace` and relies on `--session` **alone**: `journal_session_lookup` reads the workspace id from the session's `session.json` (`main.rs:951-952`) or persistent markers (`main.rs:965`), so a resolved `--session` already pins the same journal the supervisor writes to (`supervisor.rs:4111`) — no `--workspace` needed, and no workspace value is guessed. (b) **Cursor invariant pinned by test — THE ONE SOURCE, FIXED**: the workspace id is read from the session's `session.json` at `b.primaryRuntimeRoot()+"/"+id+"/session.json"` (Wakil's `runtimeRoots()` `session.go:732-745`: `$XDG_RUNTIME_DIR/hisn` read from the scrubbed env `cmd.go:67-77`, then `/tmp/hisn-$UID`; the same root hisn itself uses), parsed as the `workspace.id` field (`supervisor.rs:3804-3811` writes `{id, name}`; `main.rs:951-952` reads `meta.workspace?.id`). The recomputed `workspace_id_for_path` alternative is REJECTED (would re-implement hisn's hash + canonicalisation in Go and silently drift); `ls --json` cannot supply it (`session.go:35-46` carries `id/name/state/dir/cwd`, no workspace field — §6.3's "no workspace field" is about that ls surface, not session.json). If `session.json` is missing/unparseable the cursor call fails loudly (never a cwd fallback, never a recomputed guess). `journalInfo` parses `last_wseq` as `*int64` (see (f)); it must read the SAME workspace the wait reads (same-workspace invariant, tested). (c) `startDetached` asserts the interface `sessionID` against `ActiveID()` and returns a definite "not started" error on mismatch — never `ErrDetachedAmbiguous`, because no CLI call was made. (d) `StartDetached` preserves the passed session id into the record at the agent layer. (e) Capture script: read `session/stop` via `--session` (no `--workspace`) — `journal_session_lookup` resolves a stopped session too (markers, `main.rs:965`), and the script asserts stderr does NOT contain the cwd-fallback note (`main.rs:1259-1268`) — and `journal --info` from the session's cwd (`cd "$WS" && hisn journal --info` — the capture already starts the session with `--cwd "$WS"`, so CLI canonicalisation derives the same workspace, `main.rs:1027-1029`). (f) Fail-loud on the wrong workspace: `journalInfo` parses `last_wseq` as `*int64`; a null `last_wseq` is returned as an error whose text says the workspace has no cursor (the caller, not `journalInfo`, decides whether a live session's null means wrong-workspace; the guard lives in the caller, which knows whether the session is started). Guard covers both re-base paths (exit 3 and exit 4 also call `journalInfo`, `detached_start.go:393-458`): a null there never sets the cursor to 0 and replays. The start-side half is proven by the harness run: `session/start` is journaled at supervisor prepare (`journal.session_start_with_marker` `supervisor.rs:4113`), and the `--ready-fd`/`ready` line is written in `report_ready` `supervisor.rs:5116/5131` — both precede Wakil's first cursor read, which happens only after `Start` returns ready, so by the time the agent reads the cursor a session/start record exists on a non-empty fresh workspace (the integration test asserts it on the fresh private `XDG_STATE_HOME`, where every workspace is new). (g) `TestIntegrationJournalWorkspaceSame` (round-2 blocking, named here): the production `journalInfo` + `journalWait` calls against a real session on the harness (not merely the script's argv), with a non-empty journal, sibling-session traffic, and a `session/stop` for another session not binding (per §8); asserts cursor > 0 / non-null. (h) Probe-resolved vs journal-bound counting (round-1 non-blocking): the wait loop records a counter/log line when it resolves an exec via the 30s `exec-status` probe rather than a journal bind, so a dead journal is visible; the acceptance gate requires the journal bind itself (`TestIntegrationDetachedExecAndJournalWait`'s bind assertion), not a probe-resolved completion. | Fake-hisn parity: existing `detached_fake_test.go` asserts `--workspace <procCwd>` on the wait (must flip: wait must NOT pass `--workspace`); new capture-fixture test asserts `--session`-only journal read sees `session/stop`; null-cursor fake state (`journal_cursor_empty`) asserts the error path. Integration: `TestIntegrationDetachedExecAndJournalWait` (journal bind), `TestCapturedShapes` (session/stop fixture), `TestIntegrationJournalWorkspaceSame` (same-workspace, non-empty journal, sibling traffic) | Fix the three production call sites + the fake | Same `hisn-it` (expected PASS) + `remote_test.sh capture` then `hisn-it TestCapturedShapes` |
 | 4 — records | Docs (this section), integration evidence from the remote runs, residual risks. | — | — | Final `hisn-it` green |
 
+### 9.7 Status after Blocks 2–3 (2026-11-28)
+
+- **Block 2 done, runnable.** `scripts/remote_test.sh` (inventory /
+  `hisn-it [regex]` / `capture`) landed in 9c31f98. It syncs the repo via
+  `tar` with credential excludes, runs under a private `XDG_STATE_HOME` +
+  `XDG_RUNTIME_DIR` under `/tmp/wakil-test-wd-<pid>/`, refuses if the hisn
+  binary is missing, and gives a distinct "no toolchain" error if Go is
+  absent. Pre-fix, `hisn-it TestIntegrationDetachedExecAndJournalWait` is
+  expected to fail with `journal wait timed out (cursor 0)` (assert that
+  string — a missing-Go failure does not count).
+- **Block 3 done, locally green.** `internal/sandbox/hisn/detached.go`:
+  `journalWorkspace()` now reads `workspace.id` from the session's own
+  `session.json` (the one source, validated as 16 lowercase hex; missing /
+  unparseable is a loud error — no fallback, no recomputed hash);
+  `journalInfo` parses `*int64` so a null `last_wseq` (a missing/wrong
+  workspace, `main.rs:1034-1038`) is an explicit error in every caller,
+  including both re-base paths; the wait drops `--workspace` and relies on
+  `--session` alone (session.json/marker resolution, `main.rs:941-1008`);
+  `StartDetached` asserts the interface `sessionID` against the ambient
+  session and returns a definite "not started" error on mismatch. The fake
+  now writes a real `session.json` at `run` time (`fake_test.go`, including a
+  `workspace_id` state hook). New tests:
+  `TestJournalCursorUsesWorkspaceIDAndNotSession`,
+  `TestJournalWaitCarriesNoWorkspace`,
+  `TestJournalCursorNullIsError`,
+  `TestStartDetachedRejectsForeignSession`.
+- **Verified:** `go vet ./internal/sandbox/hisn/` clean and the full
+  package suite green except `TestCapturedShapes`, which still reads the
+  defective pre-fix capture (`journal-after-stop` has no `session/stop`) —
+  the fixture `remote_test.sh capture` regenerates.
+- **Blocked (the two remotes).** To prove the fix against the real hisn 0.6.7
+  the harness needs (a) the ssh host key trusted on the sandbox (you
+  decide): `ssh -o StrictHostKeyChecking=accept-new 192.168.1.213 true`,
+  and (b) a user-local Go on the testbed (no sudo, nothing system-wide):
+  `mkdir -p ~/.local/go && tar -C ~/.local/go -xzf go.tgz` (or
+  equivalent), then put `~/.local/go/bin` on PATH. With those done:
+  `sh scripts/remote_test.sh hisn-it TestIntegrationDetachedExecAndJournalWait`
+  and `sh scripts/remote_test.sh capture` (which re-captures into
+  `.tmp/hisn-shapes/` and makes `TestCapturedShapes` go green).
+
 ### 9.6 Open risks
 
 1. **Silent wrong-workspace (Mashūra round 1 — the previous F3/V3 claim was
