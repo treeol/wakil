@@ -133,7 +133,9 @@ prune_runs() {
 remote_env() {
   # All remote go invocations get PATH with the verified toolchain first,
   # plus caches under the shared cache dirs and the per-run hisn env.
-  printf 'PATH="$HOME/.local/go/bin:%s" ' "$PATH"
+  # No quotes: the string is expanded unquoted on the remote shell, and
+  # quoted segments would break at the spaces.
+  printf 'PATH=/home/valon/.local/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin '
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
