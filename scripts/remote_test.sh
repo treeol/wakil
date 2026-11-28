@@ -233,6 +233,14 @@ do_hisn_it() {
   check_socket_path
   sessions_before="$(list_sessions_now)"
   env_str="$(remote_env)"
+  # TestCapturedShapes reads ../../../.tmp/hisn-shapes from the package
+  # dir — ship the locally-captured fixtures there first (they are
+  # gitignored, so the tracked-only sync omits them).
+  if [ -d .tmp/hisn-shapes ]; then
+    $SSH "mkdir -p $RUN_CHECKOUT/.tmp/hisn-shapes"
+    tar -c -C .tmp/hisn-shapes . | $SSH "tar -xf - -C $RUN_CHECKOUT/.tmp/hisn-shapes"
+    red "shipped .tmp/hisn-shapes -> run checkout"
+  fi
   # Quote the -run regex so the remote shell does not split on |.
   regex_quoted="$(printf '%s' "$regex" | sed 's/\\/\\\\/g; s/\"/\\\"/g')"
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/" 2>&1 | tail -n 200

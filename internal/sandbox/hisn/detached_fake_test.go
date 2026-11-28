@@ -444,13 +444,18 @@ func detachedRecordForTest() map[string]string {
 }
 
 // fakeJournalWait handles `hisn journal --after-wseq N --wait [SECS]
-// [--session S] [--json]`. Modes via state/detached/wait_mode:
+// [--session S] [--kind K] [--json]`. Modes via state/detached/wait_mode:
 //
 //	cont (default)   — serve journal_entries if present, else exit 6
 //	closed           — exit 7 (session ended)
 //	gap              — exit 4 (cursor gap)
 //	timeout          — exit 6 (E_WAIT_TIMEOUT)
 //	rotate           — move last_wseq below the cursor and exit 3
+//
+// 0.6.7 parity: --kind filters the served records (journal.rs:1484
+// r.kind == k), and the wait exits 0 ONLY when at least one record
+// matches; otherwise it times out (exit 6). The fake applies the same
+// rule so a missing --kind cannot hide again.
 func fakeJournalWait(state string, args []string) int {
 	detLog(state, "journal --wait "+strings.Join(args, " "))
 	cursor := detArg(args, "--after-wseq")
@@ -482,11 +487,50 @@ func fakeJournalWait(state string, args []string) int {
 		fmt.Fprintln(os.Stderr, `{"code":"E_WAIT_RESET","message":"cursor is ahead of the newest record; journal rotated"}`)
 		return 3
 	default:
-		// cont: serve entries if any, otherwise wait until ctx deadline (we
-		// cannot block forever in a test — exit 6 when the entries are empty).
-		if b, err := os.ReadFile(filepath.Join(detachedDir(state), "journal_entries.ndjson")); err == nil && len(b) > 0 {
-			fmt.Print(string(b))
+		// cont: serve entries if any, otherwise exit 6 (we cannot block
+		// forever in a test). Apply --kind + --session filters the
+		// way the real hisn does — only matching records constitute
+		// a wait hit.
+		b, err := os.ReadFile(filepath.Join(detachedDir(state), "journal_entries.ndjson"))
+		if err != nil || len(b) == 0 {
+			fmt.Fprintln(os.Stderr, `{"code":"E_WAIT_TIMEOUT","message":"no record within wait"}`)
+			return 6
+		}
+		wantKind := detArg(args, "--kind")
+		wantSession := detArg(args, "--session")
+		var matched []string
+		sawStop := false
+		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var rec struct {
+				Kind    string `json:"kind"`
+				Session string `json:"session"`
+			}
+			_ = json.Unmarshal([]byte(line), &rec)
+			// Server-side session-end detection runs on the UNFILTERED
+			// run (journal/wait.rs session_stopped), so a session/stop
+			// still ends the wait even when --kind filters it out of
+			// the printed records.
+			if rec.Kind == "session/stop" && (wantSession == "" || rec.Session == "" || rec.Session == wantSession) {
+				sawStop = true
+			}
+			if wantKind != "" && rec.Kind != wantKind {
+				continue
+			}
+			if wantSession != "" && rec.Session != "" && rec.Session != wantSession {
+				continue
+			}
+			matched = append(matched, line)
+		}
+		if len(matched) > 0 {
+			fmt.Println(strings.Join(matched, "\n"))
 			return 0
+		}
+		if sawStop {
+			fmt.Fprintln(os.Stderr, `{"code":"E_WAIT_SESSION_ENDED","message":"session ended while waiting"}`)
+			return 7
 		}
 		fmt.Fprintln(os.Stderr, `{"code":"E_WAIT_TIMEOUT","message":"no record within wait"}`)
 		return 6

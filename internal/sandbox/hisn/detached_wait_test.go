@@ -97,12 +97,13 @@ func TestJournalWait_CursorAdvancesAcrossRecords(t *testing.T) {
 	b, fe := openDetachedChat(t)
 	ctx := ctxT(t)
 	id, _, _ := b.startDetached(ctx, []string{"sh", "-c", "true"})
-	// Records for OTHER execs only: the wait advances past them with no
-	// bind (a timeout slice), and the cursor comes back advanced.
+	// Other execs' exit records only: the wait advances past them with no
+	// bind (a timeout slice), and the cursor comes back advanced. The
+	// --kind exec/exit filter keeps only exit records on the wire.
 	writeEntries(t, fe,
 		rec("exec/exit", "ex-other", "req-x", 21, nil),
-		rec("session/start", "", "", 22, nil),
-		rec("exec/request", "ex-other", "req-x", 23, nil),
+		rec("exec/exit", "ex-other", "req-x", 22, nil),
+		rec("exec/exit", "ex-other", "req-x", 23, nil),
 	)
 	_, err := b.journalWait(ctx, 20, id, 1)
 	var to DetachedTimeoutError
@@ -122,7 +123,7 @@ func TestWaitDetachedReturnsAdvancedCursor(t *testing.T) {
 	ctx := ctxT(t)
 	writeEntries(t, fe,
 		rec("exec/exit", "ex-other", "req-x", 21, nil),
-		rec("exec/request", "ex-other", "req-x", 22, nil),
+		rec("exec/exit", "ex-other", "req-x", 22, nil),
 	)
 	_, nc, err := b.WaitDetached(ctx, "test-session-1", "ex-mine", "1", 20, 1)
 	var to DetachedTimeoutError

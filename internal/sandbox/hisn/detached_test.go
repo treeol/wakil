@@ -87,6 +87,30 @@ func TestJournalWaitCarriesNoWorkspace(t *testing.T) {
 	}
 }
 
+// TestJournalWaitCarriesKindFilter pins the root cause of the integration
+// timeout: hisn's `journal --wait` exits 0 on the first RECORD that matches
+// the filters — without --kind that is the exec's OWN exec/request (appended
+// immediately after the start), so the caller never waits for the later
+// exec/exit and the wait times out. Passing --kind exec/exit makes the
+// wait block until the actual exit record (journal.rs:1484 r.kind == k).
+func TestJournalWaitCarriesKindFilter(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	if _, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"}); err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	id, _, err := b.startDetached(ctx, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	_, _ = b.journalWait(ctx, 100, id, 1)
+	calls := readCalls(t, fe)
+	want := "journal --wait --after-wseq 100 --wait 1 --session test-session-1 --kind exec/exit --json"
+	if !strings.Contains(calls, want) {
+		t.Errorf("wait call lacks %q:\n%s", want, calls)
+	}
+}
+
 // TestJournalCursorNullIsError pins §9 Block 3(f): a null last_wseq (missing
 // workspace, main.rs:1034-1038) decodes to Go 0 in int64 but must be an
 // error, not a silent replay — the parser uses *int64 so null is explicit.

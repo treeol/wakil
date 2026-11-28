@@ -492,11 +492,19 @@ type journalWaitResult struct {
 }
 
 // journalWait loops `journal --after-wseq <cursor> --wait <secs> --json
-// --session <id>` and binds only an exec/exit whose data.exec_id equals
-// the awaited exec id. Other execs' records advance the cursor and are
-// otherwise ignored. Exit 6 → DetachedTimeoutError; exit 7 →
-// DetachedSessionEndedError; exit 4 → DetachedGapError naming the cursor;
-// exit 3 (reset) → a plain error (caller re-bases + re-checks exec-status).
+// --session <id> --kind exec/exit` and binds only an exec/exit whose
+// data.exec_id equals the awaited exec id. Other execs' records advance
+// the cursor and are otherwise ignored. Exit 6 → DetachedTimeoutError;
+// exit 7 → DetachedSessionEndedError; exit 4 → DetachedGapError naming
+// the cursor; exit 3 (reset) → a plain error (caller re-bases +
+// re-checks exec-status).
+//
+// The --kind exec/exit filter is load-bearing: without it, the wait exits
+// 0 on the first record that matches, which is the exec's OWN exec/request
+// (appended right after the start). Verified against the 0.6.7 binary on
+// the testbed: with --session alone the wait returned records 3-4
+// (exec/request x2) and exit 0 in 2 ms, missing the exit at wseq 6; with
+// --kind exec/exit it blocked until the exit record.
 func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, waitSecs int) (journalWaitResult, error) {
 	return b.journalWaitInc(ctx, cursor, execID, "", waitSecs)
 }
@@ -515,7 +523,7 @@ func (b *Backend) journalWaitInc(ctx context.Context, cursor int64, execID, inca
 	// is hashed as a name and can never name this journal (main.rs:998-1004).
 	// So neither is passed here: the cursor is read from the SAME id via
 	// journalInfo, and the wait resolves it through --session.
-	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--session", sessionID, "--json"}
+	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--session", sessionID, "--kind", "exec/exit", "--json"}
 	// Go-side bound so a wedged hisn CLI cannot hang the caller beyond
 	// the hisn-side slice: hisn's own --wait SECS is the primary bound;
 	// this is the backstop.
