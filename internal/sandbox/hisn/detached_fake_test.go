@@ -498,6 +498,7 @@ func fakeJournalWait(state string, args []string) int {
 		}
 		wantKind := detArg(args, "--kind")
 		wantSession := detArg(args, "--session")
+		curWseq, _ := strconv.ParseInt(cursor, 10, 64)
 		var matched []string
 		sawStop := false
 		for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
@@ -507,8 +508,16 @@ func fakeJournalWait(state string, args []string) int {
 			var rec struct {
 				Kind    string `json:"kind"`
 				Session string `json:"session"`
+				Wseq    int64  `json:"wseq"`
 			}
 			_ = json.Unmarshal([]byte(line), &rec)
+			// Real hisn serves only records past the cursor
+			// (--after-wseq N prints wseq > N, main.rs:1027-1029).
+			// The old fake ignored this, re-serving the same batch
+			// forever and hiding a caller that never advances.
+			if rec.Wseq <= curWseq {
+				continue
+			}
 			// Server-side session-end detection runs on the UNFILTERED
 			// run (journal/wait.rs session_stopped), so a session/stop
 			// still ends the wait even when --kind filters it out of

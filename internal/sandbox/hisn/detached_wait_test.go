@@ -93,6 +93,82 @@ func TestJournalWait_GapNamesCursor(t *testing.T) {
 	}
 }
 
+// TestJournalWait_ExecRequestOnlyTimesOut is the root-cause regression
+// test for 8608450: a journal containing only the exec's own
+// `exec/request` (no exit yet) must NOT satisfy the wait — it returns
+// DetachedTimeoutError, not a bind. Before the --kind filter the wait
+// exited 0 on that record and the reaper proceeded without the exit.
+func TestJournalWait_ExecRequestOnlyTimesOut(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, _, _ := b.startDetached(ctx, []string{"sh", "-c", "true"})
+	writeEntries(t, fe,
+		rec("exec/request", id, "req-"+"a", 21, nil),
+	)
+	_, err := b.journalWait(ctx, 20, id, 1)
+	var to DetachedTimeoutError
+	if !errors.As(err, &to) {
+		t.Fatalf("want DetachedTimeoutError on exec/request only, got %v", err)
+	}
+	if to.Cursor != 20 {
+		t.Errorf("cursor = %d, want 20 (no cursor movement past a filtered record)", to.Cursor)
+	}
+}
+
+// TestJournalWait_ExitAlreadyInJournalBeforeWait covers the cursor
+// case hisn's --after-wseq must not lose: an exec/exit already present
+// past the cursor (written before the waiter starts) is served at once
+// and binds. The exit for a fast command lands between the start cursor
+// read and the wait — no lost exit.
+func TestJournalWait_ExitAlreadyInJournalBeforeWait(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, _, _ := b.startDetached(ctx, []string{"sh", "-c", "true"})
+	// Exit already in the journal past the cursor (cursor 20, exit at 21):
+	// the wait must return it immediately, not time out.
+	writeEntries(t, fe,
+		rec("exec/exit", id, "req-a", 21, map[string]any{"data": map[string]any{"exec_id": id, "exit_code": 42}}),
+	)
+	got, err := b.journalWait(ctx, 20, id, 1)
+	if err != nil {
+		t.Fatalf("wait with a pre-existing exit must bind at once: %v", err)
+	}
+	if got.ExecID != id || got.ExitCode != 42 {
+		t.Errorf("bound = %+v, want exec %s exit 42", got, id)
+	}
+}
+
+// TestJournalWait_WseqFilterHonoured pins the fake's --after-wseq
+// parity: a record at or before the cursor is not re-served. Two
+// waits with increasing cursors must not see the same batch twice.
+func TestJournalWait_WseqFilterHonoured(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	id, _, _ := b.startDetached(ctx, []string{"sh", "-c", "true"})
+	// Other exec's exit only (fixture has no exit for this exec):
+	// the first wait advances past it and times out.
+	writeEntries(t, fe,
+		rec("exec/exit", "ex-other", "req-x", 21, nil),
+	)
+	_, err := b.journalWait(ctx, 20, id, 1)
+	var to DetachedTimeoutError
+	if !errors.As(err, &to) {
+		t.Fatalf("want timeout for other exec's exit, got %v", err)
+	}
+	if to.Cursor != 21 {
+		t.Errorf("first wait cursor = %d, want 21 (advanced over other)", to.Cursor)
+	}
+	// Second wait: cursor 21, the same batch must NOT re-serve ex-other's
+	// exit (wseq <= cursor) — it times out with no movement.
+	_, err = b.journalWait(ctx, 21, id, 1)
+	if !errors.As(err, &to) {
+		t.Fatalf("want timeout past the cursor, got %v", err)
+	}
+	if to.Cursor != 21 {
+		t.Errorf("second wait cursor = %d, want 21 (no re-serve)", to.Cursor)
+	}
+}
+
 func TestJournalWait_CursorAdvancesAcrossRecords(t *testing.T) {
 	b, fe := openDetachedChat(t)
 	ctx := ctxT(t)

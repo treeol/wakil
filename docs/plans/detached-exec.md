@@ -1554,13 +1554,22 @@ run `20261128T173338-125703` (HEAD `c7c08ba`, per-run `TMPDIR`
   `TestKVRSocketPathTooLongForSunPath` (`internal/sandbox/hisn/
   kvr_test.go`) pins the behaviour: a deliberately long `cwd` must plan
   no service and the note must name `sockaddr_un` and the 108 limit.
-- Harness side: the per-run `/home/valon/wakil/t/<6-char>` prefix (26
-  bytes) is still too long for the 47-char test name's socket (112-116
-  >= 108). The harness therefore uses the short shared base
-  `/home/valon/wakil/.tmp` (22 bytes) when the probe shows the per-run
-  prefix would exceed the limit, and the probe log records which base
-  was used. Under `/tmp` (5 bytes) the same path is 90 bytes and the
-  test passes locally.
+- Harness side (corrected 2026-11-28 after the `-count=5` evidence run):
+  the per-run `/home/valon/wakil/t/<6-char>` prefix (26 bytes) is too
+  long (112-116 >= 108), the shared `/home/valon/wakil/.tmp` base (22
+  bytes) is *also* too long (112 — measured in the harness run, so the
+  earlier committed claim was wrong), and `/tmp/wakil-t-<6-char>` (17
+  bytes) leaves it at 109. The measured-evidence base is plain `/tmp`
+  (5 bytes): under `TMPDIR=/tmp` the test logs 93–94-byte sockets and
+  PASSES, `-count=5` all green on the testbed (run
+  `20261128T174124-133663`). The harness now falls back to `/tmp` when
+  its probe exceeds 108 and logs the fallback pair (`TMPDIR
+  /home/valon/wakil/t/202611 too long (>= 108); using measured base
+  /tmp`, `kvr socket path (longest): /tmp/… (94/107 chars)`,
+  `TMPDIR: /tmp (longest socket 94/107 chars)`). `/tmp` is used for
+  this one disposable dir only (Go `t.TempDir` subdirs, no hisn state)
+  and is removed with the run; everything else stays under
+  `/home/valon/wakil/`.
 
 **10.1.5 Harness (committed).** `scripts/remote_test.sh` runs everything
 under `/home/valon/wakil/`: `wakil.git`, `bin/hisn-0.6.7` (sha256-verified
@@ -1611,6 +1620,52 @@ an existing 755 file, so the binary is uploaded to `<bin>.tmp.$$` and
 4. The `known-flaky` list: `TestIntegrationToolPath`, `TestIntegrationPeek`/
    approval tests, and kvr `TestTwoBackends…` (until Block 2 fixes it) —
    each gets at most one rerun and each rerun is reported.
+
+### 10.5 Mashūra round 1 on 8608450 (BLOCKING findings, folded)
+
+All three panels judged the one-line fix in isolation and found it
+under-proven rather than wrong. The unshown paths were verified
+against the code and the real binary before judging each item:
+
+- **Binding key (verified, not a defect).** The bind is
+  `data.exec_id` only (detached.go:579); `req_id` is returned as a
+  cross-check, never matched (per §2.2 round-1 fix — matching on
+  `req_id` created the original cross-bind). Two concurrent execs are
+  safe by construction (distinct `e-N`), and `TestJournalWait_
+  BindsOnlyOwnExit` pins the out-of-order case (B exits before A’s
+  wait binds → cursor advances, timeout slice, then A binds).
+- **Exit-code dispatch (verified).** `detachedWaitExit`
+  (detached.go:62-80): 6→`DetachedTimeoutError`, 7→
+  `DetachedSessionEndedError`, 4→`DetachedGapError`, 3→re-base plain
+  error. Fake tests exist for each mode (`gap`, `rotate`, `timeout`,
+  `closed`).
+- **BLOCKING, fixed: the fake ignored `--after-wseq`.** The `cont`
+  branch parsed the cursor but never filtered `wseq > cursor`, so a
+  test could not catch a caller that never advances the cursor.
+  Fixed: the fake now filters `rec.Wseq <= curWseq` (real hisn
+  serves only records past the cursor, `main.rs:1027-1029`).
+  Pinned by `TestJournalWait_WseqFilterHonoured`.
+- **BLOCKING, fixed: no `exec/request`-only regression test for the
+  root cause.** `TestJournalWaitCarriesKindFilter` asserted only the
+  argv string. Added `TestJournalWait_ExecRequestOnlyTimesOut`:
+  a journal with only the exec’s own `exec/request` returns
+  `DetachedTimeoutError` (cursor unchanged), never a bind.
+- **BLOCKING, fixed: exit already in journal before the wait.** No
+  test seeded the awaited exit ahead of the wait. Added
+  `TestJournalWait_ExitAlreadyInJournalBeforeWait` (exit at wseq 21,
+  cursor 20 → binds at once, no timeout slice). This is the
+  fast-command case the cursor-read-before-start ordering makes
+  safe; now pinned.
+- **Non-blocking, listed (not adopted this round):** more live
+  multi-exec record output on the real binary; the fake’s `sawStop`
+  precedence when an exit and a stop coexist; the `remote_test.sh`
+  fixture-shipping brittleness (gitignored fixtures silently
+  skipped when absent). None changes a result or leaks test data;
+  they are carried as open points in §10.6.
+- **`remote_test.sh` fixture shipping stays in the diff scope**
+  (the panels’ `split-out` suggestion): the harness is the only
+  consumer and the requirement is only testbed support — documented
+  here, not split.
 
 ### 9.7 Status after Blocks 2–3 (2026-11-28)
 
