@@ -343,6 +343,13 @@ do_go_test() {
     red "shipped .tmp/hisn-shapes -> run checkout"
   fi
   env_str="$(remote_env)"
+  # WAKIL_BROWSER_LIVE is scoped to the browser invocation only: it is
+  # forwarded when the CALLER set it (never ambient in remote_env, so
+  # hisn-it/host-verify and the race gate never start a browser).
+  if [ "${WAKIL_BROWSER_LIVE:-}" = "1" ]; then
+    env_str="$env_str WAKIL_BROWSER_LIVE=1"
+    red "go-test: WAKIL_BROWSER_LIVE=1 forwarded (browser invocation)"
+  fi
   # Status-preserving gate: the remote command writes its exit code to
   # a file and its output to a log; the caller reads the rc SEPARATELY
   # from the log (a combined cat|tail window loses the rc when the log
