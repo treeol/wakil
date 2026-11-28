@@ -98,12 +98,11 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 # from the /home/valon/wakil containment rule for this one disposable dir.
 # Everything else Wakil creates stays under /home/valon/wakil/.
 #
-# Uniqueness: TID is the last 6 chars of the dash-stripped run id (run
-# digs from the PID part), so it is per-run, not the YYYYMM prefix the
-# earlier version produced. The pattern guard in cleanup_run_tmp refuses
-# any path not matching /tmp/wakwa-<6-alnum> and refuses /tmp itself.
-RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
-TID="$(printf '%s' "$RUN_ID" | tr -d '-' | tail -c 7)"
+# Uniqueness: TID is the last 6 chars of the dash-stripped run id (the
+# PID part), so it is per-run, not the YYYYMM prefix the earlier version
+# produced. The pattern guard in cleanup_run_tmp refuses any path not
+# matching /tmp/wakwa-<6-alnum> and refuses /tmp itself.
+TID="$(printf '%s' "$RUN_ID" | tr -d '-' | tail -c 6)"
 RUN_TMPDIR="/tmp/wakwa-$TID"
 RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"
 # Fallback actually used in the measured evidence: plain /tmp (4 bytes).
@@ -135,13 +134,13 @@ ensure_layout() {
   # (16 bytes) is the default private base — the longest kvr socket
   # under it is 107 bytes (fits under the 108 limit by 1). The
   # fallback /tmp is used when the probe disagrees (e.g. a longer id).
-  # Created at run start, removed with the run by the cleanup trap.
+  # The per-run dir is created here and removed by the local cleanup
+  # trap. There is NO remote-side trap: an ssh command that exits
+  # immediately cannot leave a trap for later SSH sessions, and the
+  # disclosed ssh-drop protection does not exist. If the local ssh
+  # drops mid-test, the foreign TMPDIR orphans until the next run's
+  # prune_stale_t; that is disclosed, not hidden.
   $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
-  # Remote-side trap (disclosed absent before): if the ssh connection
-  # drops locally, this REMOTE trap still cleans the per-run TMPDIR.
-  # It cannot remove /tmp (pattern guard) and it does not touch the
-  # run checkout. The local trap in the caller covers the normal exit.
-  $SSH "trap 'case \"\$TMPDIR\" in /tmp/wakwa-*) chmod -R u+w \"\$TMPDIR\" 2>/dev/null; rm -rf \"\$TMPDIR\";; esac' EXIT" || true
 }
 
 cleanup_run_tmp() {
@@ -155,7 +154,7 @@ cleanup_run_tmp() {
       $SSH "chmod -R u+w $RUN_TMPDIR 2>/dev/null; rm -rf $RUN_TMPDIR" || true
       ;;
     *)
-      red "cleanup_run_tmp: refusing to remove non-private TMPDIR $RUN_TMPDIR (pattern mismatch or /tmp)"
+      red "cleanup_run_tmp: refusing to remove non-private TMPDIR $RUN_TMPDIR (pattern mismatch or /tmp; a TMPDIR/wakwa dir created earlier may orphan — disclosed)"
       ;;
   esac
 }
@@ -232,6 +231,13 @@ sync_tree() {
   # Sync the exact local HEAD as a tracked-only tar manifest:
   # `git ls-files` lists only tracked files, so untracked assets
   # (assets/wakil-braille-big.jpg) never reach the testbed.
+  # Precondition: the tracked tree must be clean — `git ls-files | tar`
+  # ships the WORKING tree, so an uncommitted edit to a tracked file
+  # would silently test something other than HEAD. A dirty tree is
+  # refused here so "all gates at one HEAD" is mechanically true.
+  if ! git diff --quiet HEAD 2>/dev/null; then
+    die "sync_tree: tracked tree has uncommitted changes (refusing to test non-HEAD content)"
+  fi
   local_head="$(git rev-parse HEAD)"
   $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN_DIR 2>/dev/null; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE"
   git ls-files -z | tar --null -T - -cf - | $SSH "tar -xf - -C $RUN_DIR"
@@ -337,19 +343,20 @@ do_go_test() {
     red "shipped .tmp/hisn-shapes -> run checkout"
   fi
   env_str="$(remote_env)"
-  # Status-preserving gate: a remote failure is NEVER masked by tail.
-  # The remote command writes to a log, then prints its status; the
-  # caller must read the status from the log. Local rc + remote rc
-  # are both checked: either non-zero is a failure.
+  # Status-preserving gate: the remote command writes its exit code to
+  # a file and its output to a log; the caller reads the rc SEPARATELY
+  # from the log (a combined cat|tail window loses the rc when the log
+  # exceeds the tail count). A non-zero — or empty — rc fails the
+  # gate: die with a distinct message, never a bare FAIL log line.
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
-  rc_local=$?
-  remote_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null; cat $RUN_CHECKOUT/.rt-out.log" 2>&1 | tail -n 201)"
-  out_status="$(printf '%s' "$remote_rc" | head -1)"
-  body="$(printf '%s' "$remote_rc" | tail -n +2)"
+  out_status="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
+  body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 200)"
   printf '%s\n' "$body"
   red "go-test: remote rc=$out_status (test line: $pkgs)"
   if [ "$out_status" != "0" ]; then
-    red "FAIL: go-test remote tests failed (rc=$out_status)"
+    fails="$($SSH "grep -c '^FAIL\\|^--- FAIL' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
+    red "go-test: FAIL lines in log = $fails (remote rc=$out_status)"
+    die "go-test FAILED on the testbed (remote rc=$out_status; see log above)"
   fi
   report_sessions "$sessions_before"
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 600 $go vet ./..." 2>&1 | tail -n 50
@@ -416,10 +423,13 @@ do_hisn_it() {
   printf '%s\n' "$out_body"
   red "hisn-it: remote rc=$remote_rc (regex: $regex)"
   if [ "$remote_rc" != "0" ]; then
-    red "FAIL: hisn-it remote tests failed (rc=$remote_rc)"
+    die "hisn-it FAILED on the testbed (remote rc=$remote_rc; see log above)"
   fi
   fails="$($SSH "grep -c '^--- FAIL:' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
   red "hisn-it: FAIL lines in log = $fails"
+  if [ "$fails" != "0" ]; then
+    die "hisn-it FAILED on the testbed (FAIL lines: $fails)"
+  fi
   report_sessions "$sessions_before"
 }
 
@@ -432,11 +442,23 @@ do_capture() {
   sync_tree
   check_socket_path
   sessions_before="$(list_sessions_now)"
-  $SSH "cd $RUN_CHECKOUT && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH=/home/valon/.local/go/bin:$PATH timeout 120 bash scripts/capture_hisn_detached_shapes.sh" 2>&1 | tail -n 50
-  scope_before="$sessions_before"
+  # Status-preserving: the remote capture's rc decides the gate, the
+  # fetch-back is not masked by || true, the fixtures dir is cleared
+  # first so a failed capture cannot leave stale fixtures, and $PATH
+  # is the remote PATH (escaped), not rubin's local one.
+  $SSH "cd $RUN_CHECKOUT && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH=/home/valon/.local/go/bin:/usr/bin:/bin timeout 120 bash scripts/capture_hisn_detached_shapes.sh >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  cap_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
+  cap_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 50)"
+  printf '%s\n' "$cap_body"
+  red "capture: remote rc=$cap_rc"
+  if [ "$cap_rc" != "0" ]; then
+    die "capture FAILED on the testbed (remote rc=$cap_rc; see log above)"
+  fi
   # Fetch the shapes back (capture bench-local fixtures).
-  $SSH "tar -c -C $RUN_CHECKOUT/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || true
-  report_sessions "$scope_before"
+  rm -rf .tmp/hisn-shapes
+  mkdir -p .tmp/hisn-shapes
+  $SSH "tar -c -C $RUN_CHECKOUT/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || die "capture fixture fetch-back failed"
+  report_sessions "$sessions_before"
 }
 
 report_sessions() {
