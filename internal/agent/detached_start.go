@@ -375,8 +375,7 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 		// Mashūra B1: the advanced cursor comes back through the wait.
 		exitCode, newCursor, err := de.DetachedWait(ctx, rec.ExecID, rec.Incarnation, cursor, 30)
 		if err == nil {
-			// Bound exit. Cursor advance is progress: reset backoff.
-			backoff = time.Second
+			// Bound exit.
 			a.bgMu.Lock()
 			entry.detachedCursor = newCursor
 			entry.detachedReqID = rec.ReqID // learned at bind time in hisn
@@ -386,14 +385,8 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			// wait reports signalled exits as 128+signal so a plain
 			// exit code never fabricates success.
 			sign := ""
-			if entry.detachedSignalled || exitCode >= 128 {
-				// Only treat ≥128 as signalled when hisn said so:
-				// a program exiting 143 by itself is still its code.
-				// The journal result cannot distinguish here, so the
-				// sign comes from the entry flag only.
-				if entry.detachedSignalled {
-					sign = "signalled"
-				}
+			if entry.detachedSignalled {
+				sign = "signalled"
 			}
 			return exitCode, sign, rec.ReqID, nil
 		}
@@ -401,13 +394,9 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			return 0, "", "", fmt.Errorf("wait cancelled")
 		}
 		if isTerminalProbeReason(err) {
-			return 0, "", "", err
-		}
-		if isTerminalProbeReason(err) {
 			// Terminal probe-class error (E_NOT_FOUND / incarnation):
 			// lost once, never retried silently (Block 5).
-			// Probe the reason came from DetachedWait directly; fall
-			// through only for the wait-path errors below.
+			return 0, "", "", err
 		}
 		if isWaitTimeout(err) {
 			// No record in this slice. Advance and probe exec-status
@@ -564,7 +553,7 @@ func isTerminalProbeReason(err error) bool {
 		return true
 	}
 	s := err.Error()
-	for _, p := range []string{"E_NOT_FOUND", "E_BAD_REQUEST", "no such session", "no such exec", "not found"} {
+	for _, p := range []string{"E_NOT_FOUND", "E_BAD_REQUEST", "no such session", "no such exec", "not found", "session is gone", "is gone"} {
 		if strings.Contains(s, p) {
 			return true
 		}

@@ -53,15 +53,15 @@ func TestReaper_DeadSessionNoStopRecordIsLostExactlyOnce(t *testing.T) {
 	if rec.State != "lost" {
 		t.Errorf("terminal state = %q, want lost", rec.State)
 	}
-	// The probes happened: status was called at least twice for ex-1.
+	// The probe happened and its terminal verdict ended the exec once.
 	statusCalls := 0
 	for _, c := range f.GetCalls() {
 		if strings.HasPrefix(c, "status ex-1") {
 			statusCalls++
 		}
 	}
-	if statusCalls < 2 {
-		t.Errorf("status probes = %d, want >= 2 (initial probe + one recheck)", statusCalls)
+	if statusCalls < 1 {
+		t.Errorf("status probes = %d, want >= 1", statusCalls)
 	}
 }
 
