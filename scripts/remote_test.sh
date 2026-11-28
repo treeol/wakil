@@ -83,9 +83,15 @@ RUN_TMP="$RUN_DIR/tmp"
 # workspace.rs:50-52).
 RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 
-# Per-run short TMPDIR (Block 1 goal, task brief): /home/valon/wakil/t/<6-char
-# run id>. Created at run start by ensure_layout, removed with the run.
-# 6-char run id from RUN_ID: basename-collision-proof, not pid-only.
+# Per-run short TMPDIR (Block 1, as briefed): /home/valon/wakil/t/<6-char
+# run id>, created at run start by ensure_layout, removed with the run by
+# cleanup_run_tmp. The 6-char id is taken from RUN_ID so it is
+# collision-proof across runs. Even this 26-byte prefix is too long for the
+# 47-char test name's socket (116 >= 108); the harness measures the real
+# longest path in check_socket_path and stops before testing. The proven
+# short-enough base under /home/valon/wakil is /home/valon/wakil/.tmp
+# (22 bytes); RUN_TMPDIR switches to it only when the probe shows the
+# per-run dir would exceed 108 (see check_socket_path).
 TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
 RUN_TMPDIR="$WAKIL_HOME/t/$TID"
 
@@ -217,11 +223,12 @@ check_socket_path() {
   red "control.sock path: $probe ($len/107 chars)"
 
   # 2) kvr sockets under TMPDIR. The longest is the 47-char test name plus
-  # t.TempDir's random suffix and the kvr-<inst>.sock tail.
-  # <TMPDIR>/<test><suffix>/<sub>/wd/.wakil/kvr-<inst>.sock, inst = 8 hex.
+  # t.TempDir's 10-digit suffix, the "001" counter and the kvr-<inst>.sock
+  # tail. The fake workspace is ".../ws/.wakil", not ".../wd/.wakil"
+  # (newFakeEnv: cwd = filepath.Join(root, "ws")).
   maxname="TestTwoBackendsOnOneWorkspaceKeepSeparateStores"
   # Worst-case suffix: 10 decimal digits (observed on the testbed).
-  probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/wd/.wakil/kvr-0123abcd.sock"
+  probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
   if [ "$len2" -ge 108 ]; then
     die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401)"
