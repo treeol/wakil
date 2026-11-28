@@ -137,13 +137,14 @@ remote_env() {
 }
 
 sync_tree() {
-  # Push the exact local HEAD (+ tags) to the bare repo, then clone into a
-  # fresh run dir. Only tracked files reach the testbed (git clone).
+  # Sync the exact local HEAD as a tracked-only tar manifest:
+  # `git ls-files` lists only tracked files, so untracked assets
+  # (assets/wakil-braille-big.jpg) never reach the testbed.
   local_head="$(git rev-parse HEAD)"
   $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN 2>/dev/null; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE"
-  git push --force-with-lease "$HOST:$WAKIL_GIT_REPO" "HEAD:refs/heads/wakil-testbed" 2>&1 | tail -1 || true
-  $SSH "git clone --quiet $WAKIL_GIT_REPO $RUN_CHECKOUT && git -C $RUN_CHECKOUT checkout --quiet $local_head && chmod -R u+w $RUN_CHECKOUT" 2>&1 | tail -2
-  red "synced HEAD $local_head -> $RUN_CHECKOUT"
+  git ls-files -z | tar --null -T - -cf - | $SSH "tar -xf - -C $RUN_DIR"
+  $SSH "chmod -R u+w $RUN_DIR"
+  red "synced HEAD $local_head -> $RUN_DIR (tracked files only)"
 }
 
 copy_hisn_binary() {
