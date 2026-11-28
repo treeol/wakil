@@ -96,21 +96,28 @@ func (b *Backend) startDetached(ctx context.Context, argv []string) (string, str
 	if err != nil {
 		return "", "", ambiguousStart(err, out)
 	}
+	// hisn-exec-start/v1 (table §8.2, execcli.rs:293-301): exec_id and
+	// incarnation are strings, pid is an int. There is no `started`
+	// field — the old parser declared one (always empty); deleted.
 	var start struct {
 		Schema      string `json:"schema"`
 		ExecID      string `json:"exec_id"`
-		Incarnation int    `json:"incarnation"`
-		Started     bool   `json:"started"`
+		Incarnation string `json:"incarnation"`
+		Pid         int    `json:"pid"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &start); err != nil || start.ExecID == "" {
 		return "", "", ambiguousStart(fmt.Errorf("unparseable exec --detach reply: %s", strings.TrimSpace(out)), "")
 	}
-	if start.Incarnation <= 0 {
+	if start.Schema != "hisn-exec-start/v1" {
+		return "", "", ambiguousStart(fmt.Errorf("exec --detach reply has wrong schema %q: %s", start.Schema, strings.TrimSpace(out)), "")
+	}
+	if start.Incarnation == "" {
 		// The recorded 0.6.7 reply carries incarnation; treat its absence
 		// as ambiguous rather than guessing "1".
 		return "", "", ambiguousStart(fmt.Errorf("exec --detach reply has no incarnation: %s", strings.TrimSpace(out)), "")
 	}
-	return start.ExecID, strconv.Itoa(start.Incarnation), nil
+	// `pid` is required by the source but semantically ignored (§2.3).
+	return start.ExecID, start.Incarnation, nil
 }
 
 // ErrDetachedAmbiguous marks a detached start whose outcome is unknown: the
@@ -158,7 +165,7 @@ func (b *Backend) SignalDetached(ctx context.Context, sessionID, execID, incarna
 // records): dropping it would re-run the same --after-wseq in a tight
 // fork loop (Mashūra B1 fix).
 func (b *Backend) WaitDetached(ctx context.Context, sessionID, execID, incarnation string, cursor int64, waitSecs int) (int, int64, error) {
-	res, err := b.journalWait(ctx, cursor, execID, waitSecs)
+	res, err := b.journalWaitInc(ctx, cursor, execID, incarnation, waitSecs)
 	if err != nil {
 		return 0, res.Cursor, err
 	}
@@ -177,12 +184,15 @@ func (b *Backend) execStatus(ctx context.Context, execID, incarnation string) (s
 	if err != nil {
 		return "", 0, false, detachedClassifyErr(err, out, execID)
 	}
+	// hisn-exec-state/v1 (table §8.2): incarnation is a string, state ∈
+	// {running,exited,signalled,lost}, exit_code/signal are *int.
 	var st struct {
 		Schema      string `json:"schema"`
 		ExecID      string `json:"exec_id"`
 		State       string `json:"state"`
 		ExitCode    *int   `json:"exit_code"`
-		Incarnation int    `json:"incarnation"`
+		Signal      *int   `json:"signal"`
+		Incarnation string `json:"incarnation"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &st); err != nil {
 		return "", 0, false, fmt.Errorf("hisn exec-status: unparseable reply: %w", err)
@@ -191,27 +201,56 @@ func (b *Backend) execStatus(ctx context.Context, execID, incarnation string) (s
 	case "running":
 		return "running", 0, true, nil
 	case "exited":
-		code := 0
-		if st.ExitCode != nil {
-			code = *st.ExitCode
+		if st.ExitCode == nil {
+			return st.State, 0, false, detachedLost("exec %q exited without exit_code (%s)", execID, strings.TrimSpace(out))
 		}
-		return "exited", code, false, nil
+		return "exited", *st.ExitCode, false, nil
+	case "signalled":
+		if st.Signal == nil {
+			return st.State, 0, false, detachedLost("exec %q signalled without signal (%s)", execID, strings.TrimSpace(out))
+		}
+		return "signalled", 128 + *st.Signal, false, nil
+	case "lost":
+		return "lost", 0, false, detachedLost("exec %q lost (%s)", execID, strings.TrimSpace(out))
 	default:
 		return st.State, 0, false, fmt.Errorf("hisn exec-status: unknown state %q", st.State)
 	}
 }
 
 // detachedClassifyErr maps a failed detached verb call to ErrDetachedLost
-// when hisn says the session/exec is gone, else a plain error.
+// when hisn says the session/exec is gone, else a plain error. Codes come
+// from the table (§8.2): session unresolvable → E_NOT_FOUND via
+// require_revision (execcli.rs:235-251); incarnation mismatch →
+// E_BAD_REQUEST (supervisor.rs:2141, 2284-2291); unknown exec →
+// E_NOT_FOUND (supervisor.rs:2165-2168, 2217). E_UNAUTHORIZED,
+// E_BUSY, E_UNSUPPORTED are transient — never classified as lost here.
 func detachedClassifyErr(err error, out, execID string) error {
-	lower := strings.ToLower(out + " " + err.Error())
-	if strings.Contains(lower, "no_session") || strings.Contains(lower, "no such session") ||
-		strings.Contains(lower, "no_exec") || strings.Contains(lower, "no such exec") ||
-		strings.Contains(lower, "bad_incarnation") || strings.Contains(lower, "incarnation mismatch") {
-		return detachedLost("exec %q or its session is gone (%s)", execID, strings.TrimSpace(out))
+	body := strings.TrimSpace(out)
+	if body == "" {
+		body = err.Error()
 	}
-	if strings.TrimSpace(out) != "" {
-		return fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+	// hisn-error/v1 code on stderr.
+	var eo struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal([]byte(body), &eo) == nil && eo.Code != "" {
+		switch eo.Code {
+		case "E_NOT_FOUND", "E_BAD_REQUEST":
+			return detachedLost("exec %q or its session is gone (%s)", execID, body)
+		case "E_UNAUTHORIZED", "E_BUSY", "E_UNSUPPORTED", "E_INTERNAL", "E_TOO_LARGE":
+			return fmt.Errorf("%w: %s", err, body)
+		}
+	}
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "no_session") || strings.Contains(lower, "no such session") ||
+		strings.Contains(lower, "session") && strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "no_exec") || strings.Contains(lower, "no such exec") ||
+		strings.Contains(lower, "bad_incarnation") || strings.Contains(lower, "incarnation mismatch") ||
+		strings.Contains(lower, "invalid incarnation") {
+		return detachedLost("exec %q or its session is gone (%s)", execID, body)
+	}
+	if body != "" {
+		return fmt.Errorf("%w: %s", err, body)
 	}
 	return err
 }
@@ -239,21 +278,24 @@ func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, of
 	if err != nil {
 		return "", false, false, detachedClassifyErr(err, out, execID)
 	}
+	// Bare reply object, no `schema` field (supervisor.rs:2242-2251):
+	// data_b64 + offset/next/total/oldest/rotated_away/eof/state.
 	var ow struct {
-		Schema  string `json:"schema"`
-		ExecID  string `json:"exec_id"`
+		DataB64 string `json:"data_b64"`
 		Offset  int64  `json:"offset"`
+		Next    int64  `json:"next"`
 		Total   int64  `json:"total"`
+		Oldest  int64  `json:"oldest"`
 		EOF     bool   `json:"eof"`
-		Rotated bool   `json:"rotated"`
-		Data    string `json:"data"`
+		Rotated bool   `json:"rotated_away"`
+		State   string `json:"state"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &ow); err != nil {
 		return "", false, false, fmt.Errorf("hisn exec-output: unparseable reply: %w", err)
 	}
 	// 0.6.7: --json data is base64. Decode unconditionally (the help
 	// guarantees it); never return the encoded form as if it were output.
-	raw, derr := base64.StdEncoding.DecodeString(ow.Data)
+	raw, derr := base64.StdEncoding.DecodeString(ow.DataB64)
 	if derr != nil {
 		return "", false, false, fmt.Errorf("hisn exec-output: data is not base64: %w", derr)
 	}
@@ -285,10 +327,13 @@ func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("hisn capabilities: %w: %s", err, strings.TrimSpace(out))
 	}
+	// hisn-capabilities/v1 (check.rs:677-717): features is a list of
+	// {name, available, reason?}.
 	var doc struct {
 		Schema   string `json:"schema"`
 		Version  string `json:"version"`
-		Features map[string]struct {
+		Features []struct {
+			Name      string `json:"name"`
 			Available bool   `json:"available"`
 			Reason    string `json:"reason"`
 		} `json:"features"`
@@ -296,9 +341,12 @@ func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
 		return false, fmt.Errorf("hisn capabilities: unparseable reply: %w", err)
 	}
+	avail := map[string]bool{}
+	for _, f := range doc.Features {
+		avail[f.Name] = f.Available
+	}
 	for _, want := range []string{"detached-exec", "journal-wait", "journal-cursor"} {
-		f, ok := doc.Features[want]
-		if !ok || !f.Available {
+		if !avail[want] {
 			return false, nil
 		}
 	}
@@ -353,10 +401,13 @@ func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
 	return doc.LastWseq, nil
 }
 
-// journalWaitResult is one bound exec/exit record.
+// journalWaitResult is one bound exec/exit record. The journal is the
+// primary exit carrier, so the *int rule applies here too (§8.2): a
+// signalled exit has no exit_code and must never surface as exit 0.
 type journalWaitResult struct {
 	ExecID   string
 	ExitCode int
+	Signal   int // terminating signal number when signalled
 	ReqID    string
 	Cursor   int64 // one past the bound record's wseq
 }
@@ -368,6 +419,10 @@ type journalWaitResult struct {
 // DetachedSessionEndedError; exit 4 → DetachedGapError naming the cursor;
 // exit 3 (reset) → a plain error (caller re-bases + re-checks exec-status).
 func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, waitSecs int) (journalWaitResult, error) {
+	return b.journalWaitInc(ctx, cursor, execID, "", waitSecs)
+}
+
+func (b *Backend) journalWaitInc(ctx context.Context, cursor int64, execID, incarnation string, waitSecs int) (journalWaitResult, error) {
 	sessionID := b.ActiveID()
 	if sessionID == "" {
 		return journalWaitResult{}, detachedLost("no active session")
@@ -406,14 +461,19 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 			continue
 		}
 		var rec struct {
-			Kind   string `json:"kind"`
-			Wseq   int64  `json:"wseq"`
-			Client struct {
+			Kind    string `json:"kind"`
+			Session string `json:"session"`
+			Wseq    int64  `json:"wseq"`
+			Client  struct {
 				ReqID string `json:"req_id"`
 			} `json:"client"`
 			Data struct {
-				ExecID   string `json:"exec_id"`
-				ExitCode int    `json:"exit_code"`
+				ExecID      string `json:"exec_id"`
+				ExitCode    *int   `json:"exit_code"`
+				Signal      *int   `json:"signal"`
+				Lost        bool   `json:"lost"`
+				Cancelled   bool   `json:"cancelled"`
+				Incarnation string `json:"incarnation"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
@@ -422,10 +482,41 @@ func (b *Backend) journalWait(ctx context.Context, cursor int64, execID string, 
 		if rec.Wseq > cursor {
 			cursor = rec.Wseq
 		}
+		// Bind: same exec_id, same envelope session (id — see §8.2), and
+		// incarnation cross-check when the record carries one. A
+		// mismatched incarnation is foreign, never ours.
 		if rec.Kind == "exec/exit" && rec.Data.ExecID == execID {
-			bound = &journalWaitResult{ExecID: rec.Data.ExecID, ExitCode: rec.Data.ExitCode, ReqID: rec.Client.ReqID, Cursor: cursor}
+			if rec.Session != "" && rec.Session != sessionID {
+				continue
+			}
+			if incarnation != "" && rec.Data.Incarnation != "" && rec.Data.Incarnation != incarnation {
+				continue
+			}
+			if rec.Data.Lost {
+				return journalWaitResult{Cursor: cursor}, detachedLost("exec %s lost (journal exit record)", execID)
+			}
+			bound = &journalWaitResult{ExecID: rec.Data.ExecID, ReqID: rec.Client.ReqID, Cursor: cursor}
+			if rec.Data.ExitCode != nil {
+				bound.ExitCode = *rec.Data.ExitCode
+			} else if rec.Data.Signal != nil {
+				bound.Signal = *rec.Data.Signal
+				bound.ExitCode = 128 + *rec.Data.Signal
+			} else if rec.Data.Cancelled {
+				// Cancelled with no signal named: cannot render a
+				// code; refuse so the caller probes exec-status.
+				bound = nil
+				continue
+			} else {
+				// No exit_code, no signal, not lost: refuse, never 0.
+				bound = nil
+				continue
+			}
 		}
 		if rec.Kind == "session/stop" {
+			// A sibling session's stop in the same workspace is not ours.
+			if rec.Session != "" && rec.Session != sessionID {
+				continue
+			}
 			sawStop = true
 		}
 	}

@@ -84,6 +84,11 @@ func detExecInc(state, id string) int {
 	return n
 }
 
+// detExecIncStr is the table-shape incarnation string (always a string).
+func detExecIncStr(state, id string) string {
+	return "20261127T000000Z-" + fmt.Sprintf("%04x", detExecInc(state, id))
+}
+
 // execState returns running|exited|missing for exec <id>.
 func detExecState(state, id string) string {
 	switch detRead(state, "exec-"+id+".state", "running") {
@@ -134,7 +139,14 @@ func fakeCapabilities(state string, args []string) int {
 		"stop_json":        feat(true),
 	}
 	ver := detRead(state, "cap_ver", "0.6.7")
-	doc := map[string]any{"schema": "hisn-capabilities/v1", "version": ver, "features": features}
+	// hisn-capabilities/v1 (check.rs:677-717): features is a list of
+	// {name, available, reason?}, not a map.
+	featList := make([]any, 0, len(features))
+	for name, f := range features {
+		featList = append(featList, map[string]any{"name": name, "available": f.(map[string]any)["available"]})
+	}
+	doc := map[string]any{"schema": "hisn-capabilities/v1", "version": ver,
+		"protocol_revision": 4, "declared_protocol_version": 4, "features": featList}
 	b, _ := json.Marshal(doc)
 	fmt.Println(string(b))
 	return 0
@@ -205,9 +217,18 @@ func fakeExecDetach(state string, args []string) int {
 			_ = child.Start()
 		}
 	}
+	// A `start_reply` state file overrides the reply verbatim (Block 2
+	// fixture hook: the real §8.3 line, wrong-schema and missing-field
+	// refusals).
+	if raw := detRead(state, "start_reply", ""); raw != "" {
+		fmt.Println(raw)
+		return 0
+	}
+	// hisn-exec-start/v1 (table §8.2): string incarnation, pid int,
+	// no `started` field.
 	doc := map[string]any{
 		"schema": "hisn-exec-start/v1", "exec_id": id,
-		"incarnation": 1, "started": true,
+		"incarnation": detExecIncStr(state, id), "pid": 4,
 	}
 	b, _ := json.Marshal(doc)
 	fmt.Println(string(b))
@@ -254,14 +275,35 @@ func fakeExecStatus(state string, args []string) int {
 		fmt.Fprintf(os.Stderr, "hisn error E_BAD_INCARNATION exec %q incarnation mismatch\n", id)
 		return 125
 	}
-	running := st == "running"
+	// hisn-exec-state/v1 (table §8.2): string incarnation, state ∈
+	// {running,exited,signalled,lost}, pid only while running,
+	// exit_code *int, output_open always present, stdout/stderr
+	// {total,base}.
+	out := detExecOut(state, id)
 	doc := map[string]any{
 		"schema": "hisn-exec-state/v1", "exec_id": id,
-		"state":       map[bool]string{true: "running", false: "exited"}[running],
-		"incarnation": detExecInc(state, id),
+		"incarnation": detExecIncStr(state, id),
+		"state":       st,
+		"argv0":       "sh",
+		"started":     "2026-11-27T00:00:00Z",
+		"output_open": st == "running",
+		"stdout":      map[string]any{"total": len(out), "base": 0},
+		"stderr":      map[string]any{"total": 0, "base": 0},
+		"seat":        nil,
 	}
-	if !running {
+	if st == "running" {
+		doc["pid"] = 4
+	}
+	switch st {
+	case "exited":
 		doc["exit_code"] = detExecExit(state, id)
+		doc["cause"] = "exit"
+	case "signalled":
+		doc["signal"] = 15
+		doc["signal_name"] = "TERM"
+		doc["cause"] = "exec-signal"
+	case "lost":
+		doc["cause"] = "lost"
 	}
 	b, _ := json.Marshal(doc)
 	fmt.Println(string(b))
@@ -301,14 +343,17 @@ func fakeExecOutput(state string, args []string) int {
 	body := out[start:]
 	eof := detExecState(state, id) == "exited"
 	if detHas(args, "--json") {
-		// 0.6.7: --json data is base64-encoded output bytes (help:
-		// "data as base64"). The fake serves the same shape so the
-		// production decode is exercised (Block 3 faithful-fake work).
+		// Bare reply object, no schema (supervisor.rs:2242-2251):
+		// data_b64 + offset/next/total/oldest/rotated_away/eof/state.
 		doc := map[string]any{
-			"schema": "hisn-exec-output/v1", "exec_id": id,
-			"stream": "stdout", "offset": offset, "total": total,
-			"eof": eof, "rotated": false,
-			"data": base64.StdEncoding.EncodeToString([]byte(body)),
+			"data_b64":     base64.StdEncoding.EncodeToString([]byte(body)),
+			"offset":       offset,
+			"next":         offset + int64(len(body)),
+			"total":        total,
+			"oldest":       int64(0),
+			"rotated_away": false,
+			"eof":          eof,
+			"state":        detExecState(state, id),
 		}
 		b, _ := json.Marshal(doc)
 		fmt.Println(string(b))
@@ -347,7 +392,8 @@ func fakeExecSignal(state string, args []string) int {
 		}
 		_ = os.WriteFile(filepath.Join(detachedDir(state), "exec-"+id+".state"), []byte("exited"), 0o600)
 	}
-	fmt.Println(`{"ok":true}`)
+	// exec-signal success prints nothing (source: run_exec_signal
+	// discards the reply body on Ok(_)).
 	return 0
 }
 
@@ -384,7 +430,7 @@ func fakeJournalInfo(state string, args []string) int {
 	doc := map[string]any{
 		"schema":     "hisn-journal-info/v1",
 		"first_wseq": first, "last_wseq": last,
-		"size_bytes": 12345,
+		"files": 1, "bytes": 12345, "unreadable": 0,
 	}
 	b, _ := json.Marshal(doc)
 	fmt.Println(string(b))
