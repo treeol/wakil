@@ -104,8 +104,10 @@ resolve_go() {
   printf '%s' "$path"
 }
 
+SHORT_TMP="/home/valon/wakil/.tmp"
+
 ensure_layout() {
-  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR && chmod 700 $WAKIL_HOME 2>/dev/null || true"
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $SHORT_TMP && chmod 700 $WAKIL_HOME $SHORT_TMP 2>/dev/null || true"
 }
 
 quota_gate() {
@@ -139,7 +141,13 @@ remote_env() {
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
-  printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMP"
+  # TMPDIR: t.TempDir()-allocated unix-socket tests (kvr_test.go, via
+  # listenUnix) bind at <TMPDIR>/<test>/<sub>/wd/.wakil/kvr-*.sock — at
+  # a long run-dir base that hits the sun_path limit (108 incl. NUL;
+  # src/session.rs:401) and the bind fails with "invalid argument".
+  # The short dir below keeps every nested socket path under the limit.
+  SHORT_TMP="/home/valon/wakil/.tmp"
+  printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$SHORT_TMP"
 }
 
 sync_tree() {
