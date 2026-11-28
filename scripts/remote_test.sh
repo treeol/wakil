@@ -60,7 +60,10 @@ HOST="${WAKIL_TESTBED_HOST:-192.168.1.213}"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 $HOST"
 
 # Testbed layout. WAKIL_HOME is the only tree this script mutates.
-WAKIL_HOME="$HOME/wakil"
+# Absolute path: the script runs on rubin where $HOME is /run/hisn/home,
+# while on the testbed $HOME is /home/valon and the brief pins the tree
+# at /home/valon/wakil. Never use $HOME for the remote tree.
+WAKIL_HOME="/home/valon/wakil"
 WAKIL_GIT_REPO="$WAKIL_HOME/wakil.git"
 WAKIL_BIN="$WAKIL_HOME/bin/hisn-0.6.7"
 WAKIL_CACHE_GOMOD="$WAKIL_HOME/cache/gomod"
@@ -87,7 +90,7 @@ do_inventory() {
   $SSH 'uname -a; nproc; free -m 2>/dev/null | head -2; df -h /home/valon/wakil 2>/dev/null | grep -v Filesystem; df -i /home/valon/wakil 2>/dev/null | grep -v Filesystem; unshare -U true && echo unshare-ok; go version 2>&1; git --version 2>&1; ls /home/valon/wakil/bin/hisn-0.6.7 2>&1; ls ~/.local/go/bin/go 2>&1'
 }
 
-GO_REMOTE_PREFIX="$HOME/.local/go/bin/go"
+GO_REMOTE_PREFIX="/home/valon/.local/go/bin/go"
 GO_REMOTE_FALLBACK="$(command -v go 2>/dev/null || true)"
 
 resolve_go() {
@@ -95,7 +98,7 @@ resolve_go() {
   # "no toolchain" message (checked FIRST, so a missing toolchain is never
   # mistaken for a failing test). ~/.local/go/bin wins so the verified
   # 1.26.11 toolchain is used ahead of anything else on PATH.
-  path="$($SSH 'if [ -x "$HOME/.local/go/bin/go" ]; then echo "$HOME/.local/go/bin/go"; elif command -v go >/dev/null 2>&1; then command -v go; fi')"
+  path="$($SSH 'if [ -x "$HOME/.local/go/bin/go" ]; then echo "/home/valon/.local/go/bin/go"; elif command -v go >/dev/null 2>&1; then command -v go; fi')"
   [ -n "$path" ] || die "no toolchain: no go on $HOST (install a user-local Go, e.g. \$HOME/.local/go, or put go on PATH); expected failure is distinct from a test failure"
   printf '%s' "$path"
 }
