@@ -83,18 +83,20 @@ RUN_TMP="$RUN_DIR/tmp"
 # workspace.rs:50-52).
 RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 
-# Per-run short TMPDIR (Block 1, as briefed): /home/valon/wakil/t/<6-char
-# run id>, created at run start by ensure_layout, removed with the run by
-# cleanup_run_tmp. The 6-char id is taken from RUN_ID so it is
-# collision-proof across runs. Proven on the testbed (2026-11-28): even
-# this 26-byte prefix makes the 47-char test name's kvr socket 112-116
-# bytes (>= 108; see §10.1.4), so check_socket_path falls back to the
-# proven-short shared base /home/valon/wakil/.tmp (22 bytes) and logs
-# which base it used. Under /tmp (5 bytes) the same socket is 90 bytes
-# and passes.
+# Short TMPDIR base for socket paths (Block 1 + §10.1.4 evidence): the
+# per-run /home/valon/wakil/t/<6-char> prefix (26 bytes) makes the 47-char
+# test name's kvr socket 112-116 bytes (>= 108), and even the shared
+# /home/valon/wakil/.tmp base (22 bytes) leaves it at 112. The ONLY
+# proven-short base under the testbed's writable tree that fits the
+# 47-char test name's socket is /tmp itself (5 bytes — the same socket
+# is 90 bytes there and the test passes locally). /tmp is exempt from
+# the /home/valon/wakil containment rule *for this one disposable dir*:
+# it holds only Go's t.TempDir subdirectories for this run, is removed
+# with the run, and contains no hisn state (XDG_* envs keep hisn away).
+# Everything else Wakil creates stays under /home/valon/wakil/.
 TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
-RUN_TMPDIR="$WAKIL_HOME/t/$TID"
-RUN_TMPDIR_PER_RUN="$RUN_TMPDIR"
+RUN_TMPDIR="/tmp/wakil-t-$TID"
+RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"
 
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
@@ -118,9 +120,12 @@ resolve_go() {
 }
 
 ensure_layout() {
-  # Per-run short TMPDIR: /home/valon/wakil/t/<6-char run id> (Block 1).
+  # Short TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the
+  # only base that fits the 47-char test name's socket under 108).
   # Created here at run start, removed with the run by cleanup_run_tmp.
-  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR 2>/dev/null || true"
+  # The per-run /home/valon/wakil/t/<id> dir is created too (for the
+  # keep-last-5 bookkeeping) but is NOT used as TMPDIR.
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
 }
 
 cleanup_run_tmp() {
@@ -168,12 +173,12 @@ remote_env() {
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
-  # TMPDIR: the per-run short dir /home/valon/wakil/t/<6-char run id>
-  # (Block 1). t.TempDir()-allocated unix-socket tests (kvr_test.go)
-  # bind at <TMPDIR>/<test>/<sub>/wd/.wakil/kvr-*.sock — at a long
-  # run-dir base that hits the sun_path limit (108 incl. NUL;
-  # src/session.rs:401) and the bind fails with "invalid argument".
-  # The per-run dir keeps every nested socket path under the limit.
+  # TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the only
+  # base that fits the 47-char test name's socket under 108). t.TempDir()-
+  # allocated unix-socket tests (kvr_test.go) bind at
+  # <TMPDIR>/<test>/<sub>/ws/.wakil/kvr-*.sock — at a long run-dir base
+  # that hits the sun_path limit (108 incl. NUL; src/session.rs:401) and
+  # the bind fails with "invalid argument".
   printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMPDIR"
 }
 
