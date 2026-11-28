@@ -162,7 +162,11 @@ copy_hisn_binary() {
   [ -f "$bin_sum" ] || die "local SHA256SUMS missing: $bin_sum"
   local_hash="$(sha256sum "$bin_src" | awk '{print $1}')"
   red "local sha256($bin_src) = $local_hash"
-  scp -q -o BatchMode=yes -o ConnectTimeout=10 "$bin_src" "$HOST:$WAKIL_BIN"
+  # The testbed's SFTP server rejects an open() of an existing 755 file
+  # (verified: dest open ".../bin/hisn-0.6.7": Failure; the /tmp copy
+  # and a fresh name work). Upload to a temp name, then mv into place.
+  scp -q -o BatchMode=yes -o ConnectTimeout=10 "$bin_src" "$HOST:$WAKIL_BIN.tmp.$$"
+  $SSH "mv -f $WAKIL_BIN.tmp.$$ $WAKIL_BIN && chmod 755 $WAKIL_BIN"
   remote_hash="$($SSH "sha256sum $WAKIL_BIN | awk '{print \$1}'")"
   red "remote sha256($WAKIL_BIN) = $remote_hash"
   [ "$local_hash" = "$remote_hash" ] || die "hisn binary checksum mismatch (local $local_hash, remote $remote_hash)"
