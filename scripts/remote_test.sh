@@ -275,6 +275,13 @@ do_go_test() {
   sync_tree
   check_socket_path
   sessions_before="$(list_sessions_now)"
+  # The race detector needs a C compiler; report its absence as a
+  # distinct environment error, never as a failing test.
+  if printf '%s' "$pkgs" | grep -q -- '-race'; then
+    if ! $SSH 'command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1'; then
+      die "race gate needs a C toolchain on $HOST (gcc/cc not found in PATH); skipping the -race gate as an environment limitation, not a failure"
+    fi
+  fi
   # TestCapturedShapes reads ../../../.tmp/hisn-shapes from the package
   # dir — gitignored fixtures, shipped as with hisn-it.
   if [ -d .tmp/hisn-shapes ]; then
