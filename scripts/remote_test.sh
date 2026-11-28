@@ -173,7 +173,7 @@ remote_env() {
   # No quotes: the string is expanded unquoted on the remote shell, and
   # quoted segments would break at the spaces.
   printf 'PATH=/home/valon/.local/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin '
-  printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
+  printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local CGO_ENABLED=1 ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
   # TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the only
