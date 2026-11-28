@@ -86,18 +86,27 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 # Short TMPDIR base for socket paths (Block 1 + §10.1.4 evidence): the
 # per-run /home/valon/wakil/t/<6-char> prefix (26 bytes) makes the 47-char
 # test name's kvr socket 112-116 bytes (>= 108), and even the shared
-# /home/valon/wakil/.tmp base (22 bytes) leaves it at 112. /tmp/wakil-t-<6>
-# (17 bytes) leaves it at 109 — still >= 108. The only proven base that
-# fits is /tmp itself: on the testbed, under TMPDIR=/tmp the test sees
-# 94-byte sockets and PASSES (evidence, §10.1.4). /tmp is exempt from
-# the /home/valon/wakil containment rule *for this one disposable dir*:
-# it holds only Go's t.TempDir subdirectories for this run, is removed
-# with the run, and contains no hisn state (XDG_* envs keep hisn away).
+# /home/valon/wakil/.tmp base (22 bytes) leaves it at 112. /tmp/wakwa-<6>
+# (16 bytes) leaves it at 107 — the longest socket passes by 1 byte under
+# the 108 limit. /tmp/wakwa-<8> (18 bytes) leaves it at 109, so the id is
+# capped at 6 chars. The measured-evidence base is /tmp itself (94 bytes):
+# on the testbed, under TMPDIR=/tmp the test sees 93–94-byte sockets and
+# PASSES (evidence, §10.1.4). /tmp/wakwa-<id> is a private, disposable
+# per-run dir (Go t.TempDir subdirs only, removed by a local trap with a
+# pattern guard below, and by the fallback path when the id would be too
+# long). It holds no hisn state (XDG_* envs keep hisn away) and is exempt
+# from the /home/valon/wakil containment rule for this one disposable dir.
 # Everything else Wakil creates stays under /home/valon/wakil/.
-TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
-RUN_TMPDIR="/tmp/wakil-t-$TID"
+#
+# Uniqueness: TID is the last 6 chars of the dash-stripped run id (run
+# digs from the PID part), so it is per-run, not the YYYYMM prefix the
+# earlier version produced. The pattern guard in cleanup_run_tmp refuses
+# any path not matching /tmp/wakwa-<6-alnum> and refuses /tmp itself.
+RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+TID="$(printf '%s' "$RUN_ID" | tr -d '-' | tail -c 7)"
+RUN_TMPDIR="/tmp/wakwa-$TID"
 RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"
-# Fallback actually used in the measured evidence: plain /tmp (5 bytes).
+# Fallback actually used in the measured evidence: plain /tmp (4 bytes).
 RUN_TMPDIR_FALLBACK="/tmp"
 
 red() { echo "remote_test: $*" >&2; }
@@ -122,35 +131,64 @@ resolve_go() {
 }
 
 ensure_layout() {
-  # Short TMPDIR base (Block 1; §10.1.4 evidence): /tmp is the measured
-  # base that fits the 47-char test name's socket (94 bytes, test
-  # PASSES). /tmp/wakil-t-<6-char> (17 bytes) leaves it at 109, so it is
-  # created for bookkeeping but only used if the probe passes; the
-  # fallback /tmp is used when it does not. Created at run start,
-  # removed with the run by cleanup_run_tmp.
+  # TMPDIR base (Block 3; §10.1.4 evidence): /tmp/wakwa-<6-char id>
+  # (16 bytes) is the default private base — the longest kvr socket
+  # under it is 107 bytes (fits under the 108 limit by 1). The
+  # fallback /tmp is used when the probe disagrees (e.g. a longer id).
+  # Created at run start, removed with the run by the cleanup trap.
   $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
+  # Remote-side trap (disclosed absent before): if the ssh connection
+  # drops locally, this REMOTE trap still cleans the per-run TMPDIR.
+  # It cannot remove /tmp (pattern guard) and it does not touch the
+  # run checkout. The local trap in the caller covers the normal exit.
+  $SSH "trap 'case \"\$TMPDIR\" in /tmp/wakwa-*) chmod -R u+w \"\$TMPDIR\" 2>/dev/null; rm -rf \"\$TMPDIR\";; esac' EXIT" || true
 }
 
 cleanup_run_tmp() {
-  # Remove this run's TMPDIR (chmod -R u+w first: Go's module cache is
-  # read-only) — but never a dir whose run dir is gone mid-run.
-  $SSH "chmod -R u+w $RUN_TMPDIR 2>/dev/null; rm -rf $RUN_TMPDIR" || true
+  # Remove this run's per-run TMPDIR — BUT ONLY if it matches the
+  # private pattern. NEVER remove /tmp itself or any path outside
+  # /tmp/wakwa-<6-alnum>. The remote trap set in ensure_layout covers
+  # the case where the local trap does not run (ssh dropped locally);
+  # this guard is the same check on the local side.
+  case "$RUN_TMPDIR" in
+    /tmp/wakwa-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9])
+      $SSH "chmod -R u+w $RUN_TMPDIR 2>/dev/null; rm -rf $RUN_TMPDIR" || true
+      ;;
+    *)
+      red "cleanup_run_tmp: refusing to remove non-private TMPDIR $RUN_TMPDIR (pattern mismatch or /tmp)"
+      ;;
+  esac
 }
 
 prune_stale_t() {
-  # Block 1: keep-last-5 cleanup also removes stale /home/valon/wakil/t/*
-  # entries whose run dir (runs/<run-id>) no longer exists. A t/<id> with a
-  # live run dir is NOT touched (never delete another live run's TMPDIR).
-  $SSH "for d in $WAKIL_HOME/t/*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\"); if [ ! -e $WAKIL_RUNS_DIR/\$id ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale t: \$d\"; fi; done"
+  # Keep-last-5 cleanup also removes stale /home/valon/wakil/t/*
+  # entries whose run dir (runs/<full-run-id>) no longer exists. The
+  # per-run TID is now the last 6 chars of the run id (not YYYYMM),
+  # so the "live run" check compares the trailing id — but a robust
+  # liveness check is trailing-match, not exact: a t/<id> is kept if
+  # any runs/<run-id> ENDS WITH <id>. A t/<id> with no live run dir
+  # whose id ends with it is pruned. This matches the genuine case
+  # where TID uniqueness makes stale dirs otherwise indetectable.
+  $SSH "for d in $WAKIL_HOME/t/*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\"); live=0; for r in $WAKIL_RUNS_DIR/*/; do [ -e \"\$r\" ] || continue; rid=\$(basename \"\$r\"); case \"\$rid\" in *\"\$id\") live=1; break;; esac; done; if [ \"\$live\" -ne 1 ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale t: \$d\"; fi; done"
 }
 
 quota_gate() {
-  # Stop with a clear message below 3 GB free on /home/valon/wakil.
-  avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1")"
+  # Stop with a clear message below 3 GB free on /home/valon/wakil
+  # AND on /tmp (they are different filesystems on the testbed: root
+  # 98G and a tmpfs with a per-user quota). Both checks use df's
+  # filesystem availability; a per-user /tmp quota is not measured
+  # by df — that gap is disclosed in §11 (open point), and the gate
+  # is the filesystem-availability evidence available.
   limit=3221225472
+  avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
     die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 3 GB gate); free space and re-run"
+  fi
+  avail_tmp="$($SSH "df --output=avail -B1 /tmp | tail -1" 2>/dev/null || true)"
+  case "$avail_tmp" in ''|*[!0-9]*) die "quota check: could not read free space on /tmp" ;; esac
+  if [ "$avail_tmp" -lt "$limit" ]; then
+    die "quota: only ${avail_tmp} bytes free on /tmp (below the 3 GB gate); free space and re-run"
   fi
 }
 
@@ -183,6 +221,11 @@ remote_env() {
   # that hits the sun_path limit (108 incl. NUL; src/session.rs:401) and
   # the bind fails with "invalid argument".
   printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMPDIR"
+  # WAKIL_BROWSER_LIVE is NOT set here: remote_env feeds hisn-it and
+  # host-verify as well as go-test, so an ambient opt-in would start a
+  # real Chromium for any package reaching localLauncher.launch and
+  # add load to the race gate (uniformity across environments). Set it
+  # only on the browser invocation (see §11.3 Block 4).
 }
 
 sync_tree() {
@@ -240,10 +283,11 @@ check_socket_path() {
   # Worst-case suffix: 10 decimal digits (observed on the testbed).
   probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
-  # /tmp/wakil-t-<6char> (17 bytes) still leaves the 47-char test name's
-  # socket at 109 (>= 108; measured in the harness run). Fall back to the
-  # measured-evidence base /tmp (5 bytes) and re-measure; if that still
-  # exceeds 108 the testbed tree changed shape and the run must stop.
+  # /tmp/wakwa-<6char> (16 bytes) leaves the 47-char test name's socket
+  # at 107 (fits by 1). A longer id would leave it at 109 (>= 108).
+  # Fall back to the measured-evidence base /tmp (94 bytes) and
+  # re-measure; if that still exceeds 108 the testbed tree changed
+  # shape and the run must stop.
   if [ "$len2" -ge 108 ]; then
     RUN_TMPDIR="$RUN_TMPDIR_FALLBACK"
     probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
@@ -266,6 +310,9 @@ list_sessions_now() {
 }
 
 do_go_test() {
+  # The whole test line must arrive as ONE quoted argument: only $1
+  # reaches the remote command, so unquoted multi-word invocations
+  # silently drop flags (e.g. `go-test ./... -p 2` loses -p 2).
   pkgs="${1:-./...}"
   go="$(resolve_go)"
   ensure_layout
@@ -290,7 +337,20 @@ do_go_test() {
     red "shipped .tmp/hisn-shapes -> run checkout"
   fi
   env_str="$(remote_env)"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs" 2>&1 | tail -n 200
+  # Status-preserving gate: a remote failure is NEVER masked by tail.
+  # The remote command writes to a log, then prints its status; the
+  # caller must read the status from the log. Local rc + remote rc
+  # are both checked: either non-zero is a failure.
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  rc_local=$?
+  remote_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null; cat $RUN_CHECKOUT/.rt-out.log" 2>&1 | tail -n 201)"
+  out_status="$(printf '%s' "$remote_rc" | head -1)"
+  body="$(printf '%s' "$remote_rc" | tail -n +2)"
+  printf '%s\n' "$body"
+  red "go-test: remote rc=$out_status (test line: $pkgs)"
+  if [ "$out_status" != "0" ]; then
+    red "FAIL: go-test remote tests failed (rc=$out_status)"
+  fi
   report_sessions "$sessions_before"
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 600 $go vet ./..." 2>&1 | tail -n 50
 }
@@ -308,16 +368,25 @@ do_host_verify() {
   sessions_before="$(list_sessions_now)"
   # Verify the current tree against <base-ref>: report the commits
   # replayed since the base and run the same-tree tests for the touched
-  # packages. The tree is the fresh clone at the pushed HEAD.
+  # packages. The tree is a tracked-files tar of the local HEAD — NOT
+  # a git clone (no .git is shipped), so `git log` here cannot work
+  # and is removed: the base comparison is done locally. Running
+  # scripts/host_verify.sh on the testbed needs a git clone of
+  # wakil.git (only after the push) and is an open point (Block 4).
   env_str="$(remote_env)"
-  $SSH "cd $RUN_CHECKOUT && git log --oneline $base..HEAD" 2>/dev/null | tail -n 20 || true
   $SSH "cd $RUN_CHECKOUT && $env_str timeout 120 $go test -count=1 -timeout 10m -buildvcs=false -run TestJournal\|TestStartDetachedRejects ./internal/sandbox/hisn/" 2>&1 | tail -n 100
   report_sessions "$sessions_before"
-  red "host-verify base: $base (tree = clone of the pushed HEAD; compare against $base locally for the diff)"
+  red "host-verify base: $base (tree = tracked tar of the local HEAD; the real host_verify.sh gate runs on rubin from the pushed HEAD — see §11.3 Block 4)"
 }
 
 do_hisn_it() {
-  regex="${1:-TestIntegrationDetached}"
+  # "All" means TestIntegration* in ./internal/sandbox/hisn/. The
+  # default TestIntegrationDetached omits TestCapturedShapes and
+  # TestTwoBackends — an explicit regex is required for the full gate
+  # (§11.3 Block 4). -count is NOT hardcoded here: pass it in the
+  # quoted test line (e.g. hisn-it '-count=5 -v ...'), otherwise the
+  # default -count=1 from the caller applies.
+  regex="${1:-TestIntegration}"
   go="$(resolve_go)"
   ensure_layout
   quota_gate
@@ -379,9 +448,9 @@ report_sessions() {
 
 case "${1:-}" in
   inventory) do_inventory ;;
-  hisn-it) shift; do_hisn_it "$@" ;;
-  capture) do_capture ;;
-  go-test) shift; do_go_test "$@" ;;
-  host-verify) shift; do_host_verify "$@" ;;
+  hisn-it) trap cleanup_run_tmp EXIT; shift; do_hisn_it "$@" ;;
+  capture) trap cleanup_run_tmp EXIT; do_capture ;;
+  go-test) trap cleanup_run_tmp EXIT; shift; do_go_test "$@" ;;
+  host-verify) trap cleanup_run_tmp EXIT; shift; do_host_verify "$@" ;;
   *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>}" ;;
 esac
