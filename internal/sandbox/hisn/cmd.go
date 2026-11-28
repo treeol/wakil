@@ -24,8 +24,12 @@ import (
 // clientEnvAllow lists the variables a hisn CLI process may inherit from
 // Wakil. Everything else (API keys, tokens, the rest of the host environment)
 // is dropped: hisn scrubs again on its side, but Wakil must not rely on that.
+//
+// XDG_STATE_HOME is here because hisn places the workspace journal under
+// $XDG_STATE_HOME/hisn (workspace.rs state_home()): a run that relocates the
+// workspace state must have it on every hisn child, run and journal alike.
 var clientEnvAllow = map[string]bool{
-	"PATH": true, "HOME": true, "XDG_RUNTIME_DIR": true,
+	"PATH": true, "HOME": true, "XDG_RUNTIME_DIR": true, "XDG_STATE_HOME": true,
 	"LANG": true, "TZ": true, "TERM": true,
 	// hisn's own trusted profile directory (a path, not a secret): needed to
 	// resolve a named hisn.profile.
