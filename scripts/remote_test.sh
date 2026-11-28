@@ -196,9 +196,9 @@ do_go_test() {
   check_socket_path
   sessions_before="$(list_sessions_now)"
   env_str="$(remote_env)"
-  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 900 "$go" test -count=1 -timeout 10m -buildvcs=false $pkgs 2>&1 | tail -n 200
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs" 2>&1 | tail -n 200
   report_sessions "$sessions_before"
-  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 600 "$go" vet ./... 2>&1 | tail -n 50
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 600 $go vet ./..." 2>&1 | tail -n 50
 }
 
 do_host_verify() {
@@ -216,8 +216,8 @@ do_host_verify() {
   # replayed since the base and run the same-tree tests for the touched
   # packages. The tree is the fresh clone at the pushed HEAD.
   env_str="$(remote_env)"
-  $SSH cd "$RUN_CHECKOUT" && git log --oneline "$base..HEAD" 2>/dev/null | tail -n 20 || true
-  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 120 "$go" test -count=1 -timeout 10m -buildvcs=false -run 'TestJournal|TestStartDetachedRejects' ./internal/sandbox/hisn/ 2>&1 | tail -n 100
+  $SSH "cd $RUN_CHECKOUT && git log --oneline $base..HEAD" 2>/dev/null | tail -n 20 || true
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 120 $go test -count=1 -timeout 10m -buildvcs=false -run TestJournal\|TestStartDetachedRejects ./internal/sandbox/hisn/" 2>&1 | tail -n 100
   report_sessions "$sessions_before"
   red "host-verify base: $base (tree = clone of the pushed HEAD; compare against $base locally for the diff)"
 }
@@ -233,7 +233,7 @@ do_hisn_it() {
   check_socket_path
   sessions_before="$(list_sessions_now)"
   env_str="$(remote_env)"
-  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 900 "$go" test -count=1 -v -timeout 10m -buildvcs=false -run "$regex" ./internal/sandbox/hisn/ 2>&1 | tail -n 200
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run $regex ./internal/sandbox/hisn/" 2>&1 | tail -n 200
   report_sessions "$sessions_before"
 }
 
