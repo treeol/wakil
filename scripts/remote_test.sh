@@ -230,24 +230,18 @@ check_socket_path() {
 
   # 2) kvr sockets under TMPDIR. The longest is the 47-char test name plus
   # t.TempDir's 10-digit suffix, the "001" counter and the kvr-<inst>.sock
-  # tail. The fake workspace is ".../ws/.wakil", not ".../wd/.wakil"
-  # (newFakeEnv: cwd = filepath.Join(root, "ws")).
+  # tail. The fake workspace is ".../ws/.wakil" (newFakeEnv: cwd =
+  # filepath.Join(root, "ws")). The probe measures the *real* longest
+  # shape including the 8-char instance and the ".sock" suffix.
   maxname="TestTwoBackendsOnOneWorkspaceKeepSeparateStores"
   # Worst-case suffix: 10 decimal digits (observed on the testbed).
   probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
+  # RUN_TMPDIR is already the proven-short base (/tmp/wakil-t-<6char>);
+  # if the probe still exceeds 108 the testbed tree changed shape and the
+  # run must stop rather than guess.
   if [ "$len2" -ge 108 ]; then
-    # The per-run prefix is too long for the 47-char test name's socket
-    # (proven §10.1.4: 112-116 bytes). Fall back to the proven-short
-    # shared base and say so in the log; re-measure with the new base.
-    RUN_TMPDIR="/home/valon/wakil/.tmp"
-    probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
-    len2="$(printf '%s' "$probe2" | wc -c)"
-    red "per-run TMPDIR too long (>= 108); using short shared base $RUN_TMPDIR"
-    $SSH "mkdir -p $RUN_TMPDIR"
-  fi
-  if [ "$len2" -ge 108 ]; then
-    die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401)"
+    die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401) — TMPDIR base $RUN_TMPDIR does not fit"
   fi
   red "kvr socket path (longest): $probe2 ($len2/107 chars)"
 
