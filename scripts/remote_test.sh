@@ -233,7 +233,9 @@ do_hisn_it() {
   check_socket_path
   sessions_before="$(list_sessions_now)"
   env_str="$(remote_env)"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run $regex ./internal/sandbox/hisn/" 2>&1 | tail -n 200
+  # Quote the -run regex so the remote shell does not split on |.
+  regex_quoted="$(printf '%s' "$regex" | sed 's/\\/\\\\/g; s/\"/\\\"/g')"
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/" 2>&1 | tail -n 200
   report_sessions "$sessions_before"
 }
 
