@@ -35,12 +35,14 @@ func readCalls(t *testing.T, fe *fakeEnv) string {
 	return string(b)
 }
 
-// TestJournalCursorUsesWorkspaceAndNotSession pins the fix for the host
-// failure: hisn 0.6.7 rejects `journal --info` with `--session` (exit 2),
-// so the cursor query must pass `--workspace <procCwd>` and never
-// `--session`, and the workspace value must be b.procCwd() (the
-// supervisor's cwd — hisn's own derivation input), not Wakil's cwd.
-func TestJournalCursorUsesWorkspaceAndNotSession(t *testing.T) {
+// TestJournalCursorUsesWorkspaceIDAndNotSession pins the §9 fix: hisn 0.6.7
+// rejects `journal --info` with `--session` (exit 2), and a --workspace <path>
+// is hashed as a NAME (main.rs:998-1004), never canonicalised — it can never
+// name the session's workspace. The cursor therefore reads the workspace id
+// from the session's own session.json (supervisor.rs:3804-3811, read at
+// main.rs:951-952) and passes `--workspace <16-hex-id>`, never a path and
+// never `--session` (main.rs:1034-1038).
+func TestJournalCursorUsesWorkspaceIDAndNotSession(t *testing.T) {
 	b, fe := openDetachedChat(t)
 	ctx := ctxT(t)
 	last, err := b.journalInfo(ctx)
@@ -51,7 +53,7 @@ func TestJournalCursorUsesWorkspaceAndNotSession(t *testing.T) {
 		t.Errorf("cursor = %d, want 100", last)
 	}
 	calls := readCalls(t, fe)
-	want := "journal --info --workspace " + b.procCwd()
+	want := "journal --info --workspace 416c85513a7b6c88"
 	if !strings.Contains(calls, want) {
 		t.Errorf("calls lack %q:\n%s", want, calls)
 	}
@@ -59,6 +61,64 @@ func TestJournalCursorUsesWorkspaceAndNotSession(t *testing.T) {
 		if strings.HasPrefix(line, "journal --info") && strings.Contains(line, "--session") {
 			t.Errorf("journal --info must not carry --session: %s", line)
 		}
+		if strings.HasPrefix(line, "journal --info") && strings.Contains(line, "proc-cwd") {
+			t.Errorf("journal --info must not carry a path workspace (hashed as a name): %s", line)
+		}
+	}
+}
+
+// TestJournalWaitCarriesNoWorkspace pins §9 Block 3(a): the wait must rely on
+// `--session` alone — journal_session_lookup reads the workspace id from the
+// session's session.json (main.rs:951-952) or persistent markers
+// (main.rs:965); an explicit `--workspace` wins and would skip that lookup
+// and read the wrong journal (main.rs:1021-1022).
+func TestJournalWaitCarriesNoWorkspace(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	ctx := ctxT(t)
+	if _, _, err := b.startDetached(ctx, []string{"sh", "-c", "echo hi"}); err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	_, _ = b.journalWait(ctx, 100, "ex-1", 1)
+	calls := readCalls(t, fe)
+	for _, line := range strings.Split(calls, "\n") {
+		if strings.HasPrefix(line, "journal --after-wseq") && strings.Contains(line, "--workspace") {
+			t.Errorf("journal --wait must not carry --workspace (relies on --session alone): %s", line)
+		}
+	}
+}
+
+// TestJournalCursorNullIsError pins §9 Block 3(f): a null last_wseq (missing
+// workspace, main.rs:1034-1038) decodes to Go 0 in int64 but must be an
+// error, not a silent replay — the parser uses *int64 so null is explicit.
+func TestJournalCursorNullIsError(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	writeState(t, fe, "journal_empty", "1")
+	_, err := b.journalInfo(ctxT(t))
+	if err == nil {
+		t.Fatal("null last_wseq must be an error, not cursor 0")
+	}
+	if !strings.Contains(err.Error(), "no journal cursor") {
+		t.Fatalf("error should name the missing cursor, got %v", err)
+	}
+}
+
+// TestStartDetachedRejectsForeignSession pins §9 Block 3(c): when the
+// interface sessionID does not match the ambient ActiveID, startDetached
+// fails with a definite "not started" error (no CLI call was made), never
+// ErrDetachedAmbiguous, because hisn never accepted the command.
+func TestStartDetachedRejectsForeignSession(t *testing.T) {
+	b, _ := openDetachedChat(t)
+	ctx := ctxT(t)
+	_, _, err := b.StartDetached(ctx, "foreign-session-id", []string{"sh", "-c", "echo hi"})
+	if err == nil {
+		t.Fatal("foreign session id must be refused")
+	}
+	if !strings.Contains(err.Error(), "session mismatch") {
+		t.Fatalf("want a definite not-started session mismatch, got %v", err)
+	}
+	var amb ErrDetachedAmbiguous
+	if errors.As(err, &amb) {
+		t.Fatal("mismatch is not ambiguous: no CLI call was made")
 	}
 }
 

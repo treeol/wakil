@@ -257,6 +257,16 @@ func fakeRun(state string, args []string) int {
 	// uses it (carrying the instance hostname token) as proof of ownership.
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), pol, 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "cwd"), []byte(flagVal(args, "--cwd")), 0o600)
+	// Real hisn records the workspace in session.json at creation
+	// (supervisor.rs:3804-3811: {"id", "name"} under "workspace"; read back
+	// at main.rs:951-952). Wakil's cursor reads that id (journalWorkspace);
+	// the fake must record one or the cursor cannot find a workspace.
+	wsid := detRead(state, "workspace_id", "416c85513a7b6c88")
+	sj, _ := json.Marshal(map[string]any{
+		"id": id, "name": name,
+		"workspace": map[string]any{"id": wsid, "name": "fake"},
+	})
+	_ = os.WriteFile(filepath.Join(dir, "session.json"), sj, 0o600)
 	if name != "" {
 		_ = os.WriteFile(filepath.Join(dir, "name"), []byte(name), 0o600)
 	}

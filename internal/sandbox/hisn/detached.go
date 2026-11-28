@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -146,6 +147,15 @@ var _ sandbox.DetachedBackend = (*Backend)(nil)
 
 // StartDetached implements sandbox.DetachedBackend.
 func (b *Backend) StartDetached(ctx context.Context, sessionID string, argv []string) (string, string, error) {
+	// §9 Block 3(c): the interface's sessionID is authoritative. If it does
+	// not match the ambient live session, no CLI call is made, so the error
+	// must be a definite "not started" — never ErrDetachedAmbiguous (hisn
+	// never accepted the command). A session rotation racing the agent's
+	// DetachedSessionID check must not ride the new ambient session while
+	// the record still names the old one.
+	if active := b.ActiveID(); sessionID != "" && active != "" && sessionID != active {
+		return "", "", fmt.Errorf("hisn: detached start refused: session mismatch (want %q, active %q) — nothing was started", sessionID, active)
+	}
 	return b.startDetached(ctx, argv)
 }
 
@@ -359,16 +369,68 @@ func (b *Backend) detachedCapabilities(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// journalWorkspace returns the workspace argument for every journal
-// call: b.procCwd(), symlink-resolved when possible. It is the
-// supervisory process's cwd — the path hisn itself used to derive the
-// workspace — never Wakil's own cwd.
-func (b *Backend) journalWorkspace() string {
-	ws := b.procCwd()
-	if resolved, err := filepath.EvalSymlinks(ws); err == nil {
-		ws = resolved
+// sessionJSONPath locates the session's session.json: it lives under the
+// runtime roots hisn itself uses ($XDG_RUNTIME_DIR/hisn, then /tmp/hisn-UID),
+// keyed by session id (the cursor source below reads its workspace.id).
+// Wakil's runtimeRoots mirrors hisn's candidates (session.go:732-745);
+// XDG_RUNTIME_DIR is read from the scrubbed env hisn is given (cmd.go:27-33),
+// not from Wakil's own env.
+func (b *Backend) sessionJSONPath(id string) string {
+	if id == "" {
+		id = b.ActiveID()
 	}
-	return ws
+	return filepath.Join(b.primaryRuntimeRoot(), id, "session.json")
+}
+
+// journalWorkspace returns the workspace id for the journal cursor: the
+// `workspace.id` recorded in the session's own session.json — the same field
+// hisn writes at creation (supervisor.rs:3804-3811) and reads for journal
+// resolution (main.rs:951-952: `meta.workspace?.id`). It is NEVER a path:
+// hisn treats a --workspace value that is not a valid 16-hex id (workspace.rs:
+// 186-193 is_valid_workspace_id) as a name and hashes it (main.rs:998-1004),
+// so a path can never name the session's workspace. Missing or unparseable
+// session.json is a loud error: there is no cwd fallback and no recomputed
+// hash guess.
+func (b *Backend) journalWorkspace() (string, error) {
+	id := b.ActiveID()
+	if id == "" {
+		return "", detachedLost("no active session")
+	}
+	path := b.sessionJSONPath(id)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("hisn: reading workspace id from session.json %s: %w", path, err)
+	}
+	var meta struct {
+		Workspace *struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"workspace"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", fmt.Errorf("hisn: unparseable session.json %s: %w", path, err)
+	}
+	if meta.Workspace == nil || meta.Workspace.ID == "" {
+		return "", fmt.Errorf("hisn: no workspace recorded in session.json %s", path)
+	}
+	if !isHexWorkspaceID(meta.Workspace.ID) {
+		return "", fmt.Errorf("hisn: workspace id %q from session.json %s is not a valid workspace id (would be hashed as a name)", meta.Workspace.ID, path)
+	}
+	return meta.Workspace.ID, nil
+}
+
+// isHexWorkspaceID reports whether s is a hisn workspace id: exactly 16
+// lowercase hex chars (workspace.rs:186-193 is_valid_workspace_id).
+func isHexWorkspaceID(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // JournalCursor exposes journalInfo as the DetachedBackend cursor
@@ -377,20 +439,24 @@ func (b *Backend) JournalCursor(ctx context.Context) (int64, error) {
 	return b.journalInfo(ctx)
 }
 
-// journalInfo asks `hisn journal --info --workspace <procCwd>` for the
-// newest wseq, which becomes the start cursor (read before the exec
-// starts) and the re-base target on a journal reset.
+// journalInfo asks `hisn journal --info --workspace <id>` for the newest
+// wseq, which becomes the start cursor (read before the exec starts) and the
+// re-base target on a journal reset.
 //
 // 0.6.7 note: --info cannot be combined with --session (the real parser
 // rejects it, exit 2) — the host run that motivated this whole fix died
-// here. The workspace is named instead: Wakil passes no --workspace at
-// `run` time (sessionArgs), so hisn derives the workspace from the
-// supervisor process's canonical cwd, which is b.procCwd() (cmd.Dir at
-// startSupervisor, profile.go:491). Passing that path reconstructs
-// hisn's own derivation; the CLI's own cwd (Wakil's cwd) is never used
-// for this. An empty journal reports null wseqs, decoded as 0.
+// here. The workspace id comes from the session's own session.json
+// (journalWorkspace: supervisor.rs:3804-3811 writes it, main.rs:951-952 reads
+// it). A --workspace path is never passed (hashed as a name, main.rs:998-1004,
+// and therefore wrong); a lone --workspace with a valid 16-hex id is the
+// only workspace form --info accepts that names the same journal the wait
+// reads. An empty journal reports null wseqs; LastWseq is *int64 so null is
+// an explicit error, never a silent 0 (main.rs:1034-1038).
 func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
-	ws := b.journalWorkspace()
+	ws, err := b.journalWorkspace()
+	if err != nil {
+		return 0, err
+	}
 	args := []string{"journal", "--info", "--workspace", ws}
 	out, err := b.output(ctx, false, args...)
 	if err != nil {
@@ -398,13 +464,20 @@ func (b *Backend) journalInfo(ctx context.Context) (int64, error) {
 	}
 	var doc struct {
 		Schema    string `json:"schema"`
-		FirstWseq int64  `json:"first_wseq"`
-		LastWseq  int64  `json:"last_wseq"`
+		FirstWseq *int64 `json:"first_wseq"`
+		LastWseq  *int64 `json:"last_wseq"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
 		return 0, fmt.Errorf("hisn journal --info: unparseable reply: %w", err)
 	}
-	return doc.LastWseq, nil
+	if doc.LastWseq == nil {
+		// A missing/wrong workspace prints the empty info (null wseqs).
+		// Decoding null as 0 would silently replay from 0 (or gap); a null
+		// here after a session has started is a wrong-workspace error, and
+		// every caller (start cursor and both re-base paths) treats it so.
+		return 0, fmt.Errorf("hisn: no journal cursor for workspace %s (empty journal or wrong workspace: last_wseq is null)", ws)
+	}
+	return *doc.LastWseq, nil
 }
 
 // journalWaitResult is one bound exec/exit record. The journal is the
@@ -433,12 +506,16 @@ func (b *Backend) journalWaitInc(ctx context.Context, cursor int64, execID, inca
 	if sessionID == "" {
 		return journalWaitResult{}, detachedLost("no active session")
 	}
-	// Both cursor (journalInfo) and wait name the workspace explicitly:
-	// the cursor and the wait must read the SAME journal. Whether
-	// --session alone resolves to the same journal is undetermined from
-	// the docs, so name it on both (combined --workspace + --session
-	// parses on 0.6.7; verified dry).
-	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--workspace", b.journalWorkspace(), "--session", sessionID, "--json"}
+	// The wait relies on --session ALONE: journal_session_lookup reads the
+	// workspace id from the session's session.json (main.rs:951-952) or
+	// persistent markers (main.rs:965), so a resolved --session pins the
+	// same journal the supervisor writes to (supervisor.rs:4111). An
+	// explicit --workspace (from any source, here the cursor's id) would
+	// win and skip that lookup (main.rs:1021-1022) — and a --workspace PATH
+	// is hashed as a name and can never name this journal (main.rs:998-1004).
+	// So neither is passed here: the cursor is read from the SAME id via
+	// journalInfo, and the wait resolves it through --session.
+	args := []string{"journal", "--after-wseq", strconv.FormatInt(cursor, 10), "--wait", strconv.Itoa(waitSecs), "--session", sessionID, "--json"}
 	// Go-side bound so a wedged hisn CLI cannot hang the caller beyond
 	// the hisn-side slice: hisn's own --wait SECS is the primary bound;
 	// this is the backstop.
