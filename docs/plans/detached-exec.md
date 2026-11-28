@@ -1781,3 +1781,314 @@ against the code and the real binary before judging each item:
     is 0.6.1; the capability gate keeps it on the legacy path (never attempts
     a detached start), so Blocks 2–3 here change no live-binary behaviour.
 
+## 11. Release close-out (§11)
+
+Intent class: implement + external (testbed SSH, push). Tier: 3 (multi-file,
+cross-cutting: harness, browser, kvr). Mashūra: 1 plan review + 1
+post-implementation review, max 2 rounds per gate. No tag in this session.
+
+### 11.1 Verified findings (file:line, re-checked 2026-11-28)
+
+Baseline: `work/0.8.14` at `70731862eca114b5ced2be369538aba9232c611d`,
+clean except untracked `assets/wakil-braille-big.jpg` (user asset, stays
+untracked). Commits since `95e8ad5`, oldest first: `8924575`
+per-run TMPDIR and dual socket-path check; `00464d5` §10 plan;
+`c7c08ba` kvr socket short name and length check; `9022789` per-run
+TMPDIR socket-length math; `5262bf2` kvr socket path report and harness
+TMPDIR fallback; `111391f` TMPDIR under /tmp; `1c52d10` drop stale
+fallback; `72af4a4` TMPDIR fallback to measured /tmp base; `3f826b6`
+§10.5 Mashūra findings, fake honours --after-wseq, three Block 3
+cases; `d234d1e` CGO_ENABLED=1 for -race; `7073186` distinct error when
+the testbed lacks a C toolchain.
+
+hisn (local side, re-checked): `.tmp/hisn-src` is `v0.6.7` at
+`84e70391119852e301fc1ede2f4f74e6c4bfcb71`; binary
+`.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu` sha256
+`d438caaedbd5b56d0b7e7cc34614fa36d5ff1eecf6b3cabd644a67b7be17cb0e`
+(matches `SHA256SUMS`). No other hisn tree exists; none may be fetched.
+hisn refs used below: `src/session.rs:401` (socket path >= 108
+refused), `src/journal.rs:1484` (`journal --wait` returns on the
+first matching record — the `--kind exec/exit` filter is required),
+`src/session.rs:32-39`/`42-48` (runtime roots), `src/workspace.rs:49-70`
+(state home), `src/registry.rs:31-35` (fixed `/tmp/hisn-$UID/names.json`).
+
+Feature (unchanged in tree): background processes through hisn
+`exec --detach` plus `journal --after-wseq N --kind exec/exit --wait`
+(`internal/sandbox/hisn/detached.go:526` journalWait argv; `:460`
+journalInfo `--info --workspace`; `:372-417` workspace id from the
+session's own `session.json` at
+`b.primaryRuntimeRoot()+"/"+id+"/session.json"`, validated as 16
+lowercase hex, loud error when missing/unparseable — no cwd fallback,
+no recomputed hash). The journal workspace id from the session's own
+`session.json` is proven against real hisn (§9/§10 evidence pattern).
+
+Testbed (from task context, to be re-proven by run): 192.168.1.213
+(Fedora 45, 8 CPU, 16 GB, root 98G with about 80G free, /tmp tmpfs
+with a per-user quota). Wakil's area is
+`/home/valon/wakil/{wakil.git,bin/hisn-0.6.7,cache/{gomod,gobuild},runs/<id>,t/}`.
+Harness `scripts/remote_test.sh` steps: `inventory`, `capture`,
+`hisn-it`, `go-test`, `host-verify`. Go 1.26.11
+(`~/.local/go/bin`), git, gcc, golangci-lint present. Chromium is not
+installed. `~/hisn-ci` is the user's hisn dev tree, off limits.
+Already green (Claim, prior session): the race gate at `7073186`
+(`internal/sandbox/hisn` ok 182.5s, `internal/agent` ok 282.0s);
+`host_verify.sh v0.8.13` PASS 23 / FAIL 0 / SKIP 1 at an unrecorded
+HEAD. `capture`, `hisn-it` (all), `go-test ./...` predate `c7c08ba`,
+`5262bf2`, `3f826b6` and do not count — all gates below re-run at the
+final HEAD.
+
+#### Browser binary (Block 1)
+
+`internal/browser/launch_local.go:36-41` `newLocalLauncher`: PATH
+search, in order, `google-chrome`, `chromium`, `chromium-browser`,
+`chrome`, `google-chrome-stable`, `headless-shell`; if the match is a
+distro wrapper script, `resolveBrowser` (`launch_local.go:83-106`)
+replaces it with the first non-script real binary from
+`realBinaryCandidates` (`launch_local.go:57-64`):
+`/usr/lib/chromium/chromium`, `/usr/lib64/chromium-browser/chromium-browser`,
+`/usr/lib/chromium-browser/chromium-browser`,
+`/usr/lib64/chromium/chromium`, `/opt/google/chrome/chrome`,
+`/usr/lib/chromium/chrome`. Flags (`launch_local.go:212-232`
+`buildLocalAllocOpts`): `headless=new`, `remote-debugging-pipe`
+(private pipe, no TCP port), `no-first-run`,
+`no-default-browser-check`, `no-sandbox`, `disable-gpu`,
+`disable-dev-shm-usage`, `disable-crash-reporter`,
+`disable-breakpad`; `UserDataDir` is a fresh `os.MkdirTemp("", 
+"wakil-chrome-profile-")` per attempt (`launch_local.go:190`) and
+`HOME=<userDataDir>` (`:227`). `ExecPath` is set from
+`resolveBrowser` (`:229-231`), empty result lets chromedp search PATH.
+The only env var is `WAKIL_BROWSER_LIVE` (`launch_local.go:48`,
+`liveEnv`): in a test binary `launch` is refused
+(`errLaunchInTest`, `:51`, `:172-174`) unless `WAKIL_BROWSER_LIVE=1`.
+There is no `WAKIL_CHROMIUM_PATH` env var in the tree: the binary
+comes from PATH (first of the list above) or from the `browserPath`
+config argument (`manager.go` `NewManager(exe, browserPath)`). The
+`//go:build browser` integration tests
+(`manager_integration_test.go:1,13-18`,
+`newTestManager` `:22-30`) skip when `NewManager` errors, i.e. when
+no binary is on PATH. `TestTunnel_AbruptForwarderDeathReapsEverything`
+(`tunnel_disconnect_test.go:62`) and friends are build-tag-free.
+`live_docker_test.go:54-59` `TestLive_BrowserLifecycleInHardenedContainer`
+needs `WAKIL_BROWSER_LIVE_IMAGE` and skips otherwise; on the testbed
+(plain SSH, no docker daemon assumed) the harness sets only
+`WAKIL_BROWSER_LIVE=1` — `live_docker_test.go` still skips for lack
+of the image env var, and the `browser`-tag tests run only under
+`-tags=browser` (never in the default `go-test ./...` or
+`host_verify.sh`: no `host_verify.sh` step passes `-tags=browser`,
+verified by reading `scripts/host_verify.sh:156-202`).
+
+Conclusion for Block 1: `chromium` on PATH satisfies the code; Fedora
+provides it as package `chromium` (and `chromium-headless` as the
+headless shell). The `headless=new` flag needs the full browser
+binary, so the package to install is `chromium` (runtime deps to
+confirm by `rpm -q` and a launch probe), not the headless shell
+alone. The harness will set `WAKIL_BROWSER_LIVE=1` in `remote_env`
+for the `go-test` step so the integration tests actually launch.
+
+#### TwoBackends (Block 2)
+
+`internal/sandbox/hisn/kvr.go:69` `planKVR`: default socket
+`<cwd>/.wakil/kvr-<inst>.sock` (`:110-111`, full 8-char instance id,
+never truncated); `:113-115` refuses `len(sock) >= 108` with the
+exact byte length in the note ("sockaddr_un limit"). No bind is
+attempted when the check fires, so no bind/listen error is printed by
+design. `kvr_test.go:396`
+`TestTwoBackendsOnOneWorkspaceKeepSeparateStores`: two fake
+backends, second shares the first's `HostCwd`; `:412-413` logs both
+paths with byte lengths; `:414-417` fails if either is `""` or both
+are equal. `kvr_test.go:426`
+`TestKVRSocketPathTooLongForSunPath` pins the too-long behaviour
+locally (a deliberately long cwd must plan no service and the note
+must name `sockaddr_un` and 108). §10.1.4 evidence: under a long
+TMPDIR both backends reported empty sockets (deterministic, not a
+`PrepareKVRDir` race — `kvr.go:173` `PrepareKVRDir` is only reached
+with a planned socket); under `TMPDIR=/tmp` the test logged 93–94
+byte sockets and PASSED with `-count=5` (run
+`20261128T174124-133663`). Block 2 re-runs it at the final HEAD.
+
+#### TMPDIR and space hygiene (Block 3)
+
+Harness today (`scripts/remote_test.sh`, re-checked line by line):
+
+- Per-run TMPDIR: `RUN_TMPDIR="/tmp/wakil-t-$TID"` (`:98`, `TID` =
+  `run-id` with dashes stripped, first 6 chars), the default used in
+  `remote_env` (`:185` `TMPDIR=$RUN_TMPDIR`). A second per-run dir
+  `RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"` (`:99`) and a fallback
+  `RUN_TMPDIR_FALLBACK="/tmp"` (`:101`) exist for bookkeeping.
+- Socket math (measured locally this session with `printf|wc -c`
+  against the probe strings in `check_socket_path` `:219-261`):
+  longest kvr socket under `/tmp` = **94 bytes** (< 108, passes);
+  under `/tmp/wakil-t-ABCDEF` = **109 bytes** (>= 108 — the fallback
+  fires); under `/home/valon/wakil/t/ABCDEF` = **116 bytes**.
+  `control.sock` under the run's `XDG_RUNTIME_DIR` =
+  `/home/valon/wakil/runs/X/hisn-runtime/hisn/wakil-it-000000000000000000/control.sock`
+  = **83 bytes** (probed with id `wakil-it-000000000000000000`).
+  Current behaviour: `check_socket_path` probes both, falls back to
+  `/tmp` with a log line when the kvr probe is >= 108, and dies if
+  it is still >= 108. `check_socket_path` runs before `remote_env`
+  in every `do_*`, so the used base is already `/tmp` (§11.5
+  rejected the earlier "printed vs used can differ" claim). What
+  remains real is the misleading fallback log line (`:251` names
+  `$RUN_TMPDIR_PER_RUN`, the variable that was *not* probed) and the
+  cleanup defects below. (The brief's claim "/tmp/wakil-t-<6> leaves it
+  at 109 — still >= 108" is confirmed.)
+- Cleanup guarantee: `cleanup_run_tmp` (`:134-138`) removes
+  `RUN_TMPDIR` (`chmod -R u+w` first), but **nothing calls it** —
+  `grep` shows no `trap` and no invocation in any `do_*` function.
+  `TID` is the `YYYYMM` prefix of the run id (`:97`,
+  `cut -c1-6`), so the "per-run" dir is monthly. The per-run dir is
+  removed only by the keep-last-5 prune (`prune_runs` `:157-168` +
+  `prune_stale_t` `:140-145`) on a later run, and
+  `prune_stale_t`'s live-run check compares `t/<YYYYMM>` against
+  `runs/<full-run-id>`, which never matches, so it deletes every
+  `t/*`. Block 3 closes this: a unique `TID`, a pattern-guarded
+  `cleanup_run_tmp` that refuses `/tmp`, a local-side trap (a
+  remote-side trap is disclosed as absent before), and a fixed
+  stale check.
+- Space gates: `quota_gate` (`:147-155`) checks **one** path,
+  `/home/valon/wakil`, stopping below 3 GiB (3221225472 bytes). It
+  does **not** check the `/tmp` quota (the per-user tmpfs quota the
+  brief names). But every `do_*` function runs `quota_gate` at its
+  start (`:272`, `:303`, `:323`, `:347`), so the gate does run
+  before each testbed step. The `/tmp` half is missing.
+- The harness has no self-test: no script checks the fallback path,
+  the cleanup trap, or the socket probes. Block 3 adds one, following
+  the repo's shell-test pattern (`scripts/host_verify_summary_test.sh`,
+  `host_verify_hisn_test.sh`, `context_usage_test.sh`).
+
+### 11.2 Touched paths
+
+- `docs/plans/detached-exec.md` (this section, §11).
+- `scripts/remote_test.sh` (Block 3: exit-code propagation —
+  `{ cmd; echo status }` pattern instead of `| tail`, keeping the
+  tail for output only where it cannot mask; unique per-run `TID`
+  plus a pattern-guarded `cleanup_run_tmp` that refuses `/tmp` and
+  anything not matching `/tmp/wakwa-t-<unique>`; local trap + a
+  remote-side trap disclosed as absent before; corrected fallback
+  log line; dual space gate over `/home/valon/wakil` and `/tmp`).
+- `scripts/remote_test_selftest.sh` (new: no-SSH self-test — the
+  probe math, the fallback, the trap guard, the dual gate, and the
+  exit-code propagation).
+- `internal/browser/` (only if a gate failure forces a fix — none
+  expected; the block is install + verify).
+- `internal/sandbox/hisn/kvr.go`, `kvr_test.go` (only if Block 2
+  goes red — expected green given §10.1.4).
+
+### 11.3 Blocks with their tests
+
+Harness contract (pinned; fixes §11.5 findings 1, 4, 5, 6):
+`go-test` takes the **whole test line as one quoted argument**
+(only `$1` reaches the remote command — `remote_test.sh:269` — so
+unquoted multi-word invocations silently drop flags). `hisn-it`
+takes an explicit regex, never the `TestIntegrationDetached`
+default, for "all". The remote command's exit status is propagated
+(local status-preserving pattern, never a bare `| tail`). A gate is
+green only when: the remote status is 0, the `ok` count matches the
+expected package count, there is zero `FAIL`, and no timeout line
+appears. `WAKIL_BROWSER_LIVE=1` is set only on the browser
+invocation (never in `remote_env`, which feeds `hisn-it` and
+`host-verify` too). The `-tags=browser` gate requires `-v`, zero
+SKIP among the tagged tests, and the resolved binary path recorded.
+
+| Block | What | Failing test first | Fix | Remote re-run |
+|---|---|---|---|---|
+| 1 — Chromium | `sudo dnf install -y chromium` on 192.168.1.213 only (the one sudo allowed). Record `rpm -q chromium`, `rpm -ql chromium` (binary names on PATH), `command -v` for each PATH candidate, the resolved path, and the version from that path. Inventory reports the browser as present. | — (system install, not code) | — (no harness change) | `go-test '-v -count=1 -tags=browser ./internal/browser/'` with `WAKIL_BROWSER_LIVE=1` on that invocation only; `-v` + zero SKIP + the resolved binary path recorded |
+| 2 — TwoBackends | `go-test '-count=5 -v -run TestTwoBackendsOnOneWorkspaceKeepSeparateStores ./internal/sandbox/hisn/'` at the final HEAD. If green: record root cause (path length, §10.1.4) with evidence — the earlier empty-socket errors at 112–116 bytes, and the 93–94 byte sockets under the effective TMPDIR. If red: capture both bind/listen paths with byte lengths, decide path-length vs `PrepareKVRDir` (`kvr.go:173`) race with `-p 1` / `-parallel 1`, fix at the source, add a local reproducing test. | the test itself, with host evidence captured first | `internal/sandbox/hisn/kvr.go` and/or the test, only if red | `-count=5 -v` green on testbed AND locally |
+| 3 — TMPDIR hygiene | (a) Unique per-run `TID` (not the `YYYYMM` prefix). (b) `cleanup_run_tmp` refuses anything not matching `/tmp/wakwa-t-<unique>` (pattern guard; `/tmp` explicitly refused); local `trap ... EXIT`, remote-side trap disclosed as absent. (c) `quota_gate` checks both `/home/valon/wakil` and `/tmp` (stop below 3 GiB on either; the gate measures filesystem availability, not the per-user quota — disclosed). (d) Corrected fallback log line (names the probed variable). (e) `scripts/remote_test_selftest.sh`: shellcheck + `sh -n` + a no-SSH dry run asserting the probe math (94 < 108, 109 >= 108), the fallback, the trap guard, the dual gate, and the exit-code propagation. | `scripts/remote_test_selftest.sh` fails before the fix (trap guard absent, monthly `TID`, one gate) | `scripts/remote_test.sh` (+ selftest) | selftest green + `inventory` green |
+| 4 — Full gates | At the final HEAD, in sequence, never concurrent, each with a timeout: `capture`; `hisn-it 'TestIntegration'` (all integration tests in `./internal/sandbox/hisn/`); `go-test '-count=1 -p 2 ./...'`; `go-test '-count=1 -race ./internal/sandbox/hisn/ ./internal/agent/'`; `go-test '-v -count=1 -tags=browser ./internal/browser/'` with `WAKIL_BROWSER_LIVE=1` on that invocation only; `scripts/host_verify.sh v0.8.13` (whole script, run on rubin from the pushed HEAD; a testbed run needs a git clone on the testbed and is an open point until the push exists — before it, Block 4's host_verify gate is the rubin run); and `go test ./... -p 2` locally on rubin. Known-flaky (one rerun each, reported): `internal/browser TestTunnel_AbruptForwarderDeathReapsEverything` and browser tests under load, `internal/tui TestSelectionRawMiddle` under `-race` (covered by CI's race job, not the testbed race gate), `internal/trace TestTrace_FlushedPrefixEndsOnLineBoundary`. Any other failure is real: fix with the failing test first, one signed commit per fix, rerun all gates at the new HEAD. Any commit after a gate run invalidates that gate (docs-only commits excepted, recorded). | — (verification block) | — | all gates green at one HEAD, each with its status-propagation check green |
+| 5 — Release readiness | Push `work/0.8.14` to origin (plain push, no force). Wait for CI on the pushed HEAD; record each job's result (gofmt, go vet, race detector, coverage floors, config-doc consistency, deadcode, Dockerfile Go version pins, darwin cross-compile, docker build, goreleaser snapshot, sandbox image multi-arch, installer). No tag. | — (release block) | — | CI green on the pushed HEAD |
+
+### 11.5 Mashūra round 1 on §11 (BLOCKING findings, folded)
+
+All three panels reviewed the same four files. Unanimous BLOCKING
+findings, each verified against `scripts/remote_test.sh` as written
+before being accepted (read in full this session):
+
+- **BLOCKING, fixed in plan: exit-code masking (unanimous, found
+  independently by all three).** `do_go_test` (`:293`),
+  `do_hisn_it` (`:340`), `do_capture` (`:353`), `do_host_verify`
+  (`:314`) pipe the remote test through `| tail -n N` under
+  `#!/bin/sh` + `set -eu`, no `pipefail`: the pipeline status is
+  `tail`'s, so a red test, a `timeout` kill, or a build failure
+  exits 0. §11.3 is rewritten to pin the acceptance definition
+  (remote status propagated; count of `ok` lines; zero `FAIL`; no
+  timeout) and §11.4-risk-1 is retracted (the mask was the tail,
+  not a green baseline).
+- **BLOCKING, fixed in plan: `host-verify` is not `host_verify.sh`.**
+  `do_host_verify` (`:298-317`) runs a silenced `git log` (no `.git`
+  in a tar checkout, so it cannot work) and one narrow `go test
+  -run`; it never invokes `scripts/host_verify.sh`, and the §11
+  gate claiming "the whole script" had no harness path. The plan now
+  states this plainly and Block 4's host_verify gate is defined as
+  the real script run in a git checkout (locally on rubin from the
+  pushed HEAD; on the testbed from a clone of `wakil.git` once it
+  is pushed — before the push the testbed `host-verify` step is a
+  named open point, not a gate). The earlier "PASS 23 / FAIL 0 /
+  SKIP 1" is unreproducible as stated and is not claimed.
+- **BLOCKING, fixed in plan: the trap would remove `/tmp`.**
+  `cleanup_run_tmp` (`:134-138`) unconditionally `rm -rf $RUN_TMPDIR`,
+  and `check_socket_path` reassigns `RUN_TMPDIR="/tmp"` before any
+  test runs, so a naive `trap` removes `/tmp` itself; the per-run
+  dir is anyway monthly (`TID` is `YYYYMM`, `:97`), so the trap
+  would delete a shared dir and `prune_stale_t` (`:140-145`) can
+  never match a real run id and deletes every `t/*`. Block 3 now
+  starts with a unique `TID`, a pattern guard that refuses anything
+  not matching `/tmp/wakwa-t-<unique>` (and refuses `/tmp`), a
+  local-side trap, and a remote-side trap whose absence is
+  disclosed. The loose-in-`/tmp` leftover problem after a `timeout`
+  kill is disclosed as an open point (a short-but-private base is a
+  possible fix, kept as a follow-up, not assumed).
+- **BLOCKING, fixed in plan: `do_go_test` drops arguments after
+  `$1`.** `pkgs="${1:-./...}"` (`:269`) means `go-test ./... -p 2`,
+  `go-test -race <pkgs>`, and `go-test -tags=browser
+  ./internal/browser/` each silently lose flags/packages; `hisn-it`
+  defaults to `TestIntegrationDetached`, not "all", and hardcodes
+  `-count=1`, so Block 2's `-count=5` cannot go through it. The
+  gates below now pass the whole test line as **one quoted
+  argument**, and `hisn-it` is pinned to an explicit `TestIntegration`
+  regex for "all" and an explicit `-count=5` line for Block 2.
+- **BLOCKING, fixed in plan: browser coverage can be silently zero.**
+  With no `-v`, skips are invisible; the `-tags=browser` tests skip
+  when `NewManager` errors (`manager_integration_test.go:22-30`).
+  Acceptance now requires `-v`, an assertion of zero SKIP and at
+  least N PASS for the tagged tests, and the resolved binary path
+  recorded — not package presence alone (also answers the Block 1
+  finding that `chromium --version` by name may not exist on
+  Fedora: record `rpm -ql chromium`, `command -v`, and the resolved
+  path instead).
+- **BLOCKING, fixed in plan: `WAKIL_BROWSER_LIVE=1` unscoped.**
+  `remote_env` feeds `go-test`, `hisn-it`, and `host-verify`, so
+  setting it there would start a real Chromium for any package
+  reaching `localLauncher.launch` (not just `internal/browser`)
+  and add load to the race gate. It is now set only on the browser
+  invocation (Block 4 names it explicitly).
+- **Disagreed and rejected (recorded): the "printed vs used TMPDIR
+  can differ" claim.** The panels are right that `check_socket_path`
+  runs before `remote_env` in every `do_*`, so the ordering claim in
+  §11.1 is dropped. What remains real is the misleading fallback
+  log line (`:251` names `$RUN_TMPDIR_PER_RUN`, the variable that
+  was *not* probed) and the destructive-cleanup problems above.
+- **Open points carried (not blocking, recorded in the final
+  report):** `prune_stale_t` always prunes; the `/tmp` space gate
+  measures filesystem availability, not the per-user quota (the
+  quota mechanism is unverified — the gate is checkable only as
+  `df` evidence); the `report_sessions` live-session check is
+  dead code (the `python3 -c` quoting and the `ls --json` shape
+  grep never match); the trap is local-side only (ssh drop leaves
+  the remote on its own); the race gate omits `internal/exec` and
+  CI's race job is the cover for the `internal/tui` flaky case
+  (`select_raw_test.go:147`); the one outer `timeout 900` covers
+  the whole suite; `do_capture` bypasses `remote_env`; the
+  `scripts/remote_test_selftest.sh` dry-run mode does not exist and
+  must be designed (pinned in §11.3 as a no-SSH self-test);
+  `git log $base..HEAD` in `do_host_verify` cannot work (no `.git`
+  in a tar checkout) and the "clone of the pushed HEAD" comment is
+  false; the `hisn_detached_exec` default question (B7 +
+  1 MB tail, §9.6 risk 9) is **contradicted by the tree** —
+  `internal/config/config.go:1486-1491` `HisnDetachedExec()` returns
+  `true` when nil, so the default is already on and §9.6 risk 9's
+  "either the tests run or the waiver is recorded" is resolved by
+  evidence (the default is on *and* the tests are what Blocks 2–4
+  run; the waiver is not needed, but the fact is recorded here and
+  in the final report as an open point).
+
