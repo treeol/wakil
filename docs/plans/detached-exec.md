@@ -1493,6 +1493,96 @@ record.
 | 3 — journal workspace fix | (a) `journalWait` drops `--workspace` and relies on `--session` **alone**: `journal_session_lookup` reads the workspace id from the session's `session.json` (`main.rs:951-952`) or persistent markers (`main.rs:965`), so a resolved `--session` already pins the same journal the supervisor writes to (`supervisor.rs:4111`) — no `--workspace` needed, and no workspace value is guessed. (b) **Cursor invariant pinned by test — THE ONE SOURCE, FIXED**: the workspace id is read from the session's `session.json` at `b.primaryRuntimeRoot()+"/"+id+"/session.json"` (Wakil's `runtimeRoots()` `session.go:732-745`: `$XDG_RUNTIME_DIR/hisn` read from the scrubbed env `cmd.go:67-77`, then `/tmp/hisn-$UID`; the same root hisn itself uses), parsed as the `workspace.id` field (`supervisor.rs:3804-3811` writes `{id, name}`; `main.rs:951-952` reads `meta.workspace?.id`). The recomputed `workspace_id_for_path` alternative is REJECTED (would re-implement hisn's hash + canonicalisation in Go and silently drift); `ls --json` cannot supply it (`session.go:35-46` carries `id/name/state/dir/cwd`, no workspace field — §6.3's "no workspace field" is about that ls surface, not session.json). If `session.json` is missing/unparseable the cursor call fails loudly (never a cwd fallback, never a recomputed guess). `journalInfo` parses `last_wseq` as `*int64` (see (f)); it must read the SAME workspace the wait reads (same-workspace invariant, tested). (c) `startDetached` asserts the interface `sessionID` against `ActiveID()` and returns a definite "not started" error on mismatch — never `ErrDetachedAmbiguous`, because no CLI call was made. (d) `StartDetached` preserves the passed session id into the record at the agent layer. (e) Capture script: read `session/stop` via `--session` (no `--workspace`) — `journal_session_lookup` resolves a stopped session too (markers, `main.rs:965`), and the script asserts stderr does NOT contain the cwd-fallback note (`main.rs:1259-1268`) — and `journal --info` from the session's cwd (`cd "$WS" && hisn journal --info` — the capture already starts the session with `--cwd "$WS"`, so CLI canonicalisation derives the same workspace, `main.rs:1027-1029`). (f) Fail-loud on the wrong workspace: `journalInfo` parses `last_wseq` as `*int64`; a null `last_wseq` is returned as an error whose text says the workspace has no cursor (the caller, not `journalInfo`, decides whether a live session's null means wrong-workspace; the guard lives in the caller, which knows whether the session is started). Guard covers both re-base paths (exit 3 and exit 4 also call `journalInfo`, `detached_start.go:393-458`): a null there never sets the cursor to 0 and replays. The start-side half is proven by the harness run: `session/start` is journaled at supervisor prepare (`journal.session_start_with_marker` `supervisor.rs:4113`), and the `--ready-fd`/`ready` line is written in `report_ready` `supervisor.rs:5116/5131` — both precede Wakil's first cursor read, which happens only after `Start` returns ready, so by the time the agent reads the cursor a session/start record exists on a non-empty fresh workspace (the integration test asserts it on the fresh private `XDG_STATE_HOME`, where every workspace is new). (g) `TestIntegrationJournalWorkspaceSame` (round-2 blocking, named here): the production `journalInfo` + `journalWait` calls against a real session on the harness (not merely the script's argv), with a non-empty journal, sibling-session traffic, and a `session/stop` for another session not binding (per §8); asserts cursor > 0 / non-null. (h) Probe-resolved vs journal-bound counting (round-1 non-blocking): the wait loop records a counter/log line when it resolves an exec via the 30s `exec-status` probe rather than a journal bind, so a dead journal is visible; the acceptance gate requires the journal bind itself (`TestIntegrationDetachedExecAndJournalWait`'s bind assertion), not a probe-resolved completion. | Fake-hisn parity: existing `detached_fake_test.go` asserts `--workspace <procCwd>` on the wait (must flip: wait must NOT pass `--workspace`); new capture-fixture test asserts `--session`-only journal read sees `session/stop`; null-cursor fake state (`journal_cursor_empty`) asserts the error path. Integration: `TestIntegrationDetachedExecAndJournalWait` (journal bind), `TestCapturedShapes` (session/stop fixture), `TestIntegrationJournalWorkspaceSame` (same-workspace, non-empty journal, sibling traffic) | Fix the three production call sites + the fake | Same `hisn-it` (expected PASS) + `remote_test.sh capture` then `hisn-it TestCapturedShapes` |
 | 4 — records | Docs (this section), integration evidence from the remote runs, residual risks. | — | — | Final `hisn-it` green |
 
+## 10. Testbed close-out
+
+Intent class: implement. Tier: 3 (testbed ops, correctness-risk fixes).
+This section closes the detached path against real hisn 0.6.7 so the branch
+is release-ready. No tag, no release in this session.
+
+### 10.1 Verified findings (file:line)
+
+**10.1.1 What is green.** The detached path was verified against real hisn
+0.6.7 on 192.168.1.213: `capture`, `hisn-it 'TestIntegrationDetached|
+TestCapturedShapes'`, `hisn-it` (all), and `host-verify v0.8.13` all pass on
+the testbed. `TestIntegrationDetachedExecAndJournalWait` now binds through
+the journal — the `session.json` vs recomputed-hash dispute (§9.6 risk 6) is
+settled by evidence, not by opinion.
+
+**10.1.2 `--kind exec/exit` fix (root cause, host-verified).** hisn's
+`journal --wait` exits 0 on the first *matching* record (`journal.rs:1484`
+`r.kind == k`). Without `--kind exec/exit`, Wakil's wait returned on the
+exec's own `exec/request` and timed out. Verified on the testbed binary:
+`--session` alone returned records 3-4 (exec/request ×2) in 2 ms; with
+`--kind exec/exit` it blocked until the exit at wseq 6. Fix committed as
+`8608450`; tests: `TestJournalWaitCarriesKindFilter` (fake, asserts the
+exact argv) and the integration `TestIntegrationDetachedExecAndJournalWait`.
+
+**10.1.3 TMPDIR / sun_path (host-verified).** `t.TempDir()` sockets in the
+`kvr` tests bind under `<TMPDIR>/<test>/<sub>/wd/.wakil/kvr-*.sock`. The
+harness's long run-dir base made that 114 chars, exceeding
+`sockaddr_un.sun_path` (108 incl. NUL; `src/session.rs:401`), and the bind
+failed with "invalid argument". Fixed by a short `TMPDIR` (commit
+`236ee5e`, `/home/valon/wakil/.tmp`). 4 of 6 kvr tests then passed on the
+testbed.
+
+**10.1.4 `TestTwoBackendsOnOneWorkspaceKeepSeparateStores` (testbed-only
+failure).** Both backends' `KVRSocket()` come back `""` on the testbed
+while the test passes locally 5/5. `PrepareKVRDir` (`kvr.go:157-194`) sweeps
+`kvr-*.sock` files that no longer answer a PING; two backends sharing one
+workspace race the sweep. Root cause to be proven with host evidence in
+Block 2 (exact bind/listen errors, socket-path byte lengths, and `-p 1` /
+`-parallel 1` results) — a race is not presumed.
+
+**10.1.5 Harness (committed).** `scripts/remote_test.sh` runs everything
+under `/home/valon/wakil/`: `wakil.git`, `bin/hisn-0.6.7` (sha256-verified
+both sides, also on re-runs), `cache/{gomod,gobuild}` shared, `runs/<id>/`
+per run (checkout + `hisn-runtime` + state). Session runtime root is
+relocatable: `src/session.rs:32-39` `runtime_roots()` = `$XDG_RUNTIME_DIR/
+hisn` first (absolute-only), else `/tmp/hisn-$UID`; `pick_root()` 42-48.
+Workspace journal: `src/workspace.rs:49-70` → `$XDG_STATE_HOME/hisn`
+(absolute-only). The per-user name registry is FIXED at
+`/tmp/hisn-$UID/names.json` (`src/registry.rs:31-35`); tests use
+`--session-id` so it is never written. Socket paths are asserted < 108
+before any test runs. Sync is a tracked-only tar manifest (`git ls-files`),
+so only tracked files reach the testbed; the SFTP server rejects overwriting
+an existing 755 file, so the binary is uploaded to `<bin>.tmp.$$` and
+`mv -f` into place.
+
+### 10.2 Blocks
+
+| Block | What | Failing test first | Fix | Testbed gate |
+|---|---|---|---|---|
+| 1 — harness + run isolation | Per-run short `TMPDIR` `/home/valon/wakil/t/<6-char run id>` (created at run start, removed with the run, `chmod -R u+w` first); keep-last-5 cleanup also removes stale `/home/valon/wakil/t/*` whose run dir is gone; print the longest socket path a test can produce under that `TMPDIR` for both the hisn `control.sock` and the kvr sockets; stop if either is >= 108. The currently-committed harness (`95e8ad5`) is committed first as its own commit. | `sh -n scripts/remote_test.sh`; a run with a too-long `TMPDIR` must stop with the length printed | `scripts/remote_test.sh` | `inventory` |
+| 2 — TwoBackends | On the testbed: run alone with `-count=5 -v`, capture both backends' exact bind/listen errors, socket paths with byte lengths, and `-p 1` / `-parallel 1` results; write the root cause with that evidence in §10.1.4. Fix at the source (short socket names / short socket dir with a clear fallback error, or a `PrepareKVRDir` race fix); add a local reproducing test (e.g. deliberately long TMPDIR) and make it green locally and on the testbed with `-count=5` | the test itself, with host evidence captured first | `internal/sandbox/hisn/kvr.go` (if the race is real) and/or the test | `hisn-it TestTwoBackendsOnOneWorkspaceKeepSeparateStores` ×5 (count=5) |
+| 3 — `--kind` review | Mashūra round on the `8608450` diff; fake tests + real-binary integration tests where the binary allows for: two-or-more concurrent detached execs (one exit wakes the reaper; the reaper matches exits by `exec_id`/`req_id`, not by order); wait exit codes 3 (reset), 4 (gap), 6 (timeout), 7 (session ended) under the kind filter; an exit already in the journal before the wait starts (cursor handling, no lost exit) | the missing cases as failing fake tests | `internal/sandbox/hisn/detached.go` / fakes as needed | `hisn-it TestIntegrationDetached` |
+| 4 — full gates | Separate, never concurrent, bounded runs on the testbed: `capture` → `hisn-it` (all) → `go-test ./...` (-p 2) → `go-test -race` on `internal/sandbox/hisn` + `internal/agent` → the real `scripts/host_verify.sh v0.8.13` (whole script). Full `./...` once locally on rubin. Iterate until green; the only exception is the known-flaky list, at most one rerun each, each rerun reported. | — (verification block) | — | all four testbed gates + local `./...` |
+
+### 10.3 Touched paths
+
+- `scripts/remote_test.sh` (Block 1)
+- `internal/sandbox/hisn/kvr.go`, `internal/sandbox/hisn/kvr_test.go`
+  (Block 2)
+- `internal/sandbox/hisn/detached.go`, `internal/sandbox/hisn/
+  detached_test.go`, `internal/sandbox/hisn/detached_fake_test.go`,
+  `internal/sandbox/hisn/detached_integration_test.go` (Block 3)
+- `docs/plans/detached-exec.md` (this section)
+
+### 10.4 Open risks
+
+1. The `TwoBackends` failure may be a genuine product race in
+   `PrepareKVRDir` rather than a path-length issue; Block 2 decides with
+   host evidence, not presumption (10.1.4).
+2. Wait exit codes under `--kind exec/exit`: hisn's server-side
+   `session_stopped` check runs on the *unfiltered* run (`src/journal/wait.rs`
+   — the exit-7 case is generated server-side), so session-end still works
+   with the kind filter; Block 3 covers it with a fake + (if possible) a
+   real-binary case.
+3. Chromium is still missing on the testbed; browser-dependent tests SKIP
+   (documented limitation, not a failure).
+4. The `known-flaky` list: `TestIntegrationToolPath`, `TestIntegrationPeek`/
+   approval tests, and kvr `TestTwoBackends…` (until Block 2 fixes it) —
+   each gets at most one rerun and each rerun is reported.
+
 ### 9.7 Status after Blocks 2–3 (2026-11-28)
 
 - **Block 2 done, runnable.** `scripts/remote_test.sh` (inventory /
