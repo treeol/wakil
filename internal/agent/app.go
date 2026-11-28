@@ -165,6 +165,11 @@ type App struct {
 	// wire; the TUI displays a placeholder instead of dumping base64.
 	PendingImages []proxy.ImagePart
 
+	// detachedNowFn / detachedSleepFn are injectable for the Block 4
+	// gate tests (nil in production: time.Now / context-aware sleep).
+	detachedNowFn   func() time.Time
+	detachedSleepFn func(context.Context, time.Duration) error
+
 	// IsHeadless marks wakil-run sessions where no human is present to re-send a
 	// failed turn. Backend stream errors are retried automatically regardless of
 	// workflow phase. Set by RunHeadless before the first Send call.

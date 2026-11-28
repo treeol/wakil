@@ -15,12 +15,18 @@ import (
 )
 
 // fakeDetachedExecer is the scripted DetachedExecer state. One per test.
+// fakeRecordCap is the hard cap on recorded fake calls (Block 4): a
+// tight loop would otherwise grow the slice without bound — the §7.1
+// runaway shape. Exceeding it fails the test immediately.
+const fakeRecordCap = 10000
+
 type fakeDetachedExecer struct {
 	mu        sync.Mutex
 	cursor    int64
 	nextID    int
 	execs     map[string]*fakeExecState
 	calls     []string
+	capHit    bool
 	sessionID string
 }
 
@@ -45,8 +51,12 @@ func newFakeDetachedExecer() *fakeDetachedExecer {
 
 func (f *fakeDetachedExecer) record(call string) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) >= fakeRecordCap {
+		f.capHit = true
+		panic("fake record cap hit: probable tight loop")
+	}
 	f.calls = append(f.calls, call)
-	f.mu.Unlock()
 }
 
 func (f *fakeDetachedExecer) GetCalls() []string {

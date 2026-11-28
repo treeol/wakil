@@ -328,28 +328,86 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 	// beyond a cap the loop stops rather than spin (B2 fix: the old code
 	// re-issued the same --after-wseq as fast as it could fork).
 	resetStreak := 0
+	gapStreak := 0
+	// backoff is the no-progress backoff (Block 4): a wait returning in
+	// <1s with no matching record and no cursor advance doubles it, up
+	// to 30s, reset on progress. The 250ms gate below throttles every
+	// CLI re-spawn regardless of branch.
+	backoff := time.Second
+	lastIter := a.detachedNow()
+	pollMode := false
 	for {
-		if time.Since(start) >= bound {
+		if a.detachedNow().Sub(start) >= bound {
 			return 0, "", "", fmt.Errorf("reaper abandoned after 24h")
+		}
+		// Minimum-interval gate (Block 4): every iteration that re-spawns
+		// the CLI passes here, so no branch can tight-loop. Poll mode
+		// (degraded after a streak cap) skips the journal wait.
+		if iterStart := a.detachedNow(); !iterStart.Before(lastIter.Add(250 * time.Millisecond)) {
+			// eligible; fall through
+		} else {
+			if err := a.detachedSleep(ctx, lastIter.Add(250*time.Millisecond).Sub(iterStart)); err != nil {
+				return 0, "", "", fmt.Errorf("wait cancelled")
+			}
+		}
+		lastIter = a.detachedNow()
+		if pollMode {
+			code, running, serr := a.detachedProbeStatus(ctx, de, rec)
+			if serr == nil && !running {
+				return code, "", "", nil
+			}
+			if serr != nil && isTerminalProbeReason(serr) {
+				return 0, "", "", serr
+			}
+			// Still running (or transient probe error): poll again
+			// next iteration through the gate. Bounded by the 24h bound.
+			if err := a.detachedSleep(ctx, backoff); err != nil {
+				return 0, "", "", fmt.Errorf("wait cancelled")
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+			continue
 		}
 		// Mashūra B1: the advanced cursor comes back through the wait.
 		exitCode, newCursor, err := de.DetachedWait(ctx, rec.ExecID, rec.Incarnation, cursor, 30)
 		if err == nil {
-			// Bound exit.
+			// Bound exit. Cursor advance is progress: reset backoff.
+			backoff = time.Second
 			a.bgMu.Lock()
 			entry.detachedCursor = newCursor
 			entry.detachedReqID = rec.ReqID // learned at bind time in hisn
 			a.bgMu.Unlock()
 			// A late exec-signal during drain is recorded in the journal
-			// cause; the wait binds the exit regardless.
+			// cause; the wait binds the exit regardless. The journal
+			// wait reports signalled exits as 128+signal so a plain
+			// exit code never fabricates success.
 			sign := ""
-			if entry.detachedSignalled {
-				sign = "signalled"
+			if entry.detachedSignalled || exitCode >= 128 {
+				// Only treat ≥128 as signalled when hisn said so:
+				// a program exiting 143 by itself is still its code.
+				// The journal result cannot distinguish here, so the
+				// sign comes from the entry flag only.
+				if entry.detachedSignalled {
+					sign = "signalled"
+				}
 			}
 			return exitCode, sign, rec.ReqID, nil
 		}
 		if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return 0, "", "", fmt.Errorf("wait cancelled")
+		}
+		if isTerminalProbeReason(err) {
+			return 0, "", "", err
+		}
+		if isTerminalProbeReason(err) {
+			// Terminal probe-class error (E_NOT_FOUND / incarnation):
+			// lost once, never retried silently (Block 5).
+			// Probe the reason came from DetachedWait directly; fall
+			// through only for the wait-path errors below.
 		}
 		if isWaitTimeout(err) {
 			// No record in this slice. Advance and probe exec-status
@@ -358,34 +416,44 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			// began, is invisible to the wait itself (6.2 blind spot) —
 			// exec-status is the only signal. Exited → the real exit
 			// code, at once (an exit written before the wait began would
-			// otherwise be missed for 24h). Failed → recheck once after
-			// a short delay; a second failure is lost (exactly once).
-			if newCursor > cursor {
+			// otherwise be missed for 24h). Failed → classify first
+			// (Block 5): terminal classes end once as lost; transient
+			// classes continue the outer loop through the gate (never
+			// an inner spin). Cursor advance is progress: reset backoff.
+			progress := newCursor > cursor
+			if progress {
 				cursor = newCursor
 				a.bgMu.Lock()
 				entry.detachedCursor = cursor
 				a.bgMu.Unlock()
+				backoff = time.Second
+			} else {
+				// No progress (no matching record, no cursor advance):
+				// back off 1s → 2→4→…→30s.
+				if err := a.detachedSleep(ctx, backoff); err != nil {
+					return 0, "", "", fmt.Errorf("wait cancelled")
+				}
+				if backoff < 30*time.Second {
+					backoff *= 2
+					if backoff > 30*time.Second {
+						backoff = 30 * time.Second
+					}
+				}
 			}
 			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
 				if !running {
 					return code, "", "", nil
 				}
+				resetStreak = 0
+				gapStreak = 0
 				continue
+			} else if isTerminalProbeReason(serr) {
+				return 0, "", "", serr
 			}
-			// A failed first probe is rechecked once after a short
-			// delay; then lost. Never wait on faith after a dead probe.
-			select {
-			case <-ctx.Done():
-				return 0, "", "", fmt.Errorf("wait cancelled")
-			case <-time.After(2 * time.Second):
-			}
-			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
-				if !running {
-					return code, "", "", nil
-				}
-				continue
-			}
-			return 0, "", "", fmt.Errorf("lost (exec-status failed: recheck failed)")
+			// Transient probe error: continue the outer loop through
+			// the gate (never lost, never an inner spin). The 24h
+			// bound caps it.
+			continue
 		}
 		if isSessionEnded(err) {
 			return 0, "", "", fmt.Errorf("session ended while waiting")
@@ -395,6 +463,13 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 			// exec-status, so an exit recorded between the two is
 			// caught by the probe instead of being skipped by the
 			// new cursor.
+			gapStreak++
+			if gapStreak > 10 {
+				// Never declare lost for an exec the probe just said
+				// is running: degrade to gated status polling.
+				pollMode = true
+				continue
+			}
 			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
 				cursor = nc
 				a.bgMu.Lock()
@@ -406,10 +481,14 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 				if !running {
 					return code, "", "", nil
 				}
+				gapStreak = 0
+				resetStreak = 0
 				continue
 			}
-			// Status also failed — lost, with the cursor named.
-			return 0, "", "", gapErr
+			if isTerminalProbeReason(serr) {
+				return 0, "", "", serr
+			}
+			continue
 		}
 		// Unknown error (including journal reset): re-base + re-check.
 		// Exit 3 means the cursor is AHEAD of the newest record, so the
@@ -421,12 +500,13 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 		if strings.Contains(err.Error(), "journal reset") {
 			resetStreak++
 			if resetStreak > 10 {
-				return 0, "", "", fmt.Errorf("journal repeatedly reset (cursor %d ahead of the newest record) — exec lost", cursor)
+				// Never orphan a running exec: degrade to gated
+				// status polling instead of declaring lost.
+				pollMode = true
+				continue
 			}
-			select {
-			case <-ctx.Done():
+			if err := a.detachedSleep(ctx, 2*time.Second); err != nil {
 				return 0, "", "", fmt.Errorf("wait cancelled")
-			case <-time.After(2 * time.Second):
 			}
 			if nc, cerr := de.DetachedJournalCursor(ctx); cerr == nil {
 				cursor = nc
@@ -439,26 +519,57 @@ func (a *App) detachedWaitLoop(de exec.DetachedExecer, entry *bgEntry, ctx conte
 					return code, "", "", nil
 				}
 				resetStreak = 0
+				gapStreak = 0
 				continue
+			} else if isTerminalProbeReason(serr) {
+				return 0, "", "", serr
 			}
-			// Status failed after a reset: recheck once, then lost —
-			// never keep spinning a dead journal (B2 fix).
-			select {
-			case <-ctx.Done():
-				return 0, "", "", fmt.Errorf("wait cancelled")
-			case <-time.After(2 * time.Second):
-			}
-			if code, running, serr := a.detachedProbeStatus(ctx, de, rec); serr == nil {
-				if !running {
-					return code, "", "", nil
-				}
-				resetStreak = 0
-				continue
-			}
-			return 0, "", "", fmt.Errorf("lost (exec-status failed after journal reset, recheck failed)")
+			// Transient: outer loop through the gate.
+			continue
 		}
 		return 0, "", "", err
 	}
+}
+
+// detachedNow / detachedSleep are injectable for the Block 4 gate tests;
+// nil (production) falls back to time.Now / a context-aware sleep.
+func (a *App) detachedNow() time.Time {
+	if a.detachedNowFn != nil {
+		return a.detachedNowFn()
+	}
+	return time.Now()
+}
+
+func (a *App) detachedSleep(ctx context.Context, d time.Duration) error {
+	if a.detachedSleepFn != nil {
+		return a.detachedSleepFn(ctx, d)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// isTerminalProbeReason reports whether a probe error is terminal
+// (E_NOT_FOUND / E_BAD_REQUEST-incarnation / session-unresolvable —
+// lost once, never retried) as opposed to transient (E_BUSY /
+// E_UNSUPPORTED / E_UNAUTHORIZED / non-hisn — retried through the gate).
+func isTerminalProbeReason(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, sandbox.ErrDetachedLost) {
+		return true
+	}
+	s := err.Error()
+	for _, p := range []string{"E_NOT_FOUND", "E_BAD_REQUEST", "no such session", "no such exec", "not found"} {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // detachedProbeStatus probes exec-status for rec once (F8/F9 recheck

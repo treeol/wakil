@@ -52,6 +52,12 @@ func detachedLost(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", sandbox.ErrDetachedLost, fmt.Sprintf(format, args...))
 }
 
+// DetachedCapError is the fake's bounded-record sentinel (Block 4): a
+// test exceeding the fake record cap is a probable tight loop, never a
+// hisn verdict to classify. Returned by per-call methods in tests; the
+// wait loop surfaces it without retry.
+var DetachedCapError = fmt.Errorf("hisn: fake record cap hit: probable tight loop")
+
 // detachedWaitExit maps a journal --wait exit code + stderr to a typed error.
 func detachedWaitExit(code int, stderr string, cursor int64, sessionID string) error {
 	switch code {
