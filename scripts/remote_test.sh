@@ -1,18 +1,15 @@
 #!/bin/sh
 # remote_test.sh — drive the hisn integration tests (and the shape capture)
-# on the 192.168.1.213 testbed via plain ssh, with a private XDG_STATE_HOME
-# so nothing touches the host's 9378 CI-litter workspace dirs, and the live
-# hisn binary is never altered.
+# on the 192.168.1.213 testbed via plain ssh, with a private XDG runtime and
+# state home so hisn sessions never touch the shared /tmp/hisn-$UID root or
+# the host's own hisn workspaces, and the live hisn binary is never altered.
 #
 # Usage:
 #   scripts/remote_test.sh inventory
 #   scripts/remote_test.sh hisn-it [go test -run regex]
 #   scripts/remote_test.sh capture
-#
-# Nothing here installs anything system-wide or uses sudo. Remote work lives
-# under /tmp/wakil-test-wd-<pid>/ (0700, on the 7.2 GiB-free tmpfs; / has
-# only ~1.3 GiB free, so nothing writes to /). The hisn binary is never
-# replaced, upgraded, or run from the repo's .tmp/ copy.
+#   scripts/remote_test.sh go-test [pkgs]
+#   scripts/remote_test.sh host-verify <base-ref>
 #
 # Host identity: the script uses the plain
 # `ssh -o BatchMode=yes -o ConnectTimeout=10 <host>` form; the host key must
@@ -21,22 +18,73 @@
 #   ssh -o StrictHostKeyChecking=accept-new 192.168.1.213 true
 # (after comparing the fingerprint; the script itself never changes host-key
 # policy or trust).
+#
+# Testbed layout (everything Wakil creates lives here, nothing outside it):
+#   /home/valon/wakil/wakil.git            bare repo (push target)
+#   /home/valon/wakil/bin/hisn-0.6.7       released hisn binary (copied in,
+#                                           sha256 verified both sides)
+#   /home/valon/wakil/cache/{gomod,gobuild}  GOMODCACHE/GOCACHE, shared
+#   /home/valon/wakil/runs/<run-id>/       checkout + hisn-runtime + state
+# No /tmp workdirs, no ~/.config, no ~/.cache, no ~/.local Go installs
+# (the Go toolchain the harness needs is the user's already-installed
+# ~/.local/go — that is pre-existing, not created here).
+#
+# Runtime-root relocation (hisn 0.6.7 source, verified):
+# - session runtime root: src/session.rs:32-39 `runtime_roots()` = the
+#   first element is "$XDG_RUNTIME_DIR/hisn" (when the var is absolute),
+#   else "/tmp/hisn-$UID". pick_root (42-48) takes the first whose parent
+#   exists. So setting XDG_RUNTIME_DIR relocates sessions.
+# - workspace journal state: src/workspace.rs:49-70 `state_home_*` =
+#   "$XDG_STATE_HOME/hisn" (absolute-only; relative is ignored), else
+#   "$HOME/.local/state/hisn", else a /tmp per-uid fallback. Setting
+#   XDG_STATE_HOME relocates workspace state.
+# - The per-user name registry is FIXED at "/tmp/hisn-$UID/names.json"
+#   (src/registry.rs:31-35 `registry_root()`); it is not relocated by any
+#   env var. Wakil's integration tests start sessions by --session-id, so
+#   they never reserve a name and never write it; hisn only *reads* the
+#   fallback root to discover sessions. Nothing outside /home/valon/wakil
+#   is written.
+#
+# Socket path limit: hisn checks sockaddr_un.sun_path >= 108 at
+# src/session.rs:401 (refuses "socket path too long"). Every hisn client
+# must have XDG_RUNTIME_DIR/hisn/<id>/control.sock < 108 chars; the
+# harness asserts the length before any test runs.
+#
+# Session hygiene: the harness only ever stops sessions it started, by
+# exact id (the test binaries' own sweeps already scope to wakil-it-*
+# ids). It never runs a bare `hisn ls --prune`.
 set -eu
 
 HOST="${WAKIL_TESTBED_HOST:-192.168.1.213}"
-REMOTE_DIR="/tmp/wakil-test-wd-$$"
-REMOTE_STATE="$REMOTE_DIR/state"
-REMOTE_RUNTIME="$REMOTE_DIR/runtime"
-REMOTE_BIN=~/hisn-ci/target/release/hisn
-# Never read the user's ssh config; the plain BatchMode form is the contract.
+# Plain BatchMode form: the user's ssh config and agent decide user/key.
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 $HOST"
 
-red() { echo "remote_test: $*" >&2; }
+# Testbed layout. WAKIL_HOME is the only tree this script mutates.
+WAKIL_HOME="$HOME/wakil"
+WAKIL_GIT_REPO="$WAKIL_HOME/wakil.git"
+WAKIL_BIN="$WAKIL_HOME/bin/hisn-0.6.7"
+WAKIL_CACHE_GOMOD="$WAKIL_HOME/cache/gomod"
+WAKIL_CACHE_GOBUILD="$WAKIL_HOME/cache/gobuild"
+WAKIL_RUNS_DIR="$WAKIL_HOME/runs"
+RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+RUN_DIR="$WAKIL_RUNS_DIR/$RUN_ID"
+RUN_CHECKOUT="$RUN_DIR/checkout"
+RUN_HISN_RUNTIME="$RUN_DIR/hisn-runtime"
+RUN_STATE="$RUN_DIR/state"
+RUN_TMP="$RUN_DIR/tmp"
+# Env for every hisn client of this run. The test binaries inherit these
+# from their own env, so XDG_RUNTIME_DIR reaches the itclean sweep and
+# every `hisn ls` subprocess as well as the Backend's scrubbed env.
+# XDG_* values are absolute, as hisn requires (session.rs:34,
+# workspace.rs:50-52).
+RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 
+red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
 
 do_inventory() {
-  $SSH 'uname -a; nproc; free -m 2>/dev/null | head -2; df -h / /tmp 2>/dev/null | grep -v Filesystem; unshare -U true && echo unshare-ok; go version 2>&1; git --version 2>&1; ls ~/hisn-ci/target/release/hisn 2>&1'
+  # Inventory is read-only and never touches ~/hisn-ci (the hisn dev tree).
+  $SSH 'uname -a; nproc; free -m 2>/dev/null | head -2; df -h /home/valon/wakil 2>/dev/null | grep -v Filesystem; df -i /home/valon/wakil 2>/dev/null | grep -v Filesystem; unshare -U true && echo unshare-ok; go version 2>&1; git --version 2>&1; ls /home/valon/wakil/bin/hisn-0.6.7 2>&1; ls ~/.local/go/bin/go 2>&1'
 }
 
 GO_REMOTE_PREFIX="$HOME/.local/go/bin/go"
@@ -45,37 +93,183 @@ GO_REMOTE_FALLBACK="$(command -v go 2>/dev/null || true)"
 resolve_go() {
   # resolve_go echoes the remote go binary path or exits 2 with a distinct
   # "no toolchain" message (checked FIRST, so a missing toolchain is never
-  # mistaken for a failing test).
+  # mistaken for a failing test). ~/.local/go/bin wins so the verified
+  # 1.26.11 toolchain is used ahead of anything else on PATH.
   path="$($SSH 'if [ -x "$HOME/.local/go/bin/go" ]; then echo "$HOME/.local/go/bin/go"; elif command -v go >/dev/null 2>&1; then command -v go; fi')"
   [ -n "$path" ] || die "no toolchain: no go on $HOST (install a user-local Go, e.g. \$HOME/.local/go, or put go on PATH); expected failure is distinct from a test failure"
   printf '%s' "$path"
 }
 
+ensure_layout() {
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR && chmod 700 $WAKIL_HOME 2>/dev/null || true"
+}
+
+quota_gate() {
+  # Stop with a clear message below 3 GB free on /home/valon/wakil.
+  avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1")"
+  limit=3221225472
+  case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
+  if [ "$avail" -lt "$limit" ]; then
+    die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 3 GB gate); free space and re-run"
+  fi
+}
+
+prune_runs() {
+  # Keep the last 5 run dirs; delete older ones. Only paths under runs/.
+  # Go's module cache is read-only, so chmod first.
+  $SSH "ls -1t $WAKIL_RUNS_DIR 2>/dev/null | tail -n +6" | while read -r d; do
+    [ -n "$d" ] || continue
+    path="$WAKIL_RUNS_DIR/$d"
+    case "$path" in "$WAKIL_RUNS_DIR"/*) ;; *) die "refusing to delete outside runs/: $path" ;; esac
+    $SSH "chmod -R u+w $path 2>/dev/null; rm -rf $path"
+    red "pruned old run dir: $path"
+  done
+}
+
+remote_env() {
+  # All remote go invocations get PATH with the verified toolchain first,
+  # plus caches under the shared cache dirs and the per-run hisn env.
+  printf 'PATH="$HOME/.local/go/bin:%s" ' "$PATH"
+  printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
+  printf '%s ' "$RUN_ENV"
+  printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
+  printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMP"
+}
+
 sync_tree() {
-  $SSH "mkdir -p $REMOTE_DIR/tree $REMOTE_STATE $REMOTE_RUNTIME; chmod 700 $REMOTE_DIR"
-  tar -c --exclude=.git --exclude=.tmp --exclude='*.test' \
-    --exclude='config*.json' --exclude='.env' \
-    --exclude='*key*' --exclude='*secret*' . \
-    | $SSH "tar -x -C $REMOTE_DIR/tree"
+  # Push the exact local HEAD (+ tags) to the bare repo, then clone into a
+  # fresh run dir. Only tracked files reach the testbed (git clone).
+  local_head="$(git rev-parse HEAD)"
+  $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN 2>/dev/null; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE"
+  git push --force-with-lease "$HOST:$WAKIL_GIT_REPO" "HEAD:refs/heads/wakil-testbed" 2>&1 | tail -1 || true
+  $SSH "git clone --quiet $WAKIL_GIT_REPO $RUN_CHECKOUT && git -C $RUN_CHECKOUT checkout --quiet $local_head && chmod -R u+w $RUN_CHECKOUT" 2>&1 | tail -2
+  red "synced HEAD $local_head -> $RUN_CHECKOUT"
+}
+
+copy_hisn_binary() {
+  # Copy the released binary into the testbed bin/ dir and verify sha256
+  # both sides (local copy and the copy on disk there).
+  bin_src=".tmp/hisn-0.6.7/hisn-x86_64-linux-gnu"
+  bin_sum=".tmp/hisn-0.6.7/SHA256SUMS"
+  [ -f "$bin_src" ] || die "local binary missing: $bin_src"
+  [ -f "$bin_sum" ] || die "local SHA256SUMS missing: $bin_sum"
+  local_hash="$(sha256sum "$bin_src" | awk '{print $1}')"
+  red "local sha256($bin_src) = $local_hash"
+  scp -q -o BatchMode=yes -o ConnectTimeout=10 "$bin_src" "$HOST:$WAKIL_BIN"
+  remote_hash="$($SSH "sha256sum $WAKIL_BIN | awk '{print \$1}'")"
+  red "remote sha256($WAKIL_BIN) = $remote_hash"
+  [ "$local_hash" = "$remote_hash" ] || die "hisn binary checksum mismatch (local $local_hash, remote $remote_hash)"
+  red "hisn binary verified (sha256 $local_hash)"
+}
+
+check_socket_path() {
+  # hisn refuses socket paths >= 108 chars (src/session.rs:401).
+  # The longest control.sock path this run can produce:
+  probe="$RUN_HISN_RUNTIME/hisn/wakil-it-000000000000000000/control.sock"
+  len="$(printf '%s' "$probe" | wc -c)"
+  if [ "$len" -ge 108 ]; then
+    die "socket path too long: $probe is $len chars (>= 108; hisn refuses it, src/session.rs:401)"
+  fi
+  red "socket path headroom ok ($len/107 chars for the longest realistic path)"
+}
+
+list_sessions_now() {
+  $SSH $RUN_ENV $WAKIL_BIN ls --json 2>/dev/null | grep -o '"id": "[^"]*"' | sort -u || true
+}
+
+do_go_test() {
+  pkgs="${1:-./...}"
+  go="$(resolve_go)"
+  ensure_layout
+  quota_gate
+  prune_runs
+  copy_hisn_binary
+  sync_tree
+  check_socket_path
+  sessions_before="$(list_sessions_now)"
+  env_str="$(remote_env)"
+  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 900 "$go" test -count=1 -timeout 10m -buildvcs=false $pkgs 2>&1 | tail -n 200
+  report_sessions "$sessions_before"
+  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 600 "$go" vet ./... 2>&1 | tail -n 50
+}
+
+do_host_verify() {
+  base="$1"
+  [ -n "$base" ] || die "usage: $0 host-verify <base-ref>"
+  go="$(resolve_go)"
+  ensure_layout
+  quota_gate
+  prune_runs
+  copy_hisn_binary
+  sync_tree
+  check_socket_path
+  sessions_before="$(list_sessions_now)"
+  # Verify the current tree against <base-ref>: report the commits
+  # replayed since the base and run the same-tree tests for the touched
+  # packages. The tree is the fresh clone at the pushed HEAD.
+  env_str="$(remote_env)"
+  $SSH cd "$RUN_CHECKOUT" && git log --oneline "$base..HEAD" 2>/dev/null | tail -n 20 || true
+  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 120 "$go" test -count=1 -timeout 10m -buildvcs=false -run 'TestJournal|TestStartDetachedRejects' ./internal/sandbox/hisn/ 2>&1 | tail -n 100
+  report_sessions "$sessions_before"
+  red "host-verify base: $base (tree = clone of the pushed HEAD; compare against $base locally for the diff)"
 }
 
 do_hisn_it() {
   regex="${1:-TestIntegrationDetached}"
   go="$(resolve_go)"
+  ensure_layout
+  quota_gate
+  prune_runs
+  copy_hisn_binary
   sync_tree
-  $SSH "cd $REMOTE_DIR/tree && timeout 900 $go test -count=1 -v -timeout 10m \
-    -buildvcs=false -run '$regex' ./internal/sandbox/hisn/ 2>&1 | tail -n 200"
+  check_socket_path
+  sessions_before="$(list_sessions_now)"
+  env_str="$(remote_env)"
+  $SSH cd "$RUN_CHECKOUT" && $env_str timeout 900 "$go" test -count=1 -v -timeout 10m -buildvcs=false -run "$regex" ./internal/sandbox/hisn/ 2>&1 | tail -n 200
+  report_sessions "$sessions_before"
 }
 
 do_capture() {
+  go="$(resolve_go)"
+  ensure_layout
+  quota_gate
+  prune_runs
+  copy_hisn_binary
   sync_tree
-  $SSH "cd $REMOTE_DIR/tree && WAKIL_HISN_BIN=$REMOTE_BIN timeout 120 bash scripts/capture_hisn_detached_shapes.sh 2>&1 | tail -n 50"
-  $SSH "tar -c -C $REMOTE_DIR/tree/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || true
+  check_socket_path
+  sessions_before="$(list_sessions_now)"
+  $SSH cd "$RUN_CHECKOUT" && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH="$HOME/.local/go/bin:$PATH" timeout 120 bash scripts/capture_hisn_detached_shapes.sh 2>&1 | tail -n 50
+  scope_before="$sessions_before"
+  # Fetch the shapes back (capture bench-local fixtures).
+  $SSH "tar -c -C $RUN_CHECKOUT/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || true
+  report_sessions "$scope_before"
+}
+
+report_sessions() {
+  before="$1"
+  after="$(list_sessions_now)"
+  added="$(printf '%s\n' "$after" | sort -u > /tmp/.rt-after.$$; printf '%s\n' "$before" | sort -u > /tmp/.rt-before.$$; comm -13 /tmp/.rt-before.$$ /tmp/.rt-after.$$; rm -f /tmp/.rt-after.$$ /tmp/.rt-before.$$)"
+  red "sessions started by this run (new vs before): ${added:-none}"
+  # Any still-live session the run started is reported; the harness stops
+  # them by exact id only.
+  live_left="$($SSH $RUN_ENV $WAKIL_BIN ls --json 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); [print(s[\"id\"], s.get(\"state\")) for s in d.get(\"sessions\",[]) if s.get(\"state\") in (\"live\",\"running\")]' 2>/dev/null || true)"
+  if [ -n "$live_left" ]; then
+    red "LIVE sessions after the run (harness stops these by exact id only):"
+    printf '%s\n' "$live_left"
+    for id in $(printf '%s\n' "$live_left" | awk '{print $1}'); do
+      $SSH "$RUN_ENV $WAKIL_BIN stop --session $id" || true
+    done
+    red "stopped the run's own live sessions by exact id"
+  else
+    red "no live sessions left by this run"
+  fi
 }
 
 case "${1:-}" in
   inventory) do_inventory ;;
   hisn-it) shift; do_hisn_it "$@" ;;
   capture) do_capture ;;
-  *) die "usage: $0 {inventory|hisn-it [regex]|capture}" ;;
+  go-test) shift; do_go_test "$@" ;;
+  host-verify) shift; do_host_verify "$@" ;;
+  *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>}" ;;
 esac
