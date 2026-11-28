@@ -86,10 +86,10 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 # Short TMPDIR base for socket paths (Block 1 + §10.1.4 evidence): the
 # per-run /home/valon/wakil/t/<6-char> prefix (26 bytes) makes the 47-char
 # test name's kvr socket 112-116 bytes (>= 108), and even the shared
-# /home/valon/wakil/.tmp base (22 bytes) leaves it at 112. The ONLY
-# proven-short base under the testbed's writable tree that fits the
-# 47-char test name's socket is /tmp itself (5 bytes — the same socket
-# is 90 bytes there and the test passes locally). /tmp is exempt from
+# /home/valon/wakil/.tmp base (22 bytes) leaves it at 112. /tmp/wakil-t-<6>
+# (17 bytes) leaves it at 109 — still >= 108. The only proven base that
+# fits is /tmp itself: on the testbed, under TMPDIR=/tmp the test sees
+# 94-byte sockets and PASSES (evidence, §10.1.4). /tmp is exempt from
 # the /home/valon/wakil containment rule *for this one disposable dir*:
 # it holds only Go's t.TempDir subdirectories for this run, is removed
 # with the run, and contains no hisn state (XDG_* envs keep hisn away).
@@ -97,6 +97,8 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
 RUN_TMPDIR="/tmp/wakil-t-$TID"
 RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"
+# Fallback actually used in the measured evidence: plain /tmp (5 bytes).
+RUN_TMPDIR_FALLBACK="/tmp"
 
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
@@ -120,11 +122,12 @@ resolve_go() {
 }
 
 ensure_layout() {
-  # Short TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the
-  # only base that fits the 47-char test name's socket under 108).
-  # Created here at run start, removed with the run by cleanup_run_tmp.
-  # The per-run /home/valon/wakil/t/<id> dir is created too (for the
-  # keep-last-5 bookkeeping) but is NOT used as TMPDIR.
+  # Short TMPDIR base (Block 1; §10.1.4 evidence): /tmp is the measured
+  # base that fits the 47-char test name's socket (94 bytes, test
+  # PASSES). /tmp/wakil-t-<6-char> (17 bytes) leaves it at 109, so it is
+  # created for bookkeeping but only used if the probe passes; the
+  # fallback /tmp is used when it does not. Created at run start,
+  # removed with the run by cleanup_run_tmp.
   $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
 }
 
@@ -237,9 +240,16 @@ check_socket_path() {
   # Worst-case suffix: 10 decimal digits (observed on the testbed).
   probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
-  # RUN_TMPDIR is already the proven-short base (/tmp/wakil-t-<6char>);
-  # if the probe still exceeds 108 the testbed tree changed shape and the
-  # run must stop rather than guess.
+  # /tmp/wakil-t-<6char> (17 bytes) still leaves the 47-char test name's
+  # socket at 109 (>= 108; measured in the harness run). Fall back to the
+  # measured-evidence base /tmp (5 bytes) and re-measure; if that still
+  # exceeds 108 the testbed tree changed shape and the run must stop.
+  if [ "$len2" -ge 108 ]; then
+    RUN_TMPDIR="$RUN_TMPDIR_FALLBACK"
+    probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
+    len2="$(printf '%s' "$probe2" | wc -c)"
+    red "TMPDIR $RUN_TMPDIR_PER_RUN too long (>= 108); using measured base $RUN_TMPDIR"
+  fi
   if [ "$len2" -ge 108 ]; then
     die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401) — TMPDIR base $RUN_TMPDIR does not fit"
   fi
