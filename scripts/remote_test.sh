@@ -65,7 +65,8 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=10 $HOST"
 # at /home/valon/wakil. Never use $HOME for the remote tree.
 WAKIL_HOME="/home/valon/wakil"
 WAKIL_GIT_REPO="$WAKIL_HOME/wakil.git"
-WAKIL_BIN="$WAKIL_HOME/bin/hisn-0.6.7"
+WAKIL_BIN_DIR="$WAKIL_HOME/bin"
+WAKIL_BIN="$WAKIL_BIN_DIR/hisn-0.6.7"
 WAKIL_CACHE_GOMOD="$WAKIL_HOME/cache/gomod"
 WAKIL_CACHE_GOBUILD="$WAKIL_HOME/cache/gobuild"
 WAKIL_RUNS_DIR="$WAKIL_HOME/runs"
@@ -104,7 +105,7 @@ resolve_go() {
 }
 
 ensure_layout() {
-  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR && chmod 700 $WAKIL_HOME 2>/dev/null || true"
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR && chmod 700 $WAKIL_HOME 2>/dev/null || true"
 }
 
 quota_gate() {
@@ -144,7 +145,7 @@ sync_tree() {
   # `git ls-files` lists only tracked files, so untracked assets
   # (assets/wakil-braille-big.jpg) never reach the testbed.
   local_head="$(git rev-parse HEAD)"
-  $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN 2>/dev/null; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE"
+  $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN_DIR 2>/dev/null; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE"
   git ls-files -z | tar --null -T - -cf - | $SSH "tar -xf - -C $RUN_DIR"
   $SSH "chmod -R u+w $RUN_DIR"
   red "synced HEAD $local_head -> $RUN_DIR (tracked files only)"
