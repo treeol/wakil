@@ -405,8 +405,21 @@ do_hisn_it() {
     red "shipped .tmp/hisn-shapes -> run checkout"
   fi
   # Quote the -run regex so the remote shell does not split on |.
+  # Status-preserving: the remote test writes to a log and its rc to a
+  # file; the caller reads both back (the old | tail masked failures —
+  # see §11.5). A gate is green only when the remote rc is 0, the ok
+  # count matches, and there is zero FAIL in the log.
   regex_quoted="$(printf '%s' "$regex" | sed 's/\\/\\\\/g; s/\"/\\\"/g')"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/" 2>&1 | tail -n 200
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/ >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  remote_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
+  out_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 200)"
+  printf '%s\n' "$out_body"
+  red "hisn-it: remote rc=$remote_rc (regex: $regex)"
+  if [ "$remote_rc" != "0" ]; then
+    red "FAIL: hisn-it remote tests failed (rc=$remote_rc)"
+  fi
+  fails="$($SSH "grep -c '^--- FAIL:' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
+  red "hisn-it: FAIL lines in log = $fails"
   report_sessions "$sessions_before"
 }
 
