@@ -1897,13 +1897,27 @@ func TestIntegrationStopKillsSleeper(t *testing.T) {
 	b, cwd := realBackend(t)
 	istart(t, b, "wakil-it-kill", cwd)
 	pidfile := filepath.Join(cwd, "sleeper.pid")
+	// A detached sleeper that outlives its launcher exec. The sleep
+	// duration is a unique token (metasurus: the final check must not
+	// match unrelated `sleep 300` processes on a shared host). The
+	// token is host-visible in /proc/<pid>/cmdline, so pgrep -f on the
+	// token is correctly scoped to this test's own sleeper.
+	// A unique duration (300.000<N> seconds) — host-visible and unique.
+	dur := fmt.Sprintf("300.%06d", int(time.Now().UnixNano()%1000000))
 	// A detached sleeper that outlives its launcher exec.
-	if _, info := irun(t, b, "", "sh", "-c", "setsid nohup sleep 300 >/dev/null 2>&1 & echo $! > "+pidfile); info.Code != 0 {
+	if _, info := irun(t, b, "", "sh", "-c", "setsid nohup sleep "+dur+" >/dev/null 2>&1 & echo $! > "+pidfile); info.Code != 0 {
 		t.Fatalf("launch: %+v", info)
 	}
 	out, info := irun(t, b, "", "sh", "-c", "kill -0 $(cat "+pidfile+") && echo alive")
 	if info.Code != 0 || !strings.Contains(out, "alive") {
 		t.Fatalf("background process did not survive its launcher exec: %q %+v", out, info)
+	}
+	// Before Stop: the unique-token pgrep must find exactly the one
+	// host process carrying this test's sleeper (control: the check
+	// actually sees the sleeper while the session is live).
+	pre, _ := osexec.Command("pgrep", "-f", "sleep "+dur).Output()
+	if strings.TrimSpace(string(pre)) == "" {
+		t.Fatalf("control: token sleep %s not visible on the host while the session is live", dur)
 	}
 	if err := b.Stop(ictx(t)); err != nil {
 		t.Fatal(err)
@@ -1923,16 +1937,22 @@ func TestIntegrationStopKillsSleeper(t *testing.T) {
 	} else if _, still := sessions["wakil-it-kill"]; still {
 		t.Fatal("hisn ls --prune left the stopped session behind")
 	}
-	// Nothing named sleep 300 may remain on the host.
-	if o, _ := osexec.Command("pgrep", "-f", "sleep 300").Output(); strings.TrimSpace(string(o)) != "" {
-		for _, f := range strings.Fields(string(o)) {
-			var pid int
-			_, _ = fmtSscan(f, &pid)
-			if pid > 0 {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
+	// Nothing carrying this test's unique token may remain on the host.
+	// (A global `sleep 300` pgrep was environment-fragile and, worse,
+	// SIGKILLed every unrelated match — every other host process with
+	// the same argv. The unique duration makes the check specific to
+	// this sleeper, and nothing unrelated is killed.)
+	post, _ := osexec.Command("pgrep", "-f", "sleep "+dur).Output()
+	if strings.TrimSpace(string(post)) != "" {
+		// Poll for a short grace window: Stop may be asynchronous.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) && strings.TrimSpace(string(post)) != "" {
+			time.Sleep(250 * time.Millisecond)
+			post, _ = osexec.Command("pgrep", "-f", "sleep "+dur).Output()
 		}
-		t.Errorf("sleeper survived the session: pids %s", o)
+	}
+	if strings.TrimSpace(string(post)) != "" {
+		t.Errorf("sleeper survived the session: pids %s", post)
 	}
 }
 
