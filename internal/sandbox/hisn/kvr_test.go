@@ -28,11 +28,11 @@ func TestPlanKVRDefaultService(t *testing.T) {
 	if !p.Add || p.Socket != "/w/.wakil/kvr.sock" {
 		t.Fatalf("%+v", p)
 	}
-	// Block 2: the instance id is truncated to 4 chars so the socket filename
-	// fits sockaddr_un (src/session.rs:401); the first 4 hex chars of the
-	// 128-bit instance token keep per-process uniqueness in practice.
-	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); q.Socket != "/w/.wakil/kvr-ab12.sock" {
-		t.Errorf("a per-process instance gets its own (truncated) socket: %q", q.Socket)
+	// The instance id is NOT truncated: per-process uniqueness is the point
+	// of the per-instance socket (two Wakil processes on one workspace
+	// must not share or unlink each other's socket).
+	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); q.Socket != "/w/.wakil/kvr-ab12cd34.sock" {
+		t.Errorf("a per-process instance gets its own socket: %q", q.Socket)
 	}
 	ex := strings.Join(p.Service.Exec, " ")
 	for _, want := range []string{"/usr/bin/env", "KVR_SOCKET_PATH=/w/.wakil/kvr.sock", "KVR_SNAPSHOT_PATH=/w/.wakil/staging.kvr",
@@ -209,7 +209,7 @@ func TestKVRServiceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := b.KVRSocket()
-	if sock != filepath.Join(fe.cwd, ".wakil", "kvr-"+shortInst(b.inst)+".sock") || b.PlannedKVRSocket() != sock {
+	if sock != filepath.Join(fe.cwd, ".wakil", "kvr-"+b.inst+".sock") || b.PlannedKVRSocket() != sock {
 		t.Fatalf("socket = %q (planned %q, instance %q)", sock, b.PlannedKVRSocket(), b.inst)
 	}
 	if err := PingKVR(sock, 2*time.Second); err != nil {
@@ -417,6 +417,24 @@ func TestTwoBackendsOnOneWorkspaceKeepSeparateStores(t *testing.T) {
 	}
 	if err := PingKVR(s1, time.Second); err != nil {
 		t.Errorf("the first instance's socket must survive the second's start: %v", err)
+	}
+}
+
+// TestKVRSocketPathTooLongForSunPath reproduces the testbed path-length
+// failure locally (Block 2): a socket path >= 108 bytes must be reported as
+// staging off with the exact byte length — never a silent "".
+func TestKVRSocketPathTooLongForSunPath(t *testing.T) {
+	bin, _ := filepath.EvalSymlinks("/bin/sh")
+	long := "/tmp/averylongprefixthatexceedstheunixsocketpathlimitfortesting12345678901234567890"
+	p, err := planKVR(long, Surface{}, kvrOpts(bin), nil, "ab12cd34")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Socket != "" || p.Add {
+		t.Errorf("a too-long socket path must not plan a service: %+v", p)
+	}
+	if !strings.Contains(p.Note, "sockaddr_un") || !strings.Contains(p.Note, "108") {
+		t.Errorf("the note must name the limit and the byte length: %q", p.Note)
 	}
 }
 

@@ -1526,12 +1526,41 @@ failed with "invalid argument". Fixed by a short `TMPDIR` (commit
 testbed.
 
 **10.1.4 `TestTwoBackendsOnOneWorkspaceKeepSeparateStores` (testbed-only
-failure).** Both backends' `KVRSocket()` come back `""` on the testbed
-while the test passes locally 5/5. `PrepareKVRDir` (`kvr.go:157-194`) sweeps
-`kvr-*.sock` files that no longer answer a PING; two backends sharing one
-workspace race the sweep. Root cause to be proven with host evidence in
-Block 2 (exact bind/listen errors, socket-path byte lengths, and `-p 1` /
-`-parallel 1` results) — a race is not presumed.
+failure) — ROOT CAUSE PROVEN (2026-11-28).** Evidence from the testbed
+run `20261128T173338-125703` (HEAD `c7c08ba`, per-run `TMPDIR`
+`/home/valon/wakil/t/202611`, `-run TestTwoBackends -v`):
+
+- `kvr_test.go:412: KVRSocket path lengths: s1 0 bytes ""; s2 0 bytes ""`,
+  then `kvr_test.go:415: each process needs its own live socket: "" vs ""`.
+  Both backends report empty sockets — `planKVR`'s `>= 108` check turned
+  staging **off**, so no bind was even attempted (no bind/listen error is
+  printed by design; the check pre-empts it).
+- The real socket paths would be 112-116 bytes (the harness probe
+  measured 116 for the 8-char-instance name, 112 for the 4-char
+  truncation): the per-run prefix is 26 bytes, the test-name/subdir
+  middle is ~57 bytes, the `/.wakil/kvr-<inst>.sock` tail is 29 bytes
+  with the full instance. Even the 4-char `shortInst` truncation
+  (16 bytes of tail) left the path at 112 — still `>= 108`, so the check
+  fired correctly and both backends got `""`.
+- It is **not a race**: the failure is deterministic under a long
+  `TMPDIR`, identical on every run. `-p 1`/`-parallel 1` would not
+  change the path length; `-count=5` fails identically. The original
+  "parallel sweep" theory from the `t.Logf` hint was wrong.
+- Fix (committed after this evidence): `planKVR` keeps the full 8-char
+  instance id (per-process uniqueness is the point of the per-instance
+  socket; truncating it weakened uniqueness for no benefit — the
+  workspace prefix dominates the length) and reports the exact byte
+  length when the path is `>= 108`. The local reproduction test
+  `TestKVRSocketPathTooLongForSunPath` (`internal/sandbox/hisn/
+  kvr_test.go`) pins the behaviour: a deliberately long `cwd` must plan
+  no service and the note must name `sockaddr_un` and the 108 limit.
+- Harness side: the per-run `/home/valon/wakil/t/<6-char>` prefix (26
+  bytes) is still too long for the 47-char test name's socket (112-116
+  >= 108). The harness therefore uses the short shared base
+  `/home/valon/wakil/.tmp` (22 bytes) when the probe shows the per-run
+  prefix would exceed the limit, and the probe log records which base
+  was used. Under `/tmp` (5 bytes) the same path is 90 bytes and the
+  test passes locally.
 
 **10.1.5 Harness (committed).** `scripts/remote_test.sh` runs everything
 under `/home/valon/wakil/`: `wakil.git`, `bin/hisn-0.6.7` (sha256-verified

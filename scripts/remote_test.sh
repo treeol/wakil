@@ -86,14 +86,15 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 # Per-run short TMPDIR (Block 1, as briefed): /home/valon/wakil/t/<6-char
 # run id>, created at run start by ensure_layout, removed with the run by
 # cleanup_run_tmp. The 6-char id is taken from RUN_ID so it is
-# collision-proof across runs. Even this 26-byte prefix is too long for the
-# 47-char test name's socket (116 >= 108); the harness measures the real
-# longest path in check_socket_path and stops before testing. The proven
-# short-enough base under /home/valon/wakil is /home/valon/wakil/.tmp
-# (22 bytes); RUN_TMPDIR switches to it only when the probe shows the
-# per-run dir would exceed 108 (see check_socket_path).
+# collision-proof across runs. Proven on the testbed (2026-11-28): even
+# this 26-byte prefix makes the 47-char test name's kvr socket 112-116
+# bytes (>= 108; see §10.1.4), so check_socket_path falls back to the
+# proven-short shared base /home/valon/wakil/.tmp (22 bytes) and logs
+# which base it used. Under /tmp (5 bytes) the same socket is 90 bytes
+# and passes.
 TID="$(printf '%s' "$RUN_ID" | tr -d '-' | cut -c1-6)"
 RUN_TMPDIR="$WAKIL_HOME/t/$TID"
+RUN_TMPDIR_PER_RUN="$RUN_TMPDIR"
 
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
@@ -231,12 +232,23 @@ check_socket_path() {
   probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
   if [ "$len2" -ge 108 ]; then
+    # The per-run prefix is too long for the 47-char test name's socket
+    # (proven §10.1.4: 112-116 bytes). Fall back to the proven-short
+    # shared base and say so in the log; re-measure with the new base.
+    RUN_TMPDIR="/home/valon/wakil/.tmp"
+    probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
+    len2="$(printf '%s' "$probe2" | wc -c)"
+    red "per-run TMPDIR too long (>= 108); using short shared base $RUN_TMPDIR"
+    $SSH "mkdir -p $RUN_TMPDIR"
+  fi
+  if [ "$len2" -ge 108 ]; then
     die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401)"
   fi
   red "kvr socket path (longest): $probe2 ($len2/107 chars)"
 
   red "socket path headroom ok (control.sock $len/107, kvr $len2/107)"
-  red "TMPDIR: $RUN_TMPDIR (per-run, $len2/107 longest socket)"
+  red "TMPDIR: $RUN_TMPDIR (longest socket $len2/107 chars)"
+  $SSH "mkdir -p $RUN_TMPDIR"
 }
 
 list_sessions_now() {
