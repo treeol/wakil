@@ -377,11 +377,16 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved until pruned
 	// (hisn 0.4.1+), so `hisn run --name` would refuse ("name ... is already
-	// in use", exit 125). Wakil no longer prunes automatically: prune is not
-	// scoped to the caller's runtime root, so it sweeps every dead dir on the
-	// user's account. A dead leftover of this very chat id is replaced by
-	// `hisn run --session-id` (hisn itself handles it); a foreign dead dir is
-	// not Wakil's to clean.
+	// in use", exit 125). Wakil no longer calls `hisn ls --prune` (not
+	// scoped to the caller's root). Instead, remove the specific dead dirs
+	// that block this start: those with our id or holding our name.
+	for _, e := range sessions {
+		if (e.ID == s.ID || e.Name == name) && e.Ended() {
+			if dir := e.Dir; dir != "" {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
 
 	startNet := "host"
 	if b.opts.Surface.Network == "open" {
