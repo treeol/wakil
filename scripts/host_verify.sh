@@ -23,13 +23,11 @@
 #   - TestSelectionRawMiddle (internal/tui, -race): known-flaky note at
 #     docs/plans/detached-exec.md:1998. Not reproduced in 0.8.15 Block 4.
 #   - TestSelectionWheelMidDrag (internal/tui, -race): failed once on the
-#     0.8.14 PR CI under -race; fixed in 0.8.15 (poll to middle before
-#     capturing base, commit 67ebe5a). Never reproduced 100 loaded runs locally.
-#     The CI failure log line was not retrievable from the retained PR log.
-# The one-rerun rule is implemented by the caller that sees the failure
-# (scripts/remote_test.sh reruns only the failing test with the same flags);
-# the tui-screen check below stays -count=1 once. CI job re-runs do not count
-# toward the one rerun.
+#     0.8.14 PR CI under -race; hardened in 0.8.15 by reading (poll to
+#     middle before capturing base, 67ebe5a). Never reproduced in 100 loaded
+#     runs locally; original CI failure unconfirmed (no log line retrieved).
+# Re-runs are NOT implemented in scripts/remote_test.sh or here; CI re-run
+# policy is a human decision, not a scripted rerun.
 #
 # ---------------------------------------------------------------------------
 # Testbed (scripts/remote_test.sh host-verify, 0.8.15): this script runs
