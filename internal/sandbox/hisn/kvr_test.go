@@ -26,7 +26,7 @@ func TestPlanKVRDefaultService(t *testing.T) {
 	// NOT under the workspace: a long workspace or TMPDIR tree must never
 	// reach the socket path. Create a short real runtime dir so kvrRuntimeDir
 	// accepts it (exists, mode 0700, owned by the user).
-	rtBase, err := os.MkdirTemp("", "rt")
+	rtBase, err := os.MkdirTemp("/tmp", "r")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,10 +89,9 @@ func TestPlanKVRDefaultService(t *testing.T) {
 func TestKVRSocketPathFitsWithLongTMPDIR(t *testing.T) {
 	// A long runtime dir is still the ONLY input to the length: the socket is
 	// len(runtime) + 26, so it fits under 64 bytes typical and binds.
-	// Create a short runtime dir (kvrRuntimeDir checks existence, mode, owner).
-	// Use a very short prefix to keep the path under 64 bytes even with a
-	// long TMPDIR prefix (/tmp/wakwa-XXXXXX is already 16 bytes).
-	rtDir, err := os.MkdirTemp("", "r")
+	// Create a short runtime dir directly under /tmp (not under TMPDIR which
+	// may already be long). kvrRuntimeDir checks existence, mode, owner.
+	rtDir, err := os.MkdirTemp("/tmp", "r")
 	if err != nil {
 		t.Fatal(err)
 	}
