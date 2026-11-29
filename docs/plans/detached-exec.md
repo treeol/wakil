@@ -2136,8 +2136,8 @@ commit after it (the Block 3-4 results doc). The release workflow
 `on.push.tags: ["v*"]` (line 7), `permissions: {}`, concurrency
 `group: release, cancel-in-progress: false` (lines 10-13) — never from
 branch pushes. `tag.gpgsign = true` is set in `git config`, so
-`git tag -a` produces a signed tag; still verify with `git tag -v
-v0.8.14` before pushing. Signed tag via `git tag -a v0.8.14 -m "Wakil
+`git tag -a` produces a signed tag; still verify with `git tag -v v0.8.14`
+before pushing. Signed tag via `git tag -a v0.8.14 -m "Wakil
 v0.8.14" <sha>` (matching the 0.8.13 message "Wakil v0.8.13" — the
 plan's earlier draft read "wakil 0.8.14" and was corrected).
 
