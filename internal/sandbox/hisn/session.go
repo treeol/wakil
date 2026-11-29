@@ -394,7 +394,9 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// the session is under a different root than the current env).
 	staleDir := filepath.Join(root, s.ID)
 	if _, err := os.Stat(staleDir); err == nil {
-		_ = os.RemoveAll(staleDir)
+		if rmErr := os.RemoveAll(staleDir); rmErr != nil {
+			fmt.Fprintf(os.Stderr, "hisn: startLocked: failed to remove stale dir %q: %v\n", staleDir, rmErr)
+		}
 	}
 
 	startNet := "host"
