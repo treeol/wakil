@@ -1,6 +1,7 @@
 package hisn
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -868,4 +869,66 @@ func (f *fakeEnv) addForeignSession(id string) {
 		f.t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "policy"), []byte(`hostname = "someone-else"`), 0o600)
+}
+
+// TestNoAutomaticPrune proves that no product path (Open, Start, Stop, Close,
+// Reconcile) issues `hisn ls --prune`. The fake logs every call to calls.log;
+// the test reads the log and asserts no `ls --prune` line appears.
+func TestNoAutomaticPrune(t *testing.T) {
+	fe := newFakeEnv(t)
+	bin, _ := filepath.EvalSymlinks("/bin/sh")
+	b := kvrBackend(t, fe, bin, nil)
+	// Open already called Reconcile (via openWith → Open). Check the log.
+	calls := fakeCalls(t, fe.state)
+	for _, c := range calls {
+		if strings.Contains(c, "--prune") {
+			t.Errorf("Open/Reconcile issued ls --prune: %s", c)
+		}
+	}
+	// Start a session.
+	if err := startChat(t, b, fe, "np1"); err != nil {
+		t.Fatal(err)
+	}
+	calls = fakeCalls(t, fe.state)
+	for _, c := range calls {
+		if strings.Contains(c, "--prune") {
+			t.Errorf("Start issued ls --prune: %s", c)
+		}
+	}
+	// Stop the session.
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	calls = fakeCalls(t, fe.state)
+	for _, c := range calls {
+		if strings.Contains(c, "--prune") {
+			t.Errorf("Stop issued ls --prune: %s", c)
+		}
+	}
+	// Close the backend.
+	if err := b.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls = fakeCalls(t, fe.state)
+	for _, c := range calls {
+		if strings.Contains(c, "--prune") {
+			t.Errorf("Close issued ls --prune: %s", c)
+		}
+	}
+}
+
+// fakeCalls reads the fake hisn's calls.log and returns each line.
+func fakeCalls(t *testing.T, state string) []string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(state, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l != "" {
+			lines = append(lines, l)
+		}
+	}
+	return lines
 }

@@ -1926,16 +1926,11 @@ func TestIntegrationStopKillsSleeper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// hisn 0.4.0 keeps the directory of a stopped session (audited) until
-	// `hisn ls --prune`: ended means not live and state stopped.
+	// hisn 0.4.0 keeps the directory of a stopped session (audited).
+	// Wakil no longer prunes: the stopped dir stays. Ended means not
+	// live and state stopped.
 	if e, still := sessions["wakil-it-kill"]; still && (e.Live() || !e.Stopped()) {
 		t.Fatalf("session survived Stop: %+v", e)
-	}
-	b.prune(ictx(t))
-	if sessions, err = b.listSessions(ictx(t)); err != nil {
-		t.Fatal(err)
-	} else if _, still := sessions["wakil-it-kill"]; still {
-		t.Fatal("hisn ls --prune left the stopped session behind")
 	}
 	// Nothing carrying this test's unique token may remain on the host.
 	// (A global `sleep 300` pgrep was environment-fragile and, worse,
@@ -1986,11 +1981,13 @@ func TestIntegrationOrphanReconcile(t *testing.T) {
 	if e, still := sessions["wakil-it-orphan"]; still && (e.Live() || !e.Stopped()) {
 		t.Fatalf("orphan session was not reaped: %+v", e)
 	}
-	b2.prune(ictx(t))
+	// Wakil no longer prunes automatically. The stopped orphan dir stays
+	// until the user prunes or the next Start replaces it by id. Verify the
+	// session is stopped but the dir may still exist.
 	if sessions, err = b2.listSessions(ictx(t)); err != nil {
 		t.Fatal(err)
-	} else if _, still := sessions["wakil-it-orphan"]; still {
-		t.Fatal("hisn ls --prune left the stopped orphan behind")
+	} else if e, still := sessions["wakil-it-orphan"]; still && e.Live() {
+		t.Fatalf("orphan session is still live after reconcile: %+v", e)
 	}
 }
 
@@ -2016,7 +2013,6 @@ func TestIntegrationStartRefusesForeignSession(t *testing.T) {
 			_ = foreign.Process.Kill()
 			<-fdone
 		}
-		_ = osexec.Command(b.opts.Binary, "ls", "--prune").Run()
 	})
 	deadline := time.Now().Add(10 * time.Second)
 	for {

@@ -312,15 +312,16 @@ func (b *Backend) killSession(ctx context.Context, id, token string) error {
 	return fmt.Errorf("hisn session %s did not terminate", id)
 }
 
-// prune runs `hisn ls --prune`: hisn itself archives and removes every
-// provably dead session directory (stopped or crashed: socket refused AND
-// supervisor gone, checked twice) and repairs its name index. No live session
-// is touched. Best effort and bounded: a failure only leaves a directory for
-// the next prune.
-func (b *Backend) prune(ctx context.Context) {
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+// killStaleDir removes a dead session directory by id: `hisn kill --session
+// id` on a stale dir (socket refused AND supervisor gone) removes it and exits
+// 0 (hisn 0.2.1). This is NOT `hisn ls --prune`: it targets one exact id, not
+// every dead dir on the user's account. Best effort and bounded: a failure
+// leaves the dir for the next Start (which replaces it by id) or the user.
+func (b *Backend) killStaleDir(ctx context.Context, id string) error {
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, _ = b.output(pctx, false, "ls", "--prune")
+	_, err := b.output(kctx, false, "kill", "--session", id)
+	return err
 }
 
 // startLocked creates the session. Caller holds the state lock.
@@ -376,17 +377,11 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved until pruned
 	// (hisn 0.4.1+), so `hisn run --name` would refuse ("name ... is already
-	// in use", exit 125). `hisn ls --prune` archives it and frees the name;
-	// it removes provably dead directories only.
-	needPrune := false
-	for _, e := range sessions {
-		if (e.ID == s.ID || e.Name == name) && e.Ended() {
-			needPrune = true
-		}
-	}
-	if needPrune {
-		b.prune(ctx)
-	}
+	// in use", exit 125). Wakil no longer prunes automatically: prune is not
+	// scoped to the caller's runtime root, so it sweeps every dead dir on the
+	// user's account. A dead leftover of this very chat id is replaced by
+	// `hisn run --session-id` (hisn itself handles it); a foreign dead dir is
+	// not Wakil's to clean.
 
 	startNet := "host"
 	if b.opts.Surface.Network == "open" {
@@ -991,11 +986,12 @@ func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 		return false
 	}
 	// After the reap the dir is dead by construction (socket refused,
-	// supervisor gone): hisn 0.4.0 reports it crashed and keeps its name
-	// reserved. `hisn ls --prune` archives and removes it and frees the name.
-	// Best effort here: a leftover is also caught by the next Start and
-	// Reconcile, both of which prune.
-	b.prune(context.Background())
+	// supervisor gone). Wakil cleans up only the session it started, by exact
+	// id — never `hisn ls --prune` (not scoped to the caller's root). `hisn
+	// kill --session` on a stale dir removes it and exits 0 (hisn 0.2.1).
+	if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
+		fmt.Fprintf(errWriter, "hisn: failed start of %s: could not clean stale dir: %v\n", rec.ID, err)
+	}
 	b.removeRecord(rec.ID)
 	return true
 }
@@ -1050,10 +1046,8 @@ func (b *Backend) stopLocked(ctx context.Context, l *live) error {
 	// After OUR supervisor is reaped, a `live` socket on the id is a
 	// REPLACEMENT by a foreign session: leave it alone (the id is no longer
 	// ours). A "stopped" directory is the intended end state of `hisn stop`:
-	// it stays, audited, until `hisn ls --prune` archives it (next Start or
-	// Reconcile). Only a CRASHED directory (the supervisor died before it could
-	// record the stop) is pruned now, so its name is free for the next session;
-	// a "stopping" one is hisn's own transition and is left alone.
+	// it stays, audited. Wakil no longer prunes, so a stopped/crashed dir
+	// is left for the user to prune or the next Start to replace by id.
 	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), b.stopWait)
 	state, serr := b.sessionState(sctx, l.id)
 	scancel()
@@ -1062,7 +1056,12 @@ func (b *Backend) stopLocked(ctx context.Context, l *live) error {
 		case "live":
 			fmt.Fprintf(errWriter, "hisn: session %s answers on its socket after our supervisor exited; a foreign session, not touched\n", l.id)
 		case "crashed", "stale":
-			b.prune(ctx)
+			// Our supervisor is gone and the dir is dead. Clean it up by
+			// exact id — NOT `hisn ls --prune` (not scoped to the caller's
+			// root). `hisn kill --session` on a stale dir removes it.
+			if err := b.killStaleDir(ctx, l.id); err != nil {
+				fmt.Fprintf(errWriter, "hisn: session %s: could not clean stale dir: %v\n", l.id, err)
+			}
 		}
 	}
 	b.removeRecord(l.id)
@@ -1120,16 +1119,14 @@ func (b *Backend) stopDetached(ctx context.Context, id, token string, sup *super
 	return nil
 }
 
-// Reconcile cleans up sessions left behind by dead Wakil processes. First
-// `hisn ls --prune` (0.2.1): hisn itself removes every provably stale dir
-// (socket refused AND supervisor pid gone or starttime-mismatched, checked
-// twice 300 ms apart, fd-relative, owner-checked, runtime-root confined) —
-// no live session is touched, only dead directories, so no owner record is
-// needed for it. Then the owner-record reconcile: only sessions with an
-// owner record whose process is gone are touched; sessions without a record
-// (other tools, other users of hisn) are never killed.
+// Reconcile cleans up sessions left behind by dead Wakil processes. Only
+// sessions with an owner record whose process is gone are touched; sessions
+// without a record (other tools, other users of hisn) are never killed.
+// Wakil no longer runs `hisn ls --prune` automatically: prune is not scoped
+// to the caller's runtime root and would sweep every dead dir on the user's
+// account. Dead dirs are left for the user to prune or the next Start to
+// replace by id.
 func (b *Backend) Reconcile(ctx context.Context) error {
-	b.prune(ctx)
 	return b.withLock(func() error {
 		var errs []error
 		for _, id := range b.listRecordIDs() {
@@ -1173,9 +1170,9 @@ func (b *Backend) reconcileOneLocked(ctx context.Context, r record) error {
 	if !present || !ent.Live() {
 		// Deliberately NOT removing a non-live directory here: unlike Stop, no
 		// supervisor of ours was reaped in this process, so it could belong to a
-		// foreign session that is still starting (no socket yet). `hisn ls
-		// --prune` (Reconcile) removes directories hisn itself proves dead; a
-		// stopped one waits for it, and the next Start of the id replaces it.
+		// foreign session that is still starting (no socket yet). Wakil no
+		// longer prunes; a stopped dir waits for the user or the next Start of
+		// the id to replace it.
 		b.removeRecord(r.ID)
 		return nil
 	}
@@ -1214,9 +1211,11 @@ func (b *Backend) reconcileNamedLocked(ctx context.Context, r record) error {
 			}
 		}
 	}
-	// The supervisor is gone: its directory is dead, and `hisn ls --prune`
-	// archives and removes it (provably dead directories only).
-	b.prune(ctx)
+	// The supervisor is gone: its directory is dead. Clean it up by exact id
+	// — NOT `hisn ls --prune` (not scoped to the caller's root).
+	if err := b.killStaleDir(ctx, r.ID); err != nil {
+		fmt.Fprintf(errWriter, "hisn: session %s: could not clean stale dir: %v\n", r.ID, err)
+	}
 	b.removeRecord(r.ID)
 	return nil
 }

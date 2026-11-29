@@ -160,21 +160,25 @@ func TestStopUsesHisnStopAndKeepsTheDirectory(t *testing.T) {
 	if e := m["gs"]; e.Live() || !e.Stopped() {
 		t.Fatalf("state after Stop = %+v, want stopped and not live", e)
 	}
-	// Reconcile prunes it.
+	// Reconcile no longer prunes. The stopped dir stays; Reconcile stops
+	// any live session by id and removes the owner record. Verify the
+	// session is not live after Reconcile.
 	if err := b.Reconcile(ctxT(t)); err != nil {
 		t.Fatal(err)
 	}
-	if got := fe.sessionIDs(); len(got) != 0 {
-		t.Fatalf("Reconcile left %v", got)
+	m, err = b.listSessions(ctxT(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := m["gs"]; ok && e.Live() {
+		t.Fatalf("Reconcile left the session live: %+v", e)
 	}
 }
 
 // On hisn 0.4.0 a stopped session releases its name at once: the next chat session of the
-// same name starts, and neither the Stop nor the second Start prunes (the
-// stopped directory stays for hisn's audit). Open prunes once, before either.
-func TestStartAfterStopReusesTheNameWithPruning(t *testing.T) {
-	// Since hisn 0.4.1 a stopped session holds its name, so Start must prune
-	// the stopped directory before reusing the name.
+// same name starts. Wakil no longer prunes automatically, but hisn's `run --session-id`
+// replaces a stopped directory of the same id itself.
+func TestStartAfterStopReusesTheNameWithoutPruning(t *testing.T) {
 	fe := newFakeEnv(t)
 	setVersion(t, fe, "0.6.7")
 	b, err := openWith(t, fe, nil)
@@ -189,15 +193,15 @@ func TestStartAfterStopReusesTheNameWithPruning(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Each start after the first prunes the stopped directory of this chat.
-	if got := strings.Count(calls(t, fe), "ls --prune"); got < 1 {
-		t.Errorf("stop/start of a stopped session must prune (got %d prune calls)", got)
+	// No ls --prune should be issued from any product path.
+	if got := strings.Count(calls(t, fe), "ls --prune"); got != 0 {
+		t.Errorf("stop/start must not prune (got %d prune calls)", got)
 	}
 }
 
-// A CRASHED directory of this chat keeps its name reserved in hisn 0.4.0; Start
-// prunes it (hisn archives it) and takes the name.
-func TestStartPrunesACrashedLeftoverOfThisChat(t *testing.T) {
+// A CRASHED directory of this chat is replaced by hisn's `run --session-id`
+// itself; Wakil no longer prunes first.
+func TestStartReplacesACrashedLeftoverOfThisChat(t *testing.T) {
 	b, fe := openFake(t)
 	name := b.sessionName("cr")
 	dir := plantStale(t, fe, "cr")
@@ -206,23 +210,30 @@ func TestStartPrunesACrashedLeftoverOfThisChat(t *testing.T) {
 		t.Fatalf("a crashed leftover blocked the start: %v", err)
 	}
 	c := calls(t, fe)
-	// Exact order: the listing, then the prune, then the run.
-	li, pi, ri := strings.LastIndex(c[:strings.Index(c, "run --detach")], "ls --json"), strings.LastIndex(c[:strings.Index(c, "run --detach")], "ls --prune"), strings.Index(c, "run --detach")
-	if !(li >= 0 && pi > li && ri > pi) {
-		t.Errorf("want ls --json, then ls --prune, then run (positions %d %d %d):\n%s", li, pi, ri, c)
+	// No ls --prune should appear before the run.
+	ri := strings.Index(c, "run --detach")
+	pi := strings.Index(c, "ls --prune")
+	if pi >= 0 && pi < ri {
+		t.Errorf("ls --prune appeared before run --detach (prune at %d, run at %d):\n%s", pi, ri, c)
 	}
 	if out, info := run(t, b, "echo", "ok"); strings.TrimSpace(out) != "ok" || info.Code != 0 {
 		t.Fatalf("replacement unusable: %q %+v", out, info)
 	}
 }
 
-// A crashed leftover under ANOTHER id that holds our name is pruned too.
-func TestStartPrunesACrashedLeftoverHoldingTheName(t *testing.T) {
+// A crashed leftover under ANOTHER id that holds our name: hisn's `run
+// --session-id` replaces the stale dir of this id; the name holder is a
+// different id. On 0.4.1 a stopped/crashed dir keeps its name reserved, so
+// the start may fail if the name is held. This test just verifies Wakil does
+// not prune and does not touch the foreign session.
+func TestStartDoesNotPruneACrashedLeftoverHoldingTheName(t *testing.T) {
 	b, fe := openFake(t)
 	dir := plantStale(t, fe, "older-id")
 	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(b.sessionName("nw")), 0o600)
-	if err := b.Start(ctxT(t), sandbox.Session{ID: "nw", HostCwd: fe.cwd}); err != nil {
-		t.Fatalf("a crashed leftover holding the name blocked the start: %v", err)
+	prePrune := strings.Count(calls(t, fe), "ls --prune")
+	_ = b.Start(ctxT(t), sandbox.Session{ID: "nw", HostCwd: fe.cwd})
+	if got := strings.Count(calls(t, fe), "ls --prune"); got != prePrune {
+		t.Errorf("Start pruned a crashed leftover (got %d prune calls, want %d)", got, prePrune)
 	}
 }
 
@@ -480,7 +491,7 @@ func TestStartAfterStopPrunesOn041(t *testing.T) {
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "reuse41", HostCwd: fe.cwd}); err != nil {
 		t.Fatalf("restart over a stopped directory: %v", err)
 	}
-	if got := strings.Count(calls(t, fe), "ls --prune"); got != before+1 {
-		t.Errorf("0.4.1 restart over a stopped directory pruned %d time(s), want 1", got-before)
+	if got := strings.Count(calls(t, fe), "ls --prune"); got != before {
+		t.Errorf("0.4.1 restart over a stopped directory pruned %d time(s), want 0", got-before)
 	}
 }

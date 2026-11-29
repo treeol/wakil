@@ -433,11 +433,11 @@ type Risk struct {
 // capability) and reconciliation of orphaned sessions. A failed preflight is
 // an error; there is never a fallback.
 //
-// opts.SkipReconcile defers the orphan reconcile (the `hisn ls --prune` sweep
-// plus the owner-record pass): the caller runs b.Reconcile later, after the
-// first prompt, so the sweep is off the start path. Failed preflight still
-// aborts — that check is cheap and mandatory. Reconcile itself never blocks a
-// working session, so deferring it is safe.
+// opts.SkipReconcile defers the orphan reconcile (the owner-record pass):
+// the caller runs b.Reconcile later, after the first prompt, so the pass
+// is off the start path. Failed preflight still aborts — that check is
+// cheap and mandatory. Reconcile itself never blocks a working session,
+// so deferring it is safe.
 func Open(ctx context.Context, opts Options) (*Backend, error) {
 	b, err := New(opts)
 	if err != nil {
@@ -463,7 +463,7 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 	if opts.SkipReconcile {
 		return b, nil
 	}
-	endRec := timeline.Begin("hisn reconcile (ls --prune, orphans)")
+	endRec := timeline.Begin("hisn reconcile (orphans)")
 	err = b.Reconcile(ctx)
 	endRec()
 	if err != nil {

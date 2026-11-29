@@ -20,10 +20,9 @@ import (
 //
 // Scope: per test, exactly the names of that test's backend (the name prefix
 // "wakil-<key>-" where key hashes the test's own t.TempDir() workspace); in
-// the sweep, the ids the suite uses (wakil-it-*, toolpath-*). Pruning is by
-// name prefix on hisn >= 0.4.1; on 0.4.0, and for unnamed sessions, it falls
-// back to `hisn ls --prune`, which archives every PROVABLY DEAD directory of
-// the user (never a live one) — the same prune Wakil runs at every start.
+// the sweep, the ids the suite uses (wakil-it-*, toolpath-*). Wakil stops
+// only the sessions it started, by exact id. No `hisn ls --prune` is issued
+// from any test or product path.
 
 // itSweepPrefixes are the session ids the integration tests use.
 var itSweepPrefixes = []string{"wakil-it-", "toolpath-"}
@@ -92,21 +91,13 @@ func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) (
 	if err != nil {
 		return nil, err
 	}
-	unnamed, matched := false, false
 	for _, s := range list {
 		if !match(s) {
 			continue
 		}
-		matched = true
-		if s.Name == "" {
-			unnamed = true
-		}
 		if !s.over() {
 			_ = osexec.CommandContext(ctx, bin, "stop", "--session", s.ID).Run()
 		}
-	}
-	if !matched {
-		return nil, nil
 	}
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		list, err = itList(ctx, bin)
@@ -121,13 +112,6 @@ func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) (
 		}
 		if !pending || time.Now().After(end) {
 			break
-		}
-	}
-	if !itSupportsNamePrefix(ctx, bin) || unnamed || len(prefixes) == 0 {
-		_ = osexec.CommandContext(ctx, bin, "ls", "--prune").Run()
-	} else {
-		for _, p := range prefixes {
-			_ = osexec.CommandContext(ctx, bin, "ls", "--prune", "--name-prefix", p).Run()
 		}
 	}
 	if list, err = itList(ctx, bin); err != nil {
