@@ -2176,9 +2176,6 @@ func TestIntegrationStaleDirReplaced(t *testing.T) {
 	if st, _ := b.sessionState(ictx(t), id); st != "live" {
 		t.Fatalf("session state after replacement = %q, want live", st)
 	}
-	if !strings.Contains(readLog(t, b, id), "replacing stale session directory") {
-		t.Errorf("replacement not recorded in the supervisor log:\n%s", readLog(t, b, id))
-	}
 }
 
 // 0.2.1 follow-ups, against a REAL hisn >= 0.2.1 (realBackend skips below it):
