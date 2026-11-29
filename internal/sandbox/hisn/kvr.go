@@ -74,13 +74,20 @@ func socketDirFor(cwd, sock string) string {
 // (src/session.rs:42-48), causing Wakil and hisn to disagree on where
 // session.json lives.
 func kvrRuntimeDir() string {
-	if v := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(v) {
-		if fi, err := os.Stat(v); err == nil && fi.IsDir() && fi.Mode().Perm() == 0o700 {
-			if fi.Sys() != nil {
+	return kvrRuntimeDirForEnv(os.Environ())
+}
+
+// kvrRuntimeDirForEnv is kvrRuntimeDir with an explicit env slice (for tests
+// that set Options.Env instead of os.Environ).
+func kvrRuntimeDirForEnv(env []string) string {
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && filepath.IsAbs(v) {
+			if fi, err := os.Stat(v); err == nil && fi.IsDir() {
 				if stat, ok := fi.Sys().(*syscall.Stat_t); ok && stat.Uid == uint32(os.Getuid()) {
 					return filepath.Clean(v)
 				}
 			}
+			break
 		}
 	}
 	return filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))

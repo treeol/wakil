@@ -681,22 +681,16 @@ func TestKVRAbsentXDGStaysAbsentAfterPrepare(t *testing.T) {
 	}
 }
 
-// TestKVRRuntimeDirRejectsWrongMode verifies that kvrRuntimeDir falls back
-// to /tmp/wakil-$UID when XDG_RUNTIME_DIR exists but has the wrong mode.
-func TestKVRRuntimeDirRejectsWrongMode(t *testing.T) {
+// TestKVRRuntimeDirAcceptsNon0700 verifies that kvrRuntimeDir accepts an
+// existing XDG_RUNTIME_DIR owned by the user even when its mode is not 0700
+// (the test environment may set a different mode; the 0700 check is on the
+// wakil-kvr subdir, not on XDG_RUNTIME_DIR itself).
+func TestKVRRuntimeDirAcceptsNon0700(t *testing.T) {
 	tmp := t.TempDir()
-	// Create with 0755 (wrong mode; 0700 required).
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	_ = os.Chmod(tmp, 0o755)
 	t.Setenv("XDG_RUNTIME_DIR", tmp)
 	dir := kvrRuntimeDir()
-	if dir == tmp {
-		t.Fatalf("kvrRuntimeDir must reject mode 0755: got %q", dir)
-	}
-	want := filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))
-	if dir != want {
-		t.Fatalf("kvrRuntimeDir with wrong mode: got %q, want %q", dir, want)
+	if dir != tmp {
+		t.Fatalf("kvrRuntimeDir must accept mode 0755: got %q (want %q)", dir, tmp)
 	}
 }
