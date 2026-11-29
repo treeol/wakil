@@ -32,42 +32,39 @@ func TestMain(m *testing.M) {
 	if os.Getenv(parentHelperEnv) != "" {
 		os.Exit(parentHelperMain())
 	}
+	flag.Parse() // integrationRun reads -test.run
 	// Per-package XDG_RUNTIME_DIR and XDG_STATE_HOME: each test package
 	// that starts hisn sessions gets its own runtime and state roots under
 	// its own temp dir, so sessions never touch /tmp/hisn-$UID or another
 	// package's sessions. Created 0700 so the kvr runtime-dir check passes.
 	if integrationRun() {
-		if rt := os.Getenv("XDG_RUNTIME_DIR"); rt == "" || !filepath.IsAbs(rt) || rt == filepath.Join("/tmp", "hisn-"+strconv.Itoa(os.Getuid())) {
-			tmp, err := os.MkdirTemp("", "hisn-it-rt")
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "hisn: cannot create temp runtime dir: %v\n", err)
-				os.Exit(1)
-			}
-			rt = filepath.Join(tmp, "rt")
-			if err := os.MkdirAll(rt, 0o700); err != nil {
-				fmt.Fprintf(os.Stderr, "hisn: cannot create XDG_RUNTIME_DIR: %v\n", err)
-				os.Exit(1)
-			}
-			_ = os.Chmod(rt, 0o700)
-			_ = os.Setenv("XDG_RUNTIME_DIR", rt)
-			defer os.RemoveAll(tmp)
+		rtTmp, err := os.MkdirTemp("", "hisn-it-rt")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hisn: cannot create temp runtime dir: %v\n", err)
+			os.Exit(1)
 		}
-		if st := os.Getenv("XDG_STATE_HOME"); st == "" || !filepath.IsAbs(st) {
-			tmp, err := os.MkdirTemp("", "hisn-it-state")
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "hisn: cannot create temp state dir: %v\n", err)
-				os.Exit(1)
-			}
-			st = filepath.Join(tmp, "state")
-			if err := os.MkdirAll(st, 0o700); err != nil {
-				fmt.Fprintf(os.Stderr, "hisn: cannot create XDG_STATE_HOME: %v\n", err)
-				os.Exit(1)
-			}
-			_ = os.Setenv("XDG_STATE_HOME", st)
-			defer os.RemoveAll(tmp)
+		rt := filepath.Join(rtTmp, "rt")
+		if err := os.MkdirAll(rt, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "hisn: cannot create XDG_RUNTIME_DIR: %v\n", err)
+			os.Exit(1)
 		}
+		_ = os.Chmod(rt, 0o700)
+		_ = os.Setenv("XDG_RUNTIME_DIR", rt)
+		defer os.RemoveAll(rtTmp)
+
+		stateTmp, err := os.MkdirTemp("", "hisn-it-state")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hisn: cannot create temp state dir: %v\n", err)
+			os.Exit(1)
+		}
+		st := filepath.Join(stateTmp, "state")
+		if err := os.MkdirAll(st, 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "hisn: cannot create XDG_STATE_HOME: %v\n", err)
+			os.Exit(1)
+		}
+		_ = os.Setenv("XDG_STATE_HOME", st)
+		defer os.RemoveAll(stateTmp)
 	}
-	flag.Parse() // integrationRun reads -test.run
 	if left, err := sweepITSessions(); err != nil || len(left) > 0 {
 		fmt.Fprintf(os.Stderr, "hisn: integration leftovers before the run: %v %v\n", left, err)
 	}
