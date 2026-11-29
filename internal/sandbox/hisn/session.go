@@ -724,15 +724,28 @@ func openRefusalLine(out string) string {
 // runtimeRoots mirrors hisn's session-directory candidates, in preference order:
 // $XDG_RUNTIME_DIR/hisn, then /tmp/hisn-$UID. XDG_RUNTIME_DIR is read from the
 // environment hisn is actually given (see clientEnvAllow), not Wakil's own.
+// Each root is included only if its parent directory exists, mirroring hisn
+// v0.6.7's pick_root (src/session.rs:42-48): the first candidate whose
+// parent exists wins. This prevents a mismatch where Wakil reads a root whose
+// parent does not exist on disk while hisn picks a different one.
 func (b *Backend) runtimeRoots() []string {
 	var roots []string
 	for _, kv := range b.baseEnv() {
 		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && strings.HasPrefix(v, "/") {
-			roots = append(roots, filepath.Join(v, "hisn"))
+			root := filepath.Join(v, "hisn")
+			if parent := filepath.Dir(root); parentExists(parent) {
+				roots = append(roots, root)
+			}
 			break
 		}
 	}
 	return append(roots, fmt.Sprintf("/tmp/hisn-%d", os.Getuid()))
+}
+
+// parentExists reports whether dir exists and is a directory.
+func parentExists(dir string) bool {
+	fi, err := os.Stat(dir)
+	return err == nil && fi.IsDir()
 }
 
 // primaryRuntimeRoot is where THIS instance's session directory lives (the

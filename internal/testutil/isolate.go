@@ -55,11 +55,24 @@ func Main(m *testing.M) int {
 	for _, d := range []string{home, data, filepath.Join(tmp, "config"), filepath.Join(tmp, "cache")} {
 		_ = os.MkdirAll(d, 0o700)
 	}
+	// Per-process XDG_RUNTIME_DIR and XDG_STATE_HOME under the temp tree,
+	// so each test package gets its own hisn runtime and state roots. Created
+	// 0700 so the kvr runtime-dir check (mode 0700, owner-checked) passes.
+	rtDir := filepath.Join(tmp, "rt")
+	stateDir := filepath.Join(tmp, "state-home")
+	for _, d := range []string{rtDir, stateDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			fmt.Fprintf(report, "testutil: cannot create XDG dir %s: %v\n", d, err)
+		}
+		_ = os.Chmod(d, 0o700)
+	}
 	for k, v := range map[string]string{
 		"HOME":                 home,
 		"XDG_DATA_HOME":        data,
 		"XDG_CONFIG_HOME":      filepath.Join(tmp, "config"),
 		"XDG_CACHE_HOME":       filepath.Join(tmp, "cache"),
+		"XDG_RUNTIME_DIR":      rtDir,
+		"XDG_STATE_HOME":       stateDir,
 		"WAKIL_SESSIONS_DIR":   sessions,
 		"WAKIL_HISTORY_FILE":   "", // unset below: XDG_DATA_HOME already redirects it
 		"WAKIL_REPO_STATE_DIR": "",

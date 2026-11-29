@@ -2,6 +2,7 @@ package hisn
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,15 +24,21 @@ func kvrOpts(bin string) KVROptions {
 func TestPlanKVRDefaultService(t *testing.T) {
 	// The default socket lives under the runtime dir (<runtime>/wakil-kvr/…),
 	// NOT under the workspace: a long workspace or TMPDIR tree must never
-	// reach the socket path. XDG_RUNTIME_DIR is set for this test so the
-	// runtime dir is deterministic.
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	// reach the socket path. Create a short real runtime dir so kvrRuntimeDir
+	// accepts it (exists, mode 0700, owned by the user).
+	rtBase, err := os.MkdirTemp("", "rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtBase) })
+	_ = os.Chmod(rtBase, 0o700)
+	t.Setenv("XDG_RUNTIME_DIR", rtBase)
 	bin, _ := filepath.EvalSymlinks("/bin/sh") // under /usr or /bin: visible
 	p, err := planKVR("/w", Surface{}, kvrOpts(bin), nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rtDir := filepath.Join("/run/user/1000", kvrRuntimeDirName)
+	rtDir := filepath.Join(rtBase, kvrRuntimeDirName)
 	wantSock := filepath.Join(rtDir, "kvr.sock")
 	if !p.Add || p.Socket != wantSock {
 		t.Fatalf("%+v (want socket %q)", p, wantSock)
@@ -82,7 +89,14 @@ func TestPlanKVRDefaultService(t *testing.T) {
 func TestKVRSocketPathFitsWithLongTMPDIR(t *testing.T) {
 	// A long runtime dir is still the ONLY input to the length: the socket is
 	// len(runtime) + 26, so it fits under 64 bytes typical and binds.
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	// Create a short runtime dir (kvrRuntimeDir checks existence, mode, owner).
+	rtDir, err := os.MkdirTemp("", "rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	_ = os.Chmod(rtDir, 0o700)
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
 	bin, _ := filepath.EvalSymlinks("/bin/sh")
 	longWS := "/tmp/averylongprefixthatexceedstheunixsocketpathlimitfortesting12345678901234567890/very/deep/workspace/path"
 	p, err := planKVR(longWS, Surface{}, kvrOpts(bin), nil, "ab12cd34")
@@ -92,9 +106,9 @@ func TestKVRSocketPathFitsWithLongTMPDIR(t *testing.T) {
 	if !p.Add || p.Socket == "" {
 		t.Fatalf("a long workspace must still plan a socket: %+v", p)
 	}
-	rtDir := filepath.Join("/run/user/1000", kvrRuntimeDirName)
-	if filepath.Dir(p.Socket) != rtDir {
-		t.Errorf("the socket must live under the runtime dir: %q", p.Socket)
+	wantRtDir := filepath.Join(rtDir, kvrRuntimeDirName)
+	if filepath.Dir(p.Socket) != wantRtDir {
+		t.Errorf("the socket must live under the runtime dir: %q (want %q)", p.Socket, wantRtDir)
 	}
 	if len(p.Socket) >= 64 {
 		t.Errorf("socket %q is %d bytes (want < 64 typical)", p.Socket, len(p.Socket))
@@ -540,7 +554,15 @@ func TestTwoBackendsOnOneWorkspaceKeepSeparateStores(t *testing.T) {
 // now a long RUNTIME dir (a long workspace no longer inflates the socket), so
 // XDG_RUNTIME_DIR is used to simulate it.
 func TestKVRSocketPathTooLongForSunPath(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", "/tmp/"+strings.Repeat("a", 80))
+	// Create a real long runtime dir so kvrRuntimeDir accepts it (exists,
+	// mode 0700, owned by the user). The resulting socket path under it
+	// exceeds the sockaddr_un limit.
+	longDir := filepath.Join(t.TempDir(), strings.Repeat("a", 80))
+	if err := os.MkdirAll(longDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(longDir, 0o700)
+	t.Setenv("XDG_RUNTIME_DIR", longDir)
 	bin, _ := filepath.EvalSymlinks("/bin/sh")
 	p, err := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34")
 	if err != nil {
@@ -563,5 +585,107 @@ func TestPlannedKVRSocketKnownBeforeSession(t *testing.T) {
 	}
 	if b.KVRSocket() != "" {
 		t.Error("but not reachable until the service answered")
+	}
+}
+
+// TestRuntimeRootsPickRootMirror verifies that runtimeRoots mirrors hisn's
+// pick_root (src/session.rs:42-48): the first root whose parent directory
+// exists wins. When XDG_RUNTIME_DIR is set but its parent does not exist,
+// the root is skipped and /tmp/hisn-$UID is returned.
+func TestRuntimeRootsPickRootMirror(t *testing.T) {
+	mkBackend := func() *Backend {
+		tmp := t.TempDir()
+		b, err := New(Options{
+			Binary:   "/bin/sh",
+			StateDir: filepath.Join(tmp, "state"),
+			HomeRoot: filepath.Join(tmp, "home"),
+			HostCwd:  "/w",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// XDG unset: falls back to /tmp/hisn-$UID.
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	b := mkBackend()
+	roots := b.runtimeRoots()
+	if len(roots) != 1 || roots[0] != fmt.Sprintf("/tmp/hisn-%d", os.Getuid()) {
+		t.Fatalf("XDG unset: roots = %v, want [/tmp/hisn-%d]", roots, os.Getuid())
+	}
+
+	// XDG set to a non-existent absolute path: parent doesn't exist, falls back.
+	t.Setenv("XDG_RUNTIME_DIR", "/nonexistent/absent/path")
+	b2 := mkBackend()
+	roots = b2.runtimeRoots()
+	if len(roots) != 1 || roots[0] != fmt.Sprintf("/tmp/hisn-%d", os.Getuid()) {
+		t.Fatalf("XDG absent parent: roots = %v, want [/tmp/hisn-%d]", roots, os.Getuid())
+	}
+
+	// XDG set to a relative path: ignored (not absolute), falls back.
+	t.Setenv("XDG_RUNTIME_DIR", "relative/run")
+	b3 := mkBackend()
+	roots = b3.runtimeRoots()
+	if len(roots) != 1 || roots[0] != fmt.Sprintf("/tmp/hisn-%d", os.Getuid()) {
+		t.Fatalf("XDG relative: roots = %v, want [/tmp/hisn-%d]", roots, os.Getuid())
+	}
+
+	// XDG set to an existing absolute path: parent (/) exists, root is used.
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", tmpDir)
+	b4 := mkBackend()
+	roots = b4.runtimeRoots()
+	if len(roots) != 2 || roots[0] != filepath.Join(tmpDir, "hisn") {
+		t.Fatalf("XDG present: roots = %v, want [%s/hisn, /tmp/hisn-%d]", roots, tmpDir, os.Getuid())
+	}
+}
+
+// TestKVRAbsentXDGStaysAbsentAfterPrepare verifies that PrepareKVRDir does
+// not create $XDG_RUNTIME_DIR when it does not exist. The socket resolves to
+// /tmp/wakil-$UID/wakil-kvr, and XDG_RUNTIME_DIR is still absent afterwards.
+func TestKVRAbsentXDGStaysAbsentAfterPrepare(t *testing.T) {
+	// Set XDG to a path that does not exist.
+	absentDir := filepath.Join(t.TempDir(), "absent-xdg")
+	t.Setenv("XDG_RUNTIME_DIR", absentDir)
+	if _, err := os.Stat(absentDir); err == nil {
+		t.Skip("XDG path unexpectedly exists")
+	}
+	cwd, _ := filepath.EvalSymlinks(t.TempDir())
+	// planKVR should still plan a socket (under /tmp/wakil-$UID/wakil-kvr).
+	bin, _ := filepath.EvalSymlinks("/bin/sh")
+	p, err := planKVR(cwd, Surface{}, kvrOpts(bin), nil, "inst1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Socket == "" || !strings.Contains(p.Socket, "wakil-"+strconv.Itoa(os.Getuid())) {
+		t.Fatalf("socket should be under /tmp/wakil-$UID: %q", p.Socket)
+	}
+	// PrepareKVRDir should succeed and NOT create absentDir.
+	if err := PrepareKVRDir(cwd, p.Socket); err != nil {
+		t.Fatalf("PrepareKVRDir: %v", err)
+	}
+	if _, err := os.Stat(absentDir); err == nil {
+		t.Fatal("PrepareKVRDir created XDG_RUNTIME_DIR — it must not")
+	}
+}
+
+// TestKVRRuntimeDirRejectsWrongMode verifies that kvrRuntimeDir falls back
+// to /tmp/wakil-$UID when XDG_RUNTIME_DIR exists but has the wrong mode.
+func TestKVRRuntimeDirRejectsWrongMode(t *testing.T) {
+	tmp := t.TempDir()
+	// Create with 0755 (wrong mode; 0700 required).
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(tmp, 0o755)
+	t.Setenv("XDG_RUNTIME_DIR", tmp)
+	dir := kvrRuntimeDir()
+	if dir == tmp {
+		t.Fatalf("kvrRuntimeDir must reject mode 0755: got %q", dir)
+	}
+	want := filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))
+	if dir != want {
+		t.Fatalf("kvrRuntimeDir with wrong mode: got %q, want %q", dir, want)
 	}
 }

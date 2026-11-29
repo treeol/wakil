@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/treeol/wakil/internal/sandbox"
 )
@@ -66,10 +67,21 @@ func socketDirFor(cwd, sock string) string {
 }
 
 // kvrRuntimeDir is the runtime dir for the default socket: $XDG_RUNTIME_DIR
-// when set and absolute, else /tmp/wakil-$UID.
+// when it is set, absolute, and already exists as a directory owned by the
+// current user with mode 0700; otherwise /tmp/wakil-$UID. The kvr socket
+// lives under <runtime>/wakil-kvr. Wakil never creates $XDG_RUNTIME_DIR
+// itself — creating it would flip which root hisn's pick_root chooses
+// (src/session.rs:42-48), causing Wakil and hisn to disagree on where
+// session.json lives.
 func kvrRuntimeDir() string {
 	if v := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(v) {
-		return filepath.Clean(v)
+		if fi, err := os.Stat(v); err == nil && fi.IsDir() && fi.Mode().Perm() == 0o700 {
+			if fi.Sys() != nil {
+				if stat, ok := fi.Sys().(*syscall.Stat_t); ok && stat.Uid == uint32(os.Getuid()) {
+					return filepath.Clean(v)
+				}
+			}
+		}
 	}
 	return filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))
 }
@@ -260,14 +272,20 @@ var ErrKVRInUse = errors.New("another process is serving this staging socket")
 // Stale per-process sockets (kvr-*.sock) of dead Wakil processes are swept as
 // well — for one release this also sweeps the legacy <cwd>/.wakil/kvr-*.sock
 // names so old sockets migrate.
+//
+// Wakil never creates $XDG_RUNTIME_DIR itself (see kvrRuntimeDir): creating
+// it would flip which root hisn's pick_root chooses, causing a session.json
+// mismatch. The runtime dir is used as-is or refused.
 func PrepareKVRDir(cwd, sock string) error {
 	clean := filepath.Clean(sock)
 	dir := socketDirFor(cwd, clean)
 	declared := kvrSocketDeclared(clean, cwd)
 	if !declared {
-		// Create the runtime dir itself (0700, owner-checked) before the
-		// wakil-kvr subdir: a first-ever run must have somewhere to create.
-		if err := ensureRuntimeDir(runtimeForSocket(clean)); err != nil {
+		// The runtime dir for a default socket must already exist (it is
+		// NOT created here — see kvrRuntimeDir). Verify it before the
+		// wakil-kvr subdir.
+		rt := runtimeForSocket(clean)
+		if err := checkRuntimeDir(rt); err != nil {
 			return err
 		}
 	}
@@ -313,34 +331,6 @@ func PrepareKVRDir(cwd, sock string) error {
 	sweepStaleKVR(dir, clean)
 	sweepLegacyKVR(filepath.Join(cwd, kvrDirName), clean)
 	return nil
-}
-
-// ensureRuntimeDir creates the runtime dir (0700, owner-checked) if it does
-// not exist, and verifies it is a plain directory owned by the current user.
-// A symlinked or wrongly-owned runtime dir is refused, never followed.
-func ensureRuntimeDir(runtime string) error {
-	fi, err := os.Lstat(runtime)
-	switch {
-	case err == nil:
-		if !fi.IsDir() {
-			return fmt.Errorf("%s exists and is not a plain directory", runtime)
-		}
-		return checkOwner(fi)
-	case errors.Is(err, os.ErrNotExist):
-		if err := os.MkdirAll(runtime, 0o700); err != nil {
-			return fmt.Errorf("creating %s: %w", runtime, err)
-		}
-		fi, err := os.Lstat(runtime)
-		if err != nil {
-			return err
-		}
-		if !fi.IsDir() {
-			return fmt.Errorf("%s exists and is not a plain directory", runtime)
-		}
-		return checkOwner(fi)
-	default:
-		return err
-	}
 }
 
 // sweepStaleKVR removes dead per-process sockets (kvr-*.sock that no longer
