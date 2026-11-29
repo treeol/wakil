@@ -746,6 +746,7 @@ func (b *Backend) runtimeRoots() []string {
 	var roots []string
 	for _, kv := range b.baseEnv() {
 		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && strings.HasPrefix(v, "/") {
+			fmt.Fprintf(os.Stderr, "hisn: runtimeRoots: XDG_RUNTIME_DIR=%q parentExists=%v\n", v, parentExists(filepath.Dir(filepath.Join(v, "hisn"))))
 			root := filepath.Join(v, "hisn")
 			if parent := filepath.Dir(root); parentExists(parent) {
 				roots = append(roots, root)
