@@ -88,6 +88,131 @@ grep -q 'WAKIL_BROWSER_LIVE is NOT set here' scripts/remote_test.sh && ok "remot
 # --- 8. fallback log names the probed variable ---
 grep -q 'TMPDIR \$RUN_TMPDIR_PER_RUN too long' scripts/remote_test.sh && ok "fallback log line present (names the probed var)" || bad "fallback log line missing"
 
+# --- 9. report_sessions is real (JSON parse, exact-id stops, fail on survivor) ---
+# Extract the report_and_stop_sessions function and drive it with stub
+# snapshots and a fake $SSH/$WAKIL_BIN. No SSH: the stub branch.
+tmp9="$(mktemp -d)"
+cat > "$tmp9/fake_ssh" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *stop*)
+    id=$(printf '%s' "$*" | sed 's/.*--session //')
+    echo "$id" >> "$FAKE_STOP_LOG"
+    exit 0
+    ;;
+  *ls*)
+    cat "$FAKE_SSNAP"
+    ;;
+  *) echo "fake ssh: unknown: $*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$tmp9/fake_ssh"
+
+# Source only the report helpers and drive them with stub snapshots.
+helpers="$(sed -n '111,211p' scripts/remote_test.sh)"
+{
+  printf 'set -eu\n'
+  printf 'SSH="__TMP9__/fake_ssh"\n'
+  printf 'RUN_ENV=""\n'
+  printf 'RUN_HISN_RUNTIME="/run/hisn-runtime"\n'
+  printf 'WAKIL_BIN="/bin/hisn"\n'
+  printf 'FAKE_STOP_LOG="__TMP9__/stop.log"\n'
+  printf 'FAKE_SSNAP="__TMP9__/snap"\n'
+  printf 'T9="__TMP9__"\n'
+  printf 'export FAKE_STOP_LOG FAKE_SSNAP\n'
+  printf ': > "$FAKE_STOP_LOG"\n'
+  printf '%s\n' "$helpers"
+  cat <<'STUBEOF'
+# The fake ls returns $FAKE_SSNAP verbatim; list_sessions_snapshot
+# JSON-parses it. Branch 1's re-list must show new-1 stopped.
+# Branch 1: pre-existing left alone, run-started stopped.
+printf '{"schema":"hisn-ls/v2","sessions":[{"id":"pre-1","state":"live","dir":"/run/hisn-runtime/a"},{"id":"new-1","state":"stopped","dir":"/run/hisn-runtime/b"}]}\n' > "$FAKE_SSNAP"
+printf 'pre-1\tlive\t/run/hisn-runtime/a\n' > "$FAKE_SSNAP.before"
+printf 'pre-1\tlive\t/run/hisn-runtime/a\nnew-1\trunning\t/run/hisn-runtime/b\n' > "$FAKE_SSNAP.tmp"
+before="$(cat "$FAKE_SSNAP.before")"
+after="$(cat "$FAKE_SSNAP.tmp")"
+if report_and_stop_sessions "$before" "$after" 2>"$T9/out1"; then
+  if grep -q '^pre-1$' "$FAKE_STOP_LOG"; then
+    echo "FAIL branch1: pre-existing session was stopped"
+  else
+    echo "ok   branch1: pre-existing left alone"
+  fi
+  if grep -q '^new-1$' "$FAKE_STOP_LOG"; then
+    echo "ok   branch1: run-started stopped by exact id"
+  else
+    echo "FAIL branch1: run-started not stopped"
+  fi
+else
+  echo "FAIL branch1: report_and_stop_sessions returned non-zero"
+fi
+: > "$FAKE_STOP_LOG"
+# Branch 3: survivor — the re-list (fake ls -> $FAKE_SSNAP) keeps
+# new-2 live, so the helper returns non-zero.
+printf '{"schema":"hisn-ls/v2","sessions":[{"id":"new-2","state":"live","dir":"/run/hisn-runtime/c"}]}\n' > "$FAKE_SSNAP"
+before2=""
+after2="new-2	live	/run/hisn-runtime/c"
+if report_and_stop_sessions "$before2" "$after2" 2>"$T9/out3"; then
+  echo "FAIL branch3: survivor did not fail the run"
+else
+  echo "ok   branch3: survivor fails the run"
+fi
+# Branch 2: pre-existing with the run's own runtime — left alone.
+printf '{"schema":"hisn-ls/v2","sessions":[{"id":"pre-2","state":"live","dir":"/run/hisn-runtime/x"}]}\n' > "$FAKE_SSNAP"
+printf 'pre-2\tlive\t/run/hisn-runtime/x\n' > "$FAKE_SSNAP.before"
+before3="$(cat "$FAKE_SSNAP.before")"
+after3="$(cat "$FAKE_SSNAP.before")"
+: > "$FAKE_STOP_LOG"
+if report_and_stop_sessions "$before3" "$after3" 2>"$T9/out2"; then
+  if grep -q '^pre-2$' "$FAKE_STOP_LOG"; then
+    echo "FAIL branch2: pre-existing was stopped"
+  else
+    echo "ok   branch2: pre-existing left alone"
+  fi
+else
+  echo "FAIL branch2: report returned non-zero"
+fi
+# Branch 4: live session dir outside the run runtime — not stopped.
+printf '{"schema":"hisn-ls/v2","sessions":[{"id":"out-1","state":"live","dir":"/other/runtime/y"}]}\n' > "$FAKE_SSNAP"
+printf 'out-1\tlive\t/other/runtime/y\n' > "$FAKE_SSNAP.before"
+before4=""
+after4="out-1\tlive\t/other/runtime/y"
+: > "$FAKE_STOP_LOG"
+if report_and_stop_sessions "$before4" "$after4" 2>"$T9/out4"; then
+  if grep -q '^out-1$' "$FAKE_STOP_LOG"; then
+    echo "FAIL branch4: outside-runtime session was stopped"
+  else
+    echo "ok   branch4: outside-runtime not stopped"
+  fi
+else
+  echo "FAIL branch4: report returned non-zero"
+fi
+STUBEOF
+} > "$tmp9/run.sh"
+sed -i "s|__TMP9__|$tmp9|g" "$tmp9/run.sh"
+stub_out="$(sh "$tmp9/run.sh" 2>&1 || true)"
+echo "$stub_out"
+# Fold the stub branches into the pass/fail counters.
+if printf '%s' "$stub_out" | grep -q '^ok   branch1: pre-existing left alone'; then ok "branch1: pre-existing left alone"; else bad "branch1: pre-existing left alone"; fi
+if printf '%s' "$stub_out" | grep -q '^ok   branch1: run-started stopped by exact id'; then ok "branch1: run-started stopped by exact id"; else bad "branch1: run-started stopped by exact id"; fi
+if printf '%s' "$stub_out" | grep -q '^ok   branch3: survivor fails the run'; then ok "branch3: survivor fails the run"; else bad "branch3: survivor fails the run"; fi
+if printf '%s' "$stub_out" | grep -q '^ok   branch2: pre-existing left alone'; then ok "branch2: pre-existing left alone"; else bad "branch2: pre-existing left alone"; fi
+if printf '%s' "$stub_out" | grep -q '^ok   branch4: outside-runtime not stopped'; then ok "branch4: outside-runtime not stopped"; else bad "branch4: outside-runtime not stopped"; fi
+rm -rf "$tmp9"
+
+grep -q 'report_and_stop_sessions' scripts/remote_test.sh && ok "report_and_stop_sessions is present" || bad "report_and_stop_sessions missing"
+grep -q 'list_sessions_snapshot' scripts/remote_test.sh && ok "list_sessions_snapshot is present" || bad "list_sessions_snapshot missing"
+# The old dead parsers must be gone (grep -o over ls output / escaped quotes).
+if grep -q 'grep -o' scripts/remote_test.sh; then
+  bad "old grep-based list_sessions_now still present"
+else
+  ok "old grep-based list_sessions_now removed"
+fi
+if grep -q 's\[\\"' scripts/remote_test.sh; then
+  bad "old escaped python3 parser still present"
+else
+  ok "old escaped python3 parser removed"
+fi
+
 echo ""
 echo "PASS: $pass  FAIL: $fail"
 [ "$fail" -eq 0 ]

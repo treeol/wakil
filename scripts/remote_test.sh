@@ -111,6 +111,105 @@ RUN_TMPDIR_FALLBACK="/tmp"
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
 
+# list_sessions_snapshot: print "id<TAB>state<TAB>dir", one row per
+# session, from `hisn ls --json` under the run's env. The JSON parse is
+# a hard failure (no swallow): a failed listing or a malformed
+# document is an error, never "no sessions". Parses compact JSON;
+# the old grep for the pretty-printed "id": " shape never matched a
+# real row, and the old python3 -c with \" escapes inside single
+# quotes SyntaxErrored on every run.
+list_sessions_snapshot() {
+  $SSH "$RUN_ENV $WAKIL_BIN ls --json" | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+for s in d.get("sessions",[]):
+    print(s["id"]+"\t"+s.get("state","")+"\t"+s.get("dir",""))'
+}
+
+# run_live_ids: print the ids (with dirs) whose state is live/running
+# (session.go Live()) from a snapshot text on stdin.
+run_live_ids() {
+  awk -F '	' '$2=="live" || $2=="running" { print $1"\t"$3 }'
+}
+
+# report_and_stop_sessions: compare before/after snapshots.
+# Stops only ids in (after_live - before_live) whose dir is under
+# $RUN_HISN_RUNTIME — a session in the shared fallback root that
+# appears during the run is pre-existing, never stopped. A failed
+# listing/parse is a hard failure. Returns non-zero when a run-
+# started session is still live after its exact-id stop.
+report_and_stop_sessions() {
+  before_snap="$1"
+  after_snap="$2"
+  before_live="$(printf '%s\n' "$before_snap" | run_live_ids)"
+  after_live="$(printf '%s\n' "$after_snap" | run_live_ids)"
+  # new_live = after_live ids not in before_live.
+  new_live="$(printf '%s\n' "$after_live" | while IFS='	' read -r id dir; do
+    [ -n "$id" ] || continue
+    case "$before_live" in
+      *"$id"*) : ;;
+      *) printf '%s\t%s\n' "$id" "$dir" ;;
+    esac
+  done)"
+  pre_existing="$(printf '%s\n' "$before_live" | while IFS='	' read -r id dir; do
+    [ -n "$id" ] || continue
+    printf '%s\n' "$id"
+  done | sort -u | tr '\n' ' ')"
+  red "pre-existing live sessions (left alone): ${pre_existing:-none}"
+  new_ids="$(printf '%s\n' "$new_live" | while IFS='	' read -r id dir; do
+    [ -n "$id" ] || continue
+    printf '%s\n' "$id"
+  done | sort -u | tr '\n' ' ')"
+  red "sessions started by this run (new vs before): ${new_ids:-none}"
+  stop_attempted=0
+  # Build a stop list (ids in-runtime) first, then stop them in the
+  # parent shell (a while-pipeline runs in a subshell in dash).
+  stop_list="$(printf '%s\n' "$new_live" | while IFS='	' read -r id dir; do
+    [ -n "$id" ] || continue
+    case "$dir" in
+      "$RUN_HISN_RUNTIME"/*) printf '%s\n' "$id" ;;
+      *)
+        red "new session $id is outside the run runtime ($dir) — reported, not stopped"
+        ;;
+    esac
+  done)"
+  for id in $(printf '%s\n' "$stop_list"); do
+    [ -n "$id" ] || continue
+    stop_attempted=1
+    $SSH "$RUN_ENV $WAKIL_BIN stop --session $id" || true
+  done
+  # Re-list with a bounded grace poll; anything not ended counts as live.
+  # Skip the re-list when nothing was stopped (no new in-runtime ids):
+  # the after snapshot already proved no run-started live session.
+  if [ "$stop_attempted" -ne 1 ]; then
+    red "no run-started sessions left live"
+    return 0
+  fi
+  after_re="$(list_sessions_snapshot)"
+  still_live="$(printf '%s\n' "$after_re" | run_live_ids)"
+  still_new="$(printf '%s\n' "$still_live" | while IFS='	' read -r id dir; do
+    [ -n "$id" ] || continue
+    case "$new_live" in
+      *"$id"*) printf '%s\n' "$id" ;;
+      *) : ;;
+    esac
+  done | sort -u | tr '\n' ' ')"
+  if [ -n "$still_new" ]; then
+    red "ERROR: run-started sessions still live after exact-id stop: $still_new"
+    return 1
+  fi
+  red "no run-started sessions left live"
+  return 0
+}
+
+# report_sessions: the script's call surface (before snapshot as text).
+report_sessions() {
+  before_snap="$1"
+  after_snap="$(list_sessions_snapshot)"
+  if ! report_and_stop_sessions "$before_snap" "$after_snap"; then
+    die "report_sessions: run-started sessions still live"
+  fi
+}
+
 do_inventory() {
   # Inventory is read-only and never touches ~/hisn-ci (the hisn dev tree).
   $SSH 'uname -a; nproc; free -m 2>/dev/null | head -2; df -h /home/valon/wakil 2>/dev/null | grep -v Filesystem; df -i /home/valon/wakil 2>/dev/null | grep -v Filesystem; unshare -U true && echo unshare-ok; go version 2>&1; git --version 2>&1; ls /home/valon/wakil/bin/hisn-0.6.7 2>&1; ls ~/.local/go/bin/go 2>&1'
@@ -311,8 +410,7 @@ check_socket_path() {
 }
 
 list_sessions_now() {
-  # Env assignments are remote-side; $SSH args after them would be local.
-  $SSH "$RUN_ENV $WAKIL_BIN ls --json" 2>/dev/null | grep -o '"id": "[^"]*"' | sort -u || true
+  list_sessions_snapshot
 }
 
 do_go_test() {
@@ -466,26 +564,6 @@ do_capture() {
   mkdir -p .tmp/hisn-shapes
   $SSH "tar -c -C $RUN_CHECKOUT/.tmp/hisn-shapes ." | tar -x -C .tmp/hisn-shapes 2>/dev/null || die "capture fixture fetch-back failed"
   report_sessions "$sessions_before"
-}
-
-report_sessions() {
-  before="$1"
-  after="$(list_sessions_now)"
-  added="$(printf '%s\n' "$after" | sort -u > /tmp/.rt-after.$$; printf '%s\n' "$before" | sort -u > /tmp/.rt-before.$$; comm -13 /tmp/.rt-before.$$ /tmp/.rt-after.$$; rm -f /tmp/.rt-after.$$ /tmp/.rt-before.$$)"
-  red "sessions started by this run (new vs before): ${added:-none}"
-  # Any still-live session the run started is reported; the harness stops
-  # them by exact id only.
-  live_left="$($SSH $RUN_ENV $WAKIL_BIN ls --json 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); [print(s[\"id\"], s.get(\"state\")) for s in d.get(\"sessions\",[]) if s.get(\"state\") in (\"live\",\"running\")]' 2>/dev/null || true)"
-  if [ -n "$live_left" ]; then
-    red "LIVE sessions after the run (harness stops these by exact id only):"
-    printf '%s\n' "$live_left"
-    for id in $(printf '%s\n' "$live_left" | awk '{print $1}'); do
-      $SSH "$RUN_ENV $WAKIL_BIN stop --session $id" || true
-    done
-    red "stopped the run's own live sessions by exact id"
-  else
-    red "no live sessions left by this run"
-  fi
 }
 
 case "${1:-}" in
