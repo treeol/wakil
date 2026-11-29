@@ -834,6 +834,17 @@ func newFakeEnv(t *testing.T) *fakeEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(xdg) })
+	// Set XDG_RUNTIME_DIR in the process env: planKVR/GuardKVRSocket/
+	// PrepareKVRDir are standalone functions that read os.Getenv, not
+	// Options.Env. t.Setenv restores the original on test end.
+	// If XDG_RUNTIME_DIR is already set to an existing dir (by a prior
+	// newFakeEnv in the same test), keep it — two Backends on one
+	// workspace must share the same runtime dir for the kvr socket.
+	if cur := os.Getenv("XDG_RUNTIME_DIR"); cur == "" || !filepath.IsAbs(cur) {
+		t.Setenv("XDG_RUNTIME_DIR", xdg)
+	} else if _, err := os.Stat(cur); err != nil {
+		t.Setenv("XDG_RUNTIME_DIR", xdg)
+	}
 	return &fakeEnv{t: t, state: state, bin: bin, home: filepath.Join(root, "home"), cwd: real, sdir: filepath.Join(root, "wakil-state"), xdg: xdg}
 }
 

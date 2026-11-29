@@ -99,6 +99,10 @@ func kvrRuntimeSockDir() string {
 	return filepath.Join(kvrRuntimeDir(), kvrRuntimeDirName)
 }
 
+func kvrRuntimeSockDirForEnv(env []string) string {
+	return filepath.Join(kvrRuntimeDirForEnv(env), kvrRuntimeDirName)
+}
+
 // kvrInstanceFile is the default socket file name for an instance id: the
 // shared "kvr.sock" when inst == "" (preserving the inst == "" fallback), else
 // "kvr-<16-hex>.sock" where the hash is the first 16 hex chars of
