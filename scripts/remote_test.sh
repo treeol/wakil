@@ -614,17 +614,18 @@ do_host_verify() {
   if [ "$hv_rc" != "0" ]; then
     die "host-verify FAILED on the testbed (remote rc=$hv_rc; see log above)"
   fi
-  # Acceptance: a run with SKIPs on signed-commits, hisn-floor or real-hisn
-  # is not accepted even if the exit code is 0. The allowlist is:
-  # bench-shellcheck (before the dnf install), golangci-lint, deadcode, plus
-  # --fast's go-test-race SKIP. Everything else must PASS.
-  for must_pass in signed-commits hisn-floor real-hisn; do
-    if printf '%s\n' "$hv_body" | grep -q "^SKIP  $must_pass"; then
-      die "host-verify: $must_pass SKIPPED on the testbed — not accepted (see SKIP allowlist in scripts/host_verify.sh)"
-    fi
-  done
+  # Acceptance: Block 6 requires FAIL 0 and SKIP 0 — the summary line
+  # `PASS: N  FAIL: 0  SKIP: 0` must appear, and no FAIL/SKIP line may
+  # appear elsewhere. The old must-pass list (signed-commits, hisn-floor,
+  # real-hisn) is subsumed by SKIP 0.
+  if ! printf '%s\n' "$hv_body" | grep -q "^PASS: [0-9][0-9]*  FAIL: 0  SKIP: 0"; then
+    die "host-verify: summary is not FAIL 0 / SKIP 0 (Block 6 acceptance)"
+  fi
   if printf '%s\n' "$hv_body" | grep -q "^FAIL "; then
     die "host-verify: FAIL lines in the log (remote rc=$hv_rc)"
+  fi
+  if printf '%s\n' "$hv_body" | grep -q "^SKIP "; then
+    die "host-verify: SKIP lines in the log (Block 6 requires SKIP 0)"
   fi
   report_sessions "$sessions_before"
   red "host-verify base: $base (whole scripts/host_verify.sh in a real clone, HEAD $local_head)"

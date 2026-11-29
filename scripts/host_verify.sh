@@ -39,10 +39,8 @@
 # shellcheck is present after the single `sudo dnf install -y ShellCheck`;
 # the signing config comes only from GIT_CONFIG_COUNT/KEY/VALUE env carrying
 # the PUBLIC allowed_signers (never ~/.gitconfig, ~/.ssh, ~/.gnupg, a private
-# key, or an agent). SKIP allowlist for the testbed run: bench-shellcheck
-# (before the dnf install), golangci-lint if absent, deadcode if
-# `go run golang.org/x/tools/cmd/deadcode@v0.52.0` cannot fetch. signed-
-# commits, hisn-floor and real-hisn must PASS or the run is not accepted.
+# key, or an agent). SKIP allowlist is empty — Block 6 requires SKIP 0,
+# every check must PASS. signed-commits, hisn-floor and real-hisn
 # real-hisn runs with a throwaway HOME (see step 16): it never reads the
 # testbed user's ~/.ssh/known_hosts or agent. From now on the testbed run
 # is the host_verify result; running this script inside a hisn sandbox is
@@ -134,8 +132,8 @@ fi
 # commit. Skip empty lines so running on the base branch itself
 # (0.8.4 fix-forward on master) reports PASS, not a phantom FAIL.
 sig_errfile="$outdir/sig.err"
-sig_stdout=$(git log --format='%h %G?' "$base_ref..HEAD" 2>"$sig_errfile")
-sig_rc=$?
+sig_rc=0
+sig_stdout=$(git log --format='%h %G?' "$base_ref..HEAD" 2>"$sig_errfile" || sig_rc=$?)
 sig_err=$(cat "$sig_errfile" 2>/dev/null || true)
 if echo "$sig_err" | grep -q 'allowedSignersFile\|gpg.ssh\|no signing key\|secret key needed'; then
   # git log ran but the signing setup is missing
