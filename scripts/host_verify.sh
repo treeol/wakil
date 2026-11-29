@@ -179,6 +179,11 @@ export TMPROOT="$tmproot"
 export HOME="$tmproot/home"
 export XDG_CONFIG_HOME="$tmproot/xdg-config"
 export XDG_DATA_HOME="$tmproot/xdg-data"
+# XDG_RUNTIME_DIR / XDG_STATE_HOME: when the caller (the testbed
+# remote_test.sh host-verify step) sets them to per-run dirs, pass
+# them through to every go-test leg so hisn sessions/journals land
+# there, not in the shared /tmp/hisn-$UID root or ~/.local/state.
+# When unset, leave them unset (the legacy behavior).
 if [ -n "$GOMODCACHE_REAL" ]; then export GOMODCACHE="$GOMODCACHE_REAL"; fi
 if [ -n "$GOCACHE_REAL" ];   then export GOCACHE="$GOCACHE_REAL"; fi
 if [ -n "$GOPATH_REAL" ];    then export GOPATH="$GOPATH_REAL"; fi
