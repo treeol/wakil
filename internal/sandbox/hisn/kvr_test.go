@@ -90,7 +90,9 @@ func TestKVRSocketPathFitsWithLongTMPDIR(t *testing.T) {
 	// A long runtime dir is still the ONLY input to the length: the socket is
 	// len(runtime) + 26, so it fits under 64 bytes typical and binds.
 	// Create a short runtime dir (kvrRuntimeDir checks existence, mode, owner).
-	rtDir, err := os.MkdirTemp("", "rt")
+	// Use a very short prefix to keep the path under 64 bytes even with a
+	// long TMPDIR prefix (/tmp/wakwa-XXXXXX is already 16 bytes).
+	rtDir, err := os.MkdirTemp("", "r")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,6 +652,16 @@ func TestKVRAbsentXDGStaysAbsentAfterPrepare(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", absentDir)
 	if _, err := os.Stat(absentDir); err == nil {
 		t.Skip("XDG path unexpectedly exists")
+	}
+	// The fallback /tmp/wakil-$UID must exist for PrepareKVRDir to create
+	// the wakil-kvr subdir. Create it 0700 (kvrRuntimeDir checks mode+owner).
+	fallback := filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))
+	if _, err := os.Stat(fallback); err != nil {
+		if err := os.MkdirAll(fallback, 0o700); err != nil {
+			t.Skipf("cannot create fallback %s: %v", fallback, err)
+		}
+		_ = os.Chmod(fallback, 0o700)
+		t.Cleanup(func() { _ = os.RemoveAll(fallback) })
 	}
 	cwd, _ := filepath.EvalSymlinks(t.TempDir())
 	// planKVR should still plan a socket (under /tmp/wakil-$UID/wakil-kvr).
