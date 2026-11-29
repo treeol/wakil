@@ -21,12 +21,11 @@
 # loaded runs with no defect found is "not reproduced; left as-is", never a
 # flaky listing. Today the list is:
 #   - TestSelectionRawMiddle (internal/tui, -race): known-flaky note at
-#     docs/plans/detached-exec.md:1998. Under investigation in 0.8.15 Block 4.
+#     docs/plans/detached-exec.md:1998. Not reproduced in 0.8.15 Block 4.
 #   - TestSelectionWheelMidDrag (internal/tui, -race): failed once on the
-#     0.8.14 PR CI under -race; NOT on the known-flaky list at that time.
-#     The CI failure log line must be fetched before any root-cause claim.
-#   - TestTwoBackendsOnOneWorkspaceKeepSeparateStores (internal/sandbox/hisn):
-#     known-flaky under parallel TMPDIR sweeps (1 rerun).
+#     0.8.14 PR CI under -race; fixed in 0.8.15 (poll to middle before
+#     capturing base, commit 67ebe5a). Never reproduced 100 loaded runs locally.
+#     The CI failure log line was not retrievable from the retained PR log.
 # The one-rerun rule is implemented by the caller that sees the failure
 # (scripts/remote_test.sh reruns only the failing test with the same flags);
 # the tui-screen check below stays -count=1 once. CI job re-runs do not count
@@ -233,11 +232,14 @@ else
 fi
 
 # --- 5. go test ---
-check go-test sh -c 'go test -count=1 ./... >"$TMPROOT/go-test.log" 2>&1; rc=$?; cat "$TMPROOT/go-test.log"; exit $rc'
+# -p 2 bounds package parallelism (bounded memory/CPU on shared hosts) and
+# -timeout 10m matches every other leg; the previous unbounded form let
+# heavy packages crowd each other.
+check go-test sh -c 'go test -count=1 -p 2 -timeout 10m ./... >"$TMPROOT/go-test.log" 2>&1; rc=$?; cat "$TMPROOT/go-test.log"; exit $rc'
 
 # --- 6. go test -race (skipped with --fast) ---
 if [ "$fast" -eq 0 ]; then
-  check go-test-race sh -c 'go test -race -count=1 -p 2 ./... >"$TMPROOT/go-test-race.log" 2>&1; rc=$?; cat "$TMPROOT/go-test-race.log"; exit $rc'
+  check go-test-race sh -c 'go test -race -count=1 -p 2 -timeout 10m ./... >"$TMPROOT/go-test-race.log" 2>&1; rc=$?; cat "$TMPROOT/go-test-race.log"; exit $rc'
 else
   echo "SKIP  go-test-race (--fast)"
   skip=$((skip+1))
@@ -391,8 +393,8 @@ fi
 
 # --- 16. Real-hisn integration tests (hisn 0.6.7) ---
 # Runs the TestIntegration* suite against the real hisn on PATH, with
-# the user's REAL HOME restored for that command (the tests read
-# ~/.ssh/known_hosts, the host ssh agent, etc.). The check is:
+# a throwaway HOME (see below: the temp HOME stays in force, never the
+# real one). The check is:
 #   SKIP  — hisn is missing or older than the minimum (MinHisnVersion);
 #   FAIL  — any integration test fails;
 #   FAIL  — every test skipped while hisn is new enough (a skip when
@@ -459,7 +461,7 @@ if command -v go >/dev/null 2>&1 && command -v hisn >/dev/null 2>&1; then
     # HOME stays $tmproot/home (the temp dir created above): never restore
     # the real HOME for this step.
     check real-hisn sh -c '
-      go test -count=1 -v -timeout 10m -run TestIntegration ./internal/sandbox/hisn/ \
+      go test -count=1 -v -timeout 10m -p 2 -run TestIntegration ./internal/sandbox/hisn/ \
         >"$TMPROOT/real-hisn.log" 2>&1
       rc=$?
       cat "$TMPROOT/real-hisn.log"

@@ -386,12 +386,13 @@ remote_env() {
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=auto CGO_ENABLED=1 ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
-  # TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the only
-  # base that fits the 47-char test name's socket under 108). t.TempDir()-
-  # allocated unix-socket tests (kvr_test.go) bind at
-  # <TMPDIR>/<test>/<sub>/ws/.wakil/kvr-*.sock — at a long run-dir base
-  # that hits the sun_path limit (108 incl. NUL; src/session.rs:401) and
-  # the bind fails with "invalid argument".
+  # TMPDIR: /tmp/wakwa-<6-char> per-run dir (Block 1) + the shared
+  # GOMODCACHE/GOCACHE. t.TempDir()-allocated unix-socket tests
+  # (kvr_test.go) bind under the runtime dir since 0.8.15 (kvr socket
+  # headroom under <runtime>/wakil-kvr/), so TMPDIR shape is no longer
+  # the socket-length bottleneck; the 6-char id keeps <TMPDIR>/<test>/
+  # <sub>/ws/.wakil/kvr-*.sock under 108 for the legacy project-declared
+  # socket path (src/session.rs:401).
   printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMPDIR"
   # WAKIL_BROWSER_LIVE is NOT set here: remote_env feeds hisn-it and
   # host-verify as well as go-test, so an ambient opt-in would start a
@@ -597,6 +598,9 @@ do_host_verify() {
   # env (the script calls plain `git log`, so only env config works).
   # gpg.format=ssh must come from the same throwaway config.
   hv_env="GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gpg.ssh.allowedSignersFile GIT_CONFIG_VALUE_0=$signers_file GIT_CONFIG_KEY_1=gpg.format GIT_CONFIG_VALUE_1=ssh"
+  # PATH has bin first (hisn symlink) and the user-local Go toolchain;
+  # golangci-lint (go1.27-capable 2.15.0) is symlinked into that dir so
+  # host_verify's lint leg finds it without a fresh install.
   hv_env_str="PATH=$WAKIL_BIN_DIR:/home/valon/.local/go/bin:/usr/local/bin:/usr/bin:/bin GOCACHE=$WAKIL_CACHE_GOBUILD GOMODCACHE=$WAKIL_CACHE_GOMOD GOTOOLCHAIN=auto $hv_env $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN TMPDIR=$RUN_TMPDIR WAKIL_HISN_REQUIRE=1"
   # The whole script runs: full suite + race suite + real-hisn. The rc-file
   # pattern keeps the exit status (a `| tail` would lose it), the timeout
@@ -686,7 +690,8 @@ do_capture() {
   # fetch-back is not masked by || true, the fixtures dir is cleared
   # first so a failed capture cannot leave stale fixtures, and $PATH
   # is the remote PATH (escaped), not rubin's local one.
-  $SSH "cd $RUN_CHECKOUT && $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN PATH=/home/valon/.local/go/bin:/usr/bin:/bin timeout 120 bash scripts/capture_hisn_detached_shapes.sh >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  env_str="$(remote_env)"
+  $SSH "cd $RUN_CHECKOUT && $env_str timeout 120 bash scripts/capture_hisn_detached_shapes.sh >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
   cap_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
   cap_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 50)"
   printf '%s\n' "$cap_body"
