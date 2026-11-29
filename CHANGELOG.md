@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.16] - 2026-11-29
+
+Upgrading from 0.8.15, in short (details below):
+
+- **Trace writer integrity fix.** `internal/trace/trace.go` `drainTo` now uses
+  an `io.Writer` seam (instead of `*os.File`) so tests can inject a
+  controllable writer. The boundary invariant is: every *successfully completed*
+  write ends on a record boundary. A concurrent reader (`os.ReadFile`) on a
+  real file can see a page-aligned prefix mid-write (Linux updates `i_size`
+  page-by-page; `read(2)` does not take the inode lock), but that is a reader
+  race, not a writer bug — `ReadFile` tolerates torn lines and
+  `terminateCutTail` repairs the tail. The old
+  `TestTrace_FlushedPrefixEndsOnLineBoundary` raced `os.ReadFile` against the
+  writer and was flaky under go1.27.4 (it failed ~10% of the time); it is
+  replaced by `TestTrace_EveryWritePrefixParses` (deterministic, no timing)
+  and `TestTrace_BoundaryInvariantUnderSaturation` (injected writer, no real
+  file).
+- **Drop markers.** When the trace channel is full, records are dropped (the
+  write path stays non-blocking). Dropped records are now counted with
+  timestamps, and a `drop_marker` record is emitted before the next
+  successfully drained record (or at `Close` if drops are trailing). The
+  `Record` struct gains `Dropped`, `FirstDropTs`, and `LastDropTs` fields.
+  `ReadFile` parses `drop_marker` records like any other.
+- **Release guard.** `.github/workflows/release.yml` now has a `guard` job
+  that runs before every other release job. It verifies the tagged commit is
+  on `master` AND that the `ci.yml` workflow run for that commit on `master`
+  has `conclusion: "success"` (waiting up to ~30 min if CI is still running).
+  This prevents a release from a commit with red CI (the v0.8.15 incident:
+  the tag was pushed while master CI was red with a flaky `TestTrace_FlushedPrefixEndsOnLineBoundary`).
+
+No configuration key was added or removed. `context_modules` stays `"off"` by
+default and, with it off, the tool array and system prompt are byte-identical
+to 0.8.15. `MinHisnVersion` is still 0.6.7.
+
 ## [0.8.15] - 2026-11-29
 
 Upgrading from 0.8.14, in short (details below):
