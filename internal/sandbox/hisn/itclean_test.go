@@ -71,17 +71,6 @@ func itList(ctx context.Context, bin string) ([]itSession, error) {
 	return doc.Sessions, nil
 }
 
-// itSupportsNamePrefix reports whether bin has `hisn ls --prune --name-prefix`
-// (hisn >= 0.4.1).
-func itSupportsNamePrefix(ctx context.Context, bin string) bool {
-	out, err := osexec.CommandContext(ctx, bin, "--version").Output()
-	if err != nil {
-		return false
-	}
-	v, err := ParseVersion(string(out))
-	return err == nil && VersionAtLeast(v, [3]int{0, 4, 1})
-}
-
 // itStopAndPrune stops every matching session that is not over yet, waits
 // until they are over, then removes each stopped/crashed directory by direct
 // filesystem removal (the test owns these sessions; it does not use

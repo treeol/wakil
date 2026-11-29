@@ -68,26 +68,17 @@ func socketDirFor(cwd, sock string) string {
 
 // kvrRuntimeDir is the runtime dir for the default socket: $XDG_RUNTIME_DIR
 // when it is set, absolute, and already exists as a directory owned by the
-// current user with mode 0700; otherwise /tmp/wakil-$UID. The kvr socket
-// lives under <runtime>/wakil-kvr. Wakil never creates $XDG_RUNTIME_DIR
-// itself — creating it would flip which root hisn's pick_root chooses
+// current user; otherwise /tmp/wakil-$UID. The kvr socket lives under
+// <runtime>/wakil-kvr. Wakil never creates $XDG_RUNTIME_DIR itself —
+// creating it would flip which root hisn's pick_root chooses
 // (src/session.rs:42-48), causing Wakil and hisn to disagree on where
 // session.json lives.
 func kvrRuntimeDir() string {
-	return kvrRuntimeDirForEnv(os.Environ())
-}
-
-// kvrRuntimeDirForEnv is kvrRuntimeDir with an explicit env slice (for tests
-// that set Options.Env instead of os.Environ).
-func kvrRuntimeDirForEnv(env []string) string {
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && filepath.IsAbs(v) {
-			if fi, err := os.Stat(v); err == nil && fi.IsDir() {
-				if stat, ok := fi.Sys().(*syscall.Stat_t); ok && stat.Uid == uint32(os.Getuid()) {
-					return filepath.Clean(v)
-				}
+	if v := os.Getenv("XDG_RUNTIME_DIR"); filepath.IsAbs(v) {
+		if fi, err := os.Stat(v); err == nil && fi.IsDir() {
+			if stat, ok := fi.Sys().(*syscall.Stat_t); ok && stat.Uid == uint32(os.Getuid()) {
+				return filepath.Clean(v)
 			}
-			break
 		}
 	}
 	return filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()))
@@ -97,10 +88,6 @@ func kvrRuntimeDirForEnv(env []string) string {
 // (<runtime>/wakil-kvr).
 func kvrRuntimeSockDir() string {
 	return filepath.Join(kvrRuntimeDir(), kvrRuntimeDirName)
-}
-
-func kvrRuntimeSockDirForEnv(env []string) string {
-	return filepath.Join(kvrRuntimeDirForEnv(env), kvrRuntimeDirName)
 }
 
 // kvrInstanceFile is the default socket file name for an instance id: the
