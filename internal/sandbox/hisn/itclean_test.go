@@ -44,6 +44,7 @@ type itSession struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	State string `json:"state"`
+	Dir   string `json:"dir"`
 }
 
 func (s itSession) over() bool {
@@ -82,10 +83,10 @@ func itSupportsNamePrefix(ctx context.Context, bin string) bool {
 }
 
 // itStopAndPrune stops every matching session that is not over yet, waits
-// until they are over, then removes each stopped/crashed directory by exact id
-// (`hisn kill --session <id>` on a stale dir removes it). It never issues
-// `hisn ls --prune` (not scoped to the caller's root). It returns the matching
-// sessions still listed afterwards.
+// until they are over, then removes each stopped/crashed directory by direct
+// filesystem removal (the test owns these sessions; it does not use
+// `hisn ls --prune`, which is not scoped to the caller's root). It returns
+// the matching sessions still listed afterwards.
 func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) ([]itSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -116,10 +117,12 @@ func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) (
 			break
 		}
 	}
-	// Remove each stopped/crashed dir by exact id (NOT ls --prune).
+	// Remove each stopped/crashed dir by direct filesystem removal (the test
+	// owns these sessions; hisn kill does not remove stopped dirs, and ls
+	// --prune is not scoped to the caller's root).
 	for _, s := range list {
-		if match(s) && s.over() {
-			_ = osexec.CommandContext(ctx, bin, "kill", "--session", s.ID).Run()
+		if match(s) && s.over() && s.Dir != "" {
+			_ = os.RemoveAll(s.Dir)
 		}
 	}
 	if list, err = itList(ctx, bin); err != nil {
