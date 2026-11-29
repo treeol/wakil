@@ -609,13 +609,25 @@ func TestSelectionWheelMidDrag(t *testing.T) {
 		h.in.WriteString(sgrWheelUp(5, 20))
 		h.settle()
 	}
-	// One screen above the bottom (a fixed number of wheel-ups;
-	// extra wheel-ups clamp at the top, where the drag is tested
-	// separately). Base must be off the first page.
+	// Poll until the view reaches the middle BEFORE capturing base:
+	// a setup wheel-up can land late (one settle read the old frame
+	// while the program was still rendering), so a base captured
+	// without settling to the middle is stale and every later
+	// dragFrame assertion compares against the wrong frame. This is
+	// the pattern TestSelectionDragEveryFrameMiddle already uses.
+	deadline := time.Now().Add(500 * time.Millisecond)
 	base := firstContentLine(h.screenGridNow().gridLines())
+	for time.Now().Before(deadline) && base <= 0 {
+		time.Sleep(50 * time.Millisecond)
+		h.settle()
+		h.in.WriteString(sgrWheelUp(5, 20))
+		h.settle()
+		base = firstContentLine(h.screenGridNow().gridLines())
+	}
 	if base <= 0 {
 		t.Fatalf("did not scroll to the middle (first visible = %d)", base)
 	}
+	t.Logf("middle base first visible = %d", base)
 	dragFrame(t, h, "wheel press", sgrLeftPress(3, 2), base)
 	dragFrame(t, h, "wheel mid-drag", sgrWheelUp(5, 20), base)
 	dragFrame(t, h, "wheel motion1", sgrLeftMotion(10, 2), base)
