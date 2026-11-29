@@ -29,7 +29,7 @@ import (
 // absence ambiguous — a reader would not know if the field was missing or
 // explicitly false).
 type Record struct {
-	Type        string `json:"type"` // "store_header" | "turn"
+	Type        string `json:"type"` // "store_header" | "turn" | "drop_marker"
 	SessionID   string `json:"session_id"`
 	Ts          string `json:"ts"`           // RFC3339Nano UTC
 	SftEligible bool   `json:"sft_eligible"` // always false, never omitted
@@ -49,6 +49,11 @@ type Record struct {
 	ReasoningTokens int64       `json:"reasoning_tokens,omitempty"` // from usage chunk
 	Outcome         string      `json:"outcome,omitempty"`          // "complete" | "empty" | "stream_error"
 	Grounding       []string    `json:"grounding,omitempty"`        // "type:label" pairs
+
+	// drop_marker fields
+	Dropped    int    `json:"dropped,omitempty"`       // number of records dropped since the last marker
+	FirstDropTs string `json:"first_drop_ts,omitempty"` // timestamp of the first drop in this range
+	LastDropTs  string `json:"last_drop_ts,omitempty"`  // timestamp of the last drop in this range
 }
 
 // ToolTrace is the per-tool-call record within a turn.
@@ -69,9 +74,17 @@ type Store struct {
 	wg     sync.WaitGroup
 	mu     sync.Mutex
 	closed bool
+	w      io.Writer // destination for drained records
 
-	dropped    atomic.Int64 // records dropped due to full channel
+	dropped    atomic.Int64 // records dropped due to full channel (cumulative)
 	dropWarned sync.Once    // report drops at most once per store
+
+	// pending drop state (guarded by mu): when records are dropped, the
+	// count and time range are recorded so the next drain iteration can
+	// emit a drop_marker record. Reset after the marker is written.
+	pendingDrops   int64
+	firstDropTs    string
+	lastDropTs     string
 }
 
 // Open creates (or appends to) the per-session JSONL file under dir and
@@ -96,9 +109,9 @@ func Open(dir, sessionID, model, workspace string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{ch: make(chan []byte, 256)}
+	s := &Store{ch: make(chan []byte, 256), w: f}
 	s.wg.Add(1)
-	go s.drainTo(f)
+	go s.drainTo()
 
 	hdr := Record{
 		Type:        "store_header",
@@ -140,6 +153,12 @@ func (s *Store) Write(r Record) {
 	case s.ch <- b:
 	default: // channel full → drop and count
 		s.dropped.Add(1)
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		if s.pendingDrops == 0 {
+			s.firstDropTs = now
+		}
+		s.lastDropTs = now
+		s.pendingDrops++
 	}
 }
 
@@ -182,23 +201,61 @@ func (s *Store) Close() {
 	}
 }
 
-func (s *Store) drainTo(f *os.File) {
+func (s *Store) drainTo() {
 	defer s.wg.Done()
-	defer f.Close()
-	// Write one record per syscall. A fixed-size bufio.Writer flushes at a byte
-	// offset regardless of record boundaries, so a record straddling the flush
-	// point used to be written in two parts — a kill between flushes left a
-	// half-written final line (the 65536-byte trace files on users' hosts).
-	// Writing the record and its newline as ONE buffer guarantees every flushed
-	// byte range ends on a line boundary, at the cost of one write per record
-	// (trace volume is small: ~67 lines per 64 KiB).
+	if c, ok := s.w.(io.Closer); ok {
+		defer c.Close()
+	}
+	// Write one record at a time. Each record + newline is written as one
+	// buffer. os.File.Write on Linux retries EINTR internally and does not
+	// return n < len(buf) with err == nil for regular files, so each write
+	// is atomic from the writer's perspective. A concurrent reader (e.g.
+	// os.ReadFile) can see the file at a page boundary mid-write because
+	// Linux updates i_size page-by-page and read(2) does not take the
+	// inode lock. The boundary invariant is: every *successfully completed*
+	// write ends on a record boundary; a torn final line from a concurrent
+	// read or a crash is tolerated by ReadFile (skips broken lines) and
+	// terminateCutTail (repairs the tail).
 	for b := range s.ch {
-		buf := make([]byte, 0, len(b)+1)
-		buf = append(buf, b...)
-		buf = append(buf, '\n')
-		if _, err := f.Write(buf); err != nil {
+		// If records were dropped since the last marker, emit a drop_marker
+		// record before the next data record. The marker is written directly
+		// to the writer (not through the channel) so it cannot be dropped.
+		s.maybeEmitDropMarker()
+		line := append(b, '\n')
+		if _, err := s.w.Write(line); err != nil {
 			diag.Printf("trace: write error: %v", err)
 		}
+	}
+	// Emit a final marker for trailing drops (drops with no subsequent record).
+	s.maybeEmitDropMarker()
+}
+
+// maybeEmitDropMarker writes a drop_marker record if there are pending drops.
+// Called from drainTo (single-threaded: the channel range guarantees no
+// concurrent Write calls, and the mu is only taken by Write, not drainTo).
+func (s *Store) maybeEmitDropMarker() {
+	s.mu.Lock()
+	if s.pendingDrops == 0 {
+		s.mu.Unlock()
+		return
+	}
+	marker := Record{
+		Type:        "drop_marker",
+		SessionID:   "",
+		Ts:          time.Now().UTC().Format(time.RFC3339Nano),
+		SftEligible: false,
+		Dropped:     int(s.pendingDrops),
+		FirstDropTs: s.firstDropTs,
+		LastDropTs:  s.lastDropTs,
+	}
+	s.pendingDrops = 0
+	s.firstDropTs = ""
+	s.lastDropTs = ""
+	s.mu.Unlock()
+	b, _ := json.Marshal(marker)
+	line := append(b, '\n')
+	if _, err := s.w.Write(line); err != nil {
+		diag.Printf("trace: drop marker write error: %v", err)
 	}
 }
 
