@@ -436,8 +436,12 @@ check_socket_path() {
   # hisn refuses socket paths >= 108 chars (src/session.rs:401). Two
   # families to measure before tests start (Block 1):
   #  - the hisn control.sock under this run's XDG_RUNTIME_DIR
-  #  - the kvr sockets under this run's TMPDIR
+  #  - the kvr default socket under the runtime dir (<runtime>/wakil-kvr/)
   # Both must be < 108 (107 usable incl. NUL; stop at >= 108).
+  #
+  # Since 0.8.15 the default kvr socket is <runtime>/wakil-kvr/<16hex>.sock
+  # (= len(runtime) + 26), so the TMPDIR tree no longer reaches it. The
+  # probe therefore measures the runtime socket for the per-run runtime dir.
 
   # 1) control.sock under XDG_RUNTIME_DIR (NOT under TMPDIR).
   probe="$RUN_HISN_RUNTIME/hisn/wakil-it-000000000000000000/control.sock"
@@ -447,33 +451,18 @@ check_socket_path() {
   fi
   red "control.sock path: $probe ($len/107 chars)"
 
-  # 2) kvr sockets under TMPDIR. The longest is the 47-char test name plus
-  # t.TempDir's 10-digit suffix, the "001" counter and the kvr-<inst>.sock
-  # tail. The fake workspace is ".../ws/.wakil" (newFakeEnv: cwd =
-  # filepath.Join(root, "ws")). The probe measures the *real* longest
-  # shape including the 8-char instance and the ".sock" suffix.
-  maxname="TestTwoBackendsOnOneWorkspaceKeepSeparateStores"
-  # Worst-case suffix: 10 decimal digits (observed on the testbed).
-  probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
+  # 2) kvr default socket under the runtime dir. The per-run runtime dir is
+  # RUN_HISN_RUNTIME, so the worst case is
+  # $RUN_HISN_RUNTIME/wakil-kvr/kvr-<16hex>.sock (16 hex + "kvr-" + ".sock" =
+  # 26 bytes after the dir).
+  probe2="$RUN_HISN_RUNTIME/wakil-kvr/kvr-0123456789abcdef.sock"
   len2="$(printf '%s' "$probe2" | wc -c)"
-  # /tmp/wakwa-<6char> (16 bytes) leaves the 47-char test name's socket
-  # at 107 (fits by 1). A longer id would leave it at 109 (>= 108).
-  # Fall back to the measured-evidence base /tmp (94 bytes) and
-  # re-measure; if that still exceeds 108 the testbed tree changed
-  # shape and the run must stop.
   if [ "$len2" -ge 108 ]; then
-    RUN_TMPDIR="$RUN_TMPDIR_FALLBACK"
-    probe2="$RUN_TMPDIR/$maxname$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10)/001/ws/.wakil/kvr-0123abcd.sock"
-    len2="$(printf '%s' "$probe2" | wc -c)"
-    red "TMPDIR $RUN_TMPDIR_PER_RUN too long (>= 108); using measured base $RUN_TMPDIR"
+    die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401) — runtime dir $RUN_HISN_RUNTIME does not fit"
   fi
-  if [ "$len2" -ge 108 ]; then
-    die "socket path too long: $probe2 is $len2 chars (>= 108; kvr bind would fail, src/session.rs:401) — TMPDIR base $RUN_TMPDIR does not fit"
-  fi
-  red "kvr socket path (longest): $probe2 ($len2/107 chars)"
+  red "kvr socket path (default): $probe2 ($len2/107 chars)"
 
   red "socket path headroom ok (control.sock $len/107, kvr $len2/107)"
-  red "TMPDIR: $RUN_TMPDIR (longest socket $len2/107 chars)"
   $SSH "mkdir -p $RUN_TMPDIR"
 }
 

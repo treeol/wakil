@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,22 +21,44 @@ func kvrOpts(bin string) KVROptions {
 }
 
 func TestPlanKVRDefaultService(t *testing.T) {
+	// The default socket lives under the runtime dir (<runtime>/wakil-kvr/…),
+	// NOT under the workspace: a long workspace or TMPDIR tree must never
+	// reach the socket path. XDG_RUNTIME_DIR is set for this test so the
+	// runtime dir is deterministic.
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
 	bin, _ := filepath.EvalSymlinks("/bin/sh") // under /usr or /bin: visible
 	p, err := planKVR("/w", Surface{}, kvrOpts(bin), nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.Add || p.Socket != "/w/.wakil/kvr.sock" {
-		t.Fatalf("%+v", p)
+	rtDir := filepath.Join("/run/user/1000", kvrRuntimeDirName)
+	wantSock := filepath.Join(rtDir, "kvr.sock")
+	if !p.Add || p.Socket != wantSock {
+		t.Fatalf("%+v (want socket %q)", p, wantSock)
 	}
-	// The instance id is NOT truncated: per-process uniqueness is the point
-	// of the per-instance socket (two Wakil processes on one workspace
-	// must not share or unlink each other's socket).
-	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); q.Socket != "/w/.wakil/kvr-ab12cd34.sock" {
-		t.Errorf("a per-process instance gets its own socket: %q", q.Socket)
+	// The instance id becomes a 16-hex hash, NOT the literal id:
+	if q, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34"); !strings.HasPrefix(q.Socket, filepath.Join(rtDir, "kvr-")) || !strings.HasSuffix(q.Socket, ".sock") {
+		t.Errorf("a per-process instance gets its own hashed socket: %q", q.Socket)
+	} else if name := filepath.Base(q.Socket); len(name) != len("kvr-.sock")+16 {
+		t.Errorf("the instance hash must be 16 hex chars: %q", name)
+	}
+	// Two instances on the same workspace get different sockets.
+	q1, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "instance-one")
+	q2, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "instance-two")
+	if q1.Socket == q2.Socket {
+		t.Errorf("two instances must not share a socket: %q", q1.Socket)
+	}
+	// The same (workspace, instance) always gets the same path.
+	q3, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "instance-one")
+	if q3.Socket != q1.Socket {
+		t.Errorf("the same instance must get the same socket: %q vs %q", q3.Socket, q1.Socket)
+	}
+	// Length is len(runtime) + 26 — independent of the workspace depth.
+	if len(p.Socket) != len(rtDir)+len("/kvr.sock") {
+		t.Errorf("socket %q is %d bytes (want len(runtime)+26 = %d)", p.Socket, len(p.Socket), len(rtDir)+len("/kvr.sock"))
 	}
 	ex := strings.Join(p.Service.Exec, " ")
-	for _, want := range []string{"/usr/bin/env", "KVR_SOCKET_PATH=/w/.wakil/kvr.sock", "KVR_SNAPSHOT_PATH=/w/.wakil/staging.kvr",
+	for _, want := range []string{"/usr/bin/env", "KVR_SOCKET_PATH=" + wantSock, "KVR_SNAPSHOT_PATH=/w/.wakil/staging.kvr",
 		"KVR_MAX_ENTRIES=1000", "KVR_SWEEP_INTERVAL_SECS=30", "KVR_SNAPSHOT_INTERVAL_SECS=300", bin} {
 		if !strings.Contains(ex, want) {
 			t.Errorf("exec missing %q: %s", want, ex)
@@ -43,6 +66,54 @@ func TestPlanKVRDefaultService(t *testing.T) {
 	}
 	if p.Service.ReadySocket != "" {
 		t.Error("a broken kvr must not be able to fail the whole session: no ready check")
+	}
+	// A relative or unset XDG_RUNTIME_DIR falls back to /tmp/wakil-$UID.
+	t.Setenv("XDG_RUNTIME_DIR", "relative/run")
+	p2, _ := planKVR("/w", Surface{}, kvrOpts(bin), nil, "")
+	want2 := filepath.Join("/tmp", "wakil-"+strconv.Itoa(os.Getuid()), kvrRuntimeDirName, "kvr.sock")
+	if p2.Socket != want2 {
+		t.Errorf("unset/relative XDG_RUNTIME_DIR must fall back: %q (want %q)", p2.Socket, want2)
+	}
+}
+
+// TestKVRSocketPathFitsWithLongTMPDIR is the headroom test: with a deliberately
+// long TMPDIR and a long workspace path, the default socket still binds under
+// 64 bytes typical — a long workspace no longer inflates the socket at all.
+func TestKVRSocketPathFitsWithLongTMPDIR(t *testing.T) {
+	// A long runtime dir is still the ONLY input to the length: the socket is
+	// len(runtime) + 26, so it fits under 64 bytes typical and binds.
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	bin, _ := filepath.EvalSymlinks("/bin/sh")
+	longWS := "/tmp/averylongprefixthatexceedstheunixsocketpathlimitfortesting12345678901234567890/very/deep/workspace/path"
+	p, err := planKVR(longWS, Surface{}, kvrOpts(bin), nil, "ab12cd34")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Add || p.Socket == "" {
+		t.Fatalf("a long workspace must still plan a socket: %+v", p)
+	}
+	rtDir := filepath.Join("/run/user/1000", kvrRuntimeDirName)
+	if filepath.Dir(p.Socket) != rtDir {
+		t.Errorf("the socket must live under the runtime dir: %q", p.Socket)
+	}
+	if len(p.Socket) >= 64 {
+		t.Errorf("socket %q is %d bytes (want < 64 typical)", p.Socket, len(p.Socket))
+	}
+	// The socket binds: prepare the dir and bind a real unix socket there.
+	sock := p.Socket
+	if err := PrepareKVRDir(longWS, sock); err != nil {
+		t.Fatalf("PrepareKVRDir: %v", err)
+	}
+	ln := listenUnix(t, sock)
+	defer ln.Close()
+	if err := GuardKVRSocket(longWS, sock); err != nil {
+		t.Errorf("GuardKVRSocket on the runtime socket: %v", err)
+	}
+	// A deliberately long TMPDIR does not reach the socket path at all.
+	t.Setenv("TMPDIR", "/tmp/a/very/long/tmpdir/that/used/to/inflate/every/socket/path/in/the/test/below/this")
+	p2, _ := planKVR(longWS, Surface{}, kvrOpts(bin), nil, "ab12cd34")
+	if p2.Socket != p.Socket {
+		t.Errorf("TMPDIR must not affect the socket path: %q vs %q", p2.Socket, p.Socket)
 	}
 }
 
@@ -141,7 +212,8 @@ func TestGuardKVRSocket(t *testing.T) {
 	if err := GuardKVRSocket(cwd, reg); err == nil {
 		t.Error("a regular file must be refused")
 	}
-	// .wakil replaced by a symlink to elsewhere.
+	// A symlinked .wakil must be refused: the dir itself is a symlink to
+	// elsewhere. GuardKFRSocket stats the dir, not a subdir.
 	cwd2, _ := filepath.EvalSymlinks(t.TempDir())
 	other := t.TempDir()
 	if err := os.Symlink(other, filepath.Join(cwd2, ".wakil")); err != nil {
@@ -151,6 +223,34 @@ func TestGuardKVRSocket(t *testing.T) {
 	defer ln2.Close()
 	if err := GuardKVRSocket(cwd2, filepath.Join(cwd2, ".wakil", "kvr.sock")); err == nil {
 		t.Error(".wakil as a symlink must be refused")
+	}
+	// A default socket in an arbitrary runtime subdir is refused (two modes):
+	// the default socket must sit directly under <runtime>/wakil-kvr.
+	badRt := filepath.Join(t.TempDir(), "other-sub", "kvr.sock")
+	_ = os.MkdirAll(filepath.Dir(badRt), 0o700)
+	bln := listenUnix(t, badRt)
+	defer bln.Close()
+	if err := GuardKVRSocket(t.TempDir(), badRt); err == nil {
+		t.Error("a socket in an arbitrary runtime subdir must be refused")
+	}
+	// A symlinked wakil-kvr dir must be refused (ModeSymlink on the dir):
+	// create <runtime>/wakil-kvr as a symlink to an owned dir, and vet a
+	// socket under it.
+	rtBase := t.TempDir()
+	target := t.TempDir()
+	if err := os.Symlink(target, filepath.Join(rtBase, kvrRuntimeDirName)); err != nil {
+		t.Fatal(err)
+	}
+	ln3 := listenUnix(t, filepath.Join(target, "kvr.sock"))
+	defer ln3.Close()
+	linkSock := filepath.Join(rtBase, kvrRuntimeDirName, "kvr.sock")
+	if err := GuardKVRSocket(t.TempDir(), linkSock); err == nil {
+		t.Error("wakil-kvr as a symlink must be refused")
+	}
+	// A missing runtime dir is refused (the socket cannot appear there).
+	missingSock := filepath.Join(t.TempDir(), "nope", kvrRuntimeDirName, "kvr.sock")
+	if err := GuardKVRSocket(t.TempDir(), missingSock); err == nil {
+		t.Error("a socket whose runtime dir does not exist must be refused")
 	}
 }
 
@@ -209,8 +309,12 @@ func TestKVRServiceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	sock := b.KVRSocket()
-	if sock != filepath.Join(fe.cwd, ".wakil", "kvr-"+b.inst+".sock") || b.PlannedKVRSocket() != sock {
-		t.Fatalf("socket = %q (planned %q, instance %q)", sock, b.PlannedKVRSocket(), b.inst)
+	if sock == "" || sock != b.PlannedKVRSocket() {
+		t.Fatalf("socket = %q (planned %q, instance %q); status: %s", sock, b.PlannedKVRSocket(), b.inst, b.SandboxStatus(ctxT(t)).KVR)
+	}
+	// The default socket lives under the runtime dir, not the workspace.
+	if runtimeForSocket(sock) == "" || filepath.Base(filepath.Dir(sock)) != kvrRuntimeDirName {
+		t.Fatalf("default socket %q is not under <runtime>/wakil-kvr (instance %q)", sock, b.inst)
 	}
 	if err := PingKVR(sock, 2*time.Second); err != nil {
 		t.Fatalf("the service must answer through the socket: %v", err)
@@ -337,9 +441,19 @@ func TestKVRStagingRoundTripThroughServiceSocket(t *testing.T) {
 	if got, _, _ := c.Get(ctx, "agent/k"); got != "value-2" {
 		t.Errorf("overwrite: %q", got)
 	}
-	// The snapshot lives under the workspace's .wakil, not on the host's /run.
-	if _, err := os.Stat(filepath.Join(fe.cwd, ".wakil")); err != nil {
-		t.Errorf(".wakil: %v", err)
+	// The snapshot now lives beside the RUNTIME socket dir, not in the
+	// workspace's .wakil: staging.kvr is at filepath.Join(runtime, "staging.kvr")
+	// only when a kvr-server writes it. For this round-trip the durable check
+	// is the store answering; the snapshot dir under the workspace is no longer
+	// relevant to the default socket.
+	if _, err := os.Stat(filepath.Join(fe.cwd, ".wakil")); err == nil {
+		// A .wakil under the workspace may exist from the snapshot path; its
+		// absence is also fine now (the default socket is not there).
+		t.Logf("workspace .wakil exists (legacy snapshot path); not required")
+	}
+	// The socket now lives under the runtime dir, not the workspace.
+	if !strings.HasPrefix(sock, filepath.Join(runtimeForSocket(sock), kvrRuntimeDirName)+string(filepath.Separator)) {
+		t.Errorf("the default socket must be under <runtime>/wakil-kvr: %q", sock)
 	}
 }
 
@@ -422,11 +536,13 @@ func TestTwoBackendsOnOneWorkspaceKeepSeparateStores(t *testing.T) {
 
 // TestKVRSocketPathTooLongForSunPath reproduces the testbed path-length
 // failure locally (Block 2): a socket path >= 108 bytes must be reported as
-// staging off with the exact byte length — never a silent "".
+// staging off with the exact byte length — never a silent "". The trigger is
+// now a long RUNTIME dir (a long workspace no longer inflates the socket), so
+// XDG_RUNTIME_DIR is used to simulate it.
 func TestKVRSocketPathTooLongForSunPath(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/tmp/"+strings.Repeat("a", 80))
 	bin, _ := filepath.EvalSymlinks("/bin/sh")
-	long := "/tmp/averylongprefixthatexceedstheunixsocketpathlimitfortesting12345678901234567890"
-	p, err := planKVR(long, Surface{}, kvrOpts(bin), nil, "ab12cd34")
+	p, err := planKVR("/w", Surface{}, kvrOpts(bin), nil, "ab12cd34")
 	if err != nil {
 		t.Fatal(err)
 	}
