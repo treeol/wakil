@@ -341,16 +341,22 @@ quota_gate() {
   # filesystem availability; a per-user /tmp quota is not measured
   # by df — that gap is disclosed in §11 (open point), and the gate
   # is the filesystem-availability evidence available.
+  #
+  # The /tmp sub-check is a 512 MB safety floor, not the 3 GB gate:
+  # /tmp is shared with other testbed users and the harness only
+  # needs its per-run /tmp/wakwa-<id> (a few MB). The 3 GB gate
+  # stays on /home/valon/wakil (the run tree, caches and checkouts).
   limit=3221225472
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
     die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 3 GB gate); free space and re-run"
   fi
+  tmp_limit=536870912
   avail_tmp="$($SSH "df --output=avail -B1 /tmp | tail -1" 2>/dev/null || true)"
   case "$avail_tmp" in ''|*[!0-9]*) die "quota check: could not read free space on /tmp" ;; esac
-  if [ "$avail_tmp" -lt "$limit" ]; then
-    die "quota: only ${avail_tmp} bytes free on /tmp (below the 3 GB gate); free space and re-run"
+  if [ "$avail_tmp" -lt "$tmp_limit" ]; then
+    die "quota: only ${avail_tmp} bytes free on /tmp (below the 512 MB safety floor); free /tmp and re-run"
   fi
 }
 
