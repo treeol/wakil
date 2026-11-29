@@ -381,26 +381,29 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// scoped to the caller's root). Instead, remove the specific dead dir
 	// that blocks this start: the one for this session id, under the
 	// primary runtime root. hisn replaces a stale dir itself (--session-id),
-	// but only if the name is free; removing the dir frees the name.
+	// but only if the name is free; removing the dir frees the name in the
+	// session listing but NOT in the name registry (hisn 0.6.7 holds names
+	// in /tmp/hisn-$UID/names.json until ls --prune). So if the name is still
+	// held after removing the dir, append a short suffix to make it unique.
 	root := b.primaryRuntimeRoot()
-	fmt.Fprintf(os.Stderr, "hisn: startLocked: root=%q s.ID=%q\n", root, s.ID)
 	for _, e := range sessions {
-		fmt.Fprintf(os.Stderr, "hisn: startLocked: session id=%q name=%q state=%q dir=%q ended=%v\n", e.ID, e.Name, e.State, e.Dir, e.Ended())
-	}
-	// Also try the expected path directly (listSessions may not see it if
-	// the session is under a different root than the current env).
-	staleDir := filepath.Join(root, s.ID)
-	fmt.Fprintf(os.Stderr, "hisn: startLocked: staleDir=%q\n", staleDir)
-	if _, err := os.Stat(staleDir); err == nil {
-		fmt.Fprintf(os.Stderr, "hisn: startLocked: removing stale dir %q\n", staleDir)
-		_ = os.RemoveAll(staleDir)
-	} else {
-		fmt.Fprintf(os.Stderr, "hisn: startLocked: staleDir %q stat: %v\n", staleDir, err)
-		// List what IS under root.
-		if ents, err := os.ReadDir(root); err == nil {
-			for _, ent := range ents {
-				fmt.Fprintf(os.Stderr, "hisn: startLocked: root has %s\n", ent.Name())
+		if e.ID == s.ID && e.Ended() {
+			if dir := e.Dir; dir != "" {
+				_ = os.RemoveAll(dir)
 			}
+		}
+	}
+	staleDir := filepath.Join(root, s.ID)
+	if _, err := os.Stat(staleDir); err == nil {
+		_ = os.RemoveAll(staleDir)
+	}
+	// If the name is still held by a dead session of a different id, make
+	// ours unique with a short suffix. This is a hisn limitation (the name
+	// registry is not freed by dir removal; only ls --prune frees it).
+	for _, e := range sessions {
+		if e.Name == name && e.ID != s.ID && !e.Live() {
+			name = name + "-" + shortHash(s.ID)
+			break
 		}
 	}
 
@@ -753,7 +756,6 @@ func (b *Backend) runtimeRoots() []string {
 	var roots []string
 	for _, kv := range b.baseEnv() {
 		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && strings.HasPrefix(v, "/") {
-			fmt.Fprintf(os.Stderr, "hisn: runtimeRoots: XDG_RUNTIME_DIR=%q parentExists=%v\n", v, parentExists(filepath.Dir(filepath.Join(v, "hisn"))))
 			root := filepath.Join(v, "hisn")
 			if parent := filepath.Dir(root); parentExists(parent) {
 				roots = append(roots, root)
@@ -768,6 +770,13 @@ func (b *Backend) runtimeRoots() []string {
 func parentExists(dir string) bool {
 	fi, err := os.Stat(dir)
 	return err == nil && fi.IsDir()
+}
+
+// shortHash returns the first 8 hex chars of sha256(s). It is used to make
+// a session name unique when the original is held by a dead hisn session.
+func shortHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:4])
 }
 
 // primaryRuntimeRoot is where THIS instance's session directory lives (the
