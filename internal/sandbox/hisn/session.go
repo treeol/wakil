@@ -378,14 +378,23 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// A CRASHED or STOPPED leftover keeps its name reserved until pruned
 	// (hisn 0.4.1+), so `hisn run --name` would refuse ("name ... is already
 	// in use", exit 125). Wakil no longer calls `hisn ls --prune` (not
-	// scoped to the caller's root). Instead, remove the specific dead dirs
-	// that block this start: those with our id or holding our name.
+	// scoped to the caller's root). Instead, remove the specific dead dir
+	// that blocks this start: the one for this session id, under the
+	// primary runtime root. hisn replaces a stale dir itself (--session-id),
+	// but only if the name is free; removing the dir frees the name.
+	root := b.primaryRuntimeRoot()
 	for _, e := range sessions {
-		if (e.ID == s.ID || e.Name == name) && e.Ended() {
+		if e.ID == s.ID && e.Ended() {
 			if dir := e.Dir; dir != "" {
 				_ = os.RemoveAll(dir)
 			}
 		}
+	}
+	// Also try the expected path directly (listSessions may not see it if
+	// the session is under a different root than the current env).
+	staleDir := filepath.Join(root, s.ID)
+	if _, err := os.Stat(staleDir); err == nil {
+		_ = os.RemoveAll(staleDir)
 	}
 
 	startNet := "host"
