@@ -18,10 +18,61 @@ env:
   SANDBOX_REPO: ghcr.io/treeol/wakil-sandbox
 
 jobs:
+  # 0. Guard: the release runs only when the tagged commit is on master AND
+  #    the CI workflow for that commit on master has conclusion "success".
+  #    This prevents a release from a commit with red CI (the v0.8.15
+  #    incident: the tag was pushed while master CI was red).
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: require tagged commit on master
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          status=$(gh api "repos/${REPO}/compare/master...${SHA}" --jq .status)
+          case "$status" in
+            behind|identical) echo "tagged commit ${SHA} is on master (${status})" ;;
+            *) echo "::error::tagged commit ${SHA} is not on master (compare status: '${status}')"; exit 1 ;;
+          esac
+
+      - name: require master CI green for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Poll the CI workflow for this exact SHA on master, event=push.
+          # Wait up to ~30 min (60 polls × 30 s) for a completed run.
+          for i in $(seq 1 60); do
+            runs=$(gh api "repos/${REPO}/actions/workflows/ci.yml/runs" \
+              --jq "[.workflow_runs[] | select(.head_sha == \"${SHA}\" and .head_branch == \"master\" and .event == \"push\")]")
+            conclusion=$(echo "$runs" | jq -r '[.[] | select(.status == "completed")] | .[0].conclusion // empty')
+            if [ -n "$conclusion" ]; then
+              if [ "$conclusion" = "success" ]; then
+                echo "master CI for ${SHA}: success"
+                exit 0
+              fi
+              echo "::error::master CI for ${SHA}: ${conclusion} (not success)"
+              exit 1
+            fi
+            echo "master CI for ${SHA}: still running (poll $i/60)..."
+            sleep 30
+          done
+          echo "::error::master CI for ${SHA}: no completed run found within 30 min"
+          exit 1
+
   # 1. Build, push and sign the sandbox image; expose its DIGEST. The wakil
   #    binary built in job 2 embeds that digest (never a mutable tag), so the
   #    binary and the container it runs code in are a verifiable pair.
   sandbox-image:
+    needs: guard
     runs-on: ubuntu-latest
     timeout-minutes: 120 # arm64 under QEMU compiles kvr-server (cargo) — slow
     permissions:

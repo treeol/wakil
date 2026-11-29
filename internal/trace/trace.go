@@ -51,7 +51,7 @@ type Record struct {
 	Grounding       []string    `json:"grounding,omitempty"`        // "type:label" pairs
 
 	// drop_marker fields
-	Dropped    int    `json:"dropped,omitempty"`       // number of records dropped since the last marker
+	Dropped     int    `json:"dropped,omitempty"`       // number of records dropped since the last marker
 	FirstDropTs string `json:"first_drop_ts,omitempty"` // timestamp of the first drop in this range
 	LastDropTs  string `json:"last_drop_ts,omitempty"`  // timestamp of the last drop in this range
 }
@@ -82,9 +82,9 @@ type Store struct {
 	// pending drop state (guarded by mu): when records are dropped, the
 	// count and time range are recorded so the next drain iteration can
 	// emit a drop_marker record. Reset after the marker is written.
-	pendingDrops   int64
-	firstDropTs    string
-	lastDropTs     string
+	pendingDrops int64
+	firstDropTs  string
+	lastDropTs   string
 }
 
 // Open creates (or appends to) the per-session JSONL file under dir and
