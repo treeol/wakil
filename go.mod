@@ -1,6 +1,6 @@
 module github.com/treeol/wakil
 
-go 1.26.11
+go 1.27.4
 
 require (
 	github.com/charmbracelet/bubbles v1.0.0

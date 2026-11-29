@@ -15,7 +15,7 @@ RUN cargo build --release --locked --bin kvr-server
 # sandbox container by the agent (building user projects, gopls, etc.). It may
 # be newer than the go.mod minimum — the Go toolchain is forward-compatible.
 # See README "Requirements".
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS go-toolchain
+FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS go-toolchain
 
 FROM debian:bookworm-slim@sha256:96e378d7e6531ac9a15ad505478fcc2e69f371b10f5cdf87857c4b8188404716
 
