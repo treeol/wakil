@@ -393,8 +393,18 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// Also try the expected path directly (listSessions may not see it if
 	// the session is under a different root than the current env).
 	staleDir := filepath.Join(root, s.ID)
+	fmt.Fprintf(os.Stderr, "hisn: startLocked: staleDir=%q\n", staleDir)
 	if _, err := os.Stat(staleDir); err == nil {
+		fmt.Fprintf(os.Stderr, "hisn: startLocked: removing stale dir %q\n", staleDir)
 		_ = os.RemoveAll(staleDir)
+	} else {
+		fmt.Fprintf(os.Stderr, "hisn: startLocked: staleDir %q stat: %v\n", staleDir, err)
+		// List what IS under root.
+		if ents, err := os.ReadDir(root); err == nil {
+			for _, ent := range ents {
+				fmt.Fprintf(os.Stderr, "hisn: startLocked: root has %s\n", ent.Name())
+			}
+		}
 	}
 
 	startNet := "host"
