@@ -128,7 +128,33 @@ for s in d.get("sessions",[]):
 # run_live_ids: print the ids (with dirs) whose state is live/running
 # (session.go Live()) from a snapshot text on stdin.
 run_live_ids() {
-  awk -F '	' '$2=="live" || $2=="running" { print $1"\t"$3 }'
+  awk -F '	' '$2=="live" || $2=="running" || $2=="creating" || $2=="stopping" { print $1"\t"$3 }'
+}
+
+# run_not_ended_ids: same, but any state that is not one of the three
+# ended states (stopped, crashed, stale) — session.go Ended(). Used
+# for the post-stop re-list so a transitional survivor is not missed.
+run_not_ended_ids() {
+  awk -F '	' '$2!="stopped" && $2!="crashed" && $2!="stale" { print $1"\t"$3 }'
+}
+
+# ids_of: print only the id field (col 1) of a snapshot text on stdin.
+ids_of() {
+  awk -F '	' 'NF { print $1 }'
+}
+
+# id_in_list: read an id on stdin; print it if it exactly matches a
+# line in the file named by $1 (exact first-field, tab-aware).
+id_in_list() {
+  id="$1"; file="$2"
+  while IFS='	' read -r cand dir; do
+    [ -n "$cand" ] || continue
+    if [ "$cand" = "$id" ]; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+  done < "$file"
+  return 1
 }
 
 # report_and_stop_sessions: compare before/after snapshots.
@@ -142,23 +168,23 @@ report_and_stop_sessions() {
   after_snap="$2"
   before_live="$(printf '%s\n' "$before_snap" | run_live_ids)"
   after_live="$(printf '%s\n' "$after_snap" | run_live_ids)"
-  # new_live = after_live ids not in before_live.
+  # new_live = after_live ids not exactly in before_live (exact first-
+  # field match, not substring; a substring id or path must not hide
+  # a leak).
+  before_ids_file="$(mktemp "${TMPDIR:-/tmp}/.rt-before.XXXXXX")"
+  printf '%s' "$before_live" | ids_of > "$before_ids_file"
   new_live="$(printf '%s\n' "$after_live" | while IFS='	' read -r id dir; do
     [ -n "$id" ] || continue
-    case "$before_live" in
-      *"$id"*) : ;;
-      *) printf '%s\t%s\n' "$id" "$dir" ;;
-    esac
+    if grep -Fxq "$id" "$before_ids_file"; then
+      : # pre-existing
+    else
+      printf '%s\t%s\n' "$id" "$dir"
+    fi
   done)"
-  pre_existing="$(printf '%s\n' "$before_live" | while IFS='	' read -r id dir; do
-    [ -n "$id" ] || continue
-    printf '%s\n' "$id"
-  done | sort -u | tr '\n' ' ')"
+  rm -f "$before_ids_file"
+  pre_existing="$(printf '%s\n' "$before_live" | ids_of | sort -u | tr '\n' ' ')"
   red "pre-existing live sessions (left alone): ${pre_existing:-none}"
-  new_ids="$(printf '%s\n' "$new_live" | while IFS='	' read -r id dir; do
-    [ -n "$id" ] || continue
-    printf '%s\n' "$id"
-  done | sort -u | tr '\n' ' ')"
+  new_ids="$(printf '%s\n' "$new_live" | ids_of | sort -u | tr '\n' ' ')"
   red "sessions started by this run (new vs before): ${new_ids:-none}"
   stop_attempted=0
   # Build a stop list (ids in-runtime) first, then stop them in the
@@ -172,27 +198,39 @@ report_and_stop_sessions() {
         ;;
     esac
   done)"
+  stop_ids_file="$(mktemp "${TMPDIR:-/tmp}/.rt-stop.XXXXXX")"
+  printf '%s' "$stop_list" > "$stop_ids_file"
   for id in $(printf '%s\n' "$stop_list"); do
     [ -n "$id" ] || continue
     stop_attempted=1
     $SSH "$RUN_ENV $WAKIL_BIN stop --session $id" || true
   done
-  # Re-list with a bounded grace poll; anything not ended counts as live.
-  # Skip the re-list when nothing was stopped (no new in-runtime ids):
-  # the after snapshot already proved no run-started live session.
+  # Re-list with a bounded grace poll: up to 5 polls 1s apart; a
+  # survivor still not-ended after the poll fails the run. The re-list
+  # is checked against the stopped ids only (not new_live), so an
+  # outside-runtime new session reported-not-stopped does not fail
+  # the run once its in-runtime siblings are stopped.
   if [ "$stop_attempted" -ne 1 ]; then
     red "no run-started sessions left live"
+    rm -f "$stop_ids_file"
     return 0
   fi
-  after_re="$(list_sessions_snapshot)"
-  still_live="$(printf '%s\n' "$after_re" | run_live_ids)"
-  still_new="$(printf '%s\n' "$still_live" | while IFS='	' read -r id dir; do
-    [ -n "$id" ] || continue
-    case "$new_live" in
-      *"$id"*) printf '%s\n' "$id" ;;
-      *) : ;;
-    esac
-  done | sort -u | tr '\n' ' ')"
+  still_new=""
+  poll_n=0
+  while [ "$poll_n" -lt 5 ]; do
+    poll_n=$((poll_n + 1))
+    after_re="$(list_sessions_snapshot)"
+    still_live="$(printf '%s\n' "$after_re" | run_not_ended_ids)"
+    still_new="$(printf '%s\n' "$still_live" | while IFS='	' read -r id dir; do
+      [ -n "$id" ] || continue
+      if grep -Fxq "$id" "$stop_ids_file"; then
+        printf '%s\n' "$id"
+      fi
+    done | sort -u | tr '\n' ' ')"
+    [ -z "$still_new" ] && break
+    sleep 1
+  done
+  rm -f "$stop_ids_file"
   if [ -n "$still_new" ]; then
     red "ERROR: run-started sessions still live after exact-id stop: $still_new"
     return 1
@@ -204,10 +242,31 @@ report_and_stop_sessions() {
 # report_sessions: the script's call surface (before snapshot as text).
 report_sessions() {
   before_snap="$1"
-  after_snap="$(list_sessions_snapshot)"
+  after_snap="$(list_sessions_snapshot)" || {
+    red "report_sessions: could not list sessions (hard failure)"
+    return 1
+  }
   if ! report_and_stop_sessions "$before_snap" "$after_snap"; then
-    die "report_sessions: run-started sessions still live"
+    red "report_sessions: run-started sessions still live"
+    return 1
   fi
+  return 0
+}
+
+# report_sessions_on_exit: run report_sessions once from the EXIT
+# trap, after the step's own verdict is known. Preserves the
+# step's exit status: a session failure overrides a test pass, and
+# a test failure stays a failure. Runs only when sessions_before
+# was captured (a partial run that died before the snapshot never
+# started any session this way).
+report_sessions_on_exit() {
+  rc=$?
+  if [ -n "${sessions_before+x}" ] && [ -n "$sessions_before" ]; then
+    if ! report_sessions "$sessions_before"; then
+      if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+  fi
+  exit "$rc"
 }
 
 do_inventory() {
@@ -568,9 +627,9 @@ do_capture() {
 
 case "${1:-}" in
   inventory) do_inventory ;;
-  hisn-it) trap cleanup_run_tmp EXIT; shift; do_hisn_it "$@" ;;
-  capture) trap cleanup_run_tmp EXIT; do_capture ;;
-  go-test) trap cleanup_run_tmp EXIT; shift; do_go_test "$@" ;;
-  host-verify) trap cleanup_run_tmp EXIT; shift; do_host_verify "$@" ;;
+  hisn-it) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_hisn_it "$@" ;;
+  capture) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; do_capture ;;
+  go-test) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_go_test "$@" ;;
+  host-verify) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_host_verify "$@" ;;
   *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>}" ;;
 esac

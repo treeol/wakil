@@ -109,7 +109,7 @@ EOF
 chmod +x "$tmp9/fake_ssh"
 
 # Source only the report helpers and drive them with stub snapshots.
-helpers="$(sed -n '111,211p' scripts/remote_test.sh)"
+helpers="$(sed -n '111,270p' scripts/remote_test.sh)"
 {
   printf 'set -eu\n'
   printf 'SSH="__TMP9__/fake_ssh"\n'
