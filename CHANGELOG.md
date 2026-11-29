@@ -30,6 +30,28 @@ Upgrading from 0.8.14, in short (details below):
   swapped-socket and ownership refusals keep working in both modes. Stale
   per-process sockets in the new dir are swept on start, and the legacy
   `<cwd>/.wakil/kvr-*.sock` names are swept for one release (migration).
+- **Runtime-root resolution matches hisn.** `runtimeRoots()` now mirrors
+  hisn v0.6.7's `pick_root` (`src/session.rs:42-48`): the first candidate
+  whose **parent directory exists** wins. Previously Wakil returned
+  `$XDG_RUNTIME_DIR/hisn` unconditionally when XDG was absolute, even if the
+  directory did not exist on disk — while hisn fell back to `/tmp/hisn-$UID`.
+  This caused a `session.json` mismatch: Wakil read one root, hisn wrote
+  another, and the session was lost.
+- **kvr no longer creates `$XDG_RUNTIME_DIR`.** `PrepareKVRDir` used to
+  create `$XDG_RUNTIME_DIR` if it did not exist (via `os.MkdirAll`). This
+  flipped which root hisn's `pick_root` chose — the same mismatch as above.
+  Now `kvrRuntimeDir` uses `$XDG_RUNTIME_DIR` only when it already exists,
+  is owned by the current user, and has mode 0700; otherwise it falls back to
+  `/tmp/wakil-$UID`. The runtime dir is never created by Wakil.
+- **No automatic `hisn ls --prune`.** Wakil no longer calls
+  `hisn ls --prune` from any product path (Open, Reconcile, Start, Stop,
+  abortStart). `ls --prune` sweeps every provably dead session directory
+  across **all** runtime roots — not just the caller's — so it could remove
+  a dead dir belonging to another session or another user. Wakil now stops
+  and cleans up only the sessions it started, by exact id. Dead directories
+  of other sessions are not Wakil's business; they accumulate until the user
+  runs `hisn ls --prune` manually. This is a behaviour change: stale session
+  directories are no longer auto-archived.
 - **Go toolchain aligned.** `go.mod` moves from `go 1.26.11` to `go 1.27.4`
   (the latest stable at the time of this release, verified from
   `https://go.dev/dl/?mode=json` and `https://go.dev/VERSION`). The
