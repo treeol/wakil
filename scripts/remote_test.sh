@@ -569,10 +569,12 @@ do_host_verify() {
   $SSH "chmod 644 $signers_file"
   red "shipped public allowed_signers ($signers) -> $signers_file"
   # Push HEAD + the base tag to the testbed bare repo (plain push, no
-  # force), then clone into the fresh run dir and assert the HEAD.
+  # force), then clone into the fresh run dir and assert the HEAD. The
+  # run dir is created by this step (clone into a non-empty dir fails),
+  # and the clone is removed at the end with the run dir.
   git push "$HOST:$WAKIL_GIT_REPO" "$local_head:refs/heads/work-verify" "$base:refs/tags/$base" >/dev/null 2>&1 \
     || die "do_host_verify: pushing $local_head + tag $base to $WAKIL_GIT_REPO failed"
-  $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN_DIR; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE; git clone --quiet --branch work-verify $WAKIL_GIT_REPO $RUN_CHECKOUT"
+  $SSH "mkdir -p $WAKIL_RUNS_DIR; git clone --quiet --branch work-verify $WAKIL_GIT_REPO $RUN_CHECKOUT"
   $SSH "chmod -R u+w $RUN_CHECKOUT 2>/dev/null; true"
   remote_head="$($SSH "git -C $RUN_CHECKOUT rev-parse HEAD" 2>/dev/null || true)"
   [ "$remote_head" = "$local_head" ] || die "do_host_verify: clone HEAD $remote_head != local HEAD $local_head (refusing to verify the wrong tree)"
