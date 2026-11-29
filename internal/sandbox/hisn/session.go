@@ -375,36 +375,26 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		fmt.Fprintf(errWriter, "hisn: %s\n", note)
 		notes = append(notes, note)
 	}
-	// A CRASHED or STOPPED leftover keeps its name reserved until pruned
-	// (hisn 0.4.1+), so `hisn run --name` would refuse ("name ... is already
-	// in use", exit 125). Wakil no longer calls `hisn ls --prune` (not
-	// scoped to the caller's root). Instead, remove the specific dead dir
-	// that blocks this start: the one for this session id, under the
-	// primary runtime root. hisn replaces a stale dir itself (--session-id),
-	// but only if the name is free; removing the dir frees the name in the
-	// session listing but NOT in the name registry (hisn 0.6.7 holds names
-	// in /tmp/hisn-$UID/names.json until ls --prune). So if the name is still
-	// held after removing the dir, append a short suffix to make it unique.
+	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
+	// registry (/tmp/hisn-$UID/names.json) until `hisn ls --prune` frees it
+	// (hisn 0.4.1+). Wakil no longer calls `hisn ls --prune` (not scoped to
+	// the caller's root). Removing the stale dir frees it from `ls --json`
+	// but NOT from the name registry. So if a dead dir of this id exists,
+	// suffix the name to make it unique (the old name is stuck in the
+	// registry until the user runs ls --prune manually).
 	root := b.primaryRuntimeRoot()
 	for _, e := range sessions {
 		if e.ID == s.ID && e.Ended() {
 			if dir := e.Dir; dir != "" {
 				_ = os.RemoveAll(dir)
 			}
+			name = name + "-" + shortHash(s.ID)
 		}
 	}
 	staleDir := filepath.Join(root, s.ID)
 	if _, err := os.Stat(staleDir); err == nil {
 		_ = os.RemoveAll(staleDir)
-	}
-	// If the name is still held by a dead session of a different id, make
-	// ours unique with a short suffix. This is a hisn limitation (the name
-	// registry is not freed by dir removal; only ls --prune frees it).
-	for _, e := range sessions {
-		if e.Name == name && e.ID != s.ID && !e.Live() {
-			name = name + "-" + shortHash(s.ID)
-			break
-		}
+		name = name + "-" + shortHash(s.ID)
 	}
 
 	startNet := "host"
