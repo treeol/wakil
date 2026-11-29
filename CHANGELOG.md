@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.15] - 2026-11-29
+
+Upgrading from 0.8.14, in short (details below):
+
+- **kvr socket headroom.** The default staging (kvr) socket is now
+  `<runtime>/wakil-kvr/<16-hex>.sock`, where `<runtime>` is `$XDG_RUNTIME_DIR`
+  when it is set and absolute, else `/tmp/wakil-$UID`. The 16-hex name is the
+  first 16 hex chars of `sha256(workspace + "\x00" + instance id)`, so two
+  Wakil processes on one workspace keep separate stores and the same
+  (workspace, process) always gets the same path. The socket is 26 bytes past
+  the runtime dir (about 45 bytes typical), so a long workspace or a long
+  TMPDIR tree no longer reaches the socket path at all. Previously the socket
+  was `<cwd>/.wakil/kvr-<instance>.sock`, which at the testbed's longest shape
+  reached 107 of the 108 bytes hisn allows (`sockaddr_un`); on an equally
+  long workspace the bind failed with "invalid argument" and staging stayed
+  off. A clear error is still reported when the runtime itself is long enough
+  to push the path over the limit. Project-declared `hisn.services[kvr]`
+  sockets are unchanged (their socket is the user's choice, still directly
+  under `<cwd>/.wakil`). The runtime dir is created 0700 with its owner and
+  mode checked before first use (a symlinked `wakil-kvr` is refused). The
+  swapped-socket and ownership refusals keep working in both modes. Stale
+  per-process sockets in the new dir are swept on start, and the legacy
+  `<cwd>/.wakil/kvr-*.sock` names are swept for one release (migration).
+- **Go toolchain aligned.** `go.mod` moves from `go 1.26.11` to `go 1.27.4`
+  (the latest stable at the time of this release, verified from
+  `https://go.dev/dl/?mode=json` and `https://go.dev/VERSION`). The
+  `Dockerfile` pins `golang:1.27.4-bookworm` with the multi-arch index
+  digest, and `scripts/check_go_version_pins.sh` still enforces the match.
+  Every CI and release workflow takes the Go version from `go.mod`
+  (`go-version-file`): the release workflow previously used
+  `go-version: stable` and the 0.8.14 release binary was built with go1.27.4
+  while every gate ran on 1.26.11. On the testbed, `GOTOOLCHAIN=auto` fetches
+  the toolchain into the module cache
+  (`/home/valon/wakil/cache/gomod`); Go is never installed system-wide.
+- **host_verify runs on the testbed.** `scripts/remote_test.sh host-verify
+  <base-ref>` now runs the whole `scripts/host_verify.sh <base>` on the
+  testbed in a real clone (pushed HEAD + base tag to `wakil.git`, clone HEAD
+  asserted equal to the local HEAD), with `bin/hisn-0.6.7` first on PATH
+  (symlinked as `hisn`) and `WAKIL_HISN_BIN` set to it, the public
+  `allowed_signers` shipped via `GIT_CONFIG_*` env, the rc-file pattern, and
+  a 1800 s timeout. The signed-commits, hisn-floor and real-hisn checks must
+  PASS or the run is not accepted. The `real-hisn` step now runs with a
+  throwaway HOME (it never reads the testbed user's `~/.ssh`, `known_hosts`
+  or agent). From now on the testbed run is the host_verify result; running
+  `host_verify.sh` inside a hisn sandbox is informational only (the sandbox
+  rootfs carries a different hisn).
+- **The TUI selection test.** `TestSelectionWheelMidDrag` now polls the view
+  to the middle before capturing `base` (the same pattern as
+  `TestSelectionDragEveryFrameMiddle`). A setup wheel-up that landed late
+  could leave `base` stale, and every later `dragFrame` assertion then
+  compared against the wrong frame. No production code changed.
+
+### Fixed (test/CI)
+
+- `TestSelectionWheelMidDrag` flaked once under `-race` on the 0.8.14 PR CI.
+  It is not on the known-flaky list at that time; the failure line is not
+  retained in the CI log (the job's subsequent run is green). Now it polls
+  for the middle before capturing `base`, which is deterministic: every
+  `dragFrame` user is checked against the settled frame, not a stale one.
+  `TestSelectionRawMiddle` (already on the known-flaky list) shares the
+  `settle()`-only assertion shape; it is unchanged here.
+
+### Testbed
+
+- The single `sudo dnf install -y ShellCheck` on 192.168.1.213 (this
+  release) makes `bench-shellcheck` run on the testbed instead of SKIP.
+  Recorded as `rpm -q ShellCheck`.
+
+No configuration key was added or removed. `context_modules` stays `"off"` by
+default and, with it off, the tool array and system prompt are byte-identical
+to 0.8.14. `MinHisnVersion` is still 0.6.7.
+
 ## [0.8.14] - 2026-11-29
 
 Upgrading from 0.8.13, in short (details below):
