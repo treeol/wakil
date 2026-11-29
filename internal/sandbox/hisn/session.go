@@ -383,12 +383,9 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// primary runtime root. hisn replaces a stale dir itself (--session-id),
 	// but only if the name is free; removing the dir frees the name.
 	root := b.primaryRuntimeRoot()
+	fmt.Fprintf(os.Stderr, "hisn: startLocked: root=%q s.ID=%q\n", root, s.ID)
 	for _, e := range sessions {
-		if e.ID == s.ID && e.Ended() {
-			if dir := e.Dir; dir != "" {
-				_ = os.RemoveAll(dir)
-			}
-		}
+		fmt.Fprintf(os.Stderr, "hisn: startLocked: session id=%q name=%q state=%q dir=%q ended=%v\n", e.ID, e.Name, e.State, e.Dir, e.Ended())
 	}
 	// Also try the expected path directly (listSessions may not see it if
 	// the session is under a different root than the current env).
