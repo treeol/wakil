@@ -82,8 +82,10 @@ func itSupportsNamePrefix(ctx context.Context, bin string) bool {
 }
 
 // itStopAndPrune stops every matching session that is not over yet, waits
-// until they are over (a "stopping" one is not prunable), then prunes them. It
-// returns the matching sessions still listed afterwards.
+// until they are over, then removes each stopped/crashed directory by exact id
+// (`hisn kill --session <id>` on a stale dir removes it). It never issues
+// `hisn ls --prune` (not scoped to the caller's root). It returns the matching
+// sessions still listed afterwards.
 func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) ([]itSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -112,6 +114,12 @@ func itStopAndPrune(bin string, match func(itSession) bool, prefixes []string) (
 		}
 		if !pending || time.Now().After(end) {
 			break
+		}
+	}
+	// Remove each stopped/crashed dir by exact id (NOT ls --prune).
+	for _, s := range list {
+		if match(s) && s.over() {
+			_ = osexec.CommandContext(ctx, bin, "kill", "--session", s.ID).Run()
 		}
 	}
 	if list, err = itList(ctx, bin); err != nil {
