@@ -2092,3 +2092,270 @@ before being accepted (read in full this session):
   run; the waiver is not needed, but the fact is recorded here and
   in the final report as an open point).
 
+## 12. v0.8.14 release (§12)
+
+Intent class: implement + external (testbed SSH, PR, merge, signed tag,
+release). Tier: 3 (multi-file, cross-cutting: harness, test cleanup,
+changelog, version). Mashūra: 1 plan review + 1 post-implementation
+review, max 2 rounds per gate. The section holds verified findings with
+file:line, touched paths, blocks with their tests, and open risks.
+
+### 12.1 Verified findings (file:line, re-checked before writing)
+
+**HEAD / branch.** `work/0.8.14` at `9a9d7babf69eb7561a403ef068a1941739dbeaec`
+(verified: `git log -1 --format='%H %G? %s'` → `G fix: forward
+WAKIL_BROWSER_LIVE`), pushed to origin
+(`git rev-parse origin/work/0.8.14` = `9a9d7ba`, 2026-11-28 22:40 UTC).
+Tree is clean except untracked `assets/wakil-braille-big.jpg` (user
+asset, stays untracked; tracked files are clean, verified by
+`git diff --stat`). `git log 7073186..HEAD` = the 6 session commits
+from §11 (76eadec, 7b1570b, d2b59e7, 34a4a95, 78b99ee, 9a9d7ba).
+
+**0.8.13 flow (the procedure to follow, verified).**
+`v0.8.13` (tag object `1b4b296c0421c5fb4effafb004c4db401b77a1e5`) points
+at commit `bccb12f` (annotated: `object bccb12f`, `tag v0.8.13`,
+`tagger Valon Mamudi`, message "Wakil v0.8.13", SSH-signed). `v0.8.13`
+is an ancestor of `work/0.8.13` (the release line), and `work/0.8.13` is
+an ancestor of `master` (`git merge-base --is-ancestor`) — so merging the
+release branch into master was a **fast-forward** (no merge commit). Local
+`master` today is `72248bb`, one commit past `bccb12f` — the 0.8.13 Block
+3-4 results doc `docs: 0.8.13 Block 3-4 results — CI green, tag verified,
+release published` — which exists **only on local master**:
+`git rev-parse origin/master` = `bccb12f` (fresh fetch confirms), `git
+branch -r --contains 72248bb` is empty, and `72248bb` is not an ancestor
+of `work/0.8.14`. Pushing `work/0.8.14` straight to `master` would
+therefore orphan `72248bb`. The ancestry of the branch vs `origin/master`
+holds (`origin/master` IS an ancestor of `work/0.8.14` — 58 work-only
+commits, 0 master-only commits by `git rev-list --left-right --count
+origin/master...work/0.8.14`); the divergence is between local `master`
+(`72248bb`) and `work/0.8.14`. Tags for 0.8.4…0.8.13 exist and point at
+the last release-line commit before the tag point; `bccb12f` is exactly
+`work/0.8.13`'s HEAD at tag time, and the master tip moves one further
+commit after it (the Block 3-4 results doc). The release workflow
+(`.github/workflows/release.yml`) triggers only on `push: tags: ["v*"]`:
+`on.push.tags: ["v*"]` (line 7), `permissions: {}`, concurrency
+`group: release, cancel-in-progress: false` (lines 10-13) — never from
+branch pushes. `tag.gpgsign = true` is set in `git config`, so
+`git tag -a` produces a signed tag; still verify with `git tag -v
+v0.8.14` before pushing. Signed tag via `git tag -a v0.8.14 -m "Wakil
+v0.8.14" <sha>` (matching the 0.8.13 message "Wakil v0.8.13" — the
+plan's earlier draft read "wakil 0.8.14" and was corrected).
+
+**The §11 report mismatch (correction recorded here).**
+The §11 final report listed `host_verify.sh v0.8.13` as
+"PASS 21 / FAIL 1 / SKIP 2" with the FAIL blamed on `hisn-floor`
+(local hisn 0.6.1). The user's own run at the same HEAD reports
+"PASS 22 / FAIL 2 / SKIP 0" — both FAILs are `golangci-lint` and
+`check_deadcode` on `fmtSscan`; `hisn-floor`, `real-hisn` and
+`bench-shellcheck` now PASS (the user has hisn 0.6.7 at
+`/usr/local/bin/hisn` and shellcheck installed). The §11 summary block
+was paraphrased, not pasted, and the floor FAIL recorded then is not
+what the run actually said. Recording here so the mismatch is not
+repeated: from now on the final report pastes the host_verify summary
+block verbatim with the HEAD it ran at.
+
+**fmtSscan (Block 1, verified).**
+`internal/sandbox/hisn/integration_test.go:2124`
+`func fmtSscan(s string, n *int) (int, error)` is the only
+definition and the only caller in the tree (grep over the repo for
+the bare name returns exactly this one hit; the other `Sscan` hits are
+the stdlib `fmt.Sscan` from `internal/exec/`). The `78b99ee`
+unique-token fix removed its last caller (the global `SIGKILL` loop in
+`TestIntegrationStopKillsSleeper` called `fmtSscan` on pgrep pid
+strings), leaving a now-dead helper. The user verified this at
+`9a9d7ba`. `scripts/check_deadcode.sh` runs
+`go run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./...` and
+`scripts/deadcode_allow.txt` is the allow-list; the user FAILs are the
+`unused` (golangci-lint) and `check_deadcode` findings on this helper.
+Fix: delete the function (11 lines, `:2124-2134`); nothing else is
+deleted — no caller, no import, no test body. `errors` stays used
+elsewhere in the file (`errors.Is` and friends), so no import change.
+Do not allow-list it.
+
+**report_sessions (Block 2, verified).**
+`scripts/remote_test.sh:307-318` `list_sessions_now()` runs
+`hisn ls --json | grep -o '"id": "[^"]*"'` — the space after the colon
+assumes pretty-printed JSON; `hisn ls --json` emits compact JSON
+(`{"schema":"hisn-ls/v2","sessions":[]}`, §7.5 shape), so the grep
+never matches a real session row. `report_sessions` (`:471-489`) runs
+`python3 -c '…s[\"id\"]…'` — `\"` inside single quotes is literal, so
+Python raises `SyntaxError` on every run, `2>/dev/null || true`
+swallows it, and `live_left` is always empty. Net: every run reports
+"no live sessions left by this run" without ever checking.
+Worse than the plan first stated: if the parser ever worked, it would
+stop **every** live session the `ls --json` read would list —
+including pre-existing ones and any session in the shared fallback root
+`/tmp/hisn-$UID` (§layout: hisn reads both `$XDG_RUNTIME_DIR/hisn` and
+the fallback root to discover sessions, documented at the top of
+`remote_test.sh`) — with no link to `added` at all.
+Mashūra round 1 found three more blocking gaps, all verified in the
+file:
+
+- (B2) The before/after diff alone is not proof of ownership. The
+  rewrite snapshots `before_live` (ids whose state is live/running per
+  `internal/sandbox/hisn/session.go:35-39` `lsEntry` and `:73`
+  `Live()`), computes `new_live = after_live − before_live`, and
+  stops an id only if it is in `new_live` **and** its `dir` is under
+  `$RUN_HISN_RUNTIME`. A session in the fallback root that appears
+  during the run (e.g. from the user's own work) is reported as
+  pre-existing, never stopped.
+- (B3) `report_sessions` is called only after a green run: `do_go_test`
+  (`:349-357`), `do_hisn_it` (`:418-427`) and `do_capture` (`:448-457`)
+  `die` on a non-zero rc *before* the call. Leaked sessions are most
+  likely exactly on the failure path. The rewrite moves the call onto
+  the `trap ... EXIT` path alongside `cleanup_run_tmp`, preserving
+  the non-zero exit if either the test or the session check failed.
+  The listing/parse error swallow (`2>/dev/null || true`) is removed:
+  a failed listing, a failed parse, or a missing `python3` is a hard
+  failure, not "no live sessions". "Still live" is polled with a
+  bounded grace period; anything not ended (`session.go:106`
+  `Ended()`, `:134` `transitional()`) counts as live.
+- (B4) The self-test covers all three branches via a stub design:
+  a pre-existing live session is reported and left alone, a
+  run-started live session is reported and stopped by exact id, and a
+  session that survives a stop fails the run. The stub half runs
+  locally against a fake `hisn` (no SSH); the real-session half runs
+  once on the testbed.
+
+Block 2 rewrites `list_sessions_now` (JSON parse, not grep-space) and
+`report_sessions` (before/after snapshots under the run env, stop each
+new live id by exact id only, re-list with a bounded poll, FAIL the run
+only when a still-live id is in `new_live`). `hisn stop --session <id>`
+syntax is confirmed by the 0.6.7 binary (`hisn stop --help` → `stop
+[OPTIONS] --session <SESSION>`).
+
+**Testbed leftovers (Block 3, verified by observation).**
+`/tmp/wakwa-*` on the testbed has 8 dirs, all empty (0 bytes total) and
+owned by valon (`/tmp/wakwa-1715099`, `/tmp/wakwa-204473`,
+`/tmp/wakwa-2563509`, `/tmp/wakwa-3511122`, `/tmp/wakwa-4221719`,
+`/tmp/wakwa-4314205`, `/tmp/wakwa-4511419`, `/tmp/wakwa-5313056`),
+plus 17 loose `/tmp/Test*` dirs (Go `t.TempDir` subdirs from pre-guard
+runs whose TMPDIR was bare `/tmp`, e.g.
+`/tmp/TestBlock2_JournalExitSignalled1006853510`). The guard in
+`cleanup_run_tmp` now `rm -rf`s only `/tmp/wakwa-<6-alnum>` and refuses
+`/tmp` and anything else, so these pre-date the guard — they are
+pre-fix leftovers, not new ones. **Attribution caveat (Mashūra):** most
+of the listed `/tmp/wakwa-*` names carry 7-character suffixes
+(`1715099`, `204473` is 6, `2563509`, `3511122`, `4221719`, `4314205`,
+`4511419`, `5313056` are 7); the current script generates 6 (`-6
+alnum`) and its guard matches exactly 6. A 7-char id pushes the longest
+socket path by one byte (107 → 108), which trips the `/tmp` fallback
+and orphans the `wakwa` dir — a second way these could have been
+orphaned. Block 3 therefore first establishes which script revision
+produced them (their names and mtimes) and whether the fallback can
+still fire from them, before deleting. Protocol: list with owner,
+mtime and top-level contents; delete only entries owned by valon that
+are empty `/tmp/wakwa-*` dirs or Go `t.TempDir` dirs (recognisable by
+the `Test*` prefix — matched against the repo's actual test names via
+`go test -list`, not the prefix alone — and contents) that can be
+attributed to a Wakil test run. Anything unattributable stays and is
+reported with its reason. `chmod -R u+w` before `rm -rf`.
+
+**Release notes + CHANGELOG (Block 4, verified).**
+Current CHANGELOG has `## [Unreleased]` (line 8) above `## [0.8.13] -
+2026-11-27` (line 29). `scripts/release_notes.sh` (the host_verify
+check `release-notes`, `host_verify.sh:277-293`) prints
+`grep -E "^## \[" CHANGELOG.md | head -1` and fails when the second
+heading has no section. The 0.8.12 pattern (CHANGELOG at `v0.8.12`):
+`## [Unreleased]` stayed empty above the dated previous section, and
+the version heading was added at release time after the Unreleased
+heading, above the prior release. The 0.8.13 shape
+(`git show dc4a830 --stat`): the release commit touched `CHANGELOG.md`
+(+17) and `docs/configuration.md` (1 line, the config description of
+the hisn floor) — the version bump and doc update were one release
+commit, not a sweep.
+`internal/buildinfo/buildinfo.go:15` has `Version = "dev"`; the version
+is injected via `-X github.com/treeol/wakil/internal/buildinfo.Version=...`
+at build time (`:10`). There is no tracked version-string site to bump
+(grep for `"0.8.` and `0.8.13` over the tree returns only two comments:
+`detached_start.go:6`, `config.go:1481`). The "version bump" is
+therefore a no-op in this repo: the release commit adds the
+`## [0.8.14] - <today>` heading and its entry, and the built binary
+carries the version via ldflags. `config.example.json` carries no
+version string and `internal/config/config.go:1481` documents the
+0.8.13 background path as the fallback knob text. The 0.8.14
+CHANGELOG entry must cover: background processes through hisn
+`exec --detach` and `journal --wait --kind exec/exit` (config
+`sandbox.hisn.hisn_detached_exec`, default on — verified at
+`internal/config/config.go:1486-1491`
+`HisnDetachedExec()` returns `true` when nil); the fixes (wait
+matching the exec/exit record via `data.exec_id` bind; journal
+workspace from session.json — verified at
+`internal/sandbox/hisn/detached.go:386-417`, no cwd fallback; kvr
+socket short names and the length check; `XDG_STATE_HOME` through the
+scrubbed env — verified at `internal/sandbox/hisn/cmd.go:28-32`
+allow-listed env); and the hisn minimum. **The minimum wording needs
+care (Mashūra):** `MinHisnVersion` is `0.6.7` (`internal/sandbox/backend.go:27`,
+aliased at `internal/config/config.go:1408`), bumping it in 0.8.13 —
+so "unchanged, 0.6.7" is right for the minimum. Wait: an older
+section of this document (§2.3-era) still says `MinHisnVersion` is
+`0.6.1` — that is stale pre-0.8.13 text. The entry says the detached
+path needs hisn ≥ 0.6.7 capabilities, the overall minimum stays 0.6.7,
+and an older hisn takes the legacy `setsid/nohup` path because the
+capability gate refuses it (or returns to the legacy path under the
+fallback knob) — it does **not** say the build requires 0.6.7 in any
+other sense. The `changelog-heading` check (`host_verify.sh:295-303`)
+requires `grep -q "\[Unreleased\]"` to stay present, and the
+`release-notes` check requires `scripts/release_notes.sh <newest>` to
+print a `#` heading — both must pass.
+
+### 12.2 Touched paths
+
+- `docs/plans/detached-exec.md` (this section, §12).
+- `internal/sandbox/hisn/integration_test.go` (Block 1: delete `fmtSscan`).
+- `scripts/remote_test.sh` + `scripts/remote_test_selftest.sh` (Block 2:
+  real `report_sessions`, failure-path coverage, and a 3-branch
+  self-test).
+- `CHANGELOG.md` (Block 4: version heading + entry; the version-string
+  bump is a no-op — the version is ldflags-injected per
+  `internal/buildinfo/buildinfo.go:10`).
+- No other code: the feature, hisn floor (0.6.7),
+  `HisnDetachedExec()` default (on), and config are unchanged in this
+  section.
+
+### 12.3 Blocks with their tests
+
+| Block | What | Failing test first | Fix | Remote re-run |
+|---|---|---|---|---|
+| 1 — fmtSscan | Delete `fmtSscan` (`integration_test.go:2124-2134`) — just the function, nothing else. | `golangci-lint run` and `scripts/check_deadcode.sh` (both FAIL before, on `unused` / unreachable `fmtSscan`) | Delete the function; do not allow-list | both clean locally |
+| 2 — report_sessions | Rewrite `list_sessions_now` (JSON parse, not grep-space) and `report_sessions`: snapshot `before_live`/`after_live` (live/running ids + their `dir` per `session.go:35-39`), stop only ids in `new_live` whose `dir` is under `$RUN_HISN_RUNTIME`, re-list with a bounded poll, FAIL the run only when a still-live id is in `new_live`. Move the call onto the EXIT trap so it runs on the failure path too; drop `2>/dev/null \|\| true` so a failed listing/parse is a hard failure. Add the 3-branch check to `remote_test_selftest.sh` (pre-existing left alone; run-started stopped by exact id; survivor fails the run) — stub half local against a fake `hisn`, real half once on the testbed. | stub-hisn self-test (the 3 branches) + one testbed real-session run | `scripts/remote_test.sh` (+ selftest) | self-test green (all 3 branches) + the testbed run reports/stops correctly |
+| 3 — Testbed leftovers | First attribute: list `/tmp/wakwa-*` (6- vs 7-char suffixes, mtime, contents — which script revision made them) and `/tmp/Test*` (names matched against `go test -list`, not the prefix alone). Then delete only valon-owned empty `/tmp/wakwa-*` or Go `t.TempDir` dirs attributable to a Wakil run (`chmod -R u+w` first). Anything unattributable stays and is reported with its reason. | — (disk hygiene, not code) | — | `ls` after: deleted list + kept list with reasons |
+| 4 — Release notes | CHANGELOG entry for 0.8.14 in the existing format (the five topics in §12.1): add `## [0.8.14] - <today>` above `## [0.8.13]` and its entry; the version-string bump is a no-op (ldflags). | `scripts/release_notes.sh 0.8.14` and the `changelog-heading` check must pass | `CHANGELOG.md` | both checks pass |
+| 5 — Gates at the final HEAD | In sequence, never concurrent: testbed `capture`, `hisn-it 'TestIntegration'` (all), `go-test '-p 2 ./...'` (quoted — `do_go_test` passes only `$1`, so unquoted flags are silently dropped), `-race` on `internal/sandbox/hisn`/`internal/agent`, the tagged browser run (`-v`, zero SKIP required, binary path recorded); rubin `scripts/host_verify.sh v0.8.13` (whole script, summary pasted verbatim) and `go test ./... -p 2`. Any commit invalidates the earlier gates. Known-flaky: at most one rerun each, reported. | — (verification block) | — | all gates green at one HEAD |
+| 6 — CI and release | Push `work/0.8.14`. Open a draft PR to master (`gh pr create --draft --base master --head work/0.8.14`) with the release notes as the body. Wait for CI on the PR head — every job green (known-flaky jobs: at most one rerun). If green: mark ready, then **do not** merge via the PR button (no GitHub method reproduces the 0.8.13 FF of the same signed SHAs); fast-forward push the branch to master (`git push origin <gated-sha>:refs/heads/master`, no force — the server rejects a non-FF), verify the PR shows as merged/closed and `origin/master == <gated-sha>`, wait for push-to-master CI green, then create a signed annotated tag `v0.8.14` (message "Wakil v0.8.14") on that master commit, verify with `git tag -v v0.8.14`, and push the tag. Assert gated HEAD == PR head == `origin/master` before tagging. Watch the release workflow (only fires on `v*` tags) until artifacts and checksums publish. If any step fails → stop at that step, no tag, no partial release; if the release workflow fails after the tag is pushed, rerun it — never move the tag. | — (release block) | — | CI green on PR head and on master; tag pushed and verified; release published |
+
+### 12.4 Open risks
+
+1. **Local master divergence (verified, structural).** Local `master`
+   carries one commit (`72248bb`, the 0.8.13 Block 3-4 results doc)
+   that `work/0.8.14` does not have, and it exists only locally —
+   `origin/master` is `bccb12f` (freshly fetched; `git branch -r
+   --contains 72248bb` is empty). A FF push of `work/0.8.14` to
+   `origin/master` is therefore possible (0 master-only commits by
+   `git rev-list --left-right --count origin/master...work/0.8.14`),
+   but it would orphan local `72248bb` unless that commit is brought
+   into the branch first. The decision is gating and must be taken
+   **before** Block 5 (bringing `72248bb` into `work/0.8.14` creates a
+   new HEAD, which invalidates every gate): either the results commit
+   is merged into the branch before the gates (new HEAD, re-run all
+   gates), or it is left behind and master FF-pushes without it
+   (the commit stays on local `master` only, recorded as such).
+2. **CI triggers.** `.github/workflows/ci.yml` triggers only on push to
+   `master`, pull_request to `master`, and weekly schedule — the PR
+   head is the only place CI can run for this branch, and the master
+   push run is a second full set. `release.yml` fires only on `v*`
+   tags, so nothing releases before the tag. `master` has no branch
+   protection (`gh api .../branches/master/protection` → 404 "Branch
+   not protected"), so a direct FF push is allowed.
+3. **fmtSscan has no remaining caller.** Deleting it is safe; if a
+   caller is found (it should not be), the fix is a real caller, not the
+   allow-list.
+4. **report_sessions stops sessions by exact id only.** It never runs
+   `hisn ls --prune` (forbidden) and never stops a session the run did
+   not start; a pre-existing live session stays and is reported as
+   pre-existing, not stopped.
+5. **The kvr 1-byte margin.** The longest kvr socket is 107/107 bytes —
+   a single byte of headroom under the 108 limit. A longer generated
+   path in 0.8.15 breaks this; the plan discloses it as an open point
+   and does not widen the margin in this section.
+
