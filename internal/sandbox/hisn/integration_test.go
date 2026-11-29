@@ -2121,18 +2121,6 @@ func TestIntegrationSupervisorDiesWithParent(t *testing.T) {
 	}
 }
 
-func fmtSscan(s string, n *int) (int, error) {
-	v := 0
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return 0, errors.New("not a number")
-		}
-		v = v*10 + int(c-'0')
-	}
-	*n = v
-	return 1, nil
-}
-
 // The supervisor's lifetime belongs to the SESSION, not to the tool call that
 // happened to start it: cancelling that call's context must not touch it.
 func TestIntegrationSupervisorSurvivesToolCallContext(t *testing.T) {
