@@ -12,6 +12,43 @@
 # the repo outside .tmp/.
 #
 # --fast skips the -race test (slow).
+#
+# ---------------------------------------------------------------------------
+# Known flaky tests (0.8.15): each gets at most ONE rerun, and the rerun is
+# reported in the log. The list lives here and in docs/plans/0.8.15.md.
+# ---------------------------------------------------------------------------
+# Entry requires the CI failure log line plus a reproduction; a clean 100
+# loaded runs with no defect found is "not reproduced; left as-is", never a
+# flaky listing. Today the list is:
+#   - TestSelectionRawMiddle (internal/tui, -race): known-flaky note at
+#     docs/plans/detached-exec.md:1998. Under investigation in 0.8.15 Block 4.
+#   - TestSelectionWheelMidDrag (internal/tui, -race): failed once on the
+#     0.8.14 PR CI under -race; NOT on the known-flaky list at that time.
+#     The CI failure log line must be fetched before any root-cause claim.
+#   - TestTwoBackendsOnOneWorkspaceKeepSeparateStores (internal/sandbox/hisn):
+#     known-flaky under parallel TMPDIR sweeps (1 rerun).
+# The one-rerun rule is implemented by the caller that sees the failure
+# (scripts/remote_test.sh reruns only the failing test with the same flags);
+# the tui-screen check below stays -count=1 once. CI job re-runs do not count
+# toward the one rerun.
+#
+# ---------------------------------------------------------------------------
+# Testbed (scripts/remote_test.sh host-verify, 0.8.15): this script runs
+# whole on the testbed inside a real clone of /home/valon/wakil/wakil.git.
+# Guarantees there: `hisn` resolves (on PATH, first) to the sha256-verified
+# /home/valon/wakil/bin/hisn-0.6.7; WAKIL_HISN_BIN points at the same binary;
+# shellcheck is present after the single `sudo dnf install -y ShellCheck`;
+# the signing config comes only from GIT_CONFIG_COUNT/KEY/VALUE env carrying
+# the PUBLIC allowed_signers (never ~/.gitconfig, ~/.ssh, ~/.gnupg, a private
+# key, or an agent). SKIP allowlist for the testbed run: bench-shellcheck
+# (before the dnf install), golangci-lint if absent, deadcode if
+# `go run golang.org/x/tools/cmd/deadcode@v0.52.0` cannot fetch. signed-
+# commits, hisn-floor and real-hisn must PASS or the run is not accepted.
+# real-hisn runs with a throwaway HOME (see step 16): it never reads the
+# testbed user's ~/.ssh/known_hosts or agent. From now on the testbed run
+# is the host_verify result; running this script inside a hisn sandbox is
+# informational only (the sandbox rootfs carries a different hisn).
+# ---------------------------------------------------------------------------
 set -eu
 
 fast=0
@@ -402,13 +439,20 @@ if command -v go >/dev/null 2>&1 && command -v hisn >/dev/null 2>&1; then
   # Read the minimum from the source (internal/sandbox.MinHisnVersion).
   min_ver=$(grep -o 'MinHisnVersion = "[^"]*"' internal/sandbox/backend.go 2>/dev/null | head -1 | sed 's/.*"\([^"]*\)".*/\1/')
   if [ -n "$min_ver" ] && version_ge "$hisn_ver" "$min_ver"; then
-    # Run with the REAL HOME restored (the temp HOME has no ssh agent,
-    # no known_hosts). WAKIL_HISN_BIN points at the real binary so the
-    # test does not LookPath from the temp HOME.
+    # Run with a THROWAWAY home (never the user's real HOME): the
+    # integration tests only need a writable, non-/tmp directory under HOME
+    # (integration_test.go:1855-1865 falls back to os.UserHomeDir() when
+    # t.TempDir() is under /tmp) and the Go caches are already re-exported
+    # above. Restoring the real HOME would read the user's ~/.ssh/known_hosts
+    # and agent — forbidden — so the temp HOME stays in force here. The
+    # tests never read ~/.ssh (integration_test.go:913-932, 1211, 1628-1638
+    # all set HOME to a temp dir). WAKIL_HISN_BIN points at the real binary
+    # so the test does not LookPath from the temp HOME.
     export WAKIL_HISN_BIN_BAK="${WAKIL_HISN_BIN:-}"
     export WAKIL_HISN_BIN="$(command -v hisn)"
     HOME_SAVE="$HOME"
-    export HOME="$HOME_REAL"
+    # HOME stays $tmproot/home (the temp dir created above): never restore
+    # the real HOME for this step.
     check real-hisn sh -c '
       go test -count=1 -v -timeout 10m -run TestIntegration ./internal/sandbox/hisn/ \
         >"$TMPROOT/real-hisn.log" 2>&1

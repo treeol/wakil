@@ -258,9 +258,13 @@ report_sessions() {
 # step's exit status: a session failure overrides a test pass, and
 # a test failure stays a failure. Runs only when sessions_before
 # was captured (a partial run that died before the snapshot never
-# started any session this way).
+# started any session this way). It also removes the per-run TMPDIR
+# (cleanup_run_tmp): a second `trap ... EXIT` would REPLACE this one,
+# so the two cleanups share this handler (verified: two successive
+# `trap … EXIT` in sh fire only the last one).
 report_sessions_on_exit() {
   rc=$?
+  cleanup_run_tmp
   if [ -n "${sessions_before+x}" ] && [ -n "$sessions_before" ]; then
     if ! report_sessions "$sessions_before"; then
       if [ "$rc" -eq 0 ]; then rc=1; fi
@@ -280,8 +284,9 @@ GO_REMOTE_FALLBACK="$(command -v go 2>/dev/null || true)"
 resolve_go() {
   # resolve_go echoes the remote go binary path or exits 2 with a distinct
   # "no toolchain" message (checked FIRST, so a missing toolchain is never
-  # mistaken for a failing test). ~/.local/go/bin wins so the verified
-  # 1.26.11 toolchain is used ahead of anything else on PATH.
+  # mistaken for a failing test). ~/.local/go/bin wins so the user-local
+  # toolchain is used ahead of anything else on PATH; GOTOOLCHAIN=auto then
+  # fetches go.mod's toolchain into the module cache (0.8.15).
   path="$($SSH 'if [ -x "$HOME/.local/go/bin/go" ]; then echo "/home/valon/.local/go/bin/go"; elif command -v go >/dev/null 2>&1; then command -v go; fi')"
   [ -n "$path" ] || die "no toolchain: no go on $HOST (install a user-local Go, e.g. \$HOME/.local/go, or put go on PATH); expected failure is distinct from a test failure"
   printf '%s' "$path"
@@ -368,7 +373,11 @@ remote_env() {
   # No quotes: the string is expanded unquoted on the remote shell, and
   # quoted segments would break at the spaces.
   printf 'PATH=/home/valon/.local/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin '
-  printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=local CGO_ENABLED=1 ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
+  # GOTOOLCHAIN=auto (0.8.15): go.mod's `go` directive selects the toolchain
+  # (go1.27.4); the toolchain is fetched into the module cache
+  # (/home/valon/wakil/cache/gomod), never installed system-wide. The old
+  # value was GOTOOLCHAIN=local pinning the user's 1.26.11 toolchain.
+  printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=auto CGO_ENABLED=1 ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
   # TMPDIR: /tmp/wakil-t-<6-char> (Block 1; §10.1.4 evidence — the only
@@ -534,20 +543,90 @@ do_host_verify() {
   quota_gate
   prune_runs
   copy_hisn_binary
-  sync_tree
   check_socket_path
   sessions_before="$(list_sessions_now)"
-  # Verify the current tree against <base-ref>: report the commits
-  # replayed since the base and run the same-tree tests for the touched
-  # packages. The tree is a tracked-files tar of the local HEAD — NOT
-  # a git clone (no .git is shipped), so `git log` here cannot work
-  # and is removed: the base comparison is done locally. Running
-  # scripts/host_verify.sh on the testbed needs a git clone of
-  # wakil.git (only after the push) and is an open point (Block 4).
-  env_str="$(remote_env)"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 120 $go test -count=1 -timeout 10m -buildvcs=false -run TestJournal\|TestStartDetachedRejects ./internal/sandbox/hisn/" 2>&1 | tail -n 100
+  # The WHOLE scripts/host_verify.sh runs on the testbed, in a real git
+  # clone (not sync_tree's .git-less tar — host_verify.sh calls
+  # `git rev-parse`, `git log base..HEAD`, `git show "$base_ref":…` and
+  # `git status` from line 23 on, so a checkout without .git fails at the
+  # header). The local HEAD and the base tag are pushed to the testbed's
+  # bare repo (plain pushes, no force), the clone is checked out at that
+  # HEAD, and clone HEAD == local HEAD is asserted before anything runs.
+  local_head="$(git rev-parse HEAD)"
+  # Precondition: the tracked tree must be clean — we push HEAD, not the
+  # working tree, so an uncommitted edit to a tracked file would silently
+  # verify something other than what is being run.
+  if ! git diff --quiet HEAD 2>/dev/null; then
+    die "do_host_verify: tracked tree has uncommitted changes (refusing to verify non-HEAD content)"
+  fi
+  # Only public signing material travels: the allowed_signers file (one
+  # public ssh-ed25519 line) built from the public keys that already verify
+  # the repo's commits here. Never a private key, ~/.ssh, ~/.gnupg, or an
+  # agent. The file is read from the current git config (a PUBLIC key file),
+  # shipped to a fixed path under /home/valon/wakil/, and pointed at via
+  # GIT_CONFIG_COUNT/KEY/VALUE env so the testbed user's real git config is
+  # never touched. If the check needs anything else from here, stop and
+  # report — do not improvising it.
+  signers="$(git config --get gpg.ssh.allowedSignersFile 2>/dev/null || true)"
+  [ -n "$signers" ] && [ -r "$signers" ] || die "do_host_verify: gpg.ssh.allowedSignersFile not readable here (public key file)"
+  signers_file="$WAKIL_HOME/allowed_signers"
+  $SSH "cat > $signers_file" < "$signers" || die "do_host_verify: shipping allowed_signers failed"
+  $SSH "chmod 644 $signers_file"
+  red "shipped public allowed_signers ($signers) -> $signers_file"
+  # Push HEAD + the base tag to the testbed bare repo (plain push, no
+  # force), then clone into the fresh run dir and assert the HEAD.
+  git push "$HOST:$WAKIL_GIT_REPO" "$local_head:refs/heads/work-verify" "$base:refs/tags/$base" >/dev/null 2>&1 \
+    || die "do_host_verify: pushing $local_head + tag $base to $WAKIL_GIT_REPO failed"
+  $SSH "mkdir -p $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE $RUN_TMP $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_BIN_DIR; chmod 700 $RUN_DIR $RUN_HISN_RUNTIME $RUN_STATE; git clone --quiet --branch work-verify $WAKIL_GIT_REPO $RUN_CHECKOUT"
+  $SSH "chmod -R u+w $RUN_CHECKOUT 2>/dev/null; true"
+  remote_head="$($SSH "git -C $RUN_CHECKOUT rev-parse HEAD" 2>/dev/null || true)"
+  [ "$remote_head" = "$local_head" ] || die "do_host_verify: clone HEAD $remote_head != local HEAD $local_head (refusing to verify the wrong tree)"
+  red "clone HEAD == local HEAD ($local_head)"
+  # TestCapturedShapes reads ../../../.tmp/hisn-shapes from the package
+  # dir — gitignored fixtures, shipped as with hisn-it/go-test.
+  if [ -d .tmp/hisn-shapes ]; then
+    $SSH "mkdir -p $RUN_CHECKOUT/.tmp/hisn-shapes"
+    tar -c -C .tmp/hisn-shapes . | $SSH "tar -xf - -C $RUN_CHECKOUT/.tmp/hisn-shapes"
+    red "shipped .tmp/hisn-shapes -> run checkout"
+  fi
+  # `hisn` must resolve to the sha256-verified bin/hisn-0.6.7: a file
+  # literally named `hisn` is needed (bin/hisn-0.6.7 alone is not found by
+  # `command -v hisn`), so symlink bin/hisn -> bin/hisn-0.6.7 and put bin/
+  # FIRST on PATH for this step. WAKIL_HISN_BIN points at the same binary,
+  # so real-hisn's overwrite (WAKIL_HISN_BIN="$(command -v hisn)") is a
+  # no-op and no installed hisn is ever picked up.
+  $SSH "ln -sf hisn-0.6.7 $WAKIL_BIN_DIR/hisn"
+  # Signing config for the pre-HOME git calls: GIT_CONFIG_COUNT/KEY/VALUE
+  # env (the script calls plain `git log`, so only env config works).
+  # gpg.format=ssh must come from the same throwaway config.
+  hv_env="GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gpg.ssh.allowedSignersFile GIT_CONFIG_VALUE_0=$signers_file GIT_CONFIG_KEY_1=gpg.format GIT_CONFIG_VALUE_1=ssh"
+  hv_env_str="PATH=$WAKIL_BIN_DIR:/home/valon/.local/go/bin:/usr/local/bin:/usr/bin:/bin GOCACHE=$WAKIL_CACHE_GOBUILD GOMODCACHE=$WAKIL_CACHE_GOMOD GOTOOLCHAIN=auto $hv_env $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN TMPDIR=$RUN_TMPDIR WAKIL_HISN_REQUIRE=1"
+  # The whole script runs: full suite + race suite + real-hisn. The rc-file
+  # pattern keeps the exit status (a `| tail` would lose it), the timeout
+  # is 1800 s (the old `timeout 120` killed a full run), and the log is
+  # fetched whole so the summary block is captured verbatim.
+  $SSH "cd $RUN_CHECKOUT && $hv_env_str timeout 1800 sh scripts/host_verify.sh $base >$RUN_CHECKOUT/.rt-out.log-verify 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc-verify" || true
+  hv_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc-verify 2>/dev/null" 2>&1 | tail -1)"
+  hv_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log-verify 2>/dev/null" 2>&1)"
+  printf '%s\n' "$hv_body"
+  red "host-verify: remote rc=$hv_rc (base: $base, HEAD: $local_head)"
+  if [ "$hv_rc" != "0" ]; then
+    die "host-verify FAILED on the testbed (remote rc=$hv_rc; see log above)"
+  fi
+  # Acceptance: a run with SKIPs on signed-commits, hisn-floor or real-hisn
+  # is not accepted even if the exit code is 0. The allowlist is:
+  # bench-shellcheck (before the dnf install), golangci-lint, deadcode, plus
+  # --fast's go-test-race SKIP. Everything else must PASS.
+  for must_pass in signed-commits hisn-floor real-hisn; do
+    if printf '%s\n' "$hv_body" | grep -q "^SKIP  $must_pass"; then
+      die "host-verify: $must_pass SKIPPED on the testbed — not accepted (see SKIP allowlist in scripts/host_verify.sh)"
+    fi
+  done
+  if printf '%s\n' "$hv_body" | grep -q "^FAIL "; then
+    die "host-verify: FAIL lines in the log (remote rc=$hv_rc)"
+  fi
   report_sessions "$sessions_before"
-  red "host-verify base: $base (tree = tracked tar of the local HEAD; the real host_verify.sh gate runs on rubin from the pushed HEAD — see §11.3 Block 4)"
+  red "host-verify base: $base (whole scripts/host_verify.sh in a real clone, HEAD $local_head)"
 }
 
 do_hisn_it() {
@@ -627,9 +706,14 @@ do_capture() {
 
 case "${1:-}" in
   inventory) do_inventory ;;
-  hisn-it) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_hisn_it "$@" ;;
-  capture) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; do_capture ;;
-  go-test) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_go_test "$@" ;;
-  host-verify) trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT; shift; do_host_verify "$@" ;;
+  # trap cleanup_run_tmp EXIT; trap report_sessions_on_exit EXIT would
+  # LEAK the per-run TMPDIR: in POSIX sh the second `trap ... EXIT`
+  # replaces the first, so cleanup_run_tmp never runs. report_sessions_on_exit
+  # therefore cleans up itself (cleanup_run_tmp then exit), preserving the
+  # step's exit status.
+  hisn-it) trap report_sessions_on_exit EXIT; shift; do_hisn_it "$@" ;;
+  capture) trap report_sessions_on_exit EXIT; do_capture ;;
+  go-test) trap report_sessions_on_exit EXIT; shift; do_go_test "$@" ;;
+  host-verify) trap report_sessions_on_exit EXIT; shift; do_host_verify "$@" ;;
   *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>}" ;;
 esac
