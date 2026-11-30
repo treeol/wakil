@@ -18,8 +18,11 @@ import (
 var openMinKernel = [2]int{6, 7}
 
 // hostKernelRelease returns the host kernel release string (the same text
-// `uname -r` prints), or "" when it cannot be read.
-func hostKernelRelease() string {
+// `uname -r` prints), or "" when it cannot be read. It is a variable so
+// tests can stub the release deterministically (see
+// TestCheckOpenLandlockABIAbsentFallsBack): the fallback tests must not
+// depend on the host's real kernel. Restored via t.Cleanup in the test.
+var hostKernelRelease = func() string {
 	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
 	if err != nil {
 		return ""

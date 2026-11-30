@@ -4,13 +4,13 @@
 # Two pin families, all four sources must agree:
 #   1. Go: every `golang:<version>` image reference in every Dockerfile
 #      must equal the `go` directive in go.mod.
-#   2. golangci-lint (v2.15.0): Dockerfile, .github/workflows/ci.yml and
-#      scripts/golangci_pin.txt must all carry the same version. The
-#      Dockerfile pin is the `golangci/golangci-lint:<version>@sha256:…`
+#   2. golangci-lint (v2.15.0): Dockerfile, .github/workflows/ci.yml,
+#      scripts/golangci_pin.txt and AGENTS.md must all carry the same
+#      version. The Dockerfile pin is the `golangci/golangci-lint:<version>@sha256:…`
 #      stage; the CI pin is the golangci-lint-action step's `version:`
 #      input; the harness pin is the `version:` line in
-#      scripts/golangci_pin.txt. (AGENTS.md documents the same version
-#      but is prose, not a pin source — CI cannot grep prose reliably.)
+#      scripts/golangci_pin.txt; AGENTS.md documents it in prose as
+#      "golangci-lint run (v<version>)".
 #
 # Pins stay literal in the files (they are image tags / action inputs).
 # This check makes drift fail CI instead of silently building or linting
@@ -65,13 +65,17 @@ if [ "$status" -ne 0 ]; then
 fi
 echo "check_go_version_pins: Dockerfiles pin golang $want, matching $gomod"
 
-# --- golangci-lint: Dockerfile == ci.yml == golangci_pin.txt --------------
+# --- golangci-lint: Dockerfile == ci.yml == golangci_pin.txt == AGENTS.md --
 if [ ! -f "$lint_pin" ]; then
 	echo "check_go_version_pins: $lint_pin not found"
 	exit 1
 fi
 if [ ! -f "$ci_yml" ]; then
 	echo "check_go_version_pins: $ci_yml not found"
+	exit 1
+fi
+if [ ! -f "AGENTS.md" ]; then
+	echo "check_go_version_pins: AGENTS.md not found"
 	exit 1
 fi
 # The harness pin (single source; remote_test_lib.sh's rt_parse_pin reads
@@ -90,7 +94,9 @@ done
 # The CI pin: the golangci-lint-action step's `version:` input (the
 # action input cannot read the pin file, so this step must compare).
 ci_ver=$(grep -E '^          version: v?[0-9]+\.[0-9]+\.[0-9]+' "$ci_yml" | head -1 | sed 's/.*version: //')
-for cand in docker_ver ci_ver; do
+# AGENTS.md documents it in prose as "golangci-lint run` (v<version>)".
+agents_ver=$(grep -o 'golangci-lint run` (v[0-9][0-9.]*)' AGENTS.md | head -1 | sed 's/.*(//; s/)//')
+for cand in docker_ver ci_ver agents_ver; do
 	eval "got=\$$cand"
 	if [ -z "$got" ]; then
 		echo "check_go_version_pins: no golangci-lint version found ($cand)"
@@ -101,4 +107,4 @@ for cand in docker_ver ci_ver; do
 		exit 1
 	fi
 done
-echo "check_go_version_pins: golangci-lint $pin_ver matches across $dockerfiles, $ci_yml and $lint_pin"
+echo "check_go_version_pins: golangci-lint $pin_ver matches across $dockerfiles, $ci_yml, $lint_pin and AGENTS.md"

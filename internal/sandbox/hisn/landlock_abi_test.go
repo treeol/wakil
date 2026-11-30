@@ -91,36 +91,31 @@ func TestCheckOpenLandlockABIPresentGatesOnABI(t *testing.T) {
 
 // TestCheckOpenLandlockABIAbsentFallsBack proves the kernel-release floor is
 // used when the item is absent (no check_landlock file — the shape every
-// existing fake-backed test already uses). Open mode is allowed only when
-// the host kernel satisfies the floor; the fake's check output is empty,
-// so the fallback is the only source of truth.
+// existing fake-backed test already uses). The kernel release is injected by
+// stubbing hostKernelRelease (restored via t.Cleanup) so BOTH fallback
+// outcomes are tested deterministically: < 6.7 refused naming 6.7; >= 6.7
+// allowed. No t.Parallel(), so the stub cannot race a parallel test.
 func TestCheckOpenLandlockABIAbsentFallsBack(t *testing.T) {
-	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
-	o := fe.options()
-	o.Network = "open"
-	b, err := Open(ctxT(t), o)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prev := hostKernelRelease
+	t.Cleanup(func() { hostKernelRelease = prev })
 
-	// Pin the kernel release the fallback sees: this host's real release is
-	// >= 6.7, so open is allowed via the fallback.
-	if err := b.Preflight(ctxT(t)); err != nil {
-		// If this host's kernel is old, the fallback must refuse naming the
-		// 6.7 requirement — either outcome proves the absent path was taken.
-		if !strings.Contains(err.Error(), "6.7") {
-			t.Fatalf("absent-field fallback produced an unexpected error: %v", err)
+	for _, tc := range []struct {
+		name    string
+		release string
+		ok      bool
+	}{
+		{"6.6 refused names 6.7", "6.6.15", false},
+		{"6.7 allowed", "6.7.0", true},
+		{"7.3.4 allowed", "7.3.4-300.fc45.x86_64", true},
+		{"unreadable refused names 6.7", "", false},
+	} {
+		hostKernelRelease = func() string { return tc.release }
+		err := checkOpenLandlockABI("hisn check output without the landlock item\n")
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: release=%q err=%v, want ok=%v", tc.name, tc.release, err, tc.ok)
 		}
-		t.Logf("absent-field fallback refused on this host (kernel < 6.7): %v", err)
-	}
-	// Host mode is never gated on either path.
-	o.Network = "host"
-	b2, err := Open(ctxT(t), o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b2.Preflight(ctxT(t)); err != nil {
-		t.Fatalf("host mode must preflight clean: %v", err)
+		if err != nil && !strings.Contains(err.Error(), "6.7") {
+			t.Errorf("%s: error %q must name 6.7", tc.name, err)
+		}
 	}
 }
