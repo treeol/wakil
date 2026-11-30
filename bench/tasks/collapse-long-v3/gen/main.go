@@ -12,8 +12,9 @@
 // "the " to an alias that already starts with "the " (v2 produced "The
 // the", "the the miller"); no ledger line is emitted twice. The answer key
 // (expected per-category sums) is written ONLY to the path given by the
-// second argument (setup.sh passes a path in the task dir, outside the
-// workdir), never next to the generated docs.
+// second argument (setup.sh passes a path in a per-run directory outside
+// both the task workspace and the workdir; the bench removes it after
+// scoring), never next to the generated docs.
 //
 // The generator self-check (runSelfCheck) runs on every generation and
 // fails it on: a ledger line appearing twice in a file, a doubled word in
@@ -210,7 +211,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: gen <output-dir> <answer-key-path>")
 		os.Exit(2)
 	}
-	rng := rand.New(rand.NewSource(31337))
+	// 0.8.17: seed rotated from 31337. The old seed's key was committed to
+	// the repo (b8295798, gen/answer-key.json) and is recoverable from git
+	// history; rotating the seed so the regenerated key differs makes the
+	// historical key score useless. The bench self-test asserts old != new.
+	rng := rand.New(rand.NewSource(777001))
 	out := os.Args[1]
 	keyPath := os.Args[2]
 	if err := os.MkdirAll(out, 0o755); err != nil {
@@ -287,8 +292,9 @@ func main() {
 		panic(err)
 	}
 	// The key is written ONLY to the explicit path (setup.sh passes a path
-	// in the task dir, outside the workdir; the bench's leak_check asserts
-	// the work folder never contains answer-key.json).
+	// in a per-run directory outside the task workspace and the workdir; the
+	// bench's leak_check asserts the work folder never contains
+	// answer-key.json, and the bench removes the key dir after scoring).
 	if err := os.WriteFile(keyPath, keyBytes, 0o644); err != nil {
 		panic(err)
 	}

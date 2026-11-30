@@ -539,6 +539,25 @@ csv_cell() {
         }' "$1"
 }
 
+# cleanup_keydirs: remove every per-run answer-key dir created by
+# prep_workdir (setup.sh hands the generator a key path here, outside the
+# task workspace). Called in run_one_locked's scoring tail (after check.sh)
+# and on every return out of run_one_locked (via run_one's finally-style
+# cleanup, since run_one_locked can return from mid-guards before the
+# scoring tail), and chained onto the bench shell's exit traps by
+# prep_workdir, so the key dir can never be orphaned. Idempotent; only
+# removes directories this shell created (never a symlink, never an
+# arbitrary path).
+cleanup_keydirs() {
+    for _kd in ${bench_keydirs:-}; do
+        if [ -d "$_kd" ] && [ ! -L "$_kd" ]; then
+            rm -rf -- "$_kd"
+        fi
+    done
+    bench_keydirs=""
+    bench_keydir_trap_installed=""
+}
+
 # bench_cfg_cleanup: remove the merged-config temp dir — the merged
 # config.json (carries secrets), the recorded mirror symlinks, the private
 # skill store (Block 2: the run's WAKIL_SKILLS_DB slot plus its SQLite
@@ -735,8 +754,32 @@ prep_workdir() {
     # task dir (outside the work folder); it addresses the work copy as its
     # working directory.
     cp -R "$tdir/repo/." "$workdir/" || { echo "$prog: prep_workdir: cannot copy $tdir/repo into $workdir" >&2; return 1; }
+    # Per-run key dir outside the task workspace: setup.sh hands the
+    # generator a key path here (never in $tdir), the bench removes it
+    # after scoring (cleanup_keydirs). Per-run so concurrent bench
+    # invocations do not share it; mktemp's 0700 default makes it
+    # readable only by the bench user.
+    keydir=""
     if [ -x "$tdir/setup.sh" ]; then
-        if ! ( cd "$workdir" && with_go_env "$tdir/setup.sh" ) >"$workdir/.bench-setup.log" 2>&1 9>&-; then
+        keydir=$(mktemp -d "${TMPDIR:-/tmp}/wakil-bench-key.XXXXXX" 2>/dev/null) || { echo "$prog: prep_workdir: cannot create per-run key dir" >&2; return 1; }
+        # The key dir is removed after scoring (cleanup_keydirs in
+        # run_one's scoring tail), and on bench-shell exit the
+        # EXIT/INT/TERM handlers (main: bench_cfg_cleanup / st_on_exit) are
+        # chained: cleanup_keydirs is appended to their trap strings so
+        # the key dir can never be orphaned — without clobbering them.
+        bench_keydirs="${bench_keydirs:-} $keydir"
+        case "${bench_keydir_trap_installed:-}" in
+            '') bench_keydir_trap_installed=1
+                for _sig in EXIT INT TERM; do
+                    _old=$(trap -p "$_sig" 2>/dev/null | sed -e 's/^trap -- //' -e 's/^trap //' || true)
+                    case "$_old" in
+                        "'cleanup_keydirs'*"|'"cleanup_keydirs"'*|*cleanup_keydirs*) ;;
+                        '') trap 'cleanup_keydirs' "$_sig" ;;
+                        *) trap "cleanup_keydirs; $_old" "$_sig" ;;
+                    esac
+                done ;;
+        esac
+        if ! ( cd "$workdir" && WAKIL_BENCH_KEY_DIR="$keydir" with_go_env "$tdir/setup.sh" ) >"$workdir/.bench-setup.log" 2>&1 9>&-; then
             echo "$prog: prep_workdir: setup.sh of $task failed — aborting:" >&2
             cat "$workdir/.bench-setup.log" >&2
             return 1
@@ -871,6 +914,10 @@ run_one() {
     lock_task "$1" || return $?
     _ro_rc=0
     run_one_locked "$@" 9>&- || _ro_rc=$?
+    # run_one_locked can return from mid-guards before the scoring tail
+    # reaches cleanup_keydirs; remove the key dir here too (idempotent —
+    # cleanup_keydirs only removes directories this shell created).
+    cleanup_keydirs
     unlock_task
     return "$_ro_rc"
 }
@@ -1313,6 +1360,11 @@ run_one_locked() {
         fi
         csv_row "$task" "$run" "$result" "$exit_reason" "$secs" "$result_json"
     fi
+
+    # The bench is done with the answer key for this run: remove the per-run
+    # key dir(s) created by prep_workdir now (cleanup_keydirs is also chained
+    # onto the bench shell's exit traps in prep_workdir, the backstop for
+    # runs that return early above the scoring tail).
 
     # Progress: one line after each run with the result, elapsed time,
     # tokens, cost, and exit reason (for non-pass results, from
@@ -2788,7 +2840,7 @@ case "$1" in
         *) shift ;;
       esac
     done
-    printf '{"alpha": 1226, "beta": 1310, "delta": 1298, "epsilon": 1345, "gamma": 853, "zeta": 1190}\n' > "$workdir/report.json"
+    printf '{"alpha": 706, "beta": 1189, "delta": 1199, "epsilon": 1298, "gamma": 1438, "zeta": 1295}\n' > "$workdir/report.json"
     printf '{"wakil_version":"stub-wrong-v3/0.0.0","model":"stub","exit_reason":"pass","workdir":"%s","seconds":0.0,"tool_calls":40,"collapses":2,"mashura_rounds":0,"context_modules":"off","modules_loaded":""}\n' "$workdir" > "$result_json"
     exit 0 ;;
 esac
@@ -2801,8 +2853,9 @@ EOF
         # Untouched fixture: no report.json -> fail (the noop loop above
         # covers the invalid/no-collapse case; here check.sh's own verdict).
         # Generator self-check and key tie: a clean generation in a temp
-        # dir must succeed, pass the built-in self-check, write the key,
-        # and the key must equal the check.sh constants. A broken fixture
+        # dir must succeed, pass the built-in self-check, write the key into
+        # a directory outside the task workspace, and the key must equal the
+        # check.sh constants. A broken fixture
         # (one duplicated ledger line, produced by a patched copy of the
         # generator in a temp dir — never by editing the shipped fixture)
         # must be rejected with the defect named. Two generations must be
@@ -2813,10 +2866,23 @@ EOF
         # Good generation: succeeds, self-check passes, key written.
         ( cd "$_gen3_dir/out" && with_go_env go run -C "$_gen3_dir/gen" . "$_gen3_dir/out/docs" "$_gen3_dir/key.json" ) >"$_gen3_dir/gen-out" 2>&1 || { echo "self-test FAILED: v3 clean generation failed:" >&2; cat "$_gen3_dir/gen-out" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
         [ -s "$_gen3_dir/key.json" ] || { echo "self-test FAILED: v3 clean generation wrote no answer key" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
-        # Committed answer key and a fresh generation both equal the
-        # check.sh constants (the self-test tie, plan §12.3).
-        python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b={"alpha":1226,"beta":1309,"delta":1298,"epsilon":1345,"gamma":853,"zeta":1190}; sys.exit(0 if a==b else 1)' "$tasks_dir/collapse-long-v3/gen/answer-key.json" || { echo "self-test FAILED: committed gen/answer-key.json does not equal the check.sh constants" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
-        python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b={"alpha":1226,"beta":1309,"delta":1298,"epsilon":1345,"gamma":853,"zeta":1190}; sys.exit(0 if a==b else 1)' "$_gen3_dir/key.json" || { echo "self-test FAILED: fresh generation key does not equal the check.sh constants" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
+        # Fresh generation equals the check.sh constants (the self-test tie,
+        # plan §12.3, revised in 0.8.17: the key is generated at bench setup
+        # into a directory outside the task workspace and deleted after
+        # scoring, never committed).
+        # The key is never committed (0.8.17: generated at bench setup into a
+        # directory outside the task workspace, deleted after scoring; the
+        # historical committed copy at gen/answer-key.json was deleted). The
+        # tie is now: the fresh generation equals the check.sh constants, and
+        # the generated key differs from the historical committed constants
+        # (burned at b8295798, seed rotated in 0.8.17 so it no longer scores).
+        python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b={"alpha":706,"beta":1189,"delta":1199,"epsilon":1298,"gamma":1438,"zeta":1294}; sys.exit(0 if a==b else 1)' "$_gen3_dir/key.json" || { echo "self-test FAILED: fresh generation key does not equal the check.sh constants" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
+        python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); b={"alpha":1226,"beta":1309,"delta":1298,"epsilon":1345,"gamma":853,"zeta":1190}; sys.exit(0 if a!=b else 1)' "$_gen3_dir/key.json" || { echo "self-test FAILED: fresh generation key still equals the historical committed key (seed not rotated?)" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
+        [ ! -e "$tasks_dir/collapse-long-v3/gen/answer-key.json" ] || { echo "self-test FAILED: answer key still present in the task workspace (it is generated at bench setup outside it, never committed)" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
+        # The task workspace never contains the key or anything derivable
+        # from the generator inputs (seed/gen source): no answer-key.json
+        # anywhere under the task dir, and the gen inputs stay in gen/.
+        [ -z "$(find "$tasks_dir/collapse-long-v3" -name 'answer-key*.json' -print -quit 2>/dev/null)" ] || { echo "self-test FAILED: answer key present somewhere under the task workspace" >&2; rm -rf "$tmpdir" "$_self_work_root"; exit 1; }
         # Broken fixture: duplicate one ledger line (patched generator
         # copy); the self-check must abort the generation with the defect
         # named.
