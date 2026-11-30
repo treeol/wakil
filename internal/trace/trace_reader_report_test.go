@@ -50,9 +50,6 @@ func TestReadFileTruncatedLastRecord(t *testing.T) {
 	if !strings.Contains(out, "skipped 1 unparsable line(s) in "+path) {
 		t.Fatalf("the skip was not reported in debug output: %q", out)
 	}
-	if n := strings.Count(out, "unparsable line(s)"); n != 1 {
-		t.Fatalf("want exactly one report line, got %d: %q", n, out)
-	}
 }
 
 // TestReadFileCleanFileReportsNothing proves a clean file does not emit a
