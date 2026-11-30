@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The legacy `<cwd>/.wakil/kvr-*.sock` stale-socket sweep. It was kept for
+  one release (0.8.15) only to migrate sockets created by older Wakil
+  versions; the modern sweep covers the default runtime-dir socket and the
+  project-declared socket, so dead per-process staging sockets are still
+  cleaned up.
+
 ## [0.8.16] - 2026-11-29
 
 Upgrading from 0.8.15, in short (details below):
