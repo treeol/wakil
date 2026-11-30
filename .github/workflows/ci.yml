@@ -115,6 +115,19 @@ jobs:
         with:
           version: v2.15.0
 
+      # The pinned version must equal scripts/golangci_pin.txt (the single
+      # source for the testbed harness install). The action input cannot
+      # read a repo file, so this is a separate comparison step.
+      - name: pin matches golangci_pin.txt
+        run: |
+          pinned=$(awk '$1 == "version:" {print $2}' scripts/golangci_pin.txt | head -1)
+          ci_pin=$(grep -E '^          version: v?[0-9]+\.[0-9]+\.[0-9]+' .github/workflows/ci.yml | head -1 | sed 's/.*version: //')
+          echo "pin file: $pinned, ci.yml: $ci_pin"
+          if [ -z "$pinned" ] || [ "$pinned" != "$ci_pin" ]; then
+            echo "::error::golangci-lint pin in ci.yml ($ci_pin) != scripts/golangci_pin.txt ($pinned)"
+            exit 1
+          fi
+
   # macOS compile gate — verifies the repo cross-compiles clean for darwin
   # (amd64 + arm64) without requiring a macOS runner. Catches platform-specific
   # breakage (syscall differences, build-tag issues) before it reaches a Mac user.

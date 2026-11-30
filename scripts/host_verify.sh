@@ -246,10 +246,16 @@ else
 fi
 
 # --- 7. deadcode check ---
-# deadcode needs golang.org/x/tools; probe first, SKIP if unavailable.
+# deadcode needs golang.org/x/tools. The tool is installed once into
+# $TMPROOT/bin (install failure = tool missing = SKIP); the installed
+# binary is then run via DEADCODE_BIN so the analysis runs exactly once.
+# Any non-zero exit from the binary (analyzer/load failure) or any
+# finding not in scripts/deadcode_allow.txt is FAIL, never SKIP.
+# (deadcode exits 0 when it reports findings; non-zero means the analyzer
+# itself failed. scripts/host_verify_deadcode_test.sh self-tests this.)
 if [ -f scripts/check_deadcode.sh ]; then
-  if go run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./... >/dev/null 2>&1; then
-    check deadcode sh -c 'bash scripts/check_deadcode.sh 2>&1'
+  if GOBIN="$TMPROOT/bin" go install golang.org/x/tools/cmd/deadcode@v0.52.0 >/dev/null 2>&1; then
+    check deadcode sh -c 'DEADCODE_BIN="$TMPROOT/bin/deadcode" bash scripts/check_deadcode.sh 2>&1'
   else
     echo "SKIP  deadcode (golang.org/x/tools not available)"
     skip=$((skip+1))
@@ -287,6 +293,10 @@ check bench-selftest sh -c 'mkdir -p "$TMPROOT/bench-cache" && XDG_CACHE_HOME="$
 # --- 8c. the failure summary of this script ---
 check host-verify-summary sh -c 'sh scripts/host_verify_summary_test.sh'
 check host-verify-hisn sh -c 'sh scripts/host_verify_hisn_test.sh'
+# The testbed harness decision functions (rerun rule, pin parsing) and
+# the deadcode step: pure-shell, no ssh/network, self-tested here.
+check remote-test-selftest sh -c 'sh scripts/remote_test_selftest.sh'
+check host-verify-deadcode sh -c 'sh scripts/host_verify_deadcode_test.sh'
 
 # --- 9. DefaultConfig diff ---
 check default-config-diff sh -c '

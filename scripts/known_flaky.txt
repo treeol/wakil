@@ -1,0 +1,18 @@
+# known_flaky.txt — the explicit known-flaky list for the testbed harness.
+#
+# Consumed by scripts/remote_test.sh via scripts/remote_test_lib.sh: a gate
+# may rerun ONLY a failing test that appears here, once, and the rerun is
+# reported. Any other failure fails the gate.
+#
+# Format: "<full-import-path> <TestName>" per line; '#' and blank lines are
+# ignored. Matching is exact on the test name (a failing subtest
+# "TestFoo/sub" matches the parent "TestFoo").
+#
+# Entry requires the CI failure log line plus a reproduction; a clean 100
+# loaded runs with no defect found is "not reproduced; left as-is", never a
+# flaky listing (scripts/host_verify.sh:17-35). The list ships EMPTY at
+# 0.8.17: TestSelectionRawMiddle was root-caused and fixed (internal/tui/
+# select_raw_test.go — the wheel assertion now reads the settled screen
+# grid), TestSelectionWheelMidDrag has no CI log line and no reproduction,
+# and TestFrameCostRegression is excluded from race builds by the !race
+# split (internal/tui/frame_cost_regression_test.go), not by a rerun.
