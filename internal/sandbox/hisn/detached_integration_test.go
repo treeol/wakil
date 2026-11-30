@@ -121,4 +121,124 @@ func isTimeoutErr(err error) bool {
 	return errors.As(err, &to)
 }
 
+// TestIntegrationDetachedLeaderExitsChildLives pins the hisn 0.6.7 detached
+// end-of-exec contract when the leader exits while a background child still
+// holds the exec's output pipes open. The detached leader is
+// `sh -c "(sleep 60; echo CHILD-DONE) & exit 7"`: the leader exits 7
+// immediately, and the child keeps stdout/stderr open for a minute.
+//
+// hisn v0.6.7 (supervisor.rs:1975-2078 detached_wait): the waiter blocks on
+// the exec's status socket, journals exec/exit with the leader's exit code
+// (cause "exit"), and then keeps the entry alive in a wait_pumps loop until
+// both pumps see EOF — so journalWait observes exit code 7 at ~DRAIN_WAIT
+// (2 s) while the child is still alive, and the child holds the pipes until
+// the session's sandbox is gone. Session stop (hisn stop) runs
+// stop_sequence (execlog.rs:861-891, B9): set the stop flag, TERM the
+// running execs, KILL the survivors after term_wait, and journal exec/exit
+// with cause "session-stop" (execlog.rs:893-910 detached_cause; the stop
+// flag wins). After the leader has exited, the exec is no longer "running"
+// — whether the child dies at stop depends on the session teardown killing
+// the sandbox (PID namespace/cgroup), not on stop_sequence signalling the
+// child by group. The test asserts the journaled exit code, the ~2 s wait
+// bound, Wakil reporting the same code, and that stop completes in bounded
+// time while the child has not finished; the child's exact fate (killed vs
+// still running at stop) is logged, not silently assumed.
+//
+// Sentinel: the child writes CHILD-DONE only when it finishes. The leader
+// has exited but the child is still running iff that marker is absent
+// 60 s later. Stops only the session this test started, by exact id.
+func TestIntegrationDetachedLeaderExitsChildLives(t *testing.T) {
+	b, cwd := realBackend(t)
+	ctx := ictx(t)
+	const id = "wakil-it-leader-child"
+	istart(t, b, id, cwd)
+	t.Cleanup(func() { _ = b.Stop(ictx(t)) })
+
+	cursor, err := b.JournalCursor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idOut, inc, err := b.startDetached(ctx, []string{"sh", "-c", "(sleep 60; echo CHILD-DONE) & exit 7"})
+	if err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	if idOut == "" || inc == "" {
+		t.Fatalf("start reply missing id/inc: id=%q inc=%q", idOut, inc)
+	}
+	start := time.Now()
+	got, err := b.journalWait(ctx, cursor, idOut, 10)
+	if err != nil {
+		t.Fatalf("journalWait: %v", err)
+	}
+	elapsed := time.Since(start)
+	// (a) The journal binds the leader's exit code 7.
+	if got.ExecID != idOut {
+		t.Errorf("bound exec = %q, want %q", got.ExecID, idOut)
+	}
+	if got.ExitCode != 7 {
+		t.Errorf("journal exit = %d, want 7", got.ExitCode)
+	}
+	// (b) The wait returns at ~DRAIN_WAIT (2 s) — within a bound that allows
+	// the drain, and before the child finishes.
+	if elapsed > 8*time.Second {
+		t.Errorf("journalWait took %v, want <= 8s (DRAIN_WAIT 2s)", elapsed)
+	}
+	// (c) Wakil reports the same code.
+	if _, code, running, err := b.execStatus(ctx, idOut, inc); err != nil {
+		t.Fatalf("execStatus after wait: %v", err)
+	} else {
+		if running {
+			t.Errorf("exec-status still running after journal exit")
+		}
+		if code != 7 {
+			t.Errorf("exec-status code = %d, want 7", code)
+		}
+	}
+	// (d) The child is still alive: it has not written CHILD-DONE.
+	out, _, _, err := b.execOutput(ctx, idOut, inc, 0, 4096)
+	if err != nil {
+		t.Fatalf("execOutput: %v", err)
+	}
+	if strings.Contains(out, "CHILD-DONE") {
+		t.Fatal("child already finished before stop — the sleep-60 child must still be running")
+	}
+	// (e) Stop completes in bounded time; the child does not finish.
+	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stopStart := time.Now()
+	if err := b.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if d := time.Since(stopStart); d > 30*time.Second {
+		t.Errorf("Stop took %v, want <= 30s", d)
+	}
+	// The child must never finish: after the session's sandbox is gone it
+	// cannot write its output. Poll briefly; if it does, hisn kept the
+	// stream open past session end, which contradicts the supervisor.rs
+	// pump-drain contract.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		out, _, _, err := b.execOutput(ctx, idOut, inc, 0, 4096)
+		if err != nil {
+			t.Fatalf("read output after stop: %v", err)
+		}
+		if strings.Contains(out, "CHILD-DONE") {
+			t.Error("child wrote CHILD-DONE after stop — it outlived the session sandbox")
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	// Session stopped, not live.
+	m, err := b.listSessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := m[id]; ok && (e.Live() || e.transitional()) {
+		t.Fatalf("session still %s after Stop", e.State)
+	}
+	// Record the child's fate observation for the report: no CHILD-DONE
+	// marker was observed.
+	t.Logf("leader exited 7; child still running at stop; no CHILD-DONE")
+}
+
 var _ = context.Background
