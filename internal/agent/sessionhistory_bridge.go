@@ -97,6 +97,7 @@ var retrievalEnvelopes = []retrievalEnvelope{
 // import cycle in tests; in production it's always *sessionhistory.Store.
 type SessionHistoryOpenable interface {
 	Index(ctx context.Context, in sessionhistory.IndexInput) error
+	IndexMany(ctx context.Context, ins []sessionhistory.IndexInput) error
 	Delete(ctx context.Context, chatID string) error
 	ListMeta(ctx context.Context, workspace string) ([]sessionhistory.IndexedMeta, error)
 	GetSummary(ctx context.Context, chatID string) (string, bool, error)

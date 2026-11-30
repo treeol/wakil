@@ -118,4 +118,32 @@ func TestCheckOpenLandlockABIAbsentFallsBack(t *testing.T) {
 			t.Errorf("%s: error %q must name 6.7", tc.name, err)
 		}
 	}
+
+	// The fake-backed Preflight path (no check_landlock file: the absent
+	// item routes to the same fallback) must still gate open mode and
+	// never gate host mode. The stubbed release (>= 6.7) is the fallback
+	// truth; unreadable-release fails closed for open, so the test must
+	// not rely on the sandbox's /proc.
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.6.7")
+	hostKernelRelease = func() string { return "6.7.0" }
+	o := fe.options()
+	o.Network = "open"
+	b, err := Open(ctxT(t), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Preflight(ctxT(t)); err != nil {
+		if !strings.Contains(err.Error(), "6.7") {
+			t.Fatalf("Preflight absent-item error must name 6.7: %v", err)
+		}
+	}
+	o.Network = "host"
+	b2, err := Open(ctxT(t), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b2.Preflight(ctxT(t)); err != nil {
+		t.Fatalf("host mode must preflight clean: %v", err)
+	}
 }

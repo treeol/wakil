@@ -159,12 +159,27 @@ func TestIntegrationDetachedLeaderExitsChildLives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	idOut, inc, err := b.startDetached(ctx, []string{"sh", "-c", "(sleep 60; echo CHILD-DONE) & exit 7"})
+	idOut, inc, err := b.startDetached(ctx, []string{"sh", "-c", "(echo CHILD-ALIVE; sleep 60; echo CHILD-DONE) & exit 7"})
 	if err != nil {
 		t.Fatalf("startDetached: %v", err)
 	}
 	if idOut == "" || inc == "" {
 		t.Fatalf("start reply missing id/inc: id=%q inc=%q", idOut, inc)
+	}
+	// Wait until the background child has written its startup marker: this
+	// proves the child is alive (absence of CHILD-DONE alone would also
+	// pass if the child had been killed on leader exit).
+	startup := ""
+	for i := 0; i < 40; i++ {
+		out, _, _, err := b.execOutput(ctx, idOut, inc, 0, 4096)
+		if err == nil && strings.Contains(out, "CHILD-ALIVE") {
+			startup = out
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if startup == "" {
+		t.Fatal("child never wrote its startup marker — it was not alive")
 	}
 	start := time.Now()
 	got, err := b.journalWait(ctx, cursor, idOut, 10)
@@ -279,14 +294,18 @@ func TestIntegrationDetachedLargeOutputPaged(t *testing.T) {
 	// Page through the stream at hisn's own READ_MAX window (1 MB).
 	var reassembled []byte
 	var rotatedAny bool
+	var pages int
 	for off := int64(0); ; {
 		data, eof, rotated, err := b.execOutput(ctx, idOut, inc, off, 1024*1024)
 		if err != nil {
 			t.Fatalf("execOutput at %d: %v", off, err)
 		}
-		if len(data) == 0 {
-			t.Fatalf("empty page at offset %d", off)
+		// A stream whose size is an exact multiple of READ_MAX ends with a
+		// zero-length eof page — that is success, not a stall.
+		if len(data) == 0 && !eof {
+			t.Fatalf("stalled: empty page at offset %d without eof", off)
 		}
+		pages++
 		reassembled = append(reassembled, data...)
 		if rotated {
 			rotatedAny = true
@@ -295,6 +314,9 @@ func TestIntegrationDetachedLargeOutputPaged(t *testing.T) {
 			break
 		}
 		off += int64(len(data))
+	}
+	if pages < 3 {
+		t.Errorf("paged %d pages for a 3 MB stream, want >= 3 (paging must actually occur)", pages)
 	}
 	if len(reassembled) != size {
 		t.Fatalf("reassembled %d bytes, want %d", len(reassembled), size)

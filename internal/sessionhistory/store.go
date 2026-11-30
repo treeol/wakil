@@ -217,10 +217,8 @@ func createSchema(db *sql.DB) error {
 // ─── Ingest ────────────────────────────────────────────────────────────────
 
 // indexOne runs Index's body inside an existing transaction. The caller
-// owns the lock + transaction. With deferFTS, the FTS5 triggers are
-// dropped for this transaction and the caller must deferFTSRebuild before
-// committing; without it the triggers fire per row as usual.
-func indexOne(ctx context.Context, tx *sql.Tx, in IndexInput, deferFTS bool) error {
+// owns the lock + transaction.
+func indexOne(ctx context.Context, tx *sql.Tx, in IndexInput) error {
 	if in.ChatID == "" {
 		return fmt.Errorf("sessionhistory: chat_id is required")
 	}
@@ -279,28 +277,43 @@ func (s *Store) Index(ctx context.Context, in IndexInput) error {
 		return fmt.Errorf("sessionhistory: begin tx: %w", err)
 	}
 	defer tx.Rollback()
-	if err := indexOne(ctx, tx, in, false); err != nil {
+	if err := indexOne(ctx, tx, in); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// IndexMany ingests each input in a single transaction: the same
-// whole-session-atomic replace, batched. A batch that fails rolls back
-// all of it — callers (reconcile) re-run the whole batch next time, which
-// is idempotent, so the rolled-back set is never lost, only deferred.
-// Results are unchanged (each input lands exactly as with Index); the only
-// difference is one commit per batch instead of one per session, and the
-// FTS5 triggers are dropped for the transaction with a single 'rebuild'
-// at the end, replacing a per-turn trigger INSERT with one bulk pass.
+// --- bulk index --------------------------------------------------------
 //
-// Correctness: external-content FTS5 tables must never diverge from their
-// content tables. 'rebuild' re-reads every content row and regenerates the
-// whole index, so after a successful IndexMany the FTS tables are exactly
-// as the triggers would have produced. A transaction that fails before the
-// rebuild rolls everything back (dropped triggers included), leaving the
-// previous — consistent — indexes intact. No intermediate state is ever
-// visible: the rebuild and the content writes commit together.
+// IndexMany ingests each input in a single transaction with a single
+// commit: the same whole-session-atomic replace, batched, so a cold
+// reconcile of 500 sessions pays one commit instead of 500. Whether the
+// batch also drops the FTS5 triggers for a bulk 'rebuild' is a size
+// decision (IndexMany picks it by batch size); the triggers are
+// recreated before commit either way, and a rollback restores both the
+// rows and the trigger DDL (SQLite DDL is transactional).
+//
+// Two failure modes are accepted and documented, not hidden:
+//   - Poison pill: one input that fails deterministically rolls the whole
+//     batch back — every session in it. That is strictly worse than the
+//     old per-session log-and-continue: a single bad session would block
+//     indexing the good ones indefinitely. reconcileHistory mitigates by
+//     building inputs only from files that already parsed, so a
+//     validation failure implies a code change between runs; the next
+//     successful reconcile re-discovers the same inputs.
+//   - Timeout livelock: a cold batch that exceeds the caller's timeout
+//     rolls back and restarts from zero. Callers bound reconcile with a
+//     generous-enough context for the batched path (one commit, one
+//     rebuild — faster than 500 commits), and a warm reconcile's batch
+//     is small (only changed sessions); the cold path is incremental
+//     only in the sense that it completes in one run.
+
+// indexManyTriggerFloor is the batch size at which IndexMany skips the
+// per-turn FTS5 triggers and does one bulk 'rebuild' instead. Below it a
+// small warm batch pays the per-turn trigger inserts, which are O(batch);
+// above it a bulk rebuild is cheaper than ~100k trigger inserts.
+const indexManyTriggerFloor = 16
+
 func (s *Store) IndexMany(ctx context.Context, ins []IndexInput) error {
 	if len(ins) == 0 {
 		return nil
@@ -314,21 +327,29 @@ func (s *Store) IndexMany(ctx context.Context, ins []IndexInput) error {
 	}
 	defer tx.Rollback()
 
-	if err := dropFTSTriggers(ctx, tx); err != nil {
-		return err
-	}
-	for _, in := range ins {
-		if err := indexOne(ctx, tx, in, true); err != nil {
+	if len(ins) >= indexManyTriggerFloor {
+		if err := dropFTSTriggers(ctx, tx); err != nil {
 			return err
 		}
-	}
-	if err := rebuildFTS(ctx, tx); err != nil {
-		return err
+		for _, in := range ins {
+			if err := indexOne(ctx, tx, in); err != nil {
+				return err
+			}
+		}
+		if err := rebuildFTS(ctx, tx); err != nil {
+			return err
+		}
+	} else {
+		for _, in := range ins {
+			if err := indexOne(ctx, tx, in); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }
 
-// dropFTSTriggers removes the four FTS5 triggers for this transaction so a
+// dropFTSTriggers removes the six FTS5 triggers for this transaction so a
 // bulk insert can skip the per-row trigger work. They are recreated by
 // rebuildFTS after the 'rebuild' pass.
 func dropFTSTriggers(ctx context.Context, tx *sql.Tx) error {
