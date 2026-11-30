@@ -389,8 +389,12 @@ lines scores `invalid` / `mcp` / `false:mcp` with the tool names in the
 log, while `mashura__` lines and a clean log are not flagged. The v3
 cases: grep-only fail, a report with a `notes` field and correct totals
 passes, a wrong report fails, the generator self-check rejects a
-duplicated-entry fixture, the committed `gen/answer-key.json` equals
-the `check.sh` constants, and two generations are byte-identical.
+duplicated-entry fixture, a fresh generation equals the `check.sh`
+constants (the key itself is generated at bench setup into a directory
+outside the task workspace and deleted after scoring, never committed;
+the self-test also asserts the workspace never contains the key and
+that the regenerated key differs from the historical committed key),
+and two generations are byte-identical.
 Cases: a stub that changes nothing (every task must report `fail`;
 the collapse tasks report `invalid` with `false:no_collapse`); a
 stub that copies the task's `solution/` into the work folder (every task
@@ -512,11 +516,14 @@ CI runs the self-test and `shellcheck -s sh` on `scripts/bench.sh`,
   self-check fails the generation on a duplicated ledger line, a
   doubled word, two withdrawals naming one entry, or an identifier
   that does not resolve within its file. The answer key is written
-  only to `gen/answer-key.json` in the task dir (committed,
-  deterministic; v2's generator had written it into the work folder —
-  two v2 run logs show agents noticed `answer-key.json` in the repo
-  root and declined to read it; the harness now also removes/flags it
-  as a leak) and the self-test asserts it equals the `check.sh`
+  only to a per-run directory outside the task workspace and the work
+  folder (created by the bench, removed after scoring; the seed was
+  rotated in 0.8.17 because the old key had been committed to the repo
+  and is recoverable from git history — the historical key no longer
+  scores; v2's generator had written it into the work folder — two v2
+  run logs show agents noticed `answer-key.json` in the repo root and
+  declined to read it; the harness also removes/flags it as a leak)
+  and the self-test asserts a fresh generation equals the `check.sh`
   constants. The task text tells the agent to always write
   `report.json` with its best answer and to put doubts in a `notes`
   field — `check.sh` ignores `notes` (any JSON type) and reads only
@@ -531,7 +538,8 @@ CI runs the self-test and `shellcheck -s sh` on `scripts/bench.sh`,
   strategy, not a v3-specific run; a quieter strategy still scores
   `invalid`, the safety net). The pre-commit gate: a careful one-shot
   script-only solver (all ledger figures, no withdrawal replacement)
-  produces wrong sums (779–875 per category vs the true 853–1345).
+  produces wrong sums (779–875 per category; the true per-category
+  range is inside the check.sh constants).
   Determinism: two generations byte-identical. Validity is ≥1 collapse
   like v1/v2; recommended timeout `--timeout 1800`.
 - **`debug-subtle` minimality rule** (rows before the commit that

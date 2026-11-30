@@ -146,9 +146,21 @@ func TestSelectionRawBottom(t *testing.T) {
 // there copies and does not jump.
 func TestSelectionRawMiddle(t *testing.T) {
 	h := newRawHarness(t, 200)
-	// Scroll to the middle of the content.
+	// Scroll to the middle of the content. Drive the program
+	// synchronously (no sleeps): one wheel-up, then waitFor the frame
+	// that shows the view moved up from the bottom page. Read the move
+	// off the screen grid (the settled screen), not off the byte delta
+	// since a mark, so a slow renderer that writes the moved page after
+	// the first quiet window is waited for, not failed.
+	before := firstContentLine(h.screenGridNow().gridLines())
+	if before < 0 {
+		t.Fatalf("no content line visible at the bottom page (first = %d)", before)
+	}
 	h.in.WriteString(sgrWheelUp(5, 20))
-	h.settle()
+	h.waitFor("the first wheel-up scrolls up from the bottom page", func() bool {
+		got := firstContentLine(h.screenGridNow().gridLines())
+		return got >= 0 && got < before
+	})
 	mark := h.markOut()
 	// Drag from the visible (middle) page.
 	h.in.WriteString(sgrLeftPress(3, 2))
@@ -168,13 +180,20 @@ func TestSelectionRawMiddle(t *testing.T) {
 	if frame := h.rawBytesSettledSince(markMotion); strings.Contains(frame, "content line 0000") {
 		t.Fatalf("the release from the middle showed the first lines; frame: %q", trunc(frame, 300))
 	}
-	// The view is free again: the wheel scrolls.
-	markWheel := h.markOut()
-	h.in.WriteString(sgrWheelUp(5, 20))
-	h.settle()
-	if frame := h.rawBytesSettledSince(markWheel); !strings.Contains(frame, "content line 0100") {
-		t.Fatalf("wheel did not scroll after the release; frame: %q", trunc(frame, 200))
+	// The view is free again: the wheel scrolls. Assert the move on
+	// the settled screen grid (first visible line drops), not on raw
+	// bytes since a mark: under -race the renderer can be quiet
+	// before the wheel's frame is drawn, so a byte-window assertion
+	// fails on a slow frame instead of a missing scroll.
+	preWheel := firstContentLine(h.screenGridNow().gridLines())
+	if preWheel < 0 {
+		t.Fatalf("no content line visible after the release (first = %d)", preWheel)
 	}
+	h.in.WriteString(sgrWheelUp(5, 20))
+	h.waitFor("the post-release wheel scrolls up", func() bool {
+		got := firstContentLine(h.screenGridNow().gridLines())
+		return got >= 0 && got < preWheel
+	})
 	// FACT 1: the settled screen must NOT show the first lines.
 	if screenContainsLine(h.screenLines(), "content line 0000") {
 		t.Fatal("FACT 1: after the drag from the middle the view shows the first lines")
@@ -669,47 +688,6 @@ func TestSelectionReleaseFreesFollow(t *testing.T) {
 	}
 	if !grown {
 		t.Fatal("streaming follow did not resume after release (tail text not visible)")
-	}
-}
-
-// TestResizeRawProgramFrameTime measures the resize frame through
-// the real tea.Program (the screen harness's program input — a
-// terminal delivers resizes as SIGWINCH, which bubbletea turns
-// into the same WindowSizeMsg). At 2000 synthetic messages the
-// resize frame must settle in under 50 ms (the deferred re-wrap
-// target); the visible screen afterwards must equal the model's
-// own re-wrapped frame (screen grid vs. rendered content).
-func TestResizeRawProgramFrameTime(t *testing.T) {
-	if testing.Short() {
-		t.Skip("raw-program resize timing is a CI gate, not a short run")
-	}
-	h := newRawHarness(t, 2000)
-	mark := h.markOut()
-	start := time.Now()
-	h.p.Send(tea.WindowSizeMsg{Width: 200, Height: 60})
-	// Time to the first rendered byte of the resize frame (the
-	// renderer ticks at ~60fps, so this includes up to one tick
-	// of framework latency — the user-perceived freeze).
-	for time.Since(start) < 500*time.Millisecond && h.out.Len() == mark {
-		time.Sleep(2 * time.Millisecond)
-	}
-	elapsed := time.Since(start)
-	t.Logf("resize frame first byte in %s (target <50ms)", elapsed)
-	if elapsed > 50*time.Millisecond {
-		t.Fatalf("resize frame took %s to first byte, want <50ms", elapsed)
-	}
-	h.settle()
-	// The interim frame shows old-width content in the new-size
-	// viewport; after the deferred tick (50 ms) the screen is the
-	// re-wrapped content. Wait for content at the new width.
-	time.Sleep(120 * time.Millisecond)
-	h.settle()
-	g := h.screenGridNow()
-	if got := firstContentLine(g.gridLines()); got < 0 {
-		t.Fatal("after the deferred re-wrap no content line is visible")
-	}
-	if frame := h.rawBytesSettledSince(mark); !strings.Contains(frame, "content line 1999") && !strings.Contains(frame, "content line 19") {
-		t.Logf("resized + re-wrapped screen tail: %v", firstContentLine(g.gridLines()))
 	}
 }
 

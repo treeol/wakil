@@ -97,6 +97,7 @@ var retrievalEnvelopes = []retrievalEnvelope{
 // import cycle in tests; in production it's always *sessionhistory.Store.
 type SessionHistoryOpenable interface {
 	Index(ctx context.Context, in sessionhistory.IndexInput) error
+	IndexMany(ctx context.Context, ins []sessionhistory.IndexInput) error
 	Delete(ctx context.Context, chatID string) error
 	ListMeta(ctx context.Context, workspace string) ([]sessionhistory.IndexedMeta, error)
 	GetSummary(ctx context.Context, chatID string) (string, bool, error)
@@ -293,6 +294,16 @@ func (a *App) reconcileHistory(ctx context.Context, ws string) error {
 		return fmt.Errorf("list sessions: %w", err)
 	}
 
+	// Batch the changed sessions' IndexInputs and commit them in ONE
+	// transaction (IndexMany): one commit per session — the cold
+	// dominates — is by far the most expensive part of a cold reconcile
+	// (pprof: indexSession is the top cumulative frame). Results are
+	// unchanged; a failed batch rolls back whole and the next reconcile
+	// rediscovers the same inputs (idempotent), so nothing is lost, only
+	// deferred. The SourceHash comes from the resume entry (computed once
+	// at reconcile) rather than being recomputed from the decoded session
+	// — entryFromSession already ran sourceHash over the file contents.
+	var batch []sessionhistory.IndexInput
 	seen := make(map[string]bool, len(onDisk))
 	for _, e := range onDisk {
 		seen[e.ID] = true
@@ -304,10 +315,19 @@ func (a *App) reconcileHistory(ctx context.Context, ws string) error {
 		if !ok {
 			continue // moved or changed shape since the reconcile: next time
 		}
-		if err := a.indexSession(ctx, *s, meta.SummaryGenerated); err != nil {
-			// Non-fatal: log and continue; a later reconcile will retry.
-			fmt.Fprintf(a.Out, "session history: index %s: %v\n", ShortID(e.ID), err)
+		in := sessionToIndexInput(*s)
+		in.SourceHash = e.SourceHash
+		if meta.SummaryGenerated {
+			if existing, _, err := a.SessionHistory.GetSummary(ctx, s.ChatID); err == nil {
+				in.Summary = existing
+				in.SummaryGenerated = true
+			}
 		}
+		batch = append(batch, in)
+	}
+	if err := a.SessionHistory.IndexMany(ctx, batch); err != nil {
+		// Non-fatal: log and continue; a later reconcile will retry.
+		fmt.Fprintf(a.Out, "session history: index batch (%d sessions): %v\n", len(batch), err)
 	}
 
 	// Purge deleted sessions. Naively deleting anything not in `onDisk` would

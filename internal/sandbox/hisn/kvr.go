@@ -268,8 +268,7 @@ var ErrKVRInUse = errors.New("another process is serving this staging socket")
 // A socket that still answers a PING is a live server of another Wakil process
 // and is never unlinked (ErrKVRInUse); a path that is not a socket is refused.
 // Stale per-process sockets (kvr-*.sock) of dead Wakil processes are swept as
-// well — for one release this also sweeps the legacy <cwd>/.wakil/kvr-*.sock
-// names so old sockets migrate.
+// well.
 //
 // Wakil never creates $XDG_RUNTIME_DIR itself (see kvrRuntimeDir): creating
 // it would flip which root hisn's pick_root chooses, causing a session.json
@@ -313,7 +312,6 @@ func PrepareKVRDir(cwd, sock string) error {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		sweepStaleKVR(dir, clean)
-		sweepLegacyKVR(filepath.Join(cwd, kvrDirName), clean)
 		return nil
 	case err != nil:
 		return err
@@ -327,7 +325,6 @@ func PrepareKVRDir(cwd, sock string) error {
 		return fmt.Errorf("removing stale kvr socket: %w", err)
 	}
 	sweepStaleKVR(dir, clean)
-	sweepLegacyKVR(filepath.Join(cwd, kvrDirName), clean)
 	return nil
 }
 
@@ -351,15 +348,6 @@ func sweepStaleKVR(dir, keep string) {
 			_ = os.Remove(p)
 		}
 	}
-}
-
-// sweepLegacyKVR sweeps the legacy <cwd>/.wakil/kvr-*.sock names (one release
-// for migration). Best effort with the same rules as sweepStaleKVR.
-func sweepLegacyKVR(dir, keep string) {
-	if dir == "" {
-		return
-	}
-	sweepStaleKVR(dir, keep)
 }
 
 // planKVR decides, once, whether the staging service runs and adds it to the

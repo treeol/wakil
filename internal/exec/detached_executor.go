@@ -29,6 +29,11 @@ type DetachedExecer interface {
 	// DetachedOutput reads up to limit bytes of execID's output from
 	// offset, returning the bytes and the offset one past the last byte read.
 	DetachedOutput(ctx context.Context, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, err error)
+	// DetachedOutputWindow is DetachedOutput with the kept-window info
+	// (see sandbox.DetachedOutputWinder): base, total, rotatedAway. The
+	// backend provides it only when it can rotate (hisn does); the
+	// wrapper type-asserts and reports a no-rotation window otherwise.
+	DetachedOutputWindow(ctx context.Context, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, base int64, total int64, rotatedAway bool, err error)
 	// DetachedSignal delivers signal ("TERM", "INT", "KILL", "HUP") to execID.
 	DetachedSignal(ctx context.Context, execID, incarnation, signal string) error
 	// DetachedWait blocks until execID's exec/exit record arrives on the
@@ -119,6 +124,17 @@ func (w *detachedExecutor) DetachedOutput(ctx context.Context, execID, incarnati
 		return "", 0, fmt.Errorf("detached exec unavailable (no backend)")
 	}
 	return w.backend.DetachedOutput(ctx, w.sessionID(), execID, incarnation, offset, limit)
+}
+
+func (w *detachedExecutor) DetachedOutputWindow(ctx context.Context, execID, incarnation string, offset, limit int64) (string, int64, int64, int64, bool, error) {
+	if w.backend == nil {
+		return "", 0, 0, 0, false, fmt.Errorf("detached exec unavailable (no backend)")
+	}
+	if win, ok := w.backend.(sandbox.DetachedOutputWinder); ok {
+		return win.DetachedOutputWindow(ctx, w.sessionID(), execID, incarnation, offset, limit)
+	}
+	data, next, err := w.backend.DetachedOutput(ctx, w.sessionID(), execID, incarnation, offset, limit)
+	return data, next, 0, next, false, err
 }
 
 func (w *detachedExecutor) DetachedSignal(ctx context.Context, execID, incarnation, signal string) error {

@@ -32,14 +32,23 @@ var (
 // (before any goroutine that might write) and in tests. Pass nil to restore the
 // default (os.Stderr) — callers should do this before closing a file-backed
 // destination so late writes don't hit a closed file.
-func Redirect(w io.Writer) {
+//
+// The previous destination is returned so callers can distinguish a
+// displaced writer from none: a test that redirects to a local buffer
+// MUST hand the sink back in its cleanup (Redirect(nil) after the program
+// that could write has stopped), or a still-running program goroutine
+// keeps writing into the test's buffer (a data race on the buffer and a
+// leaked "tuiperf" line in a later test's capture).
+func Redirect(w io.Writer) io.Writer {
 	mu.Lock()
 	defer mu.Unlock()
+	prev := writer
 	if w == nil {
 		writer = os.Stderr
-		return
+		return prev
 	}
 	writer = w
+	return prev
 }
 
 // CurrentPath returns the path of the file the sink currently

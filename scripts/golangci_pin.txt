@@ -1,0 +1,19 @@
+# golangci_pin.txt — the pinned golangci-lint version for the testbed harness.
+#
+# Single pin source for scripts/remote_test.sh (which installs this exact
+# release user-local under /home/valon/wakil/bin and verifies both digests
+# below) and for the CI pin-comparison step in .github/workflows/ci.yml
+# (which checks this version against the golangci-lint-action step's
+# `version:` input — the action input itself cannot read this file).
+#
+# version: v2.15.0 — matches .github/workflows/ci.yml (`version: v2.15.0`).
+# tarball: the official linux/amd64 release archive for v2.15.0.
+# tarball_sha256: digest of that archive, committed here so verification
+#   proves identity, not just download integrity (a checksums file fetched
+#   from the same release proves only that the download was not corrupted).
+# binary_sha256: digest of the extracted golangci-lint binary; a non-symlink
+#   file at the install path whose digest matches is trusted (no re-download).
+version: v2.15.0
+tarball: golangci-lint-2.15.0-linux-amd64.tar.gz
+tarball_sha256: 9b7fe6a6bf6334b98decf8d86b11415ea7889afdabdd1959fdce23af2a9ebcea
+binary_sha256: d9af4564c05beb2f5e130119aec45e5e89d28e5017d558d3ca382659f2427894

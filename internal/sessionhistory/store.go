@@ -216,25 +216,15 @@ func createSchema(db *sql.DB) error {
 
 // ─── Ingest ────────────────────────────────────────────────────────────────
 
-// Index ingests (or replaces) one session WHOLE AND ATOMICALLY. If a session
-// with the same chat_id is already indexed, all its turns are deleted and the
-// session row is replaced. An empty workspace is rejected (fail-closed).
-func (s *Store) Index(ctx context.Context, in IndexInput) error {
+// indexOne runs Index's body inside an existing transaction. The caller
+// owns the lock + transaction.
+func indexOne(ctx context.Context, tx *sql.Tx, in IndexInput) error {
 	if in.ChatID == "" {
 		return fmt.Errorf("sessionhistory: chat_id is required")
 	}
 	if in.Workspace == "" {
 		return fmt.Errorf("sessionhistory: refusing to index with empty workspace (fail-closed)")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sessionhistory: begin tx: %w", err)
-	}
-	defer tx.Rollback()
 
 	// Whole-session atomic replace: delete old turns, replace the session row.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM turns WHERE chat_id = ?", in.ChatID); err != nil {
@@ -270,8 +260,132 @@ func (s *Store) Index(ctx context.Context, in IndexInput) error {
 			return fmt.Errorf("sessionhistory: insert turn: %w", err)
 		}
 	}
+	return nil
+}
 
+// Index ingests (or replaces) one session WHOLE AND ATOMICALLY. If a session
+// with the same chat_id is already indexed, all its turns are deleted and the
+// session row is replaced. An empty workspace is rejected (fail-closed).
+// Turns are inserted with the FTS5 triggers active, so the search indexes
+// stay in sync row-by-row.
+func (s *Store) Index(ctx context.Context, in IndexInput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sessionhistory: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+	if err := indexOne(ctx, tx, in); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// --- bulk index --------------------------------------------------------
+//
+// IndexMany ingests each input in a single transaction with a single
+// commit: the same whole-session-atomic replace, batched, so a cold
+// reconcile of 500 sessions pays one commit instead of 500. Whether the
+// batch also drops the FTS5 triggers for a bulk 'rebuild' is a size
+// decision (IndexMany picks it by batch size); the triggers are
+// recreated before commit either way, and a rollback restores both the
+// rows and the trigger DDL (SQLite DDL is transactional).
+//
+// Two failure modes are accepted and documented, not hidden:
+//   - Poison pill: one input that fails deterministically rolls the whole
+//     batch back — every session in it. That is strictly worse than the
+//     old per-session log-and-continue: a single bad session would block
+//     indexing the good ones indefinitely. reconcileHistory mitigates by
+//     building inputs only from files that already parsed, so a
+//     validation failure implies a code change between runs; the next
+//     successful reconcile re-discovers the same inputs.
+//   - Timeout livelock: a cold batch that exceeds the caller's timeout
+//     rolls back and restarts from zero. Callers bound reconcile with a
+//     generous-enough context for the batched path (one commit, one
+//     rebuild — faster than 500 commits), and a warm reconcile's batch
+//     is small (only changed sessions); the cold path is incremental
+//     only in the sense that it completes in one run.
+
+// indexManyTriggerFloor is the batch size at which IndexMany skips the
+// per-turn FTS5 triggers and does one bulk 'rebuild' instead. Below it a
+// small warm batch pays the per-turn trigger inserts, which are O(batch);
+// above it a bulk rebuild is cheaper than ~100k trigger inserts.
+const indexManyTriggerFloor = 16
+
+func (s *Store) IndexMany(ctx context.Context, ins []IndexInput) error {
+	if len(ins) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sessionhistory: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if len(ins) >= indexManyTriggerFloor {
+		if err := dropFTSTriggers(ctx, tx); err != nil {
+			return err
+		}
+		for _, in := range ins {
+			if err := indexOne(ctx, tx, in); err != nil {
+				return err
+			}
+		}
+		if err := rebuildFTS(ctx, tx); err != nil {
+			return err
+		}
+	} else {
+		for _, in := range ins {
+			if err := indexOne(ctx, tx, in); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// dropFTSTriggers removes the six FTS5 triggers for this transaction so a
+// bulk insert can skip the per-row trigger work. They are recreated by
+// rebuildFTS after the 'rebuild' pass.
+func dropFTSTriggers(ctx context.Context, tx *sql.Tx) error {
+	for _, name := range []string{
+		"turns_fts_ai", "turns_fts_ad", "turns_fts_au",
+		"sessions_fts_ai", "sessions_fts_ad", "sessions_fts_au",
+	} {
+		if _, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+name); err != nil {
+			return fmt.Errorf("sessionhistory: drop trigger %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// rebuildFTS regenerates both external-content FTS5 tables from their
+// content tables ('rebuild' is the FTS5 bulk-rebuild command) and then
+// recreates the triggers. The content rows written by the bulk insert are
+// picked up by the rebuild, so the resulting indexes are exactly what the
+// triggers would have produced.
+func rebuildFTS(ctx context.Context, tx *sql.Tx) error {
+	for _, stmt := range []string{
+		"INSERT INTO turns_fts(turns_fts) VALUES('rebuild')",
+		"INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')",
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("sessionhistory: %s: %w", stmt, err)
+		}
+	}
+	for _, stmt := range schemaStatements {
+		if strings.HasPrefix(stmt, "CREATE TRIGGER") {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("sessionhistory: recreate trigger: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // Delete removes a session and all its turns from the index atomically. Used

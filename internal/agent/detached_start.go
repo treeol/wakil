@@ -605,14 +605,20 @@ func (a *App) readDetachedTailPreview(e *bgEntry) (statusLine, tail string) {
 	rec := e.detachedExec
 	if d, ok := a.Exec.(exec.DetachedExecer); ok {
 		ctx := context.Background()
-		// Read the tail window (last 8 KB) via the offset API.
-		data, _, err := d.DetachedOutput(ctx, rec.ExecID, rec.Incarnation, 0, 1<<62)
+		// The tail preview keeps the last 8 KB of the kept window, but the
+		// offset-0 read only returns the oldest kept page (at most 1 MB);
+		// truncate first, then prepend the loss note, or the slice below
+		// cuts the note away.
+		data, next, base, total, rotatedAway, err := d.DetachedOutputWindow(ctx, rec.ExecID, rec.Incarnation, 0, 1<<62)
 		if err != nil {
 			// Fall through with unknown status; never fabricate.
 			return statusLine, ""
 		}
 		if len(data) > shellPreviewReadTail {
 			data = data[len(data)-shellPreviewReadTail:]
+		}
+		if rotatedAway && base > 0 {
+			data = fmt.Sprintf("[detached output rotated: the earliest %d byte(s) were lost; showing bytes %d-%d of %d]\n%s", base, next-int64(len(data)), next, total, data)
 		}
 		// No exit marker on the detached path: the exit code comes from
 		// exec-status / the bound journal record. The status line is

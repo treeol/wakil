@@ -122,6 +122,16 @@ func fakeMain(state string, args []string) int {
 			fmt.Println("[FAIL] user namespaces")
 			return 2
 		}
+		if b, err := os.ReadFile(filepath.Join(state, "check_landlock")); err == nil {
+			// Test hook (Block 4): a state file holding the exact line the
+			// real hisn 0.6.7 emits for the open-mode Landlock item, e.g.
+			// "  [ok  ] landlock net rules (open mode) ABI v11 (>= v4, Linux 6.7) (optional)".
+			fmt.Println(strings.TrimRight(string(b), "\n"))
+		}
+		if b, err := os.ReadFile(filepath.Join(state, "check_raw")); err == nil {
+			// Test hook for an arbitrary verbatim check output (same shape).
+			fmt.Print(string(b))
+		}
 		return 0
 	case "policy":
 		return fakePolicyValidate(args[2:])

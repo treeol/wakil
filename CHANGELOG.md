@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.17] - 2026-11-30
+
+Upgrading from 0.8.16, in short (details below):
+
+- **CI reliability (session A).** Three budget/timing tests that the race
+  detector inflates ~9× (`TestFrameCostRegression`,
+  `TestKeypressFrameAllocs`, `TestResizeRawProgramFrameTime`) no longer run
+  under `-race` (they still run in the normal suite); a real data race
+  between an unstopped screen-harness program and `diag.Redirect` is fixed;
+  the testbed harness gains a one-rerun rule for the explicit known-flaky
+  list (`scripts/known_flaky.txt`, currently empty), a deadcode step whose
+  analyzer failure is FAIL (never SKIP), a pinned golangci-lint install
+  with committed sha256 trust, and a cache trim above 4 GB.
+- **Correctness (session B).** Trace readers that may observe a live writer
+  now report the skip in debug output; the session-file readers have
+  truncated-record tests. The legacy `<cwd>/.wakil` kvr socket sweep is
+  removed (kept for one release only). The open-mode Landlock ABI is read
+  from `hisn check` instead of the host kernel-release proxy, with the
+  kernel-release probe as fallback.
+- **Detached evidence and `/remember` (session C).** New real-hisn
+  integration tests: a detached leader that exits while a child holds the
+  pipes, and a 3 MB paged-output test. Cold `/remember` is halved by
+  batching the session index and deferring the FTS rebuild (same results).
+- **Bench hygiene and release (session D).** The v3 bench answer key is no
+  longer committed: it is generated at bench setup into a per-run
+  directory outside the task workspace and deleted after scoring, and the
+  generator seed is rotated so the historical committed key (recoverable
+  from git history) no longer scores. Detached output above hisn's 8 MB
+  rotation is now surfaced: a new additive `DetachedOutputWinder`
+  interface reports the kept window (`base`/`total`/`rotatedAway`), and
+  the three caller surfaces print an explicit earliest-bytes-lost note
+  with the exact shown range; a 20 MB real-hisn test pins the invariants
+  (`base > 0`, `total == 20 MiB`, kept window byte-exact, rotation
+  reported below `base`).
+
+No configuration key was added or removed. `context_modules` stays `"off"` by
+default and, with it off, the tool array and system prompt are byte-identical
+to 0.8.16. `MinHisnVersion` is still 0.6.7.
+
+### Removed
+
+- The legacy `<cwd>/.wakil/kvr-*.sock` stale-socket sweep. It was kept for
+  one release (0.8.15) only to migrate sockets created by older Wakil
+  versions; the modern sweep covers the default runtime-dir socket and the
+  project-declared socket, so dead per-process staging sockets are still
+  cleaned up.
+- The committed v3 bench answer key
+  (`bench/tasks/collapse-long-v3/gen/answer-key.json`): it is now
+  generated at bench setup into a per-run directory outside the task
+  workspace and deleted after scoring, and the generator seed is rotated
+  so the historical committed key no longer scores.
+
+### Added
+
+- `sandbox.DetachedOutputWinder` (additive): `DetachedOutputWindow`
+  returns the kept window (`base`, `total`, `rotatedAway`) alongside the
+  data. The hisn backend implements it; the exec wrapper falls back to a
+  no-rotation window for backends that never rotate.
+
+### Fixed
+
+- Detached output rotation loss is surfaced instead of presented as
+  complete: the tail preview, the finished-while-away report and
+  `read_process_log` print "the earliest N byte(s) were lost; showing
+  bytes X-Y of Z" with the exact shown range when the stream rotated.
+- `execOutput`'s `eof` is now derived as `next >= total` (hisn's reply
+  does not carry a separate eof flag in the parsed shape) and `next` is
+  the corrected offset one past the last returned byte (a below-base read
+  starts at `base`, not at the requested offset).
+
+### Fixed (test/CI)
+
+- `TestFrameCostRegression`, `TestKeypressFrameAllocs` and
+  `TestResizeRawProgramFrameTime` no longer run under `-race` (the race
+  detector inflates their budgets ~9×); they still run in the normal suite.
+- The screen-harness program is stopped on test cleanup, and
+  `diag.Redirect` returns the previous sink (a real data race that the
+  `-race -count=20` gate found).
+- The testbed harness: one-rerun rule with an explicit known-flaky list;
+  deadcode analyzer failure is FAIL (never SKIP); pinned golangci-lint
+  install verified against the committed sha256; harness cache trim
+  above 4 GB.
+
 ## [0.8.16] - 2026-11-29
 
 Upgrading from 0.8.15, in short (details below):

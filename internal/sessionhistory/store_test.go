@@ -62,6 +62,176 @@ func TestIndexAndSearch(t *testing.T) {
 	}
 }
 
+func TestIndexManyEqualsIndex(t *testing.T) {
+	ctx := context.Background()
+	one := newTestStore(t)
+	many := newTestStore(t)
+
+	inputs := []IndexInput{
+		input("a", "/ws/a", []Turn{
+			{Ordinal: 0, Role: "user", Text: "how do I fix the io_uring sandbox"},
+			{Ordinal: 0, Role: "assistant", Text: "set the syscall allowlist"},
+		}),
+		input("b", "/ws/a", []Turn{
+			{Ordinal: 0, Role: "user", Text: "cgroup v2 memory pressure tuning"},
+			{Ordinal: 1, Role: "user", Text: "second question about cgroups"},
+		}),
+		input("c", "/ws/b", []Turn{
+			{Ordinal: 0, Role: "user", Text: "completely different workspace topic"},
+		}),
+	}
+	for _, in := range inputs {
+		if err := one.Index(ctx, in); err != nil {
+			t.Fatalf("Index: %v", err)
+		}
+	}
+	if err := many.IndexMany(ctx, inputs); err != nil {
+		t.Fatalf("IndexMany: %v", err)
+	}
+
+	// A turn-text match, a summary-independent match, and a workspace-miss
+	// must all agree with the per-session path.
+	for _, q := range []struct {
+		query, ws string
+		want      []string
+	}{
+		{"io_uring sandbox", "/ws/a", []string{"a"}},
+		{"cgroup", "/ws/a", []string{"b"}},
+		{"cgroup", "/ws/b", nil},
+		{"different workspace", "/ws/b", []string{"c"}},
+		{"different workspace", "/ws/a", nil},
+		{"io_uring", "/ws/b", nil},
+	} {
+		want, err := one.Search(ctx, q.query, q.ws, "", 8)
+		if err != nil {
+			t.Fatalf("Search (one) %q: %v", q.query, err)
+		}
+		got, err := many.Search(ctx, q.query, q.ws, "", 8)
+		if err != nil {
+			t.Fatalf("Search (many) %q: %v", q.query, err)
+		}
+		if len(want) != len(got) {
+			t.Fatalf("Search %q %s: one=%d results, many=%d", q.query, q.ws, len(want), len(got))
+		}
+		for i := range want {
+			if want[i].ChatID != got[i].ChatID {
+				t.Fatalf("Search %q %s rank %d: one=%s many=%s", q.query, q.ws, i, want[i].ChatID, got[i].ChatID)
+			}
+		}
+		if len(got) != len(q.want) {
+			t.Fatalf("Search %q %s: got %d results, want %v", q.query, q.ws, len(got), q.want)
+		}
+	}
+
+	// The summary FTS table: a distinctive summary-only term must match on
+	// both paths, and the per-session (trigger) and batched (rebuild)
+	// paths must agree on it.
+	sumIn := input("d", "/ws/a", []Turn{
+		{Ordinal: 0, Role: "user", Text: "fp8 quantization recalibration notes"},
+	})
+	sumIn.Summary = "distilled summary about zmq realtime transport skew"
+	sumIn.SummaryGenerated = true
+	if err := one.Index(ctx, sumIn); err != nil {
+		t.Fatalf("Index summary: %v", err)
+	}
+	if err := many.IndexMany(ctx, []IndexInput{sumIn}); err != nil {
+		t.Fatalf("IndexMany summary: %v", err)
+	}
+	for _, q := range []string{"zmq realtime transport", "fp8 quantization"} {
+		want, err := one.Search(ctx, q, "/ws/a", "", 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := many.Search(ctx, q, "/ws/a", "", 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(want) != len(got) || len(got) == 0 {
+			t.Fatalf("summary Search %q: one=%d many=%d (want >= 1)", q, len(want), len(got))
+		}
+	}
+
+	// A second IndexMany replacing a session must behave like a re-Index,
+	// including removing the stale terms (a stale-term hit in BOTH paths
+	// would hide a rebuild leak, so the old term must return exactly 0).
+	repl := input("a", "/ws/a", []Turn{
+		{Ordinal: 0, Role: "user", Text: "replaced with entirely new inquiry terms"},
+	})
+	if err := one.Index(ctx, repl); err != nil {
+		t.Fatalf("re-Index: %v", err)
+	}
+	if err := many.IndexMany(ctx, []IndexInput{repl}); err != nil {
+		t.Fatalf("re-IndexMany: %v", err)
+	}
+	for _, q := range []string{"io_uring sandbox", "replaced inquiry"} {
+		want, err := one.Search(ctx, q, "/ws/a", "", 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := many.Search(ctx, q, "/ws/a", "", 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(want) != len(got) {
+			t.Fatalf("re-Search %q: one=%d many=%d", q, len(want), len(got))
+		}
+	}
+	if got, err := many.Search(ctx, "io_uring sandbox", "/ws/a", "", 8); err != nil {
+		t.Fatal(err)
+	} else if len(got) != 0 {
+		t.Fatalf("replaced session still matches its stale term (rebuild leak): %+v", got)
+	}
+
+	// Post-IndexMany trigger recreation: a plain Index after the batch
+	// must still fire its triggers and be searchable.
+	after := input("e", "/ws/a", []Turn{
+		{Ordinal: 0, Role: "user", Text: "post batch trigger proof term"},
+	})
+	if err := many.Index(ctx, after); err != nil {
+		t.Fatalf("Index after IndexMany: %v", err)
+	}
+	got, err := many.Search(ctx, "trigger proof", "/ws/a", "", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ChatID != "e" {
+		t.Fatalf("Index after IndexMany not searchable (triggers not recreated?): %+v", got)
+	}
+
+	// A failed batch (one invalid input) must roll back whole, restore
+	// the triggers, and leave prior FTS content searchable.
+	bad := input("bad", "", []Turn{{Ordinal: 0, Role: "user", Text: "never indexed"}}) // empty workspace
+	good := input("f", "/ws/a", []Turn{{Ordinal: 0, Role: "user", Text: "siblingproofterm only here"}})
+	if err := many.IndexMany(ctx, []IndexInput{good, bad}); err == nil {
+		t.Fatal("IndexMany with an invalid input must fail")
+	}
+	got, err = many.Search(ctx, "siblingproofterm", "/ws/a", "", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("failed batch left its good sibling indexed (not rolled back): %+v", got)
+	}
+	// Triggers restored: a subsequent Index is searchable.
+	afterBad := input("g", "/ws/a", []Turn{{Ordinal: 0, Role: "user", Text: "postfailuretriggerproof unique"}})
+	if err := many.Index(ctx, afterBad); err != nil {
+		t.Fatalf("Index after failed IndexMany: %v", err)
+	}
+	got, err = many.Search(ctx, "postfailuretriggerproof", "/ws/a", "", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range got {
+		if r.ChatID == "g" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Index after a failed IndexMany not searchable (triggers not restored?): %+v", got)
+	}
+}
+
 func TestSearchWorkspaceIsolation(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

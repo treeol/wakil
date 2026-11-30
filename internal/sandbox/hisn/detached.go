@@ -143,7 +143,10 @@ func ambiguousStart(err error, _ string) error {
 
 // ── sandbox.DetachedBackend ─────────────────────────────────────────────────
 
-var _ sandbox.DetachedBackend = (*Backend)(nil)
+var (
+	_ sandbox.DetachedBackend      = (*Backend)(nil)
+	_ sandbox.DetachedOutputWinder = (*Backend)(nil)
+)
 
 // StartDetached implements sandbox.DetachedBackend.
 func (b *Backend) StartDetached(ctx context.Context, sessionID string, argv []string) (string, string, error) {
@@ -167,8 +170,18 @@ func (b *Backend) DetachedStatus(ctx context.Context, sessionID, execID, incarna
 
 // DetachedOutput implements sandbox.DetachedBackend.
 func (b *Backend) DetachedOutput(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (string, int64, error) {
-	data, _, _, err := b.execOutput(ctx, execID, incarnation, offset, limit)
-	return data, offset + int64(len(data)), err
+	data, next, _, _, _, err := b.execOutputWindow(ctx, execID, incarnation, offset, limit)
+	// next is the corrected offset one past the last returned byte (for a
+	// rotated read below base it is base+len, not offset+len); the
+	// adapter is byte-count-only, so it shares DetachedOutputWindow's
+	// next rather than recomputing offset+len.
+	return data, next, err
+}
+
+// DetachedOutputWindow implements sandbox.DetachedOutputWinder.
+func (b *Backend) DetachedOutputWindow(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (string, int64, int64, int64, bool, error) {
+	data, next, base, total, rotated, err := b.execOutputWindow(ctx, execID, incarnation, offset, limit)
+	return data, next, base, total, rotated, err
 }
 
 // SignalDetached implements sandbox.DetachedBackend.
@@ -281,9 +294,23 @@ func detachedClassifyErr(err error, out, execID string) error {
 // (exec-output --help: "data as base64"). It is decoded here and the
 // decode failure is an error, never a pass-through.
 func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, offset, limit int64) (data string, eof bool, rotated bool, err error) {
+	out, next, _, total, rotated, err := b.execOutputWindow(ctx, execID, incarnation, offset, limit)
+	eof = err == nil && next >= total
+	return out, eof, rotated, err
+}
+
+// execOutputWindow reads execID's output from offset, at most limit bytes,
+// and reports the kept window: base is the oldest offset still kept, total
+// the full stream size, and rotated whether bytes before base were lost.
+// It is execOutput plus the [base, total) range hisn keeps (execlog.rs:
+// 217-224 counts, 339-371 read_layout); next is the offset one past the
+// last byte returned. next is computed from the actual data returned,
+// never from the request: when the read lands below base, hisn answers
+// with the oldest kept data, so the data starts at base, not at offset.
+func (b *Backend) execOutputWindow(ctx context.Context, execID, incarnation string, offset, limit int64) (data string, next int64, base int64, total int64, rotated bool, err error) {
 	sessionID := b.ActiveID()
 	if sessionID == "" {
-		return "", false, false, detachedLost("no active session")
+		return "", 0, 0, 0, false, detachedLost("no active session")
 	}
 	args := []string{"exec-output", "--session", sessionID, "--exec", execID, "--incarnation", incarnation}
 	if offset > 0 {
@@ -292,34 +319,37 @@ func (b *Backend) execOutput(ctx context.Context, execID, incarnation string, of
 	args = append(args, "--json")
 	out, err := b.output(ctx, false, args...)
 	if err != nil {
-		return "", false, false, detachedClassifyErr(err, out, execID)
+		return "", 0, 0, 0, false, detachedClassifyErr(err, out, execID)
 	}
 	// Bare reply object, no `schema` field (supervisor.rs:2242-2251):
-	// data_b64 + offset/next/total/oldest/rotated_away/eof/state.
+	// data_b64 + offset/next/total/oldest/rotated_away/state. eof is
+	// derivable (next >= total) and is not returned separately here.
 	var ow struct {
 		DataB64 string `json:"data_b64"`
 		Offset  int64  `json:"offset"`
 		Next    int64  `json:"next"`
 		Total   int64  `json:"total"`
 		Oldest  int64  `json:"oldest"`
-		EOF     bool   `json:"eof"`
 		Rotated bool   `json:"rotated_away"`
-		State   string `json:"state"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &ow); err != nil {
-		return "", false, false, fmt.Errorf("hisn exec-output: unparseable reply: %w", err)
+		return "", 0, 0, 0, false, fmt.Errorf("hisn exec-output: unparseable reply: %w", err)
 	}
 	// 0.6.7: --json data is base64. Decode unconditionally (the help
 	// guarantees it); never return the encoded form as if it were output.
 	raw, derr := base64.StdEncoding.DecodeString(ow.DataB64)
 	if derr != nil {
-		return "", false, false, fmt.Errorf("hisn exec-output: data is not base64: %w", derr)
+		return "", 0, 0, 0, false, fmt.Errorf("hisn exec-output: data is not base64: %w", derr)
 	}
 	data = string(raw)
 	if limit > 0 && int64(len(data)) > limit {
 		data = data[:limit]
 	}
-	return data, ow.EOF, ow.Rotated, nil
+	// next is one past the last byte actually returned. hisn's own next
+	// (ow.Next) is the same figure, but computing it here (ow.Offset +
+	// len(data)) covers the limit-truncated case and the rotated case
+	// (ow.Offset is the oldest kept byte, not the requested offset).
+	return data, ow.Offset + int64(len(data)), ow.Oldest, ow.Total, ow.Rotated, nil
 }
 
 // execSignal delivers signal ("TERM", "INT", "KILL", "HUP") to execID.

@@ -180,6 +180,16 @@ func (h *screenHarness) program() {
 	}()
 	h.done = done
 	h.p = p
+	// Stop the program when the test ends. Without this the program
+	// goroutine outlives the test and can write diagnostics into the
+	// next test's redirect target (a data race on the sink buffer and
+	// a leaked tuiperf line — seen as a WARNING: DATA RACE at full
+	// -count under -race). Quit is idempotent, so tests that stopped
+	// the program earlier are unaffected.
+	h.t.Cleanup(func() {
+		p.Quit()
+		<-h.done
+	})
 	h.settle()
 }
 

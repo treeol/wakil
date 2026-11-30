@@ -116,6 +116,33 @@ func TestDetachedStatusOutputAndSignal(t *testing.T) {
 	}
 }
 
+// TestDetachedReadLog_RotatedOutputReportsLoss pins the rotation note in
+// read_process_log: on a rotated stream the header-less body names the
+// loss and the exact shown range, never "base..total".
+func TestDetachedReadLog_RotatedOutputReportsLoss(t *testing.T) {
+	app, f := newDetachedApp(t)
+	res := app.handleToolCall(context.Background(), detachedTC("run_background", `{"command":"sleep 30","label":"rot"}`))
+	if strings.Contains(res.text, "ERROR") {
+		t.Fatalf("start: %s", res.text)
+	}
+	f.mutate("ex-1", func(st *fakeExecState) {
+		st.Running = false
+		st.ExitCode = 0
+		st.Output = strings.Repeat("K", 8192)
+		st.RotatedBase = 16 * 1024 * 1024
+		st.RotatedTotal = 20 * 1024 * 1024
+		st.Rotated = true
+	})
+	got := app.handleToolCall(context.Background(), detachedTC("read_process_log", `{"id":"bg1"}`))
+	want := "earliest 16777216 byte(s) were lost; showing bytes 16777216-16785408 of 20971520"
+	if !strings.Contains(got.text, want) {
+		t.Errorf("read_process_log = %q, want it to contain %q", got.text, want)
+	}
+	if strings.Contains(got.text, "showing bytes 16777216-20971520") {
+		t.Errorf("read_process_log claims the whole kept window is shown: %q", got.text)
+	}
+}
+
 func TestDetachedRecord_SurvivesSaveLoadRoundTrip(t *testing.T) {
 	// Save via the serialized SaveSession path (session JSON), then load
 	// and re-install; the record and bgCounter restore.

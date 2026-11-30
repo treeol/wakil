@@ -75,9 +75,11 @@ func (b *Backend) Preflight(ctx context.Context) error {
 	}
 	// Open mode needs Landlock ABI v4 (kernel 6.7+) since hisn 0.6.2: name the
 	// floor HERE, at preflight, instead of as a supervisor refusal at Start.
-	// Only when this backend actually selects open mode.
+	// The ABI comes from the `hisn check` output captured above; when that
+	// item is absent the kernel-release floor is the fallback. Only when this
+	// backend actually selects open mode.
 	if b.opts.Network == "open" || b.opts.Surface.Network == "open" {
-		if err := checkOpenKernelFloor(hostKernelRelease(), "open"); err != nil {
+		if err := checkOpenLandlockABI(out); err != nil {
 			return err
 		}
 	}

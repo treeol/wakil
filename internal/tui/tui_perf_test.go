@@ -74,7 +74,7 @@ func TestPerfWritesToDiag(t *testing.T) {
 	perfReset()
 	var buf strings.Builder
 	diag.Redirect(&buf)
-	t.Cleanup(func() { diag.Redirect(nil) })
+	defer diag.Redirect(nil)
 
 	m, _ := newTestTUI(t)
 	_, _ = m.Update(keyMsgForPerf("x"))
@@ -122,7 +122,10 @@ func TestPerfSummaryLines(t *testing.T) {
 	perfReset()
 	var buf strings.Builder
 	diag.Redirect(&buf)
-	t.Cleanup(func() { diag.Redirect(nil) })
+	// The sink MUST be the buffer alone: a previous program still
+	// running (see screenHarness.program's cleanup) would write its
+	// tuiperf lines into this capture and break the count below.
+	defer diag.Redirect(nil)
 
 	for i := 0; i < 5; i++ {
 		perfRecord(perfSample{typ: "KeyMsg", updateDur: time.Duration(i) * time.Microsecond, viewDur: time.Duration(i) * 2 * time.Microsecond, bytes: 100})

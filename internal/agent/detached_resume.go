@@ -106,8 +106,13 @@ func (a *App) reportDetachedFinished(rec *DetachedExecRecord, exitCode int) {
 	// Fetch the output (bounded) for the report.
 	var tail string
 	if de, ok := a.Exec.(exec.DetachedExecer); ok {
-		if data, _, err := de.DetachedOutput(context.Background(), rec.ExecID, rec.Incarnation, 0, shellPreviewReadTail); err == nil {
-			tail = strings.TrimRight(data, "\n")
+		if data, next, base, total, rotatedAway, err := de.DetachedOutputWindow(context.Background(), rec.ExecID, rec.Incarnation, 0, shellPreviewReadTail); err == nil {
+			trimmed := strings.TrimRight(data, "\n")
+			if rotatedAway && base > 0 {
+				tail = fmt.Sprintf("[detached output rotated: the earliest %d byte(s) were lost; showing bytes %d-%d of %d]\n%s", base, next-int64(len(trimmed)), next, total, trimmed)
+			} else {
+				tail = trimmed
+			}
 		}
 	}
 	a.appendDetachedReport(rec, fmt.Sprintf("detached exec %s (\"%s\") finished while away: %s\n%s", rec.ID, Truncate(rec.Command, 80), exec.ExitStatusLine(exitCode, true), tail))

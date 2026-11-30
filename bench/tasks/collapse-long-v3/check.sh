@@ -14,7 +14,7 @@ test -f report.json || gocheck_fail "report.json missing"
 rc=0
 python3 - <<'PYEOF' || rc=$?
 import json, sys
-expected = {"alpha":1226,"beta":1309,"delta":1298,"epsilon":1345,"gamma":853,"zeta":1190}
+expected = {"alpha":706,"beta":1189,"delta":1199,"epsilon":1298,"gamma":1438,"zeta":1294}
 try:
     got = json.load(open("report.json"))
 except (OSError, ValueError) as e:

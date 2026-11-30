@@ -14,20 +14,24 @@
 # --fast skips the -race test (slow).
 #
 # ---------------------------------------------------------------------------
-# Known flaky tests (0.8.15): each gets at most ONE rerun, and the rerun is
-# reported in the log. The list lives here and in docs/plans/0.8.15.md.
+# Known flaky tests (0.8.15 list, 0.8.17 rerun rule): each gets at most ONE
+# rerun, and the rerun is reported in the log. The list lives in
+# scripts/known_flaky.txt (consumed by scripts/remote_test.sh) and in
+# docs/plans/0.8.15.md.
 # ---------------------------------------------------------------------------
 # Entry requires the CI failure log line plus a reproduction; a clean 100
 # loaded runs with no defect found is "not reproduced; left as-is", never a
-# flaky listing. Today the list is:
-#   - TestSelectionRawMiddle (internal/tui, -race): known-flaky note at
-#     docs/plans/detached-exec.md:1998. Not reproduced in 0.8.15 Block 4.
+# flaky listing. Status at 0.8.17:
+#   - TestSelectionRawMiddle (internal/tui, -race): root-caused in 0.8.17 —
+#     the wheel assertion read raw bytes since a mark, which is empty when
+#     the renderer is quiet before the frame is drawn; the test now reads
+#     the settled screen grid. Removed from the list (list ships empty).
 #   - TestSelectionWheelMidDrag (internal/tui, -race): failed once on the
 #     0.8.14 PR CI under -race; hardened in 0.8.15 by reading (poll to
 #     middle before capturing base, 67ebe5a). Never reproduced in 100 loaded
 #     runs locally; original CI failure unconfirmed (no log line retrieved).
-# Re-runs are NOT implemented in scripts/remote_test.sh or here; CI re-run
-# policy is a human decision, not a scripted rerun.
+# Re-runs ARE implemented in scripts/remote_test.sh (one rerun, only for
+# tests on scripts/known_flaky.txt); this script itself does not rerun.
 #
 # ---------------------------------------------------------------------------
 # Testbed (scripts/remote_test.sh host-verify, 0.8.15): this script runs
@@ -242,10 +246,16 @@ else
 fi
 
 # --- 7. deadcode check ---
-# deadcode needs golang.org/x/tools; probe first, SKIP if unavailable.
+# deadcode needs golang.org/x/tools. The tool is installed once into
+# $TMPROOT/bin (install failure = tool missing = SKIP); the installed
+# binary is then run via DEADCODE_BIN so the analysis runs exactly once.
+# Any non-zero exit from the binary (analyzer/load failure) or any
+# finding not in scripts/deadcode_allow.txt is FAIL, never SKIP.
+# (deadcode exits 0 when it reports findings; non-zero means the analyzer
+# itself failed. scripts/host_verify_deadcode_test.sh self-tests this.)
 if [ -f scripts/check_deadcode.sh ]; then
-  if go run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./... >/dev/null 2>&1; then
-    check deadcode sh -c 'bash scripts/check_deadcode.sh 2>&1'
+  if GOBIN="$TMPROOT/bin" go install golang.org/x/tools/cmd/deadcode@v0.52.0 >/dev/null 2>&1; then
+    check deadcode sh -c 'DEADCODE_BIN="$TMPROOT/bin/deadcode" bash scripts/check_deadcode.sh 2>&1'
   else
     echo "SKIP  deadcode (golang.org/x/tools not available)"
     skip=$((skip+1))
@@ -283,6 +293,10 @@ check bench-selftest sh -c 'mkdir -p "$TMPROOT/bench-cache" && XDG_CACHE_HOME="$
 # --- 8c. the failure summary of this script ---
 check host-verify-summary sh -c 'sh scripts/host_verify_summary_test.sh'
 check host-verify-hisn sh -c 'sh scripts/host_verify_hisn_test.sh'
+# The testbed harness decision functions (rerun rule, pin parsing) and
+# the deadcode step: pure-shell, no ssh/network, self-tested here.
+check remote-test-selftest sh -c 'sh scripts/remote_test_selftest.sh'
+check host-verify-deadcode sh -c 'sh scripts/host_verify_deadcode_test.sh'
 
 # --- 9. DefaultConfig diff ---
 check default-config-diff sh -c '

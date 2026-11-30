@@ -154,13 +154,18 @@ ENV GOPATH=/usr/local/go-workspace
 
 ENV PATH="/usr/local/go/bin:/usr/local/go-workspace/bin:/usr/local/cargo/bin:${PATH}"
 
-# golangci-lint — pinned to v2.11.1, matching CI (.github/workflows/ci.yml).
+# golangci-lint — pinned to v2.15.0, matching CI (.github/workflows/ci.yml)
+# and scripts/golangci_pin.txt. This is the Docker Hub tag digest (the same
+# form the old v2.11.1 pin used); scripts/golangci_pin.txt keeps the
+# tarball/binary digests for the testbed harness install — the two formats
+# are unrelated, the versions must agree.
 # Installed via digest-pinned multi-stage COPY from the official image rather
 # than curl|sh: this matches the Dockerfile's supply-chain posture (base images
 # are digest-pinned, kvrust is commit-pinned) and avoids executing a remote
 # script at build time. The version MUST match CI to keep local pre-push lint
-# parity — bump both together.
-COPY --from=golangci/golangci-lint:v2.11.1@sha256:906ae07afe01a069637a7e91e92c202a7d2f9961e131cdb5dc4fd596db51f9ba /usr/bin/golangci-lint /usr/local/bin/golangci-lint
+# parity — bump both together; scripts/check_go_version_pins.sh enforces all
+# four pins (go.mod, this file, .github/workflows/ci.yml, scripts/golangci_pin.txt).
+COPY --from=golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 /usr/bin/golangci-lint /usr/local/bin/golangci-lint
 
 # gopls — pinned to v0.22.0. protocol.go in internal/lsp/ is transcribed from
 # gopls v0.22.0 internal/protocol (tsprotocol.go). A version bump here MUST be

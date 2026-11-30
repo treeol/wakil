@@ -10,6 +10,7 @@
 #   scripts/remote_test.sh capture
 #   scripts/remote_test.sh go-test [pkgs]
 #   scripts/remote_test.sh host-verify <base-ref>
+#   scripts/remote_test.sh ensure-lint
 #
 # Host identity: the script uses the plain
 # `ssh -o BatchMode=yes -o ConnectTimeout=10 <host>` form; the host key must
@@ -54,6 +55,17 @@
 # exact id (the test binaries' own sweeps already scope to wakil-it-*
 # ids). It never runs a bare `hisn ls --prune`.
 set -eu
+
+# The decision functions (rerun eligibility, pin parsing) are pure shell
+# logic in scripts/remote_test_lib.sh; this script is the ssh-facing
+# wrapper (fetch logs, sync, run gates). The lib is sourced from the repo
+# this script lives in; its self-test (scripts/remote_test_selftest.sh)
+# exercises it with no ssh.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=remote_test_lib.sh
+. "$REPO_ROOT/scripts/remote_test_lib.sh"
+KNOWN_FLAKY="$REPO_ROOT/scripts/known_flaky.txt"
+GOLANGCI_PIN="$REPO_ROOT/scripts/golangci_pin.txt"
 
 HOST="${WAKIL_TESTBED_HOST:-192.168.1.213}"
 # Plain BatchMode form: the user's ssh config and agent decide user/key.
@@ -110,6 +122,108 @@ RUN_TMPDIR_FALLBACK="/tmp"
 
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
+
+# ensure_lint: install the pinned golangci-lint user-local under
+# $WAKIL_BIN_DIR and verify it on every run. The pin (version, tarball,
+# both sha256 digests) is scripts/golangci_pin.txt; the version must equal
+# the CI pin (.github/workflows/ci.yml, enforced by the CI step and by
+# scripts/remote_test_selftest.sh locally).
+#   - A non-symlink file at $WAKIL_BIN_DIR/golangci-lint whose sha256
+#     matches the committed binary digest is trusted (no re-download).
+#   - Otherwise the official release tarball is downloaded on the testbed
+#     (curl), verified against the committed tarball digest, extracted to
+#     a temp dir under $WAKIL_BIN_DIR and the binary is moved with mv -f
+#     over any existing file/symlink — never written through a symlink, so
+#     the hand-made symlink this replaces cannot be followed.
+#   - After install, `golangci-lint version` must print the pinned version
+#     built with go1.27+ (rt_lint_version_ok); anything else is a failure,
+#     never a fallback to a different version.
+# Dies on any failure; prints the version line on success.
+ensure_lint() {
+  ver="$(rt_parse_pin "$GOLANGCI_PIN" version)"
+  [ -n "$ver" ] || die "ensure-lint: version not found in $GOLANGCI_PIN"
+  tarball="$(rt_parse_pin "$GOLANGCI_PIN" tarball)"
+  tarball_sha="$(rt_parse_pin "$GOLANGCI_PIN" tarball_sha256)"
+  binary_sha="$(rt_parse_pin "$GOLANGCI_PIN" binary_sha256)"
+  [ -n "$tarball" ] && [ -n "$tarball_sha" ] && [ -n "$binary_sha" ] \
+    || die "ensure-lint: pin file incomplete (tarball/tarball_sha256/binary_sha256)"
+  lint_bin="$WAKIL_BIN_DIR/golangci-lint"
+  release_url="https://github.com/golangci/golangci-lint/releases/download/$ver/$tarball"
+  # Idempotence: a regular file (not a symlink) with the committed binary
+  # digest is the pinned release; nothing to do. Use ssh test -f/-L:
+  # a local [ -f ] on this machine would follow nothing on the testbed.
+  is_real="$($SSH "if [ -f $lint_bin ] && [ ! -L $lint_bin ]; then echo yes; fi" 2>&1)"
+  if [ "$is_real" = "yes" ]; then
+    have="$($SSH "sha256sum $lint_bin" | awk '{print $1}')"
+    if [ "$have" = "$binary_sha" ]; then
+      red "ensure-lint: $lint_bin already matches the pinned binary (sha256 $binary_sha)"
+      vout="$($SSH "$lint_bin version" 2>&1 | head -1)"
+      red "ensure-lint: $vout"
+      rt_lint_version_ok "$vout" "${ver#v}" \
+        || die "ensure-lint: $vout does not match the pin ($ver, built with go1.27+)"
+      return 0
+    fi
+    red "ensure-lint: existing $lint_bin does not match the pinned binary; replacing"
+  fi
+  $SSH "mkdir -p $WAKIL_BIN_DIR"
+  # Download + verify the tarball against the committed digest.
+  $SSH "curl -sfL --max-time 300 -o $WAKIL_BIN_DIR/$tarball $release_url" \
+    || die "ensure-lint: download of $release_url failed"
+  have_tar="$($SSH "sha256sum $WAKIL_BIN_DIR/$tarball" | awk '{print $1}')"
+  [ "$have_tar" = "$tarball_sha" ] \
+    || die "ensure-lint: tarball sha256 mismatch (got $have_tar, want $tarball_sha)"
+  red "ensure-lint: tarball verified (sha256 $tarball_sha)"
+  $SSH "rm -rf $WAKIL_BIN_DIR/.lint-tmp && mkdir -p $WAKIL_BIN_DIR/.lint-tmp && tar -xzf $WAKIL_BIN_DIR/$tarball -C $WAKIL_BIN_DIR/.lint-tmp --strip-components=1"
+  have_bin="$($SSH "sha256sum $WAKIL_BIN_DIR/.lint-tmp/golangci-lint" | awk '{print $1}')"
+  [ "$have_bin" = "$binary_sha" ] \
+    || die "ensure-lint: extracted binary sha256 mismatch (got $have_bin, want $binary_sha)"
+  # Atomic replace: never write through an existing symlink.
+  $SSH "mv -f $WAKIL_BIN_DIR/.lint-tmp/golangci-lint $lint_bin && chmod 755 $lint_bin && rm -rf $WAKIL_BIN_DIR/.lint-tmp $WAKIL_BIN_DIR/$tarball"
+  vout="$($SSH "$lint_bin version" 2>&1 | head -1)"
+  red "ensure-lint: $vout"
+  rt_lint_version_ok "$vout" "${ver#v}" \
+    || die "ensure-lint: $vout does not match the pin ($ver, built with go1.27+)"
+  red "ensure-lint: pinned golangci-lint $ver installed at $lint_bin"
+}
+
+# rerun_gate: the one-rerun rule (0.8.17). Args:
+#   $1 log file (the FULL remote log, already fetched), $2 remote rc,
+#   $3 gate name, $4.. rerun command template (the caller runs it itself
+#   with the candidates substituted — see do_go_test / do_hisn_it).
+# Returns 0 when the gate may proceed (no rerun needed, or a rerun
+# passed), non-zero when the gate must fail. Prints the verdict to stderr.
+# A gate may rerun ONLY failing tests on scripts/known_flaky.txt, once,
+# and the rerun is reported here. Any other failure fails the gate.
+# The candidate list and the reject reason come from remote_test_lib.sh
+# (self-tested by scripts/remote_test_selftest.sh).
+rerun_gate() {
+  log_file="$1"; rc="$2"; gate="$3"; shift 3
+  if [ "$rc" = "0" ]; then
+    return 0
+  fi
+  reason="$(rt_reject_reason "$log_file" "$KNOWN_FLAKY" "$rc" || true)"
+  if [ -n "$reason" ]; then
+    red "$gate: no rerun ($reason)"
+    return 1
+  fi
+  cands="$(rt_rerun_candidates "$log_file" "$KNOWN_FLAKY")"
+  [ -n "$cands" ] || { red "$gate: no rerunable (listed) failure in the log"; return 1; }
+  for test_name in $cands; do
+    red "$gate: RERUN $test_name (known-flaky, once)"
+    out="$("$@" "$test_name" 2>&1)" || true
+    printf '%s\n' "$out" | tail -n 5
+    # The rerun invocation returns its own rc as its last output line
+    # (see do_go_test / do_hisn_it: they echo rc after running the
+    # candidate); a non-zero rc fails the gate.
+    last="$(printf '%s\n' "$out" | tail -1)"
+    if [ "$last" != "0" ]; then
+      red "$gate: RERUN $test_name failed (rerun rc=$last)"
+      return 1
+    fi
+    red "$gate: RERUN $test_name passed (known-flaky, reported)"
+  done
+  return 0
+}
 
 # list_sessions_snapshot: print "id<TAB>state<TAB>dir", one row per
 # session, from `hisn ls --json` under the run's env. The JSON parse is
@@ -334,6 +448,27 @@ prune_stale_t() {
   $SSH "for d in $WAKIL_HOME/t/*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\"); live=0; for r in $WAKIL_RUNS_DIR/*/; do [ -e \"\$r\" ] || continue; rid=\$(basename \"\$r\"); case \"\$rid\" in *\"\$id\") live=1; break;; esac; done; if [ \"\$live\" -ne 1 ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale t: \$d\"; fi; done"
 }
 
+cache_trim() {
+  # Harness disk hygiene (0.8.17 session A): before the quota check, trim
+  # ONLY the harness's own Go build cache ($WAKIL_CACHE_GOBUILD,
+  # /home/valon/wakil/cache/gobuild) when it exceeds 4 GB, and report the
+  # freed bytes. Uses `go clean -cache` with GOCACHE pointing at that dir.
+  # Never touches anything else: no /home/valon/zdb, no other tree, no
+  # path outside /home/valon/wakil. If the trim cannot free, the quota
+  # check below still applies and fails the gate.
+  thresh=4294967296  # 4 GB
+  size="$($SSH "du -sb $WAKIL_CACHE_GOBUILD 2>/dev/null | awk '{print \$1}'" || true)"
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$size" -le "$thresh" ] && return 0
+  go="$(resolve_go)"
+  before="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
+  $SSH "GOCACHE=$WAKIL_CACHE_GOBUILD $go clean -cache" || true
+  after="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
+  case "$before$after" in *[!0-9]*) red "cache-trim: could not measure freed bytes (cache was ${size} bytes)" ;; esac
+  freed=$((after - before))
+  red "cache-trim: trimmed $WAKIL_CACHE_GOBUILD (was ${size} bytes, freed ${freed} bytes, now $after bytes free on the filesystem)"
+}
+
 quota_gate() {
   # Stop with a clear message below 3 GB free on /home/valon/wakil
   # AND on /tmp (they are different filesystems on the testbed: root
@@ -346,7 +481,16 @@ quota_gate() {
   # /tmp is shared with other testbed users and the harness only
   # needs its per-run /tmp/wakwa-<id> (a few MB). The 3 GB gate
   # stays on /home/valon/wakil (the run tree, caches and checkouts).
-  limit=3221225472
+  # The gate is NOT lowered: WAKIL_QUOTA_MIN_BYTES (explicit manual
+  # override, reported) exists for the operator only; gate runs never
+  # set it. Instead cache_trim above trims the harness's own build
+  # cache when it exceeds 4 GB, and reports the freed bytes. If the
+  # floor still fails after trimming, stop and report.
+  cache_trim
+  limit="${WAKIL_QUOTA_MIN_BYTES:-3221225472}"
+  if [ -n "${WAKIL_QUOTA_MIN_BYTES:-}" ]; then
+    red "quota: WAKIL_QUOTA_MIN_BYTES override set to $limit (explicit manual use, reported — not a gate default)"
+  fi
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
@@ -517,18 +661,42 @@ do_go_test() {
   # from the log (a combined cat|tail window loses the rc when the log
   # exceeds the tail count). A non-zero — or empty — rc fails the
   # gate: die with a distinct message, never a bare FAIL log line.
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -timeout 10m -buildvcs=false $pkgs >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  # Outer/inner timeouts are caller-controlled (WAKIL_RT_OUTER_TIMEOUT /
+  # WAKIL_RT_GO_TIMEOUT) so a long gate (e.g. -race -count=50 on the tui
+  # package, whose single pass is ~80 s) cannot die with rc 124 against
+  # the hardcoded 900 s / 10 m defaults.
+  outer_to="${WAKIL_RT_OUTER_TIMEOUT:-900}"
+  go_to="${WAKIL_RT_GO_TIMEOUT:-10m}"
+  $SSH "cd $RUN_CHECKOUT && env $env_str timeout $outer_to $go test -count=1 -timeout $go_to -buildvcs=false $pkgs >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
   out_status="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
   body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 200)"
   printf '%s\n' "$body"
   red "go-test: remote rc=$out_status (test line: $pkgs)"
   if [ "$out_status" != "0" ]; then
-    fails="$($SSH "grep -c '^FAIL\\|^--- FAIL' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
-    red "go-test: FAIL lines in log = $fails (remote rc=$out_status)"
-    die "go-test FAILED on the testbed (remote rc=$out_status; see log above)"
+    # One-rerun rule (0.8.17): fetch the FULL log and ask the lib
+    # whether the failure is a listed known-flaky test. Only a listed
+    # failure is rerun (once, reported); anything else fails the gate.
+    full_log="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1)"
+    full_log_file="$(mktemp "${TMPDIR:-/tmp}/.rt-gotest-log.XXXXXX")"
+    printf '%s\n' "$full_log" > "$full_log_file"
+    rerun_test() {
+      test_name="$1"
+      $SSH "cd $RUN_CHECKOUT && env $env_str timeout $outer_to $go test -count=1 -timeout $go_to -buildvcs=false -run \"^${test_name}$\" -count=1 $pkgs >$RUN_CHECKOUT/.rt-rerun.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rerun-rc" || true
+      cat "$RUN_CHECKOUT/.rt-rerun.log" 2>/dev/null | tail -n 30
+      echo "$($SSH "cat $RUN_CHECKOUT/.rt-rerun-rc 2>/dev/null" 2>&1 | tail -1)"
+    }
+    if rerun_gate "$full_log_file" "$out_status" "go-test" rerun_test; then
+      red "go-test: gate green after the reported rerun"
+    else
+      rm -f "$full_log_file"
+      fails="$($SSH "grep -c '^FAIL\\|^--- FAIL' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
+      red "go-test: FAIL lines in log = $fails (remote rc=$out_status)"
+      die "go-test FAILED on the testbed (remote rc=$out_status; see log above)"
+    fi
+    rm -f "$full_log_file"
   fi
   report_sessions "$sessions_before"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 600 $go vet ./..." 2>&1 | tail -n 50
+  $SSH "cd $RUN_CHECKOUT && env $env_str timeout 600 $go vet ./..." 2>&1 | tail -n 50
 }
 
 do_host_verify() {
@@ -599,8 +767,11 @@ do_host_verify() {
   # gpg.format=ssh must come from the same throwaway config.
   hv_env="GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=gpg.ssh.allowedSignersFile GIT_CONFIG_VALUE_0=$signers_file GIT_CONFIG_KEY_1=gpg.format GIT_CONFIG_VALUE_1=ssh"
   # PATH has bin first (hisn symlink) and the user-local Go toolchain;
-  # golangci-lint (go1.27-capable 2.15.0) is symlinked into that dir so
-  # host_verify's lint leg finds it without a fresh install.
+  # golangci-lint is the pinned release installed + verified by ensure_lint
+  # (scripts/golangci_pin.txt; a version mismatch fails the step, never a
+  # fallback to a different binary — the old hand-made symlink is replaced
+  # by a real file with the committed digest).
+  ensure_lint
   hv_env_str="PATH=$WAKIL_BIN_DIR:/home/valon/.local/go/bin:/usr/local/bin:/usr/bin:/bin GOCACHE=$WAKIL_CACHE_GOBUILD GOMODCACHE=$WAKIL_CACHE_GOMOD GOTOOLCHAIN=auto $hv_env $RUN_ENV WAKIL_HISN_BIN=$WAKIL_BIN TMPDIR=$RUN_TMPDIR WAKIL_HISN_REQUIRE=1"
   # The whole script runs: full suite + race suite + real-hisn. The rc-file
   # pattern keeps the exit status (a `| tail` would lose it), the timeout
@@ -662,13 +833,33 @@ do_hisn_it() {
   # see §11.5). A gate is green only when the remote rc is 0, the ok
   # count matches, and there is zero FAIL in the log.
   regex_quoted="$(printf '%s' "$regex" | sed 's/\\/\\\\/g; s/\"/\\\"/g')"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 900 $go test -count=1 -v -timeout 10m -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/ >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  outer_to="${WAKIL_RT_OUTER_TIMEOUT:-900}"
+  go_to="${WAKIL_RT_GO_TIMEOUT:-10m}"
+  $SSH "cd $RUN_CHECKOUT && env $env_str timeout $outer_to $go test -count=1 -v -timeout $go_to -buildvcs=false -run \"$regex_quoted\" ./internal/sandbox/hisn/ >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
   remote_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
   out_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 200)"
   printf '%s\n' "$out_body"
   red "hisn-it: remote rc=$remote_rc (regex: $regex)"
   if [ "$remote_rc" != "0" ]; then
-    die "hisn-it FAILED on the testbed (remote rc=$remote_rc; see log above)"
+    # One-rerun rule (0.8.17): same as do_go_test, on the full log.
+    full_log="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1)"
+    full_log_file="$(mktemp "${TMPDIR:-/tmp}/.rt-hisnit-log.XXXXXX")"
+    printf '%s\n' "$full_log" > "$full_log_file"
+    rerun_test() {
+      test_name="$1"
+      $SSH "cd $RUN_CHECKOUT && env $env_str timeout $outer_to $go test -count=1 -v -timeout $go_to -buildvcs=false -run \"^${test_name}$\" ./internal/sandbox/hisn/ >$RUN_CHECKOUT/.rt-rerun.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rerun-rc" || true
+      cat "$RUN_CHECKOUT/.rt-rerun.log" 2>/dev/null | tail -n 30
+      echo "$($SSH "cat $RUN_CHECKOUT/.rt-rerun-rc 2>/dev/null" 2>&1 | tail -1)"
+    }
+    if rerun_gate "$full_log_file" "$remote_rc" "hisn-it" rerun_test; then
+      red "hisn-it: gate green after the reported rerun"
+    else
+      rm -f "$full_log_file"
+      fails="$($SSH "grep -c '^--- FAIL:' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
+      red "hisn-it: FAIL lines in log = $fails"
+      die "hisn-it FAILED on the testbed (remote rc=$remote_rc; see log above)"
+    fi
+    rm -f "$full_log_file"
   fi
   fails="$($SSH "grep -c '^--- FAIL:' $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -1)"
   red "hisn-it: FAIL lines in log = $fails"
@@ -692,7 +883,7 @@ do_capture() {
   # first so a failed capture cannot leave stale fixtures, and $PATH
   # is the remote PATH (escaped), not rubin's local one.
   env_str="$(remote_env)"
-  $SSH "cd $RUN_CHECKOUT && $env_str timeout 120 bash scripts/capture_hisn_detached_shapes.sh >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
+  $SSH "cd $RUN_CHECKOUT && env $env_str timeout 120 bash scripts/capture_hisn_detached_shapes.sh >$RUN_CHECKOUT/.rt-out.log 2>&1; echo \$? >$RUN_CHECKOUT/.rt-rc" || true
   cap_rc="$($SSH "cat $RUN_CHECKOUT/.rt-rc 2>/dev/null" 2>&1 | tail -1)"
   cap_body="$($SSH "cat $RUN_CHECKOUT/.rt-out.log 2>/dev/null" 2>&1 | tail -n 50)"
   printf '%s\n' "$cap_body"
@@ -718,5 +909,6 @@ case "${1:-}" in
   capture) trap report_sessions_on_exit EXIT; do_capture ;;
   go-test) trap report_sessions_on_exit EXIT; shift; do_go_test "$@" ;;
   host-verify) trap report_sessions_on_exit EXIT; shift; do_host_verify "$@" ;;
-  *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>}" ;;
+  ensure-lint) ensure_lint ;;
+  *) die "usage: $0 {inventory|hisn-it [regex]|capture|go-test [pkgs]|host-verify <base-ref>|ensure-lint}" ;;
 esac

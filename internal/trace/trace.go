@@ -262,7 +262,10 @@ func (s *Store) maybeEmitDropMarker() {
 // ReadFile parses every line of a trace file, skipping any line that does not
 // parse (a torn tail, or a broken line in the middle after a resumed session)
 // and returning how many were skipped. Later valid records are still returned:
-// only the unparsable lines are dropped.
+// only the unparsable lines are dropped. When lines were skipped, one line is
+// written to diag naming the path and the count, so a reader of a file that
+// is still being written reports the incomplete trailing line it skipped
+// instead of hiding it behind the return value.
 func ReadFile(path string) ([]Record, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -291,6 +294,9 @@ func ReadFile(path string) ([]Record, int, error) {
 			}
 			return recs, skipped, readErr
 		}
+	}
+	if skipped > 0 {
+		diag.Printf("trace: skipped %d unparsable line(s) in %s", skipped, path)
 	}
 	return recs, skipped, nil
 }
