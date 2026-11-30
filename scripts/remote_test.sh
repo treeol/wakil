@@ -460,7 +460,9 @@ quota_gate() {
   # /tmp is shared with other testbed users and the harness only
   # needs its per-run /tmp/wakwa-<id> (a few MB). The 3 GB gate
   # stays on /home/valon/wakil (the run tree, caches and checkouts).
-  limit=3221225472
+  # WAKIL_QUOTA_MIN_BYTES overrides the limit for a single invocation
+  # (explicit, reported — never a silent bypass).
+  limit="${WAKIL_QUOTA_MIN_BYTES:-3221225472}"
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
