@@ -146,9 +146,21 @@ func TestSelectionRawBottom(t *testing.T) {
 // there copies and does not jump.
 func TestSelectionRawMiddle(t *testing.T) {
 	h := newRawHarness(t, 200)
-	// Scroll to the middle of the content.
+	// Scroll to the middle of the content. Drive the program
+	// synchronously (no sleeps): one wheel-up, then waitFor the frame
+	// that shows the view moved up from the bottom page. Read the move
+	// off the screen grid (the settled screen), not off the byte delta
+	// since a mark, so a slow renderer that writes the moved page after
+	// the first quiet window is waited for, not failed.
+	before := firstContentLine(h.screenGridNow().gridLines())
+	if before < 0 {
+		t.Fatalf("no content line visible at the bottom page (first = %d)", before)
+	}
 	h.in.WriteString(sgrWheelUp(5, 20))
-	h.settle()
+	h.waitFor("the first wheel-up scrolls up from the bottom page", func() bool {
+		got := firstContentLine(h.screenGridNow().gridLines())
+		return got >= 0 && got < before
+	})
 	mark := h.markOut()
 	// Drag from the visible (middle) page.
 	h.in.WriteString(sgrLeftPress(3, 2))
@@ -168,13 +180,20 @@ func TestSelectionRawMiddle(t *testing.T) {
 	if frame := h.rawBytesSettledSince(markMotion); strings.Contains(frame, "content line 0000") {
 		t.Fatalf("the release from the middle showed the first lines; frame: %q", trunc(frame, 300))
 	}
-	// The view is free again: the wheel scrolls.
-	markWheel := h.markOut()
-	h.in.WriteString(sgrWheelUp(5, 20))
-	h.settle()
-	if frame := h.rawBytesSettledSince(markWheel); !strings.Contains(frame, "content line 0100") {
-		t.Fatalf("wheel did not scroll after the release; frame: %q", trunc(frame, 200))
+	// The view is free again: the wheel scrolls. Assert the move on
+	// the settled screen grid (first visible line drops), not on raw
+	// bytes since a mark: under -race the renderer can be quiet
+	// before the wheel's frame is drawn, so a byte-window assertion
+	// fails on a slow frame instead of a missing scroll.
+	preWheel := firstContentLine(h.screenGridNow().gridLines())
+	if preWheel < 0 {
+		t.Fatalf("no content line visible after the release (first = %d)", preWheel)
 	}
+	h.in.WriteString(sgrWheelUp(5, 20))
+	h.waitFor("the post-release wheel scrolls up", func() bool {
+		got := firstContentLine(h.screenGridNow().gridLines())
+		return got >= 0 && got < preWheel
+	})
 	// FACT 1: the settled screen must NOT show the first lines.
 	if screenContainsLine(h.screenLines(), "content line 0000") {
 		t.Fatal("FACT 1: after the drag from the middle the view shows the first lines")

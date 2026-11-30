@@ -14,20 +14,24 @@
 # --fast skips the -race test (slow).
 #
 # ---------------------------------------------------------------------------
-# Known flaky tests (0.8.15): each gets at most ONE rerun, and the rerun is
-# reported in the log. The list lives here and in docs/plans/0.8.15.md.
+# Known flaky tests (0.8.15 list, 0.8.17 rerun rule): each gets at most ONE
+# rerun, and the rerun is reported in the log. The list lives in
+# scripts/known_flaky.txt (consumed by scripts/remote_test.sh) and in
+# docs/plans/0.8.15.md.
 # ---------------------------------------------------------------------------
 # Entry requires the CI failure log line plus a reproduction; a clean 100
 # loaded runs with no defect found is "not reproduced; left as-is", never a
-# flaky listing. Today the list is:
-#   - TestSelectionRawMiddle (internal/tui, -race): known-flaky note at
-#     docs/plans/detached-exec.md:1998. Not reproduced in 0.8.15 Block 4.
+# flaky listing. Status at 0.8.17:
+#   - TestSelectionRawMiddle (internal/tui, -race): root-caused in 0.8.17 —
+#     the wheel assertion read raw bytes since a mark, which is empty when
+#     the renderer is quiet before the frame is drawn; the test now reads
+#     the settled screen grid. Removed from the list (list ships empty).
 #   - TestSelectionWheelMidDrag (internal/tui, -race): failed once on the
 #     0.8.14 PR CI under -race; hardened in 0.8.15 by reading (poll to
 #     middle before capturing base, 67ebe5a). Never reproduced in 100 loaded
 #     runs locally; original CI failure unconfirmed (no log line retrieved).
-# Re-runs are NOT implemented in scripts/remote_test.sh or here; CI re-run
-# policy is a human decision, not a scripted rerun.
+# Re-runs ARE implemented in scripts/remote_test.sh (one rerun, only for
+# tests on scripts/known_flaky.txt); this script itself does not rerun.
 #
 # ---------------------------------------------------------------------------
 # Testbed (scripts/remote_test.sh host-verify, 0.8.15): this script runs
