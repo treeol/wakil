@@ -448,6 +448,27 @@ prune_stale_t() {
   $SSH "for d in $WAKIL_HOME/t/*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\"); live=0; for r in $WAKIL_RUNS_DIR/*/; do [ -e \"\$r\" ] || continue; rid=\$(basename \"\$r\"); case \"\$rid\" in *\"\$id\") live=1; break;; esac; done; if [ \"\$live\" -ne 1 ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale t: \$d\"; fi; done"
 }
 
+cache_trim() {
+  # Harness disk hygiene (0.8.17 session A): before the quota check, trim
+  # ONLY the harness's own Go build cache ($WAKIL_CACHE_GOBUILD,
+  # /home/valon/wakil/cache/gobuild) when it exceeds 4 GB, and report the
+  # freed bytes. Uses `go clean -cache` with GOCACHE pointing at that dir.
+  # Never touches anything else: no /home/valon/zdb, no other tree, no
+  # path outside /home/valon/wakil. If the trim cannot free, the quota
+  # check below still applies and fails the gate.
+  thresh=4294967296  # 4 GB
+  size="$($SSH "du -sb $WAKIL_CACHE_GOBUILD 2>/dev/null | awk '{print \$1}'" || true)"
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$size" -le "$thresh" ] && return 0
+  go="$(resolve_go)"
+  before="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
+  $SSH "GOCACHE=$WAKIL_CACHE_GOBUILD $go clean -cache" || true
+  after="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
+  case "$before$after" in *[!0-9]*) red "cache-trim: could not measure freed bytes (cache was ${size} bytes)" ;; esac
+  freed=$((after - before))
+  red "cache-trim: trimmed $WAKIL_CACHE_GOBUILD (was ${size} bytes, freed ${freed} bytes, now $after bytes free on the filesystem)"
+}
+
 quota_gate() {
   # Stop with a clear message below 3 GB free on /home/valon/wakil
   # AND on /tmp (they are different filesystems on the testbed: root
@@ -460,9 +481,16 @@ quota_gate() {
   # /tmp is shared with other testbed users and the harness only
   # needs its per-run /tmp/wakwa-<id> (a few MB). The 3 GB gate
   # stays on /home/valon/wakil (the run tree, caches and checkouts).
-  # WAKIL_QUOTA_MIN_BYTES overrides the limit for a single invocation
-  # (explicit, reported — never a silent bypass).
+  # The gate is NOT lowered: WAKIL_QUOTA_MIN_BYTES (explicit manual
+  # override, reported) exists for the operator only; gate runs never
+  # set it. Instead cache_trim above trims the harness's own build
+  # cache when it exceeds 4 GB, and reports the freed bytes. If the
+  # floor still fails after trimming, stop and report.
+  cache_trim
   limit="${WAKIL_QUOTA_MIN_BYTES:-3221225472}"
+  if [ -n "${WAKIL_QUOTA_MIN_BYTES:-}" ]; then
+    red "quota: WAKIL_QUOTA_MIN_BYTES override set to $limit (explicit manual use, reported — not a gate default)"
+  fi
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
