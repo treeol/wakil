@@ -554,7 +554,6 @@ cleanup_keydirs() {
         fi
     done
     bench_keydirs=""
-    bench_keydir_trap_installed=""
 }
 
 # bench_cfg_cleanup: remove the merged-config temp dir — the merged
