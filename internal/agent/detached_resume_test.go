@@ -119,6 +119,47 @@ func TestResumeDetached_FinishedWhileAwayReportedOnce(t *testing.T) {
 	}
 }
 
+// TestResumeDetached_RotatedOutputReportsLoss pins the rotation note in the
+// finished-while-away report: when the kept window is [base, total) and the
+// tail preview shows the first page of it, the report names the loss and
+// the exact shown range (next-len .. next), never "base..total".
+func TestResumeDetached_RotatedOutputReportsLoss(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAKIL_SESSIONS_DIR", dir)
+	app, f := newDetachedApp(t)
+	f.execs["ex-r"] = &fakeExecState{ID: "ex-r", Incarnation: "1", Running: false, ExitCode: 0,
+		Output: strings.Repeat("K", 8192), RotatedBase: 16 * 1024 * 1024, RotatedTotal: 20 * 1024 * 1024, Rotated: true}
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bgr": {ID: "bgr", ExecID: "ex-r", Incarnation: "1", Generation: 1,
+			Command: "big", Label: "big", StartedAt: time.Now().Add(-time.Hour),
+			Cursor: 100, State: "running"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-rot", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+	app.Client = &proxy.Client{ChatID: "chat-rot"}
+
+	app.ResumeDetached()
+
+	var report string
+	for _, m := range app.Conv {
+		if m.Role == "tool" && m.Content != nil && strings.Contains(*m.Content, "finished while away") {
+			report = *m.Content
+		}
+	}
+	if report == "" {
+		t.Fatal("no finished-while-away report in the transcript")
+	}
+	want := "earliest 16777216 byte(s) were lost; showing bytes 16777216-16785408 of 20971520"
+	if !strings.Contains(report, want) {
+		t.Errorf("report loss range = %q, want it to contain %q", report, want)
+	}
+	if strings.Contains(report, "showing bytes 16777216-20971520") {
+		t.Errorf("report claims the whole kept window is shown: %q", report)
+	}
+}
+
 func TestResumeDetached_SessionGoneLostOnce(t *testing.T) {
 	app, f := newDetachedApp(t)
 	msgLost := func() *fakeExecState {

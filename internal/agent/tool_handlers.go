@@ -1821,9 +1821,11 @@ func (a *App) handleReadProcessLog(ctx context.Context, tc proxy.ToolCall) strin
 			} else {
 				status = fmt.Sprintf("exited (code %d)", code)
 			}
-			body, _, err := d.DetachedOutput(ctx, rec.ExecID, rec.Incarnation, 0, maxLogBytes)
+			body, next, base, total, rotatedAway, err := d.DetachedOutputWindow(ctx, rec.ExecID, rec.Incarnation, 0, maxLogBytes)
 			if err != nil {
 				body = "(output not yet available)"
+			} else if rotatedAway && base > 0 {
+				body = fmt.Sprintf("[detached output rotated: the earliest %d byte(s) were lost; showing bytes %d-%d of %d]\n%s", base, next-int64(len(body)), next, total, body)
 			}
 			header := fmt.Sprintf("[%s %s] %s exec_id=%s\n", args.ID, entry.label, status, rec.ExecID)
 			result := header + body

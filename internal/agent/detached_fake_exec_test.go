@@ -43,6 +43,12 @@ type fakeExecState struct {
 	WaitMode    string // "bind" (immediate bound exit), "cont" (timeout slices)
 	WaitErr     error
 	SessionGone bool
+	// RotatedBase/Total/Rotated script the kept-window reply: when
+	// Rotated is set the output is the kept window [Base, Total) of a
+	// larger stream, and a read below Base is answered with the window.
+	RotatedBase  int64
+	RotatedTotal int64
+	Rotated      bool
 }
 
 func newFakeDetachedExecer() *fakeDetachedExecer {
@@ -166,6 +172,39 @@ func (c *composite) DetachedOutput(ctx context.Context, execID, incarnation stri
 		out = out[:limit]
 	}
 	return out, offset + int64(len(out)), nil
+}
+
+func (c *composite) DetachedOutputWindow(ctx context.Context, execID, incarnation string, offset, limit int64) (string, int64, int64, int64, bool, error) {
+	c.f.record("output " + execID)
+	st := c.f.state(execID)
+	if st == nil {
+		return "", 0, 0, 0, false, fmt.Errorf("no such exec")
+	}
+	if st.Rotated {
+		// Kept-window shape: out holds the window [Base, Total); a read
+		// below Base is answered with the window start, rotatedAway set.
+		base, total := st.RotatedBase, st.RotatedTotal
+		if total == 0 {
+			total = base + int64(len(st.Output))
+		}
+		start := offset
+		rotated := false
+		if start < base {
+			start = base
+			rotated = true
+		}
+		rel := start - base
+		out := ""
+		if rel < int64(len(st.Output)) {
+			out = st.Output[rel:]
+		}
+		if limit > 0 && int64(len(out)) > limit {
+			out = out[:limit]
+		}
+		return out, start + int64(len(out)), base, total, rotated, nil
+	}
+	data, next, err := c.DetachedOutput(ctx, execID, incarnation, offset, limit)
+	return data, next, 0, next, false, err
 }
 
 func (c *composite) DetachedSignal(ctx context.Context, execID, incarnation, signal string) error {

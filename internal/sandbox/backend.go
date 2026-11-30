@@ -187,7 +187,9 @@ type ProjectNetworkGetter interface {
 // the tool layer knows; the executor layer implements it on top of the
 // `Backend` it wraps. Every method carries the session id and the
 // incarnation recorded at start; a mismatch is ErrDetachedLost, never a
-// guess.
+// guess. DetachedOutputWinder (below) is the additive kept-window
+// capability some DetachedBackends also offer; it is not part of this
+// interface, so backends that never rotate keep working unchanged.
 type DetachedBackend interface {
 	// StartDetached starts argv as a detached exec in the session and
 	// returns its exec id and incarnation. The reply's exec id is the only
@@ -198,6 +200,9 @@ type DetachedBackend interface {
 	DetachedStatus(ctx context.Context, sessionID, execID, incarnation string) (running bool, exitCode int, err error)
 	// DetachedOutput reads up to limit bytes of execID's output from
 	// offset, returning the bytes and the offset one past the last byte read.
+	// Kept-window info (whether the stream rotated and its earliest bytes
+	// were lost) is available from DetachedOutputWinder; DetachedOutput is
+	// unchanged for callers that only need the bytes.
 	DetachedOutput(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, err error)
 	// SignalDetached delivers signal ("TERM", "INT", "KILL", "HUP") to execID.
 	SignalDetached(ctx context.Context, sessionID, execID, incarnation, signal string) error
@@ -207,4 +212,21 @@ type DetachedBackend interface {
 	// DetachedTimeoutError; session end is DetachedSessionEndedError; a
 	// journal gap is DetachedGapError naming the cursor.
 	WaitDetached(ctx context.Context, sessionID, execID, incarnation string, cursor int64, waitSecs int) (exitCode int, newCursor int64, err error)
+}
+
+// DetachedOutputWinder is the additive kept-window capability a rotating
+// backend may also provide. DetachedBackend stays unchanged (backends that
+// never rotate need no extra method); a caller that needs the loss signal
+// type-asserts for this interface.
+type DetachedOutputWinder interface {
+	// DetachedOutputWindow is DetachedOutput with the kept-window info.
+	// The window is the [base, total) range hisn still keeps: base is the
+	// oldest offset still kept, total is the full stream size. rotatedAway
+	// reports whether bytes before base were lost (a read below base is
+	// answered with the oldest kept data, not the requested bytes). The
+	// zero-value window (base 0, total == the stream size, rotatedAway
+	// false) is the no-rotation answer. nextOffset is one past the last
+	// returned byte; the returned data starts at base, not at offset, for
+	// a rotated read below base.
+	DetachedOutputWindow(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, base int64, total int64, rotatedAway bool, err error)
 }

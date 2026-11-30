@@ -332,6 +332,132 @@ func TestIntegrationDetachedLargeOutputPaged(t *testing.T) {
 	}
 }
 
+// TestIntegrationDetachedLargeOutputRotated pins the hisn 0.6.7 rotation
+// contract above EXEC_ROTATE_BYTES (execlog.rs:146-150: 8 MB per file,
+// current + one previous kept). A ~20 MiB stream exceeds the rotation
+// point, so hisn keeps only the newest window: the window is
+// [base, total) with base > 0 (execlog.rs:217-224 counts, 339-371
+// read_layout), a read below base reports rotated_away and is answered
+// with the oldest kept data, and Wakil surfaces that loss instead of
+// presenting a truncated stream as complete (sandbox.DetachedOutputWinder
+// -> DetachedOutputWindow, internal/sandbox/hisn/detached.go).
+//
+// Assertions are invariants, not a hard-coded kept boundary (the boundary
+// moves with write chunking): base > 0, total == 20 MiB, bytes from base
+// to total are byte-exact at their markers, a read below base reports
+// the loss, and the earliest data is reported lost.
+func TestIntegrationDetachedLargeOutputRotated(t *testing.T) {
+	b, cwd := realBackend(t)
+	ctx := ictx(t)
+	const id = "wakil-it-detached-rot"
+	istart(t, b, id, cwd)
+	t.Cleanup(func() { _ = b.Stop(ictx(t)) })
+
+	const size = 20 * 1024 * 1024
+	// Markers: the head marker proves the loss (it must NOT be in the kept
+	// window); the kept markers sit at offsets that survive rotation
+	// (total - window <= 16 MiB, so offsets >= 8 MiB always survive).
+	markers := []struct {
+		off      int
+		text     string
+		keptMust bool
+	}{
+		{1024, "LOSTHEAD-" + strings.Repeat("X", 64) + "-LOSTHEAD", false},
+		{9 * 1024 * 1024, "KEPTMID-" + strings.Repeat("B", 64) + "-KEPTMID", true},
+		{size - 8192, "KEPTTAIL-" + strings.Repeat("C", 64) + "-KEPTTAIL", true},
+	}
+	cursor, err := b.JournalCursor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pyMS []struct {
+		off  int
+		text string
+	}
+	for _, m := range markers {
+		pyMS = append(pyMS, struct {
+			off  int
+			text string
+		}{m.off, m.text})
+	}
+	idOut, inc, err := b.startDetached(ctx, []string{"python3", "-c", fmt.Sprintf("import sys; n=%d; buf=bytearray(n)\nfor off,s in %s: buf[off:off+len(s)]=s.encode()\nsys.stdout.buffer.write(bytes(buf))", size, pyMarkers(pyMS))})
+	if err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	got, err := b.journalWait(ctx, cursor, idOut, 60)
+	if err != nil {
+		t.Fatalf("journalWait: %v", err)
+	}
+	if got.ExecID != idOut || got.ExitCode != 0 {
+		t.Fatalf("wait bound exec %q code %d, want %q code 0", got.ExecID, got.ExitCode, idOut)
+	}
+
+	// A read below base reports rotated_away and is answered with the
+	// oldest kept byte, not the requested head.
+	data, next, base, total, rotated, err := b.DetachedOutputWindow(ctx, id, idOut, inc, 0, 1024*1024)
+	if err != nil {
+		t.Fatalf("DetachedOutputWindow at 0: %v", err)
+	}
+	// The corrected next is one past the last returned byte starting at
+	// base (hisn answers a below-base read with the oldest kept data);
+	// a next == offset+len(data) here would mean the head was presented
+	// as present.
+	if next != base+int64(len(data)) {
+		t.Errorf("next = %d, want base+len(data) = %d", next, base+int64(len(data)))
+	}
+	if !rotated {
+		t.Errorf("rotated_away = false at offset 0 on a 20 MiB stream, want true (the head must be reported lost)")
+	}
+	if base <= 0 {
+		t.Errorf("base = %d, want > 0 (rotation must have advanced the kept window)", base)
+	}
+	if total != size {
+		t.Errorf("total = %d, want %d", total, size)
+	}
+	// The earliest data must be reported lost: the lost head marker is
+	// neither in the oldest-kept page nor anywhere in the kept window.
+	if strings.Contains(data, markers[0].text) {
+		t.Errorf("oldest kept page contains the lost head marker %q — the head was presented as present", markers[0].text)
+	}
+
+	// Page from base: the kept window must reassemble byte-exact with the
+	// kept markers at their expected offsets.
+	var reassembled []byte
+	for off := base; ; {
+		d, n, _, _, _, err := b.DetachedOutputWindow(ctx, id, idOut, inc, off, 1024*1024)
+		if err != nil {
+			t.Fatalf("DetachedOutputWindow at %d: %v", off, err)
+		}
+		if len(d) == 0 && n <= off {
+			t.Fatalf("stalled: empty page at offset %d (next %d)", off, n)
+		}
+		reassembled = append(reassembled, d...)
+		if n >= total {
+			break
+		}
+		off = n
+	}
+	if int64(len(reassembled)) != total-base {
+		t.Fatalf("reassembled %d kept bytes, want total-base = %d", len(reassembled), total-base)
+	}
+	if strings.Contains(string(reassembled), markers[0].text) {
+		t.Errorf("kept window contains the lost head marker %q", markers[0].text)
+	}
+	for _, m := range markers {
+		if !m.keptMust {
+			continue
+		}
+		if int64(m.off) < base {
+			t.Errorf("kept marker at absolute offset %d is below base %d (the kept window moved past it)", m.off, base)
+			continue
+		}
+		at := string(reassembled[m.off-int(base) : m.off-int(base)+len(m.text)])
+		if at != m.text {
+			t.Errorf("kept marker at absolute offset %d: got %q, want %q", m.off, at, m.text)
+		}
+	}
+}
+
 // pyMarkers renders the marker table as a python literal list.
 func pyMarkers(markers []struct {
 	off  int
