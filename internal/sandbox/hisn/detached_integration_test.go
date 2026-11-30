@@ -8,6 +8,7 @@ package hisn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -239,6 +240,101 @@ func TestIntegrationDetachedLeaderExitsChildLives(t *testing.T) {
 	// Record the child's fate observation for the report: no CHILD-DONE
 	// marker was observed.
 	t.Logf("leader exited 7; child still running at stop; no CHILD-DONE")
+}
+
+// TestIntegrationDetachedLargeOutputPaged pins the hisn 0.6.7 exec-output
+// paging contract for a 3 MB stream. hisn v0.6.7 (execlog.rs:146-147
+// READ_MAX = 1 MB) caps a single exec-output reply at 1 MB of stream bytes;
+// the reader must page by absolute offset (the 0.6.7 --json reply reports
+// next/total/oldest/rotated_away). Wakil's execOutput
+// (internal/sandbox/hisn/detached.go:283-323) passes --offset + --json and
+// decodes the base64 data_b64; a caller asking once and keeping the first
+// 1 MB would lose the tail. This test writes 3 MB with known markers at
+// known offsets and asserts that paged reads reassemble the whole stream
+// with the markers at their expected offsets. 3 MB stays under the 8 MB
+// per-file rotation (EXEC_ROTATE_BYTES, execlog.rs:148-150), so no
+// truncation/rotation notice should appear — the rotation path is out of
+// scope here.
+func TestIntegrationDetachedLargeOutputPaged(t *testing.T) {
+	b, cwd := realBackend(t)
+	ctx := ictx(t)
+	const id = "wakil-it-detached-big"
+	istart(t, b, id, cwd)
+	t.Cleanup(func() { _ = b.Stop(ictx(t)) })
+
+	const size = 3 * 1024 * 1024
+	markers := []struct {
+		off  int
+		text string
+	}{
+		{1024, "HEAD-" + strings.Repeat("A", 64) + "-HEAD"},
+		{size / 2, "MIDDLE-" + strings.Repeat("B", 64) + "-MIDDLE"},
+		{size - 8192, "TAIL-" + strings.Repeat("C", 64) + "-TAIL"},
+	}
+	cursor, err := b.JournalCursor(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idOut, inc, err := b.startDetached(ctx, []string{"python3", "-c", fmt.Sprintf("import sys; n=%d; buf=bytearray(n)\nfor off,s in %s: buf[off:off+len(s)]=s.encode()\nsys.stdout.buffer.write(bytes(buf))", size, pyMarkers(markers))})
+	if err != nil {
+		t.Fatalf("startDetached: %v", err)
+	}
+	got, err := b.journalWait(ctx, cursor, idOut, 30)
+	if err != nil {
+		t.Fatalf("journalWait: %v", err)
+	}
+	if got.ExecID != idOut || got.ExitCode != 0 {
+		t.Fatalf("wait bound exec %q code %d, want %q code 0", got.ExecID, got.ExitCode, idOut)
+	}
+	// Page through the stream at hisn's own READ_MAX window (1 MB).
+	var reassembled []byte
+	var rotatedAny bool
+	for off := int64(0); ; {
+		data, eof, rotated, err := b.execOutput(ctx, idOut, inc, off, 1024*1024)
+		if err != nil {
+			t.Fatalf("execOutput at %d: %v", off, err)
+		}
+		if len(data) == 0 {
+			t.Fatalf("empty page at offset %d", off)
+		}
+		reassembled = append(reassembled, data...)
+		if rotated {
+			rotatedAny = true
+		}
+		if eof {
+			break
+		}
+		off += int64(len(data))
+	}
+	if len(reassembled) != size {
+		t.Fatalf("reassembled %d bytes, want %d", len(reassembled), size)
+	}
+	if rotatedAny {
+		t.Errorf("rotation reported at 3 MB (< 8 MB rotation threshold)")
+	}
+	for _, m := range markers {
+		at := string(reassembled[m.off : m.off+len(m.text)])
+		if at != m.text {
+			t.Errorf("marker at %d: got %q, want %q", m.off, at, m.text)
+		}
+	}
+}
+
+// pyMarkers renders the marker table as a python literal list.
+func pyMarkers(markers []struct {
+	off  int
+	text string
+}) string {
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i, m := range markers {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "(%d,%q)", m.off, m.text)
+	}
+	sb.WriteString("]")
+	return sb.String()
 }
 
 var _ = context.Background
