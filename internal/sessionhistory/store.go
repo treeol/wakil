@@ -216,25 +216,17 @@ func createSchema(db *sql.DB) error {
 
 // ─── Ingest ────────────────────────────────────────────────────────────────
 
-// Index ingests (or replaces) one session WHOLE AND ATOMICALLY. If a session
-// with the same chat_id is already indexed, all its turns are deleted and the
-// session row is replaced. An empty workspace is rejected (fail-closed).
-func (s *Store) Index(ctx context.Context, in IndexInput) error {
+// indexOne runs Index's body inside an existing transaction. The caller
+// owns the lock + transaction. With deferFTS, the FTS5 triggers are
+// dropped for this transaction and the caller must deferFTSRebuild before
+// committing; without it the triggers fire per row as usual.
+func indexOne(ctx context.Context, tx *sql.Tx, in IndexInput, deferFTS bool) error {
 	if in.ChatID == "" {
 		return fmt.Errorf("sessionhistory: chat_id is required")
 	}
 	if in.Workspace == "" {
 		return fmt.Errorf("sessionhistory: refusing to index with empty workspace (fail-closed)")
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sessionhistory: begin tx: %w", err)
-	}
-	defer tx.Rollback()
 
 	// Whole-session atomic replace: delete old turns, replace the session row.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM turns WHERE chat_id = ?", in.ChatID); err != nil {
@@ -270,8 +262,109 @@ func (s *Store) Index(ctx context.Context, in IndexInput) error {
 			return fmt.Errorf("sessionhistory: insert turn: %w", err)
 		}
 	}
+	return nil
+}
 
+// Index ingests (or replaces) one session WHOLE AND ATOMICALLY. If a session
+// with the same chat_id is already indexed, all its turns are deleted and the
+// session row is replaced. An empty workspace is rejected (fail-closed).
+// Turns are inserted with the FTS5 triggers active, so the search indexes
+// stay in sync row-by-row.
+func (s *Store) Index(ctx context.Context, in IndexInput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sessionhistory: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+	if err := indexOne(ctx, tx, in, false); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// IndexMany ingests each input in a single transaction: the same
+// whole-session-atomic replace, batched. A batch that fails rolls back
+// all of it — callers (reconcile) re-run the whole batch next time, which
+// is idempotent, so the rolled-back set is never lost, only deferred.
+// Results are unchanged (each input lands exactly as with Index); the only
+// difference is one commit per batch instead of one per session, and the
+// FTS5 triggers are dropped for the transaction with a single 'rebuild'
+// at the end, replacing a per-turn trigger INSERT with one bulk pass.
+//
+// Correctness: external-content FTS5 tables must never diverge from their
+// content tables. 'rebuild' re-reads every content row and regenerates the
+// whole index, so after a successful IndexMany the FTS tables are exactly
+// as the triggers would have produced. A transaction that fails before the
+// rebuild rolls everything back (dropped triggers included), leaving the
+// previous — consistent — indexes intact. No intermediate state is ever
+// visible: the rebuild and the content writes commit together.
+func (s *Store) IndexMany(ctx context.Context, ins []IndexInput) error {
+	if len(ins) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sessionhistory: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	if err := dropFTSTriggers(ctx, tx); err != nil {
+		return err
+	}
+	for _, in := range ins {
+		if err := indexOne(ctx, tx, in, true); err != nil {
+			return err
+		}
+	}
+	if err := rebuildFTS(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// dropFTSTriggers removes the four FTS5 triggers for this transaction so a
+// bulk insert can skip the per-row trigger work. They are recreated by
+// rebuildFTS after the 'rebuild' pass.
+func dropFTSTriggers(ctx context.Context, tx *sql.Tx) error {
+	for _, name := range []string{
+		"turns_fts_ai", "turns_fts_ad", "turns_fts_au",
+		"sessions_fts_ai", "sessions_fts_ad", "sessions_fts_au",
+	} {
+		if _, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+name); err != nil {
+			return fmt.Errorf("sessionhistory: drop trigger %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// rebuildFTS regenerates both external-content FTS5 tables from their
+// content tables ('rebuild' is the FTS5 bulk-rebuild command) and then
+// recreates the triggers. The content rows written by the bulk insert are
+// picked up by the rebuild, so the resulting indexes are exactly what the
+// triggers would have produced.
+func rebuildFTS(ctx context.Context, tx *sql.Tx) error {
+	for _, stmt := range []string{
+		"INSERT INTO turns_fts(turns_fts) VALUES('rebuild')",
+		"INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')",
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("sessionhistory: %s: %w", stmt, err)
+		}
+	}
+	for _, stmt := range schemaStatements {
+		if strings.HasPrefix(stmt, "CREATE TRIGGER") {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("sessionhistory: recreate trigger: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // Delete removes a session and all its turns from the index atomically. Used
