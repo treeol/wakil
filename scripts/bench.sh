@@ -541,11 +541,10 @@ csv_cell() {
 
 # cleanup_keydirs: remove every per-run answer-key dir created by
 # prep_workdir (setup.sh hands the generator a key path here, outside the
-# task workspace). Called in run_one_locked's scoring tail (after check.sh)
-# and on every return out of run_one_locked (via run_one's finally-style
-# cleanup, since run_one_locked can return from mid-guards before the
-# scoring tail), and chained onto the bench shell's exit traps by
-# prep_workdir, so the key dir can never be orphaned. Idempotent; only
+# task workspace). Called in run_one (every run_one_locked return path,
+# since run_one_locked can return from mid-guards before the scoring tail)
+# and from the composed exit handlers (bench_cfg_cleanup / st_on_exit call
+# this first), so the key dir can never be orphaned. Idempotent; only
 # removes directories this shell created (never a symlink, never an
 # arbitrary path).
 cleanup_keydirs() {
@@ -574,6 +573,7 @@ cleanup_keydirs() {
 # than deleted; the merged config.json is always removed first so secrets
 # never survive even if later steps fail. Idempotent.
 bench_cfg_cleanup() {
+    cleanup_keydirs
     [ -n "${_bench_cfg_tmp:-}" ] || return 0
     # Merged config first: secrets gone even if anything below fails.
     rm -f "$_bench_cfg_tmp/config.json" 2>/dev/null || true
@@ -763,22 +763,10 @@ prep_workdir() {
     if [ -x "$tdir/setup.sh" ]; then
         keydir=$(mktemp -d "${TMPDIR:-/tmp}/wakil-bench-key.XXXXXX" 2>/dev/null) || { echo "$prog: prep_workdir: cannot create per-run key dir" >&2; return 1; }
         # The key dir is removed after scoring (cleanup_keydirs in
-        # run_one's scoring tail), and on bench-shell exit the
-        # EXIT/INT/TERM handlers (main: bench_cfg_cleanup / st_on_exit) are
-        # chained: cleanup_keydirs is appended to their trap strings so
-        # the key dir can never be orphaned — without clobbering them.
+        # run_one, which is called on every run_one_locked return path)
+        # and on bench-shell exit by the composed handlers in main
+        # (bench_cfg_cleanup / st_on_exit call cleanup_keydirs first).
         bench_keydirs="${bench_keydirs:-} $keydir"
-        case "${bench_keydir_trap_installed:-}" in
-            '') bench_keydir_trap_installed=1
-                for _sig in EXIT INT TERM; do
-                    _old=$(trap -p "$_sig" 2>/dev/null | sed -e 's/^trap -- //' -e 's/^trap //' || true)
-                    case "$_old" in
-                        "'cleanup_keydirs'*"|'"cleanup_keydirs"'*|*cleanup_keydirs*) ;;
-                        '') trap 'cleanup_keydirs' "$_sig" ;;
-                        *) trap "cleanup_keydirs; $_old" "$_sig" ;;
-                    esac
-                done ;;
-        esac
         if ! ( cd "$workdir" && WAKIL_BENCH_KEY_DIR="$keydir" with_go_env "$tdir/setup.sh" ) >"$workdir/.bench-setup.log" 2>&1 9>&-; then
             echo "$prog: prep_workdir: setup.sh of $task failed — aborting:" >&2
             cat "$workdir/.bench-setup.log" >&2
@@ -1577,6 +1565,7 @@ st_on_exit() {
         chmod -R u+w "$st_go_private" 2>/dev/null || true
         rm -rf "$st_go_private"
     fi
+    cleanup_keydirs
     if [ -n "${_bench_cfg_tmp:-}" ]; then
         bench_cfg_cleanup
     fi
