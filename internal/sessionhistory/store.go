@@ -36,6 +36,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/treeol/wakil/internal/core/sessionhost/sqlstore"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -110,7 +112,16 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("sessionhistory: create db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// busy_timeout is set via the DSN (_busy_timeout, modernc shorthand)
+	// so every pooled connection gets it BEFORE the WAL switch, which is
+	// persistent (stored in the DB file) and needs an exclusive lock:
+	// concurrent openers racing the first WAL switch would otherwise
+	// fail with SQLITE_BUSY on an unprotected connection. busy_timeout
+	// alone does not wait on the switch — two SHARED connections cannot
+	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
+	// immediately — so the switch is retried until the peer's close
+	// releases the lock.
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: open db: %w", err)
 	}
@@ -121,9 +132,8 @@ func Open(dbPath string) (*Store, error) {
 
 	for _, pragma := range []string{
 		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
 	} {
-		if _, err := db.Exec(pragma); err != nil {
+		if err := sqlstore.ExecPragmaWithBusyRetry(db, pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("sessionhistory: set pragma %q: %w", pragma, err)
 		}

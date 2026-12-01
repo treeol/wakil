@@ -20,7 +20,11 @@ func OpenReadOnly(dbPath, workspaceRoot string) (*Store, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("memory: no store at %s: %w", dbPath, err)
 	}
-	dsn := "file:" + (&url.URL{Path: dbPath}).EscapedPath() + "?mode=ro"
+	// busy_timeout via the DSN (_busy_timeout, modernc shorthand)
+	// before any WAL switch, so the read-only probe below waits
+	// instead of failing with SQLITE_BUSY when another process holds
+	// the lock.
+	dsn := "file:" + (&url.URL{Path: dbPath}).EscapedPath() + "?mode=ro&_busy_timeout=5000"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("memory: open read-only: %w", err)
