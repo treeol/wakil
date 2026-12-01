@@ -79,7 +79,7 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA foreign_keys = ON",
 	} {
-		if err := ExecPragmaWithBusyRetry(db, pragma); err != nil {
+		if err := ExecPragmaWithBusyRetry(ctx, db, pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("sqlstore: set pragma %q: %w", pragma, err)
 		}
@@ -94,25 +94,71 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 }
 
 // ExecPragmaWithBusyRetry runs a PRAGMA, retrying on SQLITE_BUSY with a
-// short bounded backoff. Concurrent openers racing the WAL switch all
-// hold SHARED locks, so SQLite cannot grant the EXCLUSIVE the switch
-// needs and returns SQLITE_BUSY immediately — busy_timeout does not
-// wait in that case, so the caller must retry until the peer's close
-// releases the lock. 50 retries at 10 ms covers the open burst; a
-// peer that never closes surfaces as an error after the bound.
-func ExecPragmaWithBusyRetry(db *sql.DB, pragma string) error {
+// bounded backoff. Concurrent openers racing the WAL switch all hold
+// SHARED locks, so SQLite cannot grant the EXCLUSIVE the switch needs
+// and returns SQLITE_BUSY immediately — busy_timeout does not wait in
+// that case, so the caller must retry until the peer's close releases
+// the lock. The backoff starts at 10 ms, doubles up to 200 ms, and is
+// bounded by an overall 5 s deadline; the context is respected, and
+// only SQLITE_BUSY/SQLITE_LOCKED errors are retried (any other error
+// is returned immediately). Sleeping is injectable via
+// execPragmaWithBusyRetry for tests.
+func ExecPragmaWithBusyRetry(ctx context.Context, db *sql.DB, pragma string) error {
+	return execPragmaWithBusyRetry(ctx,
+		func() error { _, err := db.ExecContext(ctx, pragma); return err },
+		sleepCtx, 5*time.Second)
+}
+
+// execPragmaWithBusyRetry is the injectable core of
+// ExecPragmaWithBusyRetry: try runs one PRAGMA attempt, sleep waits
+// for the backoff interval and reports context cancellation. It
+// retries only on SQLITE_BUSY/SQLITE_LOCKED, starts the delay at
+// 10 ms, doubles it up to 200 ms, never lets total slept time exceed
+// the deadline, and returns ctx.Err() when the context is cancelled.
+func execPragmaWithBusyRetry(ctx context.Context, try func() error, sleep func(ctx context.Context, d time.Duration) error, deadline time.Duration) error {
 	var lastErr error
-	for i := 0; i < 50; i++ {
-		if _, err := db.Exec(pragma); err != nil {
+	delay := 10 * time.Millisecond
+	var slept time.Duration
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := try(); err != nil {
 			lastErr = err
 			if !isBusyErr(err) {
 				return err
 			}
-			continue
+		} else {
+			return nil
 		}
+		if slept+delay > deadline {
+			return fmt.Errorf("%v: %w", lastErr, errDeadline)
+		}
+		if err := sleep(ctx, delay); err != nil {
+			return err
+		}
+		slept += delay
+		delay *= 2
+		if delay > 200*time.Millisecond {
+			delay = 200 * time.Millisecond
+		}
+	}
+}
+
+// errDeadline marks a busy-retry loop that exhausted its overall
+// deadline; the wrapped last busy error is preserved with %w.
+var errDeadline = errors.New("busy-retry deadline exceeded")
+
+// sleepCtx sleeps for d or until ctx is done, returning ctx.Err().
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
 		return nil
 	}
-	return fmt.Errorf("%s: %w", pragma, lastErr)
 }
 
 // isBusyErr reports whether err is a SQLITE_BUSY ("database is locked").

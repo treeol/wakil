@@ -133,7 +133,7 @@ func Open(dbPath string) (*Store, error) {
 	for _, pragma := range []string{
 		"PRAGMA journal_mode = WAL",
 	} {
-		if err := sqlstore.ExecPragmaWithBusyRetry(db, pragma); err != nil {
+		if err := sqlstore.ExecPragmaWithBusyRetry(context.Background(), db, pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("sessionhistory: set pragma %q: %w", pragma, err)
 		}

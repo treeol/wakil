@@ -184,7 +184,7 @@ func Open(dbPath, workspaceRoot string) (*Store, error) {
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA foreign_keys = OFF",
 	} {
-		if err := sqlstore.ExecPragmaWithBusyRetry(db, pragma); err != nil {
+		if err := sqlstore.ExecPragmaWithBusyRetry(context.Background(), db, pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("memory: set pragma %q: %w", pragma, err)
 		}
