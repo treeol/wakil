@@ -41,8 +41,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/treeol/wakil/internal/sandbox"
 	"github.com/treeol/wakil/internal/core/sessionhost/sqlstore"
+	"github.com/treeol/wakil/internal/sandbox"
 
 	_ "modernc.org/sqlite"
 )
