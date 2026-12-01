@@ -132,7 +132,7 @@ func execPragmaWithBusyRetry(ctx context.Context, try func() error, sleep func(c
 			return nil
 		}
 		if slept+delay > deadline {
-			return fmt.Errorf("%v: %w", lastErr, errDeadline)
+			return fmt.Errorf("busy-retry deadline exceeded (slept %v): %w", slept, lastErr)
 		}
 		if err := sleep(ctx, delay); err != nil {
 			return err
@@ -144,10 +144,6 @@ func execPragmaWithBusyRetry(ctx context.Context, try func() error, sleep func(c
 		}
 	}
 }
-
-// errDeadline marks a busy-retry loop that exhausted its overall
-// deadline; the wrapped last busy error is preserved with %w.
-var errDeadline = errors.New("busy-retry deadline exceeded")
 
 // sleepCtx sleeps for d or until ctx is done, returning ctx.Err().
 func sleepCtx(ctx context.Context, d time.Duration) error {
