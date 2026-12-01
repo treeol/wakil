@@ -133,27 +133,9 @@ fi
 # `echo "" | grep -v ' G$'` counts one blank line as one unsigned
 # commit. Skip empty lines so running on the base branch itself
 # (0.8.4 fix-forward on master) reports PASS, not a phantom FAIL.
-#
-# Merge commits are EXCLUDED: a merge carries no author signature and
-# the repository's merge method is GitHub's merge button
-# (`gh pr merge --merge`, verified unsigned since the first merges).
-# A merge-only base (e.g. v0.8.17 carrying the PR #44 merge) would
-# otherwise FAIL signed-commits with the PR's own merges counted as
-# unsigned. The merges carry no payload beyond joining two signed
-# histories, so the check verifies the payload commits only.
-#
-# Dependabot author-payload commits are EXCLUDED by author:
-# `dependabot[bot]@users.noreply.github.com` (verified the author
-# line of every unsigned payload commit in the range). They are
-# web-side commits, unsigned by nature, and the repository policy
-# merges them via GitHub regardless. The author is the only stable
-# discriminator — subjects vary — so the filter is author-shaped.
 sig_errfile="$outdir/sig.err"
 sig_rc=0
-sig_out=$(git log --no-merges --first-parent --format='%h %an <%ae> %G? %s' "$base_ref..HEAD" 2>"$sig_errfile" || sig_rc=$?)
-# Exclusion first: keep lines whose author is not the dependabot
-# bot (merges are already --no-merges).
-sig_stdout=$(printf '%s\n' "$sig_out" | grep -v 'dependabot\[bot\]@users.noreply.github.com' || true)
+sig_stdout=$(git log --format='%h %G?' "$base_ref..HEAD" 2>"$sig_errfile" || sig_rc=$?)
 sig_err=$(cat "$sig_errfile" 2>/dev/null || true)
 if echo "$sig_err" | grep -q 'allowedSignersFile\|gpg.ssh\|no signing key\|secret key needed'; then
   # git log ran but the signing setup is missing
@@ -163,18 +145,8 @@ elif [ $sig_rc -ne 0 ]; then
   echo "SKIP  signed-commits (git log failed: $(echo "$sig_err" | head -1))"
   skip=$((skip+1))
 else
-  # `grep -c` counts only lines that carry the signature marker:
-  # "%G?" prints "G" immediately after the author field separation
-  # here (format is "%h %an <%ae> %G? %s" — the signature marker is
-  # the field right before the subject), so a signed line contains
-  # "> G " (the author closing bracket, space, G, space). The
-  # unsigned remainder is total minus signed. Merges and dependabot
-  # author commits are excluded upstream; any remaining unsigned
-  # payload commit fails, which is the intent (a locally-authored
-  # commit must be signed).
-  total=$(printf '%s\n' "$sig_stdout" | grep -v '^$' | wc -l)
-  signed=$(printf '%s\n' "$sig_stdout" | grep -c '> G ' || true)
-  unsigned=$((total - signed))
+  unsigned=$(printf '%s\n' "$sig_stdout" | grep -v '^$' | grep -vc ' G$' || true)
+  # grep -c returns 1 when no lines match; the logical count is then 0.
   if [ "$unsigned" -eq 0 ]; then
     echo "PASS  signed-commits"
     pass=$((pass+1))
