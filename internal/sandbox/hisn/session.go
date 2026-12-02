@@ -479,8 +479,11 @@ func (b *Backend) adoptLocked(ctx context.Context, r record) (*live, error) {
 	// must match before the session (and later a stop of it) is adopted
 	// (0.8.19, C2). A mismatch is never an adoption.
 	ok, err = b.verifyInstance(ctx, r.ID, r.Token)
-	if err != nil || !ok {
-		return nil, fmt.Errorf("%w: adopt: session %s is not this Wakil's instance (token check: %v)", sandbox.ErrSessionInUse, r.ID, err)
+	if err != nil {
+		return nil, fmt.Errorf("%w: adopt: session %s token check failed: %w", sandbox.ErrSessionInUse, r.ID, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: adopt: session %s is not this Wakil's instance", sandbox.ErrSessionInUse, r.ID)
 	}
 	sup := &supervisorProc{
 		stderr:    newRingBuffer(supervisorStderrCap),

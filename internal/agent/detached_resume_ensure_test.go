@@ -17,12 +17,6 @@ import (
 	"github.com/treeol/wakil/internal/config"
 )
 
-// ensureSessionExecer is the optional hook the agent calls before the
-// first detached call that needs a session. fakeDetachedExecer records it.
-type ensureSessionExecer interface {
-	EnsureSession(ctx context.Context) error
-}
-
 // resumedComposite wraps the composite so the cursor FAILS exactly like the
 // production backend until EnsureSession ran (a resumed chat: no active
 // session).

@@ -2416,9 +2416,20 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 	b, cwd := realBackend(t)
 	const id = "wakil-it-restart"
 	istart(t, b, id, cwd)
-	name := b.sessionName(id)
-	if m, err := b.listSessions(ictx(t)); err != nil || m[id].Name != name || !m[id].Live() {
-		t.Fatalf("listing after start: %+v err %v (want name %q live)", m[id], err, name)
+	// The live session's name is this generation's name (0.8.19: hisn never
+	// releases a name, so each generation mints its own), reachable by that
+	// name through the hisn CLI (what attach and a second client use).
+	plain := b.sessionName(id)
+	g1, err := b.listSessions(ictx(t))
+	if err != nil || !g1[id].Live() {
+		t.Fatalf("listing after start: %+v err %v (want live)", g1[id], err)
+	}
+	name1 := g1[id].Name
+	if !strings.HasPrefix(name1, plain+"-") {
+		t.Fatalf("generation 1 name = %q, want %s-<generation>", name1, plain)
+	}
+	if out, err := b.output(ictx(t), false, "ls", "--session", name1); err != nil {
+		t.Fatalf("ls --session %s: %v: %s", name1, err, out)
 	}
 	if err := b.Stop(ictx(t)); err != nil {
 		t.Fatal(err)
@@ -2430,9 +2441,16 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 	if out, info := irun(t, b, "", "sh", "-c", "echo again"); info.Code != 0 || strings.TrimSpace(out) != "again" {
 		t.Fatalf("restarted session unusable: %q %+v", out, info)
 	}
-	// By name too, through the hisn CLI (what attach and a second client use).
-	if out, err := b.output(ictx(t), false, "ls", "--session", name); err != nil {
-		t.Fatalf("ls --session %s: %v: %s", name, err, out)
+	g2, err := b.listSessions(ictx(t))
+	if err != nil || !g2[id].Live() {
+		t.Fatalf("listing after restart: %+v err %v (want live)", g2[id], err)
+	}
+	name2 := g2[id].Name
+	if name2 == name1 {
+		t.Fatalf("generation 2 reused generation 1's name %q (hisn keeps it registered)", name2)
+	}
+	if out, err := b.output(ictx(t), false, "ls", "--session", name2); err != nil {
+		t.Fatalf("ls --session %s: %v: %s", name2, err, out)
 	}
 }
 
