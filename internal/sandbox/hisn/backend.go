@@ -233,6 +233,7 @@ type Backend struct {
 	// Bounds (fields so tests can shorten them; never above the documented caps).
 	readyTimeout time.Duration // session readiness: socket + `hisn ls --session`
 	stopWait     time.Duration // per phase of Stop: after `hisn kill`, after SIGKILL
+	waitIdle     time.Duration // no-progress (no output, no exit) budget for ctl Wait
 
 	// afterSpawn, when set (tests only), sees every supervisor right after it
 	// was spawned and before readiness is awaited.
@@ -246,6 +247,19 @@ const (
 	readyPoll = 100 * time.Millisecond
 	// stopCap bounds each phase of stopping the supervisor.
 	stopCap = 5 * time.Second
+	// waitIdleCap bounds how long a ctl exec may show no progress — no
+	// stdio output and no exit line — before Wait treats it as wedged
+	// and stops it through the normal TERM → KILL sequence. It is far
+	// longer than any healthy silent pause a tool call makes, and far
+	// shorter than forever: a supervisor that accepted an exec but
+	// never sends the exit line (the Step 2 goroutine-dump shape) must
+	// not wedge Wait indefinitely. While output flows, the timer never
+	// fires, so a productive exec runs however long it needs. A exec
+	// that is silent for longer than this is stopped (the deliberate
+	// bound the brief ordered); the outcome is the real signal status
+	// from hisn, or Lost if hisn never delivers it, and the stop is
+	// diagnosed on errWriter.
+	waitIdleCap = 90 * time.Second
 )
 
 var _ sandbox.Backend = (*Backend)(nil)
@@ -365,6 +379,7 @@ func New(opts Options) (*Backend, error) {
 		configNetwork:  configNetwork,
 		readyTimeout:   readyCap,
 		stopWait:       stopCap,
+		waitIdle:       waitIdleCap,
 		// hisn mounts cwd at the identical path and gives the sandbox a
 		// private /tmp: host /tmp is NOT the sandbox /tmp.
 		pm: sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),

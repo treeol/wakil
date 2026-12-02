@@ -174,6 +174,46 @@ func (c *fakeCtl) serveExec(uc *net.UnixConn, req struct {
 		// the connection just drops. The client reports Lost.
 		return
 	}
+	if req.Argv[0] == "__noexit" {
+		// Wedge hook (0.8.18): the supervisor accepts the exec (the real
+		// program from argv[1:] is started and its pid is registered, so
+		// signal-by-exec_id still reaches it) but then NEVER sends the
+		// exit line and holds the exec connection open no matter what the
+		// program does. This is the wedge shape from the Step 2 goroutine
+		// dump (supervisor accepted, client process never exited / held
+		// stderr open) — with the exit line withheld, the ctl client's
+		// Wait can only return if something closes the connection.
+		if len(req.Argv) < 2 {
+			writeLine(uc, map[string]any{"ok": false, "error": "E_BAD_REQUEST", "message": "__noexit needs the program argv"})
+			return
+		}
+		cmd := exec.Command(req.Argv[1], req.Argv[2:]...)
+		cmd.Dir = req.Cwd
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+		if err := cmd.Start(); err != nil {
+			writeLine(uc, map[string]any{"ok": false, "error": "E_EXEC", "message": err.Error()})
+			return
+		}
+		id := fmt.Sprintf("e-%d", atomic.AddInt64(&c.next, 1))
+		c.mu.Lock()
+		c.execs[id] = &fakeExecRec{id: id, pid: cmd.Process.Pid}
+		c.mu.Unlock()
+		writeLine(uc, map[string]any{"ok": true, "pid": cmd.Process.Pid, "exec_id": id})
+		// Reap the program in the background (its stdio copies close with
+		// it, like the normal path) but never write the exit line. Hold
+		// the connection: block on reads until the client closes it.
+		go func() {
+			_ = cmd.Wait()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		for {
+			if _, _, err := readMsg(uc); err != nil {
+				return
+			}
+		}
+	}
 	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
 	cmd.Dir = req.Cwd
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr

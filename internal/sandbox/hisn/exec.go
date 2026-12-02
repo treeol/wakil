@@ -638,11 +638,91 @@ func (e *ctlExecHandle) cancelSeq() error {
 
 func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 	e.once.Do(func() {
+		stop := e.watchIdle()
 		ep, werr := e.ec.WaitExit(context.Background())
+		stop()
 		e.info, e.err = e.translate(ep, werr)
 		e.finish()
 	})
 	return e.info, e.err
+}
+
+// watchIdle is the no-progress watchdog for Wait. It returns a stop func
+// that ends the watchdog when the exit latch arrives.
+//
+// WaitExit itself must stay on context.Background(): the exec's life is
+// governed by the program (ctl.StartExec clears the socket deadline
+// after acceptance for exactly this reason), and a caller cancellation
+// must produce the REAL TERM/KILL status through watchCancel's bounded
+// sequence — if Wait returned early on callerCtx, finish() would close
+// the connection before the exit line arrived and the status would be
+// lost. The one remaining hole is a supervisor that accepted the exec
+// but never sends the exit line while neither the caller nor the
+// session context ever fires (the Step 2 goroutine-dump shape): Wait
+// would then block forever.
+//
+// This watchdog closes that hole without imposing a deadline on
+// legitimate execs: it is progress-based, not wall-clock-based. While
+// the program's copiers keep writing output (e.out.last advances), the
+// timer resets and nothing happens, however long the exec runs. Only
+// when the process shows NO progress — no output and no exit line —
+// for e.b.waitIdle does the watchdog stop it through the SAME
+// TERM → grace → KILL sequence Kill and watchCancel use, and then, if
+// that sequence still produced no latch, close the exec connection so
+// the dispatcher's read fails and the exit latches as Lost — exactly
+// like the context-cancel path. No fixed deadline ever kills a
+// still-productive exec; a silent exec that never exits is the only
+// thing this bounds, and its outcome is Lost (the program may still be
+// running), never a synthesized BackendError.
+func (e *ctlExecHandle) watchIdle() func() {
+	done := make(chan struct{})
+	// A zero or negative budget (a Backend built by struct literal, a test
+	// that never set it) must never trip the watchdog on the first tick.
+	idle := e.b.waitIdle
+	if idle <= 0 {
+		idle = waitIdleCap
+	}
+	go func() {
+		start := time.Now()
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-e.ec.ExitDone(): // latched: the watchdog is done
+				return
+			case <-done:
+				return
+			case <-tick.C:
+				since := start
+				if l := time.Unix(0, e.out.last.Load()); l.After(since) {
+					since = l
+				}
+				if time.Since(since) <= idle {
+					continue
+				}
+				// No progress for the whole budget: stop the exec
+				// through the normal TERM → KILL sequence, then make
+				// sure the latch arrives. The watchdog fires at most
+				// once; the latch (or the forced one) ends it.
+				// Re-check the latch first, like watchCancel does: the
+				// exit may have arrived during the tick and racing it
+				// would signal a finished exec and close the connection
+				// under buffered output.
+				select {
+				case <-e.ec.ExitDone():
+					return
+				default:
+				}
+				fmt.Fprintf(errWriter, "hisn: exec %s showed no progress for %s and no exit line; stopping it (TERM, then KILL)\n",
+					strings.Join(e.argv, " "), idle)
+				if err := e.cancel(); err != nil {
+					e.ec.Close() // last resort: lets Wait return (lost) instead of hanging
+				}
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 func (e *ctlExecHandle) finish() {
