@@ -1,9 +1,13 @@
-# docs/backlog.md — consolidated open points, 0.8.15–0.8.18
+# docs/backlog.md — consolidated open points, 0.8.15–0.8.19
 
 One line per open point, with the plan file:line where it was recorded.
 The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
+
+## 0.8.19
+
+- hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md:8`.
 
 ## 0.8.15
 
