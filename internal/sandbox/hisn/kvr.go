@@ -405,7 +405,7 @@ func (b *Backend) awaitKVR(l *live) {
 }
 
 func (b *Backend) setKVRNote(n string) {
-	fmt.Fprintf(errWriter, "hisn: staging (kvr) %s\n", n)
+	diagf("hisn: staging (kvr) %s\n", n)
 	b.kvrNote = n
 }
 

@@ -372,7 +372,7 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		// lock), so a dead leftover of this very chat id is replaced, never an
 		// obstacle.
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
-		fmt.Fprintf(errWriter, "hisn: %s\n", note)
+		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
@@ -1012,7 +1012,7 @@ func (b *Backend) reapSupervisor(sup *supervisorProc) bool {
 func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 	if sup.detachExited || sup.runExitedOK() {
 		if err := b.stopDetached(context.Background(), rec.ID, rec.Token, sup); err != nil {
-			fmt.Fprintf(errWriter, "hisn: failed start of %s: %v\n", rec.ID, err)
+			diagf("hisn: failed start of %s: %v\n", rec.ID, err)
 			return false
 		}
 	}
@@ -1024,7 +1024,7 @@ func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 	// id — never `hisn ls --prune` (not scoped to the caller's root). `hisn
 	// kill --session` on a stale dir removes it and exits 0 (hisn 0.2.1).
 	if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
-		fmt.Fprintf(errWriter, "hisn: failed start of %s: could not clean stale dir: %v\n", rec.ID, err)
+		diagf("hisn: failed start of %s: could not clean stale dir: %v\n", rec.ID, err)
 	}
 	b.removeRecord(rec.ID)
 	return true
@@ -1088,13 +1088,13 @@ func (b *Backend) stopLocked(ctx context.Context, l *live) error {
 	if serr == nil {
 		switch state {
 		case "live":
-			fmt.Fprintf(errWriter, "hisn: session %s answers on its socket after our supervisor exited; a foreign session, not touched\n", l.id)
+			diagf("hisn: session %s answers on its socket after our supervisor exited; a foreign session, not touched\n", l.id)
 		case "crashed", "stale":
 			// Our supervisor is gone and the dir is dead. Clean it up by
 			// exact id — NOT `hisn ls --prune` (not scoped to the caller's
 			// root). `hisn kill --session` on a stale dir removes it.
 			if err := b.killStaleDir(ctx, l.id); err != nil {
-				fmt.Fprintf(errWriter, "hisn: session %s: could not clean stale dir: %v\n", l.id, err)
+				diagf("hisn: session %s: could not clean stale dir: %v\n", l.id, err)
 			}
 		}
 	}
@@ -1248,7 +1248,7 @@ func (b *Backend) reconcileNamedLocked(ctx context.Context, r record) error {
 	// The supervisor is gone: its directory is dead. Clean it up by exact id
 	// — NOT `hisn ls --prune` (not scoped to the caller's root).
 	if err := b.killStaleDir(ctx, r.ID); err != nil {
-		fmt.Fprintf(errWriter, "hisn: session %s: could not clean stale dir: %v\n", r.ID, err)
+		diagf("hisn: session %s: could not clean stale dir: %v\n", r.ID, err)
 	}
 	b.removeRecord(r.ID)
 	return nil

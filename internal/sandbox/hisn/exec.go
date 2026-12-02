@@ -294,10 +294,13 @@ func (e *execHandle) Wait() (sandbox.ExitInfo, error) {
 	return e.info, e.err
 }
 
-// sessionUnreachable probes l's control socket with a client of Wakil's own
-// (never program output): it reports true only when `hisn ls --session` fails
-// with a refused connection or `hisn ls` no longer lists the session `live`.
-// An inconclusive probe (timeout, other error) is NOT proof of death.
+// sessionUnreachable reports whether l's session is provably over. It is
+// used ONLY on the Lost branch of translate (where the exit line is
+// already gone): a refused connection, or `hisn ls` reporting the
+// session `missing`/`stopped`/`crashed` (never transitional states such
+// as `creating`/`stopping`, never unknown future words, never an
+// inconclusive probe error) is death. Anything else is "not proven
+// over" — the outcome stays Lost.
 func (b *Backend) sessionUnreachable(l *live) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -305,11 +308,33 @@ func (b *Backend) sessionUnreachable(l *live) bool {
 	if err == nil {
 		return false
 	}
+	if b.proveUnreachable(ctx, l.id, out) {
+		return true
+	}
+	return false
+}
+
+// proveUnreachable is the shared death verdict for a failed
+// `ls --session` probe: the connection was refused, or `hisn ls`
+// reports a provably-over state. Transitional and unknown states and
+// probe errors are not death.
+func (b *Backend) proveUnreachable(ctx context.Context, id, out string) bool {
 	if isConnRefused(out) {
 		return true
 	}
-	state, serr := b.sessionState(ctx, l.id)
-	return serr == nil && state != "live"
+	state, serr := b.sessionState(ctx, id)
+	return serr == nil && isProvablyOver(state)
+}
+
+// isProvablyOver reports the session states that prove the session is
+// over. Transitional states (`creating`, `stopping`) and unknown future
+// state words are never "over".
+func isProvablyOver(state string) bool {
+	switch state {
+	case "missing", "stopped", "crashed":
+		return true
+	}
+	return false
 }
 
 // exitHisnError is hisn's reserved exit status for its own failures.
@@ -521,7 +546,9 @@ const (
 )
 
 // copyGate serialises writes of several copiers to caller-supplied writers and
-// records the last time any of them made progress.
+// records the last time any of them made progress. Progress is wall-clock
+// time (drives the drain loop only): the liveness watchdog uses monotonic
+// elapsed time instead, so an NTP/VM-resume jump can never fire a probe.
 type copyGate struct {
 	mu   sync.Mutex
 	last atomic.Int64 // unix nanos of the last write start/end
@@ -638,7 +665,7 @@ func (e *ctlExecHandle) cancelSeq() error {
 
 func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 	e.once.Do(func() {
-		stop := e.watchIdle()
+		stop := e.watchLiveness()
 		ep, werr := e.ec.WaitExit(context.Background())
 		stop()
 		e.info, e.err = e.translate(ep, werr)
@@ -647,8 +674,10 @@ func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 	return e.info, e.err
 }
 
-// watchIdle is the no-progress watchdog for Wait. It returns a stop func
-// that ends the watchdog when the exit latch arrives.
+// watchLiveness is the liveness probe for Wait. It returns a stop func
+// that ends the watchdog when the exit latch arrives; Wait joins the
+// watchdog goroutine (stop waits for it to exit) before finish() runs, so
+// no probe, signal or close can race the drain.
 //
 // WaitExit itself must stay on context.Background(): the exec's life is
 // governed by the program (ctl.StartExec clears the socket deadline
@@ -656,37 +685,57 @@ func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 // must produce the REAL TERM/KILL status through watchCancel's bounded
 // sequence — if Wait returned early on callerCtx, finish() would close
 // the connection before the exit line arrived and the status would be
-// lost. The one remaining hole is a supervisor that accepted the exec
-// but never sends the exit line while neither the caller nor the
-// session context ever fires (the Step 2 goroutine-dump shape): Wait
-// would then block forever.
+// lost.
 //
-// This watchdog closes that hole without imposing a fixed deadline:
-// it is progress-based, not wall-clock-based. While
-// the program's copiers keep writing output (e.out.last advances), the
-// timer resets and nothing happens, however long the exec runs. Only
-// when the process shows NO progress — no output and no exit line —
-// for e.b.waitIdle does the watchdog stop it through the SAME
-// TERM → grace → KILL sequence Kill and watchCancel use, and then, if
-// that sequence still produced no latch, close the exec connection so
-// the dispatcher's read fails and the exit latches as Lost — exactly
-// like the context-cancel path. A still-productive exec is never
-// killed by this bound; a silent exec past the budget is stopped
-// (the deliberate bound), and its outcome is the real signal status
-// from hisn, or Lost if hisn never delivers an exit line, never a
-// synthesized BackendError.
-func (e *ctlExecHandle) watchIdle() func() {
+// The watchdog never signals and never inspects stdin, the pid, or output
+// activity: silence is not a wedge signal (an idle LSP server, a quiet
+// build, `sleep 150`, `go test` on one package all run silent). After one
+// no-output/no-exit interval the only verdict acted on is hisn's own
+// live view: a fresh-conn `sessioninfo` probe (hisn 0.6.7
+// supervisor.rs:2415, `session_info`, which lists every exec of
+// `exec_table` — plain and detached, via `exec_info_json`
+// supervisor.rs:459, keyed by `exec_id`) on `ctl.Client.LiveExecs`.
+// `execstatus` is detached-only (supervisor.rs:2151 checks
+// `self.detached` then the state file) and always answers E_NOT_FOUND
+// for a ctl exec, so it is never used here. Probe verdicts:
+//
+//   - exec_id listed: the exec is alive; keep waiting, no limit.
+//   - exec_id absent AND ExitDone still open after a bounded re-check:
+//     hisn no longer registers the exec as live — give up the wait by
+//     closing only the exec connection (CloseConn, never Close: the
+//     kept stdio ends stay open for the drain). Hisn cancels a still
+//     running program on conn close (TERM, then KILL after 5 s), but at
+//     this point hisn's own table says the exec is not live, so no live
+//     process can be signalled this way. The outcome is the Lost latch
+//     from translate, probed against the session as before.
+//   - dial fails with a session-dead/no-session error (ErrSessionDead /
+//     ErrNoSession): the session is gone; close the same way.
+//   - any other error or timeout: unknown, never death. Log (mutex-held
+//     diag) and retry on the next interval. Persistent unknowns are a
+//     documented residual risk, not an escalation: they are no worse
+//     than today's forever-wait, and they can never kill a live exec.
+//
+// A probe that hangs is bounded with a 10 s deadline (liveProbeCap,
+// per-probe, not a cumulative one). The probe runs under a watchdog
+// context that stop() cancels, so a slow probe never stalls Wait past
+// the in-flight probe.
+func (e *ctlExecHandle) watchLiveness() func() {
 	done := make(chan struct{})
-	// A zero or negative budget (a Backend built by struct literal, a test
-	// that never set it) must never trip the watchdog on the first tick.
+	joined := make(chan struct{})
+	wctx, wcancel := context.WithCancel(context.Background())
+	// The no-output interval; a zero or negative budget (a Backend built by
+	// struct literal, a test that never set it) must never trip the probe
+	// on the first tick.
 	idle := e.b.waitIdle
 	if idle <= 0 {
 		idle = waitIdleCap
 	}
 	go func() {
 		start := time.Now()
+		nextProbe := start.Add(idle)
 		tick := time.NewTicker(25 * time.Millisecond)
 		defer tick.Stop()
+		defer close(joined)
 		for {
 			select {
 			case <-e.ec.ExitDone(): // latched: the watchdog is done
@@ -694,36 +743,126 @@ func (e *ctlExecHandle) watchIdle() func() {
 			case <-done:
 				return
 			case <-tick.C:
-				since := start
-				if l := time.Unix(0, e.out.last.Load()); l.After(since) {
-					since = l
-				}
-				if time.Since(since) <= idle {
+				if time.Now().Before(nextProbe) {
 					continue
 				}
-				// No progress for the whole budget: stop the exec
-				// through the normal TERM → KILL sequence, then make
-				// sure the latch arrives. The watchdog fires at most
-				// once; the latch (or the forced one) ends it.
-				// Re-check the latch first, like watchCancel does: the
-				// exit may have arrived during the tick and racing it
-				// would signal a finished exec and close the connection
-				// under buffered output.
+				// One probe per idle interval, never every tick: a probe
+				// storm would hammer the supervisor and allocate a reply
+				// buffer per tick.
+				nextProbe = time.Now().Add(idle)
+				alive, unknown, reason := e.livenessProbe(wctx)
+				if alive {
+					continue
+				}
+				if unknown {
+					diagf("hisn: exec %s idle probe unknown (%s); keeping the wait\n",
+						strings.Join(e.argv, " "), reason)
+					continue
+				}
+				// Liveness failure: the exec is gone from hisn's live
+				// view (or the session is gone). Re-check the latch
+				// first: the exit may have arrived during the probe,
+				// and racing it would close the connection under
+				// buffered output and turn a real status into Lost.
 				select {
 				case <-e.ec.ExitDone():
 					return
 				default:
 				}
-				fmt.Fprintf(errWriter, "hisn: exec %s showed no progress for %s and no exit line; stopping it (TERM, then KILL)\n",
-					strings.Join(e.argv, " "), idle)
-				if err := e.cancel(); err != nil {
-					e.ec.Close() // last resort: lets Wait return (lost) instead of hanging
+				if !e.lostInProbe() {
+					continue // the latch arrived during the re-check
 				}
+				diagf("hisn: exec %s is no longer registered as live (lost); giving up the wait (%s)\n",
+					strings.Join(e.argv, " "), reason)
+				e.ec.CloseConn()
 				return
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		close(done)
+		wcancel()
+		<-joined
+	}
+}
+
+// liveProbeCap bounds one liveness probe; a probe that fails or times out
+// counts as unknown, never death (retry on the next interval).
+const liveProbeCap = 10 * time.Second
+
+// exitGrace is the bounded wait after a liveness failure: do_exec_common
+// in hisn removes the exec from exec_table, then writes the exit line, so
+// an exec can be absent from sessioninfo while its exit line is still in
+// flight. Give that line a moment before giving up the wait.
+const exitGrace = 2 * time.Second
+
+// livenessProbe asks hisn whether the exec is alive. (alive, unknown):
+// (true, *) is alive; (false, true) is a probe failure/timeout (never
+// death); (false, false) is proof the exec is not live — absent from the
+// live view after a bounded re-check of ExitDone, or the session is gone.
+// reason names the verdict for the diagnostic.
+func (e *ctlExecHandle) livenessProbe(ctx context.Context) (bool, bool, string) {
+	probeCtx, cancel := context.WithTimeout(ctx, liveProbeCap)
+	defer cancel()
+	ids, err := e.l.ctl().LiveExecs(probeCtx)
+	if err != nil {
+		if errors.Is(err, ctl.ErrSessionDead) || errors.Is(err, ctl.ErrNoSession) {
+			// A refused/missing control socket is the session's death
+			// — but only when the exec connection itself is not open:
+			// an open exec connection proves a supervisor still holds
+			// it (deadErr names this case: "is running but its control
+			// socket refuses connections"). With an open conn the
+			// refusal is unknown, never death.
+			select {
+			case <-e.ec.ExitDone():
+			default:
+				return false, true, "control socket refused with exec conn open: " + err.Error()
+			}
+			return false, false, "session gone: " + err.Error()
+		}
+		// Dial/transport errors and *ctl.Error (E_INTERNAL,
+		// E_UNSUPPORTED, ...) are not proof of death.
+		return false, true, "probe failure: " + err.Error()
+	}
+	for _, id := range ids {
+		if id == e.ec.ExecID() {
+			return true, false, ""
+		}
+	}
+	// Absent from the live view. Re-check ExitDone with the exit grace:
+	// during a normal exit the table entry is removed just before the
+	// exit line, so this avoids reporting a real status as Lost.
+	select {
+	case <-e.ec.ExitDone():
+		return true, false, ""
+	default:
+	}
+	gctx, gcancel := context.WithTimeout(ctx, exitGrace)
+	defer gcancel()
+	ep, _ := e.ec.WaitExit(gctx)
+	if ep != nil {
+		return true, false, ""
+	}
+	return false, false, "exec_id not in sessioninfo execs"
+}
+
+// lostInProbe reports whether the exec is still without an exit line after
+// a liveness failure (the exit may have arrived during the probe).
+func (e *ctlExecHandle) lostInProbe() bool {
+	select {
+	case <-e.ec.ExitDone():
+		return false
+	default:
+		return true
+	}
+}
+
+// lastTime is the wall-clock time of the last copier write. A forward
+// wall-clock jump cannot fire a probe early: the watchdog requires a full
+// idle interval of monotonic time since start, so output progress only
+// ever postpones a probe.
+func (g *copyGate) lastTime() time.Time {
+	return time.Unix(0, g.last.Load())
 }
 
 func (e *ctlExecHandle) finish() {
