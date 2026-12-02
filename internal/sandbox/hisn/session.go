@@ -769,12 +769,7 @@ func parentExists(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// shortHash returns the first 8 hex chars of sha256(s). It is used to make
-// a session name unique when the original is held by a dead hisn session.
-func shortHash(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:4])
-}
+// clientLabel is how this Wakil appears in hisn's per-client audit.
 
 // primaryRuntimeRoot is where THIS instance's session directory lives (the
 // first runtime root; hisn uses it for the run that just started).
@@ -1026,15 +1021,36 @@ func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 	if !b.reapSupervisor(sup) {
 		return false
 	}
-	// After the reap the dir is dead by construction (socket refused,
-	// supervisor gone). Wakil cleans up only the session it started, by exact
-	// id — never `hisn ls --prune` (not scoped to the caller's root). `hisn
-	// kill --session` on a stale dir removes it and exits 0 (hisn 0.2.1).
-	if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
+	// After the reap the dir is dead by construction ONLY when this start
+	// created it. `hisn kill --session` kills a LIVE session under that id
+	// (hisn 0.6.7, measured), and after a failed start the id's directory
+	// usually belongs to the OLDER session of this chat, not to anything
+	// this start made (0.8.19, docs/plans/session-resume-sandbox.md F4). So
+	// the directory is cleaned by exact id only when it provably carries
+	// this start's instance token; otherwise it is left alone.
+	if !b.dirCarriesToken(rec.ID, rec.Token) {
+		diagf("hisn: failed start of %s: leaving the session directory in place (it is not the one this start created)\n", rec.ID)
+	} else if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
 		diagf("hisn: failed start of %s: could not clean stale dir: %v\n", rec.ID, err)
 	}
 	b.removeRecord(rec.ID)
 	return true
+}
+
+// dirCarriesToken reports whether the session directory of id carries
+// token as its instance hostname, read from the resolved policy hisn
+// writes at creation (policy.resolved.toml, kept by a stopped session
+// too). A missing or unreadable file is "not ours": nothing is ever
+// signalled or removed on a guess.
+func (b *Backend) dirCarriesToken(id, token string) bool {
+	if token == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(b.primaryRuntimeRoot(), id, "policy.resolved.toml"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(raw), hostnameFor(token))
 }
 
 // stopLocked ends the session described by l. Caller holds the state lock.
