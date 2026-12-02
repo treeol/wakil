@@ -76,13 +76,23 @@ func TestIntegrationSilentExecLiveness(t *testing.T) {
 	// The alive-diagnostic count is the positive proof the watchdog
 	// probed and found the exec live (the watchdog fires one probe
 	// per idle interval while Wait runs); the unknown count must be 0.
+	// A genuinely live run crosses the whole sleep (7+ intervals);
+	// assert >=5 so a probe that never ran, or that only ever took the
+	// exit-grace path (one line, then the cancel lands inside grace),
+	// cannot pass. C3 round 5: the grace path now has its own diag text.
 	if n := strings.Count(diagBuf.String(), "idle probe unknown"); n != 0 {
 		t.Fatalf("%d unknown-probe diagnostic line(s) against real hisn: the sessioninfo probe did not find the exec live\n%s",
 			n, diagBuf.String())
 	}
-	if n := strings.Count(diagBuf.String(), "idle probe alive"); n == 0 {
-		t.Fatalf("no alive-probe diagnostic against real hisn: the watchdog never probed\n%s",
-			diagBuf.String())
+	if n := strings.Count(diagBuf.String(), "idle probe alive"); n < 5 {
+		t.Fatalf("only %d alive-probe diagnostic(s) against real hisn (want >=5): the watchdog did not probe the live exec\n%s",
+			n, diagBuf.String())
+	}
+	// The exit-grace path must never have fired: the exec was listed by
+	// sessioninfo for the whole silent window.
+	if n := strings.Count(diagBuf.String(), "idle probe absent but exit"); n != 0 {
+		t.Fatalf("%d exit-grace probe diagnostic(s) against real hisn: the exec was absent from sessioninfo while silent\n%s",
+			n, diagBuf.String())
 	}
 	// Same session, second exec in the ambient caller context: it must
 	// also survive the shortened intervals.

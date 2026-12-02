@@ -549,6 +549,8 @@ const (
 // records the last time any of them made progress. Progress is wall-clock
 // time (drives the drain loop only): the liveness watchdog uses monotonic
 // elapsed time instead, so an NTP/VM-resume jump can never fire a probe.
+// The liveness watchdog reads the same `last` value (converted to elapsed
+// time) to skip probing while output flows.
 type copyGate struct {
 	mu   sync.Mutex
 	last atomic.Int64 // unix nanos of the last write start/end
@@ -746,6 +748,16 @@ func (e *ctlExecHandle) watchLiveness() func() {
 				if time.Now().Before(nextProbe) {
 					continue
 				}
+				// The probe waits for one output-free, exit-free idle
+				// interval. A productive exec (output in the last
+				// interval) restarts the interval without probing:
+				// proactive probing of a live productive exec would
+				// (a) hammer the supervisor for no reason and (b) spam
+				// the diag log one line per interval per exec.
+				if gate := &e.out; time.Since(time.Unix(0, gate.last.Load())) < idle {
+					nextProbe = time.Now().Add(idle)
+					continue
+				}
 				// One probe per idle interval, never every tick: a probe
 				// storm would hammer the supervisor and allocate a reply
 				// buffer per tick.
@@ -803,9 +815,12 @@ const liveProbeCap = 10 * time.Second
 const exitGrace = 2 * time.Second
 
 // livenessProbe asks hisn whether the exec is alive. (alive, unknown):
-// (true, *) is alive; (false, true) is a probe failure/timeout (never
-// death); (false, false) is proof the exec is not live — absent from the
-// live view after a bounded re-check of ExitDone, or the session is gone.
+// (true, *) is alive (identify its source in the reason: listed, exit
+// already latched, or exit arrived in the grace — all three keep the
+// wait rather than close the connection); (false, true) is a probe
+// failure/timeout (never death); (false, false) is proof the exec is
+// not live — absent from the live view after a bounded re-check of
+// ExitDone, or the session is gone.
 // reason names the verdict for the diagnostic.
 func (e *ctlExecHandle) livenessProbe(ctx context.Context) (bool, bool, string) {
 	probeCtx, cancel := context.WithTimeout(ctx, liveProbeCap)
@@ -838,16 +853,26 @@ func (e *ctlExecHandle) livenessProbe(ctx context.Context) (bool, bool, string) 
 	// Absent from the live view. Re-check ExitDone with the exit grace:
 	// during a normal exit the table entry is removed just before the
 	// exit line, so this avoids reporting a real status as Lost.
+	//
+	// Exit-arrived-in-grace is NOT an alive verdict: it means the exit
+	// had already been written for the probe's own session, so the
+	// watchdog still holds the connection while the exec is gone from
+	// the live view. The caller waits for the latch (the dispatcher
+	// finish path) and never calls CloseConn from this branch.
 	select {
 	case <-e.ec.ExitDone():
-		return true, false, ""
+		diagf("hisn: exec %s idle probe absent but exit already latched; keeping the wait for the latch\n",
+			strings.Join(e.argv, " "))
+		return true, false, "exit already latched"
 	default:
 	}
 	gctx, gcancel := context.WithTimeout(ctx, exitGrace)
 	defer gcancel()
 	ep, _ := e.ec.WaitExit(gctx)
 	if ep != nil {
-		return true, false, ""
+		diagf("hisn: exec %s idle probe absent but exit arrived in grace; keeping the wait\n",
+			strings.Join(e.argv, " "))
+		return true, false, "exit arrived in grace"
 	}
 	return false, false, "exec_id not in sessioninfo execs"
 }
