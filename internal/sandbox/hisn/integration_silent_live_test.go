@@ -73,9 +73,16 @@ func TestIntegrationSilentExecLiveness(t *testing.T) {
 	// nothing left to signal. Host-side `syscall.Kill(pid, 0)` cannot
 	// tell: the pid lives in hisn's pid namespace, so a host-side
 	// check sees a different pid (or the supervisor's unreaped child).
+	// The alive-diagnostic count is the positive proof the watchdog
+	// probed and found the exec live (the watchdog fires one probe
+	// per idle interval while Wait runs); the unknown count must be 0.
 	if n := strings.Count(diagBuf.String(), "idle probe unknown"); n != 0 {
 		t.Fatalf("%d unknown-probe diagnostic line(s) against real hisn: the sessioninfo probe did not find the exec live\n%s",
 			n, diagBuf.String())
+	}
+	if n := strings.Count(diagBuf.String(), "idle probe alive"); n == 0 {
+		t.Fatalf("no alive-probe diagnostic against real hisn: the watchdog never probed\n%s",
+			diagBuf.String())
 	}
 	// Same session, second exec in the ambient caller context: it must
 	// also survive the shortened intervals.

@@ -752,6 +752,12 @@ func (e *ctlExecHandle) watchLiveness() func() {
 				nextProbe = time.Now().Add(idle)
 				alive, unknown, reason := e.livenessProbe(wctx)
 				if alive {
+					// Positive probe evidence for real-hisn proof tests
+					// (TestIntegrationSilentExecLiveness): the probe
+					// found the exec live. diagf serializes the write;
+					// the name is stable so the test can count it.
+					diagf("hisn: exec %s idle probe alive; keeping the wait\n",
+						strings.Join(e.argv, " "))
 					continue
 				}
 				if unknown {
