@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Upgrading from 0.8.18, in short (details below):
+
+- **A resumed chat gets a working sandbox after a Wakil restart.** Before,
+  every shell command in a restarted-and-resumed chat failed with
+  `detached exec unavailable (… no active session)`, and a fresh session
+  start failed with `name "wakil-…-<chat id>" is already in use`
+  (`supervisor exited: exit status 125`) until the user stopped the stale
+  hisn session by hand. Two causes, both fixed: the detached start now
+  starts the session before its first backend call, and each session
+  generation gets its own hisn name (hisn 0.6.7 never releases a name —
+  `stop` and `kill` keep it registered — and Wakil never prunes). A
+  resumed chat's detached execs from the previous process are reported
+  lost once, with their ids. Verified against the real hisn 0.6.7 for a
+  clean exit, a `kill -9` during a detached exec and a `kill -9` while
+  idle.
+- **A hisn session is stopped only when it is provably this chat's and its
+  owner is provably dead.** The ownership review closed four paths that
+  could act on a session without that proof: adoption now verifies the
+  instance token first; the post-stop cleanup and the named-profile
+  reconcile run `hisn kill` only on a directory that carries this
+  instance's token (the real hisn kills a live session that way); an
+  ended directory of the chat id that Wakil did not create is refused
+  instead of being replaced; and a live foreign session under a dead
+  owner's id keeps its record instead of being silently forgotten. Every
+  refusal names the exact `hisn stop --session <id>` command. An orphan
+  left by an earlier release (a live session with no owner record) is
+  never stopped: the error names it and gives the command. See
+  `docs/hisn-ctl.md` §5.
+
 ## [0.8.18] - 2026-12-02
 
 Upgrading from 0.8.17, in short (details below):

@@ -130,27 +130,59 @@ writer is gone. Ready = ALL, one total 10 s budget:
 The polling loop is deleted (pipe read + confirm probes remain). Not-ready
 → SIGKILL, reap, error with last probe reason + stderr + log path.
 
-## 5. Stale sessions — hisn owns dir removal
+## 5. Stale sessions and resume — ownership before anything
 
-`removeOwnSessionDir`/`removeDeadSessionDir` are deleted.
+Wakil never runs `hisn ls --prune`, and it never removes a session
+directory by hand. One rule governs every path (0.8.19):
 
-- **Reconcile**: `hisn ls --prune` first (hisn removes only dirs it proves
-  stale: socket refused AND pid gone/starttime mismatched, checked twice
-  300 ms apart; removal is fd-relative, owner-checked, runtime-root
-  confined — no live session is touched). Then the existing record
-  reconcile for dead owners (verifyInstance → killSession → drop record).
-- **Start, id present but not live**: `hisn run --session-id X` replaces the
-  stale dir itself (0.2.1); keep the one log line. A live foreign id still
-  refuses with `ErrSessionInUse` (`E_EXISTS` surfaced).
-- **Stop**: reap our supervisor (exact handle, unconditional). Then
-  `sessionState(id)`: `stale` → `hisn kill --session X` (stale → dir
-  removed, exit 0; hisn re-verifies staleness itself before removal, so a
-  replacement becoming live in between is killed only inside the same
-  one-round-trip window killSession already documents); `live` after our
-  supervisor is reaped → a replacement by a foreign session: **leave it
-  alone, report**. Never `hisn kill` on a live id we no longer own.
-  Records/lock bookkeeping unchanged. Failed starts: identical reap; the
-  orphan obligation is unchanged.
+**A hisn session is stopped only when it is provably this chat's (an
+owner record whose instance token matches the session) AND its owner
+is provably dead (the creating Wakil's pid is gone or its start time
+changed). In every other case Wakil either starts a fresh session
+without touching the old one, or refuses with the exact command the
+user can run (`hisn stop --session <id>`). When in doubt: error, don't
+stop.**
+
+- **Ownership marker.** `<state>/hisn/sessions/<chat id>.json` holds the
+  creating Wakil's pid and /proc start time, the instance token and the
+  session name. The token is carried by the session's hostname
+  (`wakil-<token>`): read through `hisn inspect` on a live session, or
+  from `policy.resolved.toml` in the session directory (kept by a
+  stopped session too). hisn itself exposes no creator pid.
+- **Session names.** hisn 0.6.7 never releases a name: `hisn stop` and
+  `hisn kill` both keep it registered, only `ls --prune` frees it, and
+  Wakil never prunes. So every generation of a chat gets its own name
+  (`wakil-<project>-<chat>-<6 hex>`, within 64 characters). Before
+  0.8.19 a restarted chat reused the plain name and hisn refused it
+  with `name … is already in use`.
+- **Reconcile (after the first prompt, each start).** A record whose
+  owner is dead: the session is live and the token matches → stop by
+  exact id (token re-verified before every step), record removed. Live
+  but the token does not match → never stopped; the record is kept and
+  the error gives the manual command. Listed as stopped/crashed → record
+  removed, directory left (the token cannot be verified on a non-live
+  session). Creating/stopping or an unknown state → the record is kept.
+- **Start, an ended directory of this chat without a record** (the
+  restart case): it is handed to `hisn run --session-id`, which
+  replaces a stopped directory itself, only when it provably is a Wakil
+  leftover of this chat (Wakil hostname in the resolved policy and a
+  generation name of this chat). Anything else under the chat id — a
+  live or transitional session, or an ended directory Wakil did not
+  make — is refused with `hisn stop --session <id>` and never touched.
+- **Stop.** The supervisor Wakil holds is reaped (exact handle). The
+  post-stop cleanup (`hisn kill --session`, which kills a live session)
+  runs only when the directory carries this instance's token; a
+  directory that is not ours is left alone and reported.
+- **Failed start.** The same token gate: a failed start never kills a
+  directory it did not create.
+- **Resume.** A resumed chat gets a working sandbox without manual
+  action when the session is Wakil's. Detached execs recorded by the
+  previous process are reported lost once, with their ids. An orphan
+  from an earlier release (a live session with no owner record) is
+  never stopped: the error names it and gives the command.
+
+The one-round-trip gap between a state probe and a kill remains: hisn
+re-verifies staleness itself before removing a directory.
 
 ## 6. Policy generation
 
