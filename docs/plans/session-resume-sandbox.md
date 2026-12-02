@@ -271,7 +271,35 @@ no creator pid (F7).
 Rule: STOP only on the first row. Everything else either starts fresh
 without touching the old session or errors with the manual command.
 
-## 8. Open risks
+## 8. Mashūra C2 (ownership/cleanup design, 1 round) — blocking findings folded in
+
+Round 1 (claude-fable, muse-wonder, gemini-neon; all three agreed). The
+answer to "can this stop a session not provably ours with a dead owner"
+was YES through four paths; all closed in commit 02388a2:
+
+- adoptLocked adopted by id with no token check -> verifyInstance first.
+- Post-stop cleanup (stopLocked) and named-profile reconcile
+  (reconcileNamedLocked) ran `hisn kill` by id unconditionally -> gated on
+  the directory carrying this instance's token (dirCarriesToken).
+- An ended directory without an owner record was replaced whoever made it
+  -> replaced only when provably a Wakil leftover of this chat (Wakil
+  hostname + generation name of this chat, incl. the truncated long-id
+  shape), else refused with `hisn stop --session <id>`.
+- A live foreign session under a dead owner's id: record dropped silently
+  -> record kept, ErrSessionInUse with the manual command. Transitional /
+  unknown states keep the record.
+- Verified on the testbed with the real hisn after the change: a, b, c all
+  pass (resumed shell ok, write_file ok, third shell ok). One regression
+  during the round (long chat ids: the generation suffix truncates the
+  tail, so the marker missed Wakil's own leftovers) was caught by the
+  testbed run and pinned by TestWakilLeftoverMarkerMatchesTruncatedGenerationName.
+- Non-blocking, recorded as open points: the in-use error names the pid
+  but not the instance; a persistently failing inspect on a live
+  dead-owner session errors on each resume with the manual command; the
+  check-then-act gap between a state probe and a kill remains (one
+  round trip, acknowledged).
+
+## 9. Open risks
 - A live stale session of a chat whose owner record is lost can never be
   adopted or stopped by Wakil (by design): manual `hisn stop`, stated in the
   error.
