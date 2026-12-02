@@ -7,7 +7,7 @@ cited plan.
 
 ## 0.8.19
 
-- hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md:8`.
+- hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md` §9 (open risks).
 
 ## 0.8.15
 

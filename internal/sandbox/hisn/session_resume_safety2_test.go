@@ -45,27 +45,43 @@ func TestAdoptRequiresMatchingToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The adopt branch needs the SAME instance token (a second Wakil in the
+	// same process); without it startLocked refuses as a live-owner session
+	// before adoptLocked ever runs.
+	b2.inst = b1.inst
 	t.Cleanup(func() { _ = b2.Close(context.Background()) })
-	if err := b2.Start(ctxT(t), sandbox.Session{ID: "adopt-t", HostCwd: fe.cwd}); err == nil {
-		t.Fatal("a foreign session under our chat id was adopted")
+	err = b2.Start(ctxT(t), sandbox.Session{ID: "adopt-t", HostCwd: fe.cwd})
+	if err == nil || !strings.Contains(err.Error(), "adopt:") || !strings.Contains(err.Error(), "not this Wakil's instance") {
+		t.Fatalf("a foreign session under our chat id was adopted or refused the wrong way: %v", err)
+	}
+	if b2.ActiveID() != "" {
+		t.Fatalf("the foreign session became the active session: %q", b2.ActiveID())
 	}
 	if c := calls(t, fe); strings.Contains(c, "stop --session adopt-t") || strings.Contains(c, "kill --session adopt-t") {
 		t.Fatalf("the foreign session was stopped or killed:\n%s", c)
 	}
 }
 
-// A post-stop cleanup never `hisn kill`s a directory that is not ours: the
-// directory under the id now carries a foreign token.
+// A post-stop cleanup never `hisn kill`s a directory that is not ours. The
+// session is made to read as crashed with a foreign token BEFORE the stop,
+// so `stopLocked`'s cleanup branch sees it: our supervisor is reaped by
+// `hisn stop`, the directory is replaced in the meantime by a foreign one
+// (a crashed state word, a foreign hostname), and the kill must not fire.
+// (The `state` file is the fake's hook for the ls state word.)
 func TestStopDoesNotKillAReplacedDirectory(t *testing.T) {
 	b, fe := openFake(t)
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "stop-r", HostCwd: fe.cwd}); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(fe.rt(), "stop-r", "refuse"), nil, 0o600)
 	if err := os.WriteFile(filepath.Join(fe.rt(), "stop-r", "policy.resolved.toml"), []byte(`hostname = "someone-else"`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = b.Stop(ctxT(t))
+	if err := os.WriteFile(filepath.Join(fe.rt(), "stop-r", "state"), []byte("crashed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(calls(t, fe), "kill --session stop-r") {
 		t.Fatalf("stop killed a directory that does not carry our token:\n%s", calls(t, fe))
 	}
@@ -87,7 +103,7 @@ func TestStartRefusesAnEndedForeignSessionWithoutRecord(t *testing.T) {
 	if !errors.Is(err, sandbox.ErrSessionInUse) {
 		t.Fatalf("an ended foreign session without record was not refused: %v", err)
 	}
-	if !strings.Contains(err.Error(), "hisn stop --session nor-rec") {
+	if !strings.Contains(err.Error(), "hisn kill --session nor-rec") {
 		t.Fatalf("the error lacks the manual command: %v", err)
 	}
 	if !contains(fe.sessionIDs(), "nor-rec") {

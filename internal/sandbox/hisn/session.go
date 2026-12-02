@@ -371,8 +371,7 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 	// A name is unique per user. A session that Wakil did not create (no owner
 	// record, checked above) and that is live OR being created/stopped holds
 	// the chat's plain name or this generation's name: refuse and say who
-	// is in it. A crashed leftover also holds the name but is pruned below,
-	// and so is a stopped one on hisn >= 0.4.1.
+	// is in it.
 	for _, n := range []string{plainName, name} {
 		for _, e := range byName(sessions, n) {
 			if e.ID != s.ID && (e.Live() || e.transitional()) {
@@ -397,10 +396,12 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		// replaced — by `hisn run --session-id` itself, nothing is killed —
 		// only when it provably is a dead leftover of THIS chat made by
 		// Wakil: its resolved policy carries a Wakil instance hostname and
-		// its name is a Wakil generation name of this chat (0.8.19, C2).
-		// Anything else is not ours: refused with the manual command.
+		// its name is a Wakil generation name of this chat (0.8.19, C2). The
+		// remedy for anything else is `hisn kill`: `hisn stop` on an ended
+		// session is a no-op ("already stopped") and leaves the directory in
+		// place (hisn 0.6.7, measured).
 		if !b.dirIsWakilLeftoverOf(s.ID, plainName) {
-			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to end it run: hisn stop --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
+			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to remove the stopped session directory run: hisn kill --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
 		}
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
@@ -1110,7 +1111,10 @@ func (b *Backend) dirIsWakilLeftoverOf(id, plainName string) bool {
 		base = plainName[:maxSessionName-7]
 	}
 	suf, ok := strings.CutPrefix(n, base+"-")
-	if !ok || len(suf) != 6 {
+	if !ok || (len(suf) != 6 && len(suf) != 8) {
+		// 6 hex is this release's generation suffix; 8 hex is the suffix
+		// 0.8.18 and earlier minted (shortHash): a genuine leftover of an
+		// older Wakil must still be recognised after an upgrade.
 		return false
 	}
 	for _, c := range suf {

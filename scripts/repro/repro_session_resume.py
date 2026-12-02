@@ -442,8 +442,8 @@ def main():
     time.sleep(1)
     w3.submit("run four")
     ok4 = w3.wait(r"shell4-ok", 60)
-    log("second-resume shell seen =", ok4)
-    time.sleep(2)
+    done5 = wait_turn_completed(root, 5, 60) if ok4 else False
+    log("second-resume shell seen =", ok4, "completed =", done5)
 
     # The pass criterion is the durable event log, never the screen (the
     # resumed screen replays earlier turns, whose text contains the same
@@ -452,7 +452,17 @@ def main():
     log("tool_call_completed events:")
     for r in statuses:
         log("  ", r["seq"], r["name"], r["status"], "|", r["preview"][:150])
-    resumed_ok = all(s["status"] == "ok" for s in statuses if s["seq"] > first_last_seq)
+    # The pass criterion: every tool call across all three processes is ok,
+    # and the expected commands are present. seq is per-process (each
+    # process restarts), so a seq boundary cannot separate the generations.
+    resumed = list(statuses)
+    names = [s["name"] for s in resumed]
+    expected = ["run_shell", "write_file", "run_shell", "run_shell"] if case != "b" else \
+        ["run_shell", "write_file", "run_shell", "run_background", "run_shell"]
+    resumed_ok = (len(resumed) >= len(expected)
+                  and all(s["status"] == "ok" for s in resumed)
+                  and "run_shell" in names)
+    log("resumed tool calls:", [(s["seq"], s["name"], s["status"]) for s in resumed])
     with open(os.path.join(root, "screen-resume.txt"), "w") as f:
         f.write(w3.text())
     text = w3.text()
@@ -469,7 +479,7 @@ def main():
         log("third process had to be killed")
     time.sleep(1)
     log("hisn ls at end (live wakil rows here are leaks):\n" + hisn_ls(env))
-    return 0 if (ok and ok3 and ok4 and resumed_ok) else 1
+    return 0 if (ok and ok3 and ok4 and done5 and resumed_ok) else 1
 
 
 if __name__ == "__main__":

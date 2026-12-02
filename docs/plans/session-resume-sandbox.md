@@ -170,8 +170,9 @@ whose name stays registered. Not provable as the field's second crash.
 ### Block 3 — reconcile and failed-start safety (RC3)
 - `reconcileOneLocked`, dead owner: live + token verified -> `killSession`
   (as today; the stop is audited and keeps the workspace). Live + token
-  mismatch -> record removed, nothing touched. Listed but not live ->
-  record removed, nothing touched (F1: the token cannot be verified on a
+  mismatch -> **record kept**, nothing touched; the error gives
+  `hisn stop --session <id>` (0.8.19, C2). Listed but not live -> record
+  removed, nothing touched (F1: the token cannot be verified on a
   non-live session; nothing is killed). Unverifiable -> error, record
   kept. No branch calls `hisn kill` by id without a token proof.
 - `abortStartLocked`: `killStaleDir` (`hisn kill --session <chat id>`,
@@ -261,12 +262,13 @@ no creator pid (F7).
 | Owner record | Owner process | Session under the chat id/name | Action |
 |---|---|---|---|
 | present | dead (pid gone or start time changed) | live, token verified | STOP by exact id (`hisn stop`, then `kill` only with the token re-read); record removed; fresh start under a new generation name |
-| present | dead | live, token MISMATCH | nothing stopped; record removed; error names the id and the exact `hisn stop --session <id>` |
+| present | dead | live, token MISMATCH | nothing stopped; **record kept**; error names the session and gives `hisn stop --session <id>` (so no later start adopts it) |
 | present | dead | listed but NOT live | nothing stopped (token unprovable, F1); record removed; fresh start (hisn replaces the stopped dir; new name avoids the registry) |
 | present | dead | not listed, directory absent | fresh start |
 | present | ALIVE, another instance | any | no stop, no adopt; `ErrSessionInUse` naming pid and instance |
 | present | alive, SAME instance | live | adopt (existing 0.4.1 path; token verified first — test added) |
-| absent | — | any session with the chat's id | no stop, no adopt; error names the session and gives `hisn stop --session <id>` |
+| absent | — | live or transitional session with the chat's id | no stop, no adopt; error names the session and gives `hisn stop --session <id>` |
+| absent | — | ENDED session under the chat id | replaced only when provably a Wakil leftover of this chat (Wakil hostname + generation name); otherwise refused with `hisn kill --session <id>` (`stop` on an ended session is a no-op) |
 
 Rule: STOP only on the first row. Everything else either starts fresh
 without touching the old session or errors with the manual command.

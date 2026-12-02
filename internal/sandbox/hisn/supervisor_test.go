@@ -1050,7 +1050,7 @@ func TestStaleForeignPolicyDirNotDeleted(t *testing.T) {
 	dir := plantStale(t, fe, "chat-fp")
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte("hostname = 'someone-else'\n"), 0o600)
 	err := b.Start(ctxT(t), sandbox.Session{ID: "chat-fp", HostCwd: fe.cwd})
-	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn stop --session chat-fp") {
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn kill --session chat-fp") {
 		t.Fatalf("a foreign stale directory under our chat id must be refused with the manual command, got %v", err)
 	}
 	if _, serr := os.Stat(dir); serr != nil {

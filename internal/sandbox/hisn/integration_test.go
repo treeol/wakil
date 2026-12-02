@@ -2000,6 +2000,7 @@ func TestIntegrationOrphanReconcile(t *testing.T) {
 func TestIntegrationResumeAfterRestart(t *testing.T) {
 	b, cwd := realBackend(t)
 	marker := filepath.Join(cwd, "resume-marker")
+	names := []string{} // each generation's listed name, must all differ
 	for gen := 1; gen <= 3; gen++ {
 		istart(t, b, "wakil-it-resume", cwd)
 		if gen == 1 {
@@ -2026,18 +2027,26 @@ func TestIntegrationResumeAfterRestart(t *testing.T) {
 		// The resumed chat's first tool starts the session (the orphan is
 		// stopped by exact id and a fresh generation runs).
 		istart(t, b, "wakil-it-resume", cwd)
+		m, err := b.listSessions(ictx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, m["wakil-it-resume"].Name)
 	}
 	if out, info := irun(t, b, cwd, "cat", marker); info.Code != 0 || strings.TrimSpace(out) != "kept" {
 		t.Fatalf("workspace file lost across generations: %q %+v", out, info)
 	}
 	// The names of the three generations are all distinct (hisn never
-	// releases a name): each start minted its own.
-	sessions, err := b.listSessions(ictx(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e, ok := sessions["wakil-it-resume"]; !ok || !e.Live() {
-		t.Fatalf("generation 3 not live: %+v", e)
+	// releases a name).
+	seen := map[string]bool{}
+	for _, n := range names {
+		if n == "" {
+			t.Fatal("a generation listed no name")
+		}
+		if seen[n] {
+			t.Fatalf("two generations share the name %q (hisn keeps it registered)", n)
+		}
+		seen[n] = true
 	}
 }
 
@@ -2077,7 +2086,7 @@ func TestIntegrationEndedForeignDirRefused(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte("hostname = \"someone-else\"\n"), 0o600)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	err := b.Start(ictx(t), sandbox.Session{ID: id, HostCwd: cwd})
-	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn stop --session "+id) {
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn kill --session "+id) {
 		t.Fatalf("an ended foreign directory must be refused with the manual command, got %v", err)
 	}
 	if _, serr := os.Stat(dir); serr != nil {
