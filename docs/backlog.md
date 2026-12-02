@@ -1,0 +1,40 @@
+# docs/backlog.md — consolidated open points, 0.8.15–0.8.18
+
+One line per open point, with the plan file:line where it was recorded.
+The source plan files are unchanged; this file only collects what they
+leaves open. Lines are short on purpose — the full context lives in the
+cited plan.
+
+## 0.8.15
+
+- The socket-dir shape depends on hisn 0.6.7 exposing a workspace subdir to services (the fake and integration tests verify it on the testbed; nothing is guessed). `docs/plans/0.8.15.md:502-506`.
+- `XDG_RUNTIME_DIR` inside the sandbox is hisn-computed; if unset, the fallback `/tmp/wakil-$UID` is private (`backend.go:369`), so the runtime-dir half of Block 2 depends on hisn exposing the chosen dir. `docs/plans/0.8.15.md:507-512`.
+- `allowed_signers` travels via `GIT_CONFIG_*` env (public, one line, verified); if `%G?` still SKIPs it is reported as SKIP with the reason, never pulling private material. `docs/plans/0.8.15.md:513-517`.
+- Go 1.27.4 may flag new vet/lint findings (deadcode, govulncheck stdlib baseline, golangci-lint built with an older Go); they are fixed in Block 3, not waived; the Dockerfile digest must be the multi-arch index digest and the tag must exist. `docs/plans/0.8.15.md:518-524`.
+- `do_capture` does not pass `remote_env`, so it sets no `GOMODCACHE`; go inside the capture script would land the toolchain in `~/go`, outside the allowed tree (checked before Block 5). `docs/plans/0.8.15.md:525-528`.
+- `TestSelectionWheelMidDrag` may be a genuine flaky under `-race` load; a flaky entry requires the CI failure log line plus a reproduction. `docs/plans/0.8.15.md:529-531`.
+- Gate cost: sequential gates are long; each is bounded by `-p 2` and a timeout, never overlapping; the first full `host_verify` runs only after Block 2 so the TMPDIR socket problem cannot produce spurious failures. `docs/plans/0.8.15.md:532-535`.
+- hisn could offer a prune scoped to the caller's runtime root (a hisn issue, not a Wakil one — Wakil stops only sessions it started, by exact id; dead dirs accumulate until the user runs `hisn ls --prune` by hand). `docs/plans/0.8.15.md:1196`.
+
+## 0.8.16
+
+- The `internal/trace` writer's partial-write handling may have been masked by go1.26.11's signal handling; go1.27.4 makes it consistent. `docs/plans/0.8.16.md:110-111`.
+- The release guard job uses the GitHub API with `GITHUB_TOKEN`; it needs the `actions: read` and `checks: read` permissions. `docs/plans/0.8.16.md:112-113`.
+
+## 0.8.17
+
+- Go toolchain: `Dockerfile`/`AGENTS.md` v2.11.1 lint pins are out of scope (noted as an open point). `docs/plans/0.8.17.md:129` (row 5).
+- The harness must install the pinned golangci-lint user-local under `/home/valon/wakil/bin` (the item shipped in 0.8.17; re-confirm the pin version matches everywhere). `docs/plans/0.8.17.md:89`.
+- Last-measurement review is an open point (A.10). `docs/plans/0.8.17.md:301`.
+- A.10 open points (the section's list; per-item state is in the plan). `docs/plans/0.8.17.md:317`.
+- `/mashura level` as a literal subcommand (e.g. `/mashura level <level>`) is not implemented and not requested by any spec; the shipped semantics are `/mashura <level>` (if the operator wants the alias, it is one `case "level":` in `mashura_command.go`). `docs/plans/0.8.17.md:418`, `:493-496`.
+- The burned v3 bench key remains in git history at `b8295798` (deleted from HEAD at 0.8.17, seed rotated, so it no longer scores); history is not rewritten. If the threat model includes repo-clone readers, that is an operator call. `docs/plans/0.8.17.md:497`.
+- The v2.15.0 docker build has still not run (`[inferred — confirm]` in §A.11); the release's sandbox-image job is the first build of that digest. `docs/plans/0.8.17.md:499`.
+- Rotated-total reading feature (the runner-side `180d467` commit): staying OUT of 0.8.17 on the operator's call, and the 0.8.17 plan carries it as a future-block candidate with no decision. `docs/plans/0.8.17.md:463-464`, `:748`.
+- The smoke-build of the distros, the deferred docker-posts-mount gate, and the v2.15.0 docker image build were all unrun at 0.8.17 (first-run-of-that-digest, watch item, not a release blocker). `docs/plans/0.8.17.md:159` (Smoke/A.11 rows), `:491` (B8 note).
+
+## 0.8.18
+
+- The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry including plain ctl execs; a hisn change to that list would silently move probes to the "unknown" path. `docs/plans/0.8.18.md` (Block 1 plan, liveness rule) and Session 2 C1 (`:271` open risks).
+- A fleet of quiet live execs probes once per `waitIdle` interval each; the 10 s bound limits each probe, not the aggregate rate. `docs/plans/0.8.18.md:271` (open risks).
+- `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test): whether the "lost" verdict crosses the normal-exit window needs hisn-side confirmation on the testbed (the fake holds the conn; the race is documented, not proven here). `docs/plans/0.8.18.md` Session 2 test list.

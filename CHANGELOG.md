@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.18] - 2026-12-02
+
+Upgrading from 0.8.17, in short (details below):
+
+- **Exec wait no longer kills silent-but-live processes.** The previous
+  release's watchdog stopped any exec that produced no output for 90 s —
+  killing legitimate quiet processes (an idle LSP server, a quiet build,
+  `sleep 150`, long tests without output). The decision rule is now
+  liveness: after one idle interval with no output and no exit line, Wait
+  asks hisn whether the exec is still reported as running (a fresh-conn
+  `sessioninfo` probe — hisn 0.6.7 `supervisor.rs:2415` lists every exec
+  of the exec table, plain ctl execs included; `execstatus` is
+  detached-only and always `E_NOT_FOUND` for ctl execs, so it is never
+  used). A live exec is kept waiting with no limit and is never
+  signalled by the watchdog. The wait is given up only when liveness
+  fails — the connection is closed or erroring, the session is gone, or
+  hisn no longer reports the exec as live with no exit line arrived —
+  which returns the recorded `Lost` outcome. Any probe error or a
+  timed-out query counts as "unknown", never as death, and is retried on
+  the next interval. See `docs/hisn-ctl.md` §3.
+- **Review pass over 0.8.14–0.8.18.** Docs were checked against the code
+  for every feature shipped since 0.8.13 (detached exec and journal wait
+  `--kind`; the kvr runtime-dir socket and the no-create rule for
+  `XDG_RUNTIME_DIR`; `runtimeRoots` mirroring hisn `pick_root`; no
+  automatic `hisn prune`; the trace drop marker and partial-line
+  tolerance; Landlock ABI from `hisn check`; the release guard; the
+  signed-commits check with the pinned web-flow key; the sqlite
+  `busy_timeout` and backoff; the TUI fixes; the exec liveness rule
+  above) — `docs/hisn-ctl.md` gained the liveness paragraph, and the open
+  points from the 0.8.15–0.8.18 plans are consolidated into
+  `docs/backlog.md` (no old plan file was deleted or edited beyond the
+  session record). Dead code found by `deadcode` (`copyGate.lastTime`,
+  left over from the probe switch) was removed; `scripts/known_flaky.txt`
+  stays empty (each candidate was root-caused or excluded from race
+  builds, never listed), and the Go / golangci-lint / hisn-floor pins
+  agree everywhere (`scripts/check_go_version_pins.sh` passes).
+
+No configuration key was added or removed. `context_modules` stays `"off"`
+by default and, with it off, the tool array and system prompt are
+byte-identical to 0.8.17. `MinHisnVersion` is still 0.6.7.
+
+### Fixed
+
+- `ctlExecHandle.Wait` no longer stops silent-but-live execs after 90 s.
+  The silence-kill policy and its TERM/KILL sequence are removed from the
+  watchdog (the caller cancel/Kill paths keep their real status); the
+  `TestCtlWaitIdleSilentExecStoppedAfterBudget` test is replaced by
+  `TestCtlWaitIdleSilentLiveExecNotStopped` (silent but live across
+  several idle intervals, never signalled), plus interactive and
+  unknown-probe tests. The wedge test (connection held, no exit line,
+  process gone) stays and now finishes through liveness failure.
+- Dead-code cleanup from the same pass: `copyGate.lastTime` in
+  `internal/sandbox/hisn/exec.go` (its only caller was removed when the
+  probe schedule switched to a deadline) is deleted; the
+  `deadcode_allow.txt` entries were re-reviewed and all still hold.
+
+### Added
+
+- `docs/backlog.md`: the consolidated open points from
+  `docs/plans/0.8.15.md` through `docs/plans/0.8.18.md`, one line each
+  with the source file:line. The old plan files are unchanged.
+
 ## [0.8.17] - 2026-11-30
 
 Upgrading from 0.8.16, in short (details below):

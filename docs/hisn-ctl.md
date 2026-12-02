@@ -96,6 +96,19 @@ States: `launching` (line sent, no response) → `running` (response has
 - **EOF / transport error before exit line**: `Lost=true` (transport
   failure); session death is **not** inferred from the conn — only Wakil's
   own `hisn ls` probe marks the session dead, as today.
+- **Wait's liveness probe (0.8.18):** after one idle interval
+  (`waitIdle`, 90 s) with no output and no exit line, `Wait` probes hisn's
+  live view. A silent but live exec is NEVER signalled: while hisn still
+  reports it as running (a fresh-conn `sessioninfo` probe — hisn 0.6.7
+  `supervisor.rs:2415` lists every `exec_table` entry, plain ctl execs
+  included; `execstatus` is detached-only and always `E_NOT_FOUND` for ctl
+  execs) the wait continues with no limit. The wait is given up only when
+  liveness fails: the connection is closed or erroring, the session is
+  gone, or hisn no longer reports the exec as live with no exit line
+  arrived — then only the exec connection is closed (`CloseConn`, never
+  `Close`), and the outcome is the recorded `Lost` latch (exit 125). A
+  liveness query that hangs is bounded (10 s); a timed-out query counts
+  as unknown, never as death, and is retried on the next interval.
 - **`{"exit":{"lost":true}}` / malformed exit**: `Lost=true`.
 - **Wait returns** after the terminal state AND the copiers finished (or a
   2 s drain bound, the WaitDelay analogue), so a background child holding

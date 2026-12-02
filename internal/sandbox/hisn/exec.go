@@ -857,14 +857,6 @@ func (e *ctlExecHandle) lostInProbe() bool {
 	}
 }
 
-// lastTime is the wall-clock time of the last copier write. A forward
-// wall-clock jump cannot fire a probe early: the watchdog requires a full
-// idle interval of monotonic time since start, so output progress only
-// ever postpones a probe.
-func (g *copyGate) lastTime() time.Time {
-	return time.Unix(0, g.last.Load())
-}
-
 func (e *ctlExecHandle) finish() {
 	// Close only the connection: closing a kept read end would DISCARD output
 	// still buffered in its pipe (the exit line routinely arrives before the
