@@ -260,26 +260,32 @@ func (f *e2eFakeServer) requests() [][]byte {
 
 // e2e is one running TUI instance driven through runTUI.
 type e2e struct {
-	t        *testing.T
-	cfg      config.Config
-	workdir  string
-	server   *e2eFakeServer
-	prog     *tea.Program
-	exited   chan struct{}
-	code     int
-	inWrite  *os.File
-	out      *e2eBuffer
-	stdoutLa *e2eBuffer
-	stderrLa *e2eBuffer
-	origOut  *os.File
-	origErr  *os.File
-	root     string
-	xdgData  string
-	sessions string
-	cfgPath  string
-	done     sync.Once
-	storeMu  sync.Mutex
-	evStore  *sqlstore.SQLiteStore
+	t       *testing.T
+	cfg     config.Config
+	workdir string
+	server  *e2eFakeServer
+	prog    *tea.Program
+	exited  chan struct{}
+	// ready is closed exactly once when the async bootstrap swaps the
+	// loading model for the real one (tuiHooks.onSwap). Keys written after
+	// it is closed are handled by the real model; before it, the loading
+	// model swallows Enter.
+	ready     chan struct{}
+	readyOnce sync.Once
+	code      int
+	inWrite   *os.File
+	out       *e2eBuffer
+	stdoutLa  *e2eBuffer
+	stderrLa  *e2eBuffer
+	origOut   *os.File
+	origErr   *os.File
+	root      string
+	xdgData   string
+	sessions  string
+	cfgPath   string
+	done      sync.Once
+	storeMu   sync.Mutex
+	evStore   *sqlstore.SQLiteStore
 }
 
 func startE2E(t *testing.T, opts e2eOpts) *e2e {
@@ -381,6 +387,7 @@ func startE2E(t *testing.T, opts e2eOpts) *e2e {
 		cfgPath:  cfgPath,
 		server:   srv,
 		exited:   make(chan struct{}),
+		ready:    make(chan struct{}),
 		out:      &e2eBuffer{tee: opts.tee},
 		stdoutLa: &e2eBuffer{},
 		stderrLa: &e2eBuffer{},
@@ -411,6 +418,9 @@ func startE2E(t *testing.T, opts e2eOpts) *e2e {
 			tea.WithOutput(e.out),
 		},
 		beforeBootstrap: func() { time.Sleep(opts.bootDelay) },
+		onSwap: func() {
+			e.readyOnce.Do(func() { close(e.ready) })
+		},
 		onProgram: func(prog *tea.Program) {
 			e.prog = prog
 			if opts.onProgramFn != nil {
@@ -534,6 +544,23 @@ func (e *e2e) waitExit(d time.Duration) bool {
 		return true
 	case <-time.After(d):
 		return false
+	}
+}
+
+// waitReady waits until the async bootstrap has swapped the loading model
+// for the real one. Until then the loading model renders the same
+// placeholder but ignores Enter (internal/tui/loading.go), so a command
+// submitted before this point can be silently swallowed. Fails fast if
+// the program exits before the swap (bootstrap error path).
+func (e *e2e) waitReady(d time.Duration) {
+	e.t.Helper()
+	select {
+	case <-e.ready:
+		return
+	case <-e.exited:
+		e.t.Fatalf("program exited before the real TUI model was installed\n%s", e.tail(1000))
+	case <-time.After(d):
+		e.t.Fatalf("timed out waiting for the real TUI model (bootstrap swap)\n%s", e.tail(1000))
 	}
 }
 
