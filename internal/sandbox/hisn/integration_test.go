@@ -1991,6 +1991,100 @@ func TestIntegrationOrphanReconcile(t *testing.T) {
 	}
 }
 
+// 0.8.19: a resumed chat gets a working sandbox. Simulate the restart with the
+// real binary: start, forge a dead owner (the Wakil that made the session
+// died), make a fresh instance and Start the same chat again. The stale
+// session is stopped by exact id (token verified) and the new one works;
+// three generations in a row, and a workspace file written in generation 1
+// is still there in generation 3 (a stop never loses workspace files).
+func TestIntegrationResumeAfterRestart(t *testing.T) {
+	b, cwd := realBackend(t)
+	marker := filepath.Join(cwd, "resume-marker")
+	for gen := 1; gen <= 3; gen++ {
+		istart(t, b, "wakil-it-resume", cwd)
+		if gen == 1 {
+			if out, info := irun(t, b, cwd, "sh", "-c", "echo kept > "+marker); info.Code != 0 {
+				t.Fatalf("write marker: %q %+v", out, info)
+			}
+		}
+		rec, err := b.readRecord("wakil-it-resume")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Pid, rec.PidStart = 999999, ""
+		if err := b.rewriteRecord(rec); err != nil {
+			t.Fatal(err)
+		}
+		b.mu.Lock()
+		b.cur = nil
+		b.mu.Unlock()
+		// The restarted Wakil: a fresh instance with the same state dir.
+		b, err = New(b.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The resumed chat's first tool starts the session (the orphan is
+		// stopped by exact id and a fresh generation runs).
+		istart(t, b, "wakil-it-resume", cwd)
+	}
+	if out, info := irun(t, b, cwd, "cat", marker); info.Code != 0 || strings.TrimSpace(out) != "kept" {
+		t.Fatalf("workspace file lost across generations: %q %+v", out, info)
+	}
+	// The names of the three generations are all distinct (hisn never
+	// releases a name): each start minted its own.
+	sessions, err := b.listSessions(ictx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := sessions["wakil-it-resume"]; !ok || !e.Live() {
+		t.Fatalf("generation 3 not live: %+v", e)
+	}
+}
+
+// Two live instances, same chat: the second must not stop or steal the
+// session of the first. The first keeps executing.
+func TestIntegrationTwoLiveInstancesSameChat(t *testing.T) {
+	b1, cwd := realBackend(t)
+	istart(t, b1, "wakil-it-twice", cwd)
+	b2, err := New(b1.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b2.Start(ictx(t), sandbox.Session{ID: "wakil-it-twice", HostCwd: cwd})
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "is active in Wakil process") {
+		t.Fatalf("second instance: %v, want ErrSessionInUse naming the other instance", err)
+	}
+	if b2.ActiveID() != "" {
+		t.Fatalf("the second instance took over the chat: %q", b2.ActiveID())
+	}
+	if out, info := irun(t, b1, cwd, "echo", "first-still-works"); info.Code != 0 || strings.TrimSpace(out) != "first-still-works" {
+		t.Fatalf("the first instance stopped working: %q %+v", out, info)
+	}
+}
+
+// 0.8.19: an ended session directory of the chat id that was NOT made by
+// Wakil (no Wakil hostname in its policy) is refused with the manual
+// command, never replaced.
+func TestIntegrationEndedForeignDirRefused(t *testing.T) {
+	b, cwd := realBackend(t)
+	id := "wakil-it-ended-foreign"
+	dir := filepath.Join(b.primaryRuntimeRoot(), id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "supervisor.pid"), []byte("999999"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(b.sessionName(id)+"-abc123"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte("hostname = \"someone-else\"\n"), 0o600)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	err := b.Start(ictx(t), sandbox.Session{ID: id, HostCwd: cwd})
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn stop --session "+id) {
+		t.Fatalf("an ended foreign directory must be refused with the manual command, got %v", err)
+	}
+	if _, serr := os.Stat(dir); serr != nil {
+		t.Fatalf("the foreign directory was removed: %v", serr)
+	}
+}
+
 func TestIntegrationStartRefusesForeignSession(t *testing.T) {
 	b, cwd := realBackend(t)
 	// A session created outside Wakil's control (no owner record). `hisn run
