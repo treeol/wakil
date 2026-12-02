@@ -249,7 +249,29 @@ whose name stays registered. Not provable as the field's second crash.
   fresh chat pays the lazy start when it is detached — to be shown by the
   Block 1 test and the case-a driver run.
 
-## 7. Open risks
+## 7. Ownership marker and the stop/reattach decision table (C2 artefact)
+
+Ownership marker: the Wakil owner record (`<StateDir>/sessions/<chat>.json`):
+creator pid + `/proc` start time, instance token, session name. Proof
+that a hisn session belongs to the record: the token appears as the
+session's hostname, read through `hisn inspect` (live) or from the
+directory's `policy.resolved.toml` (live or stopped). hisn itself exposes
+no creator pid (F7).
+
+| Owner record | Owner process | Session under the chat id/name | Action |
+|---|---|---|---|
+| present | dead (pid gone or start time changed) | live, token verified | STOP by exact id (`hisn stop`, then `kill` only with the token re-read); record removed; fresh start under a new generation name |
+| present | dead | live, token MISMATCH | nothing stopped; record removed; error names the id and the exact `hisn stop --session <id>` |
+| present | dead | listed but NOT live | nothing stopped (token unprovable, F1); record removed; fresh start (hisn replaces the stopped dir; new name avoids the registry) |
+| present | dead | not listed, directory absent | fresh start |
+| present | ALIVE, another instance | any | no stop, no adopt; `ErrSessionInUse` naming pid and instance |
+| present | alive, SAME instance | live | adopt (existing 0.4.1 path; token verified first — test added) |
+| absent | — | any session with the chat's id | no stop, no adopt; error names the session and gives `hisn stop --session <id>` |
+
+Rule: STOP only on the first row. Everything else either starts fresh
+without touching the old session or errors with the manual command.
+
+## 8. Open risks
 - A live stale session of a chat whose owner record is lost can never be
   adopted or stopped by Wakil (by design): manual `hisn stop`, stated in the
   error.

@@ -68,6 +68,36 @@ func TestGenerationNameStaysWithinTheCap(t *testing.T) {
 	}
 }
 
+// A long chat id: the generation suffix replaces the name's tail, so the
+// recorded name is NOT plain+"-"+suffix. The leftover marker must judge
+// that shape too (0.8.19: a resumed chat with a long id was refused as a
+// foreign session until this matched generationName).
+func TestWakilLeftoverMarkerMatchesTruncatedGenerationName(t *testing.T) {
+	b, fe := openFake(t)
+	plain := b.sessionName("01234567-89ab-cdef-0123-456789abcdef-long-chat-id")
+	if len(plain)+7 <= maxSessionName {
+		t.Fatalf("test needs a plain name that overflows the cap with its suffix, got %d chars", len(plain))
+	}
+	dir := filepath.Join(fe.rt(), "long-chat")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte(`hostname = "wakil-0123456789abcdef"`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(generationName(plain, "ffffffffffffffffffffffffffffffff")), 0o600)
+	if !b.dirIsWakilLeftoverOf("long-chat", plain) {
+		t.Fatalf("a Wakil generation name of this chat was not recognised: plain %q, dir name %q", plain, generationName(plain, "ffffffffffffffffffffffffffffffff"))
+	}
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte("wakil-someone-else-abc123"), 0o600)
+	if b.dirIsWakilLeftoverOf("long-chat", plain) {
+		t.Fatal("a foreign name was taken for a Wakil leftover")
+	}
+	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte(`hostname = "someone-else"`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(generationName(plain, "ffffffffffffffffffffffffffffffff")), 0o600)
+	if b.dirIsWakilLeftoverOf("long-chat", plain) {
+		t.Fatal("a foreign hostname was taken for a Wakil leftover")
+	}
+}
+
 func TestSessionIsCreatedByNameAndAddressedByID(t *testing.T) {
 	fe := newFakeEnv(t)
 	b, err := openWith(t, fe, func(o *Options) { o.ProjectKey = "projkey0123456789" })

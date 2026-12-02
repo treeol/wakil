@@ -507,22 +507,25 @@ func TestReconcileLiveOwnerUntouched(t *testing.T) {
 func TestReconcileIDReuseNotKilled(t *testing.T) {
 	fe := newFakeEnv(t)
 	b, _ := Open(ctxT(t), fe.options())
-	// Dead owner's record exists, but the id now belongs to a foreign session
-	// (token mismatch): the foreign session must survive, the record is dropped.
+	// Dead owner's record, but the id now belongs to a LIVE foreign session
+	// (token mismatch). It must survive, and — 0.8.19 — the record is KEPT
+	// so no later Start adopts the foreign session; the error carries the
+	// manual command (reconcile runs at startup; the error reaches diag).
 	rec := record{ID: "reused", Pid: 999999, Token: newToken(), Cwd: fe.cwd, Started: true}
 	_ = os.MkdirAll(b.sessionsDir(), 0o700)
 	if err := b.createRecord(rec); err != nil {
 		t.Fatal(err)
 	}
 	fe.addForeignSession("reused")
-	if err := b.Reconcile(ctxT(t)); err != nil {
-		t.Fatal(err)
+	err := b.Reconcile(ctxT(t))
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn stop --session reused") {
+		t.Fatalf("reconcile of a reused id: %v, want ErrSessionInUse with the manual command", err)
 	}
 	if !contains(fe.sessionIDs(), "reused") {
 		t.Fatal("reconcile killed a reused id that is not our instance")
 	}
-	if len(b.listRecordIDs()) != 0 {
-		t.Error("stale record kept")
+	if len(b.listRecordIDs()) != 1 {
+		t.Error("the owner record was dropped: a later Start could adopt the foreign session")
 	}
 }
 

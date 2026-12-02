@@ -780,6 +780,11 @@ func TestSupervisorStdioIsDevNull(t *testing.T) {
 
 // ---- stale handling ----
 
+// plantStale lays down a dead leftover directory of a WAKIL session: a
+// supervisor pid file and socket that answer nothing, plus the two
+// markers a real Wakil session leaves (its name and the resolved policy
+// with a Wakil instance hostname). Without them the directory is not
+// provably a Wakil leftover of the chat and a Start refuses it (0.8.19).
 func plantStale(t *testing.T, fe *fakeEnv, id string) string {
 	t.Helper()
 	dir := filepath.Join(fe.rt(), id)
@@ -788,6 +793,8 @@ func plantStale(t *testing.T, fe *fakeEnv, id string) string {
 	}
 	_ = os.WriteFile(filepath.Join(dir, "sup.pid"), []byte("1"), 0o600) // fake: a supervisor session that is not live
 	_ = os.WriteFile(filepath.Join(dir, "control.sock"), nil, 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte("wakil-key-"+id+"-abcdef"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte(`hostname = "wakil-0123456789abcdef"`), 0o600)
 	return dir
 }
 
@@ -798,6 +805,9 @@ func TestStartReplacesStaleDirOfThisChat(t *testing.T) {
 	t.Cleanup(func() { SetDiagnostics(old) })
 	b, fe := openFake(t)
 	stale := plantStale(t, fe, "chat-s")
+	// The leftover's name is this chat's generation name (the marker a real
+	// Wakil session leaves): plain name + generation suffix.
+	_ = os.WriteFile(filepath.Join(stale, "name"), []byte(b.sessionName("chat-s")+"-abcdef"), 0o600)
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "chat-s", HostCwd: fe.cwd}); err != nil {
 		t.Fatalf("a stale directory of this chat blocked the start: %v", err)
 	}
@@ -1031,22 +1041,20 @@ func TestStalledLogDoesNotWedgeSupervisorNorDelayCleanup(t *testing.T) {
 }
 
 // A stale directory whose resolved policy names no Wakil instance belongs to
-// somebody else, whatever its id: never replaced.
-// 0.2.1: `hisn run --session-id` replaces a provably STALE directory itself
-// (socket refused AND supervisor pid gone; hisn's own check, fd-relative,
-// runtime-root confined) — Wakil no longer refuses on policy ownership, the
-// token check died with the hand-rolled dir removal. A stale dir of another
-// id is still never touched by a Start for OUR id.
+// somebody else, whatever its id: never replaced, never removed. Wakil asks
+// hisn to replace an ended directory only when it provably is a dead
+// leftover of THIS chat made by Wakil (0.8.19, C2): a foreign policy under
+// our chat id is refused with the manual command, and the directory stays.
 func TestStaleForeignPolicyDirNotDeleted(t *testing.T) {
 	b, fe := openFake(t)
 	dir := plantStale(t, fe, "chat-fp")
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte("hostname = 'someone-else'\n"), 0o600)
-	// 0.2.1: the stale dir (whoever made it) is replaced by `hisn run`.
-	if err := b.Start(ctxT(t), sandbox.Session{ID: "chat-fp", HostCwd: fe.cwd}); err != nil {
-		t.Fatalf("a provably stale directory must be replaced by hisn itself: %v", err)
+	err := b.Start(ctxT(t), sandbox.Session{ID: "chat-fp", HostCwd: fe.cwd})
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn stop --session chat-fp") {
+		t.Fatalf("a foreign stale directory under our chat id must be refused with the manual command, got %v", err)
 	}
-	if out, info := run(t, b, "echo", "ok"); strings.TrimSpace(out) != "ok" || info.Code != 0 {
-		t.Fatalf("replacement session unusable: %q %+v", out, info)
+	if _, serr := os.Stat(dir); serr != nil {
+		t.Fatalf("the foreign stale directory was removed: %v", serr)
 	}
 }
 
