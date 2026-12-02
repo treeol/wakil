@@ -271,6 +271,13 @@ type tuiHooks struct {
 	// beforeBootstrap, when set, runs at the start of the async bootstrap.
 	// Tests use it to make start-up slow; production leaves it nil.
 	beforeBootstrap func()
+	// onSwap, when set, runs on the Bubble Tea event-loop goroutine inside
+	// swapFn immediately before the real model is returned (after
+	// SubscribeLive/StartEventPump). Tests use it as the exact "the real
+	// model is installed; the next key belongs to it" signal, because the
+	// loading model renders the same placeholder but ignores Enter. It must
+	// be non-blocking (a channel close); production leaves it nil.
+	onSwap func()
 }
 
 // runTUI runs the interactive TUI for a loaded, sandbox-resolved config and
@@ -523,6 +530,9 @@ func runTUI(cfg config.Config, resumeID string, hooks tuiHooks) int {
 		}
 		postRunExeClose = done.exe.Close
 
+		if hooks.onSwap != nil {
+			hooks.onSwap()
+		}
 		return model, model.Init()
 	}
 

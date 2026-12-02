@@ -71,3 +71,25 @@ func TestTUIPerfSummaryRealProgram(t *testing.T) {
 		t.Fatalf("log %s lacks per-frame tuiperf lines:\n%.500s", logPath, string(body))
 	}
 }
+
+// TestTUISlowBootExitWaitsForRealModel is the regression test for the
+// loading-model Enter race: the start-up view renders the input
+// placeholder from the first frame, but the loading model ignores Enter
+// until the async bootstrap swaps in the real model
+// (internal/tui/loading.go). A command submitted in that window is
+// silently swallowed. bootDelay widens the window deterministically.
+func TestTUISlowBootExitWaitsForRealModel(t *testing.T) {
+	e := startE2E(t, e2eOpts{bootDelay: 3 * time.Second})
+	e.waitScreen("type a task", 20*time.Second)
+	// The placeholder is on screen, but the real model must not be
+	// installed yet — otherwise this test would not exercise the race.
+	select {
+	case <-e.ready:
+		t.Fatal("real model already installed while boot was delayed; test does not exercise the loading window")
+	default:
+	}
+	e.submit("/exit")
+	if !e.waitExit(10 * time.Second) {
+		t.Fatalf("TUI did not exit on /exit after the real model was ready\n%s", e.tail(1000))
+	}
+}
