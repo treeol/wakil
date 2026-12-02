@@ -1,6 +1,6 @@
 # hisn 0.2.1 control-socket client — design note (final)
 
-> Historical — describes the state as of 0.3.1 (a hisn 0.2.1 design note); superseded by [sandbox-backends.md](sandbox-backends.md) where applicable.
+> Historical — describes the state as of 0.3.1 (a hisn 0.2.1 design note); superseded by [sandbox-backends.md](sandbox-backends.md) where applicable. The final bullet of §3 (the Wait liveness probe) is a 0.8.18 addition, written against the shipped code.
 
 Wakil-side client for the hisn session control socket
 (`$XDG_RUNTIME_DIR/hisn/<id>/control.sock`, fallback `/tmp/hisn-$UID/<id>/control.sock`,

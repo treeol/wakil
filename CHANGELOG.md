@@ -56,8 +56,9 @@ byte-identical to 0.8.17. `MinHisnVersion` is still 0.6.7.
   `TestCtlWaitIdleSilentExecStoppedAfterBudget` test is replaced by
   `TestCtlWaitIdleSilentLiveExecNotStopped` (silent but live across
   several idle intervals, never signalled), plus interactive and
-  unknown-probe tests. The wedge test (connection held, no exit line,
-  process gone) stays and now finishes through liveness failure.
+  unknown-probe tests. The wedge test (the supervisor holds the
+  connection, never sends the exit line, and the exec is no longer
+  reported live) stays and now finishes through liveness failure.
 - Dead-code cleanup from the same pass: `copyGate.lastTime` in
   `internal/sandbox/hisn/exec.go` (its only caller was removed when the
   probe schedule switched to a deadline) is deleted; the
