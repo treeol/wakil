@@ -1991,6 +1991,109 @@ func TestIntegrationOrphanReconcile(t *testing.T) {
 	}
 }
 
+// 0.8.19: a resumed chat gets a working sandbox. Simulate the restart with the
+// real binary: start, forge a dead owner (the Wakil that made the session
+// died), make a fresh instance and Start the same chat again. The stale
+// session is stopped by exact id (token verified) and the new one works;
+// three generations in a row, and a workspace file written in generation 1
+// is still there in generation 3 (a stop never loses workspace files).
+func TestIntegrationResumeAfterRestart(t *testing.T) {
+	b, cwd := realBackend(t)
+	marker := filepath.Join(cwd, "resume-marker")
+	names := []string{} // each generation's listed name, must all differ
+	for gen := 1; gen <= 3; gen++ {
+		istart(t, b, "wakil-it-resume", cwd)
+		if gen == 1 {
+			if out, info := irun(t, b, cwd, "sh", "-c", "echo kept > "+marker); info.Code != 0 {
+				t.Fatalf("write marker: %q %+v", out, info)
+			}
+		}
+		rec, err := b.readRecord("wakil-it-resume")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Pid, rec.PidStart = 999999, ""
+		if err := b.rewriteRecord(rec); err != nil {
+			t.Fatal(err)
+		}
+		b.mu.Lock()
+		b.cur = nil
+		b.mu.Unlock()
+		// The restarted Wakil: a fresh instance with the same state dir.
+		b, err = New(b.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The resumed chat's first tool starts the session (the orphan is
+		// stopped by exact id and a fresh generation runs).
+		istart(t, b, "wakil-it-resume", cwd)
+		m, err := b.listSessions(ictx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, m["wakil-it-resume"].Name)
+	}
+	if out, info := irun(t, b, cwd, "cat", marker); info.Code != 0 || strings.TrimSpace(out) != "kept" {
+		t.Fatalf("workspace file lost across generations: %q %+v", out, info)
+	}
+	// The names of the three generations are all distinct (hisn never
+	// releases a name).
+	seen := map[string]bool{}
+	for _, n := range names {
+		if n == "" {
+			t.Fatal("a generation listed no name")
+		}
+		if seen[n] {
+			t.Fatalf("two generations share the name %q (hisn keeps it registered)", n)
+		}
+		seen[n] = true
+	}
+}
+
+// Two live instances, same chat: the second must not stop or steal the
+// session of the first. The first keeps executing.
+func TestIntegrationTwoLiveInstancesSameChat(t *testing.T) {
+	b1, cwd := realBackend(t)
+	istart(t, b1, "wakil-it-twice", cwd)
+	b2, err := New(b1.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b2.Start(ictx(t), sandbox.Session{ID: "wakil-it-twice", HostCwd: cwd})
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "is active in Wakil process") {
+		t.Fatalf("second instance: %v, want ErrSessionInUse naming the other instance", err)
+	}
+	if b2.ActiveID() != "" {
+		t.Fatalf("the second instance took over the chat: %q", b2.ActiveID())
+	}
+	if out, info := irun(t, b1, cwd, "echo", "first-still-works"); info.Code != 0 || strings.TrimSpace(out) != "first-still-works" {
+		t.Fatalf("the first instance stopped working: %q %+v", out, info)
+	}
+}
+
+// 0.8.19: an ended session directory of the chat id that was NOT made by
+// Wakil (no Wakil hostname in its policy) is refused with the manual
+// command, never replaced.
+func TestIntegrationEndedForeignDirRefused(t *testing.T) {
+	b, cwd := realBackend(t)
+	id := "wakil-it-ended-foreign"
+	dir := filepath.Join(b.primaryRuntimeRoot(), id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "supervisor.pid"), []byte("999999"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(b.sessionName(id)+"-abc123"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte("hostname = \"someone-else\"\n"), 0o600)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	err := b.Start(ictx(t), sandbox.Session{ID: id, HostCwd: cwd})
+	if !errors.Is(err, sandbox.ErrSessionInUse) || !strings.Contains(err.Error(), "hisn kill --session "+id) {
+		t.Fatalf("an ended foreign directory must be refused with the manual command, got %v", err)
+	}
+	if _, serr := os.Stat(dir); serr != nil {
+		t.Fatalf("the foreign directory was removed: %v", serr)
+	}
+}
+
 func TestIntegrationStartRefusesForeignSession(t *testing.T) {
 	b, cwd := realBackend(t)
 	// A session created outside Wakil's control (no owner record). `hisn run
@@ -2322,9 +2425,20 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 	b, cwd := realBackend(t)
 	const id = "wakil-it-restart"
 	istart(t, b, id, cwd)
-	name := b.sessionName(id)
-	if m, err := b.listSessions(ictx(t)); err != nil || m[id].Name != name || !m[id].Live() {
-		t.Fatalf("listing after start: %+v err %v (want name %q live)", m[id], err, name)
+	// The live session's name is this generation's name (0.8.19: hisn never
+	// releases a name, so each generation mints its own), reachable by that
+	// name through the hisn CLI (what attach and a second client use).
+	plain := b.sessionName(id)
+	g1, err := b.listSessions(ictx(t))
+	if err != nil || !g1[id].Live() {
+		t.Fatalf("listing after start: %+v err %v (want live)", g1[id], err)
+	}
+	name1 := g1[id].Name
+	if !strings.HasPrefix(name1, plain+"-") {
+		t.Fatalf("generation 1 name = %q, want %s-<generation>", name1, plain)
+	}
+	if out, err := b.output(ictx(t), false, "ls", "--session", name1); err != nil {
+		t.Fatalf("ls --session %s: %v: %s", name1, err, out)
 	}
 	if err := b.Stop(ictx(t)); err != nil {
 		t.Fatal(err)
@@ -2336,9 +2450,16 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 	if out, info := irun(t, b, "", "sh", "-c", "echo again"); info.Code != 0 || strings.TrimSpace(out) != "again" {
 		t.Fatalf("restarted session unusable: %q %+v", out, info)
 	}
-	// By name too, through the hisn CLI (what attach and a second client use).
-	if out, err := b.output(ictx(t), false, "ls", "--session", name); err != nil {
-		t.Fatalf("ls --session %s: %v: %s", name, err, out)
+	g2, err := b.listSessions(ictx(t))
+	if err != nil || !g2[id].Live() {
+		t.Fatalf("listing after restart: %+v err %v (want live)", g2[id], err)
+	}
+	name2 := g2[id].Name
+	if name2 == name1 {
+		t.Fatalf("generation 2 reused generation 1's name %q (hisn keeps it registered)", name2)
+	}
+	if out, err := b.output(ictx(t), false, "ls", "--session", name2); err != nil {
+		t.Fatalf("ls --session %s: %v: %s", name2, err, out)
 	}
 }
 

@@ -102,6 +102,21 @@ func (w *detachedExecutor) DetachedJournalCursor(ctx context.Context) (int64, er
 	return j.JournalCursor(ctx)
 }
 
+// EnsureSession implements the agent's optional session hook: it starts
+// the bound chat's sandbox session through the wrapped executor's own
+// admission (the lazy start every sandboxed call uses). A wrapped executor
+// without the method (a test double, a worktree child) is a no-op, so the
+// detached start behaves as before.
+func (w *detachedExecutor) EnsureSession(ctx context.Context) error {
+	es, ok := w.Executor.(interface {
+		EnsureSession(ctx context.Context) error
+	})
+	if !ok {
+		return nil
+	}
+	return es.EnsureSession(ctx)
+}
+
 // DetachedStart implements DetachedExecer. Argv is exactly the command the
 // legacy path runs (sh -c semantics preserved); the exit-marker wrapper is
 // NOT applied — the journal exit record is the exit-code carrier.

@@ -244,6 +244,16 @@ HOME_REAL="${HOME:-}"
 
 tmproot="$(mktemp -d)"
 cleanup() {
+  # Keep the per-check logs: copy the temp root into ./.tmp/host-verify-logs-*
+  # (gitignored) before removing it, so a failed check's full output is
+  # readable afterwards. This changes no pass/fail criterion.
+  keepdir="./.tmp/host-verify-logs-$(date +%Y%m%d-%H%M%S)"
+  if mkdir -p "$keepdir" 2>/dev/null; then
+    cp -R "$tmproot/." "$keepdir/" 2>/dev/null || true
+    # Logs at the temp root's top level, if any tool writes there.
+    logcount=$(find "$keepdir" -type f 2>/dev/null | wc -l)
+    echo "per-check logs kept in $keepdir ($logcount files)"
+  fi
   chmod -R u+w "$tmproot" 2>/dev/null || true
   rm -rf "$tmproot" 2>/dev/null || true
   echo ""

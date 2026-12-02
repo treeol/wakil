@@ -310,13 +310,14 @@ hisn run --detach -v --session-id <id> --profile <file> --cwd <hostcwd> --ready-
      start time still matches) and Wakil waits again; a supervisor that still
      lives is an error. A supervisor that could not be tracked is waited on
      through `hisn ls --json` reporting the session over.
-* **Names.** Sessions are created with `--name wakil-<project key>-<chat id>`.
-  From hisn 0.4.1 a `stopped` session keeps its name reserved: `hisn run --name`
-  exits 125 (`name ... is already in use`). `Start` therefore runs
-  `hisn ls --prune` before the spawn whenever a dead (`stopped` or `crashed`)
-  directory has this chat's id or holds its name. The prune is plain
-  `hisn ls --prune`; hisn 0.4.1 also accepts `--name-prefix` to scope it, which
-  Wakil's own prune does not use yet.
+* **Names.** Each session generation is created with its own name,
+  `wakil-<project key>-<chat id>-<6 hex>` (64 characters at most; the
+  suffix replaces the tail for long chat ids). hisn never releases a
+  name: `hisn stop` and `hisn kill` keep it registered and only
+  `hisn ls --prune` frees it, which Wakil never runs. Before 0.8.19 every
+  generation reused the plain name, so the first start after a Wakil
+  restart failed with `hisn run --name` exit 125 (`name ... is already
+  in use`).
 * **A crashed Wakil leaves its session running.** The run process is gone
   before Wakil can die, so nothing ties the supervisor to Wakil. The owner
   record (Wakil's pid and start time) is what lets the next start's Reconcile
@@ -381,29 +382,31 @@ A clash on the *same* id is still caught by `startLocked`.
 
 1. Reconciles a record left by a dead owner; a live owner means the chat is
    active elsewhere (`ErrSessionInUse`).
-2. `hisn ls --json`: if the id is present and **live**, refuse
-   (`session id in use`) — Wakil never adopts or kills a session it did not
-   create; the same if a LIVE session that Wakil did not create already holds
-   the chat's *name* (the refusal names the holder and its clients). If the id is present but not live (`stopped`, `crashed`;
-   v1 `stale`) and no live Wakil owns the chat, it is a dead leftover of this
-   chat id: `hisn run --session-id` replaces it itself and one line is
-   logged. A `crashed` leftover of this id or holding this name is pruned
-   first (`hisn ls --prune` archives it and frees the name, which hisn keeps
-   reserved until then). A `stopped` directory holds its name too (hisn 0.4.1:
-   `name ... is already in use`, exit 125), so a `stopped` leftover is pruned
-   first as well.
+2. `hisn ls --json`: if the id is present and **live** or transitional, refuse
+   (`session id in use`) with the exact `hisn stop --session <id>` command —
+   Wakil never adopts or kills a session it did not create; the same if a
+   LIVE session that Wakil did not create already holds the chat's *name*
+   (the refusal names the holder and its clients). If the id is present but
+   ended (`stopped`, `crashed`; v1 `stale`) and no Wakil owns the chat, it is
+   replaced by `hisn run --session-id` itself (one line is logged) only when
+   it provably is a Wakil leftover of this chat: a Wakil instance hostname in
+   the directory's resolved policy and a generation name of this chat.
+   Anything else under the id is refused with the manual command and left in
+   place. Wakil never prunes.
 3. Creates the owner record with `O_EXCL`: `{pid, pid_start, token, name,
    cwd}` where `token` is a fresh 128-bit hex value.
-4. Spawns the supervisor with `--name wakil-<project key>-<chat id>` (letters,
-   digits, `.`, `_`, `-`; at most 64 characters, a longer name keeps its prefix
-   and ends in a hash) and `session.hostname = "wakil-<token[:16]>"` in the
-   policy, and waits for readiness. Every later `hisn exec`, `grant`,
-   `revoke`, `inspect` and `ls --session` addresses the session by that name.
+4. Spawns the supervisor with `--name wakil-<project key>-<chat id>-<6 hex>`,
+   the suffix derived from this start's token (letters, digits, `.`, `_`,
+   `-`; at most 64 characters: a long name keeps its prefix and ends in the
+   suffix), and `session.hostname = "wakil-<token[:16]>"` in the policy, and
+   waits for readiness. Every later `hisn exec`, `grant`, `revoke`, `inspect`
+   and `ls --session` addresses the session by its id.
 5. Verifies the instance (`hisn inspect --session ID --json` → resolved
    policy contains the token hostname) and marks the record `started`. On
    any failure the session Wakil created is ended through the stop procedure
-   above (identity first), then pruned and its record removed, so a foreign
-   session is never stopped by a failed start.
+   above (identity first) and its record removed; the directory is cleaned by
+   exact id only when it carries this start's token, so a session that is
+   not ours is never stopped or removed by a failed start.
 
 A failed start that left a possibly-running supervisor keeps it in the
 `orphans` list for retry by Start/Stop/Close.
@@ -420,9 +423,10 @@ reported).
 
 After the supervisor is gone, a `live` socket on the id is a replacement by a
 foreign session: left alone and reported. A `stopped` dir is the intended end
-state: it stays for hisn's audit and `hisn ls --prune` (next Start, Reconcile)
-archives and removes it. A `crashed` dir (the supervisor died before it could
-record the stop) is pruned at once, so its name is free.
+state: it stays for hisn's audit; Wakil never prunes. A `crashed` dir (the
+supervisor died before it could record the stop) is removed by exact id only
+when its directory carries this instance's token; a directory that is not
+ours is left alone and reported.
 
 A supervisor that cannot be stopped (uninterruptible sleep) keeps the owner
 record and stays in the `orphans` list; Start/Stop/Close retry it.
@@ -520,20 +524,24 @@ up, so `Pdeathsig` does not reach the supervisor: a Wakil that crashes leaves
 its session running, and step 2 below (the dead owner's record) is what stops
 it at the next start.
 
-1. `hisn ls --prune`: hisn itself archives (`grants.jsonl` and
-   `session.json` to `$XDG_STATE_HOME/hisn/audit/<id>.jsonl`) and removes every
-   provably dead dir, `stopped` or `crashed` (socket refused AND supervisor pid
-   gone or starttime-mismatched, twice 300 ms apart; removal fd-relative,
-   owner-checked, runtime-root confined) and repairs its name index. No live
-   session is touched; no owner record is needed.
-2. Under the lock: for each record whose owner process is gone (pid absent
+Wakil never prunes. Reconcile acts only on records whose owner is provably
+dead, and never on a session without a record:
+
+1. Under the lock: for each record whose owner process is gone (pid absent
    or start time differs) — re-read-and-compare under the lock first, so a
-   session replaced by a new owner is left alone. If the id is absent from
-   `hisn ls`, drop the record. If it is present and the instance token
-   verifies, `hisn stop` (then a KILL signal if it is still served) + wait. If
-   present but unverifiable, keep the
-   record and log. Sessions without a record are never touched. Errors are
-   logged, never fatal.
+   session replaced by a new owner is left alone.
+2. `hisn ls --json`: if the id is absent, drop the record. If it is present
+   and **live** and the instance token verifies (`hisn inspect`), `hisn stop`
+   by exact id (then a KILL signal if it is still served; the token is
+   re-verified before every step) and drop the record. If it is live but the
+   token does not match, the session is not ours: it is never stopped, the
+   record is kept (so no later start adopts it) and the error gives
+   `hisn stop --session <id>`. If it is present but not verifiable, keep the
+   record and log. If it is listed as ended (`stopped`, `crashed`, `stale`),
+   drop the record and leave the directory (the token cannot be verified on
+   a non-live session). A transitional (`creating`, `stopping`) or unknown
+   state keeps the record. Sessions without a record are never touched.
+   Errors are logged, never fatal.
 
 ### Background and interactive processes
 

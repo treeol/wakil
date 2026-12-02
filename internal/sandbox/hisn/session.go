@@ -173,6 +173,21 @@ func (b *Backend) sessionName(id string) string {
 	return sessionName(key, id)
 }
 
+// generationName makes the hisn name of ONE session generation: the chat's
+// plain name plus a suffix from the instance token of this start, so two
+// generations of one chat never share a name (hisn 0.6.7 never releases a
+// name but through prune). The whole stays within maxSessionName: the suffix
+// replaces the tail, it is never appended past the cap.
+func generationName(plain, token string) string {
+	const suffixLen = 1 + 6 // "-" + 6 hex characters
+	sum := sha256.Sum256([]byte(token))
+	suffix := "-" + hex.EncodeToString(sum[:3])
+	if len(plain)+len(suffix) > maxSessionName {
+		return plain[:maxSessionName-suffixLen] + suffix
+	}
+	return plain + suffix
+}
+
 // clientLabel is how this Wakil appears in hisn's per-client audit.
 func (b *Backend) clientLabel() string {
 	if b.opts.ClientLabel != "" {
@@ -350,58 +365,66 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		return nil, err
 	}
 	name := b.sessionName(s.ID)
+	plainName := name
+	token := newToken()
+	name = generationName(plainName, token)
 	// A name is unique per user. A session that Wakil did not create (no owner
 	// record, checked above) and that is live OR being created/stopped holds
-	// it: refuse and say who is in it. A crashed leftover also holds the name
-	// but is pruned below, and so is a stopped one on hisn >= 0.4.1.
-	for _, e := range byName(sessions, name) {
-		if e.ID != s.ID && (e.Live() || e.transitional()) {
-			return nil, fmt.Errorf("%w: hisn session name %q is held by the %s session %s%s", sandbox.ErrSessionInUse, name, e.heldDesc(), e.ID, clientsNote(e))
+	// the chat's plain name or this generation's name: refuse and say who
+	// is in it.
+	for _, n := range []string{plainName, name} {
+		for _, e := range byName(sessions, n) {
+			if e.ID != s.ID && (e.Live() || e.transitional()) {
+				return nil, fmt.Errorf("%w: hisn session name %q is held by the %s session %s%s", sandbox.ErrSessionInUse, n, e.heldDesc(), e.ID, clientsNote(e))
+			}
 		}
 	}
 	var notes []string
 	if ent, taken := sessions[s.ID]; taken {
 		if ent.Live() || ent.transitional() {
-			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil%s", sandbox.ErrSessionInUse, ent.heldDesc(), s.ID, clientsNote(ent))
+			// Not ours (no owner record, checked above): never stopped or
+			// adopted; the error gives the exact manual command (0.8.19).
+			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil%s; to end it run: hisn stop --session %s", sandbox.ErrSessionInUse, ent.heldDesc(), s.ID, clientsNote(ent), s.ID)
 		}
-		// The directory is there and provably over (hisn's own check: socket
-		// refused AND supervisor pid gone or starttime-mismatched): "stopped"
-		// (`hisn stop`, kept for the audit) or "crashed" (v1: "stale"). `hisn
-		// run --session-id` replaces it itself; Wakil only says so in one
-		// line. No live Wakil owns this chat (checked above, under the state
-		// lock), so a dead leftover of this very chat id is replaced, never an
-		// obstacle.
+		if !ent.Ended() {
+			// An unknown state word: not provably over. Nothing is replaced
+			// on a guess; the user decides with the manual command.
+			return nil, fmt.Errorf("%w: hisn session %q is in the unknown state %q and was not created by this Wakil; to end it run: hisn stop --session %s", sandbox.ErrSessionInUse, s.ID, ent.rawState(), s.ID)
+		}
+		// ENDED (stopped/crashed/stale) and no owner record (the restart
+		// case: reconcile removed the dead owner's record). The directory is
+		// replaced — by `hisn run --session-id` itself, nothing is killed —
+		// only when it provably is a dead leftover of THIS chat made by
+		// Wakil: its resolved policy carries a Wakil instance hostname and
+		// its name is a Wakil generation name of this chat (0.8.19, C2). The
+		// remedy for anything else is `hisn kill`: `hisn stop` on an ended
+		// session is a no-op ("already stopped") and leaves the directory in
+		// place (hisn 0.6.7, measured).
+		if !b.dirIsWakilLeftoverOf(s.ID, plainName) {
+			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to remove the stopped session directory run: hisn kill --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
+		}
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
-	// registry (/tmp/hisn-$UID/names.json) until `hisn ls --prune` frees it
-	// (hisn 0.4.1+). Wakil no longer calls `hisn ls --prune` (not scoped to
-	// the caller's root). Removing the stale dir frees it from `ls --json`
-	// but NOT from the name registry. So if a dead dir of this id exists,
-	// suffix the name to make it unique (the old name is stuck in the
-	// registry until the user runs ls --prune manually).
-	root := b.primaryRuntimeRoot()
-	for _, e := range sessions {
-		if e.ID == s.ID && e.Ended() {
-			if dir := e.Dir; dir != "" {
-				_ = os.RemoveAll(dir)
-			}
-			name = name + "-" + shortHash(s.ID)
-		}
-	}
-	staleDir := filepath.Join(root, s.ID)
-	if _, err := os.Stat(staleDir); err == nil {
-		_ = os.RemoveAll(staleDir)
-		name = name + "-" + shortHash(s.ID)
-	}
+	// registry (hisn 0.6.7, measured: `hisn stop` and `hisn kill` both keep
+	// it; only `ls --prune` releases it, and Wakil never prunes). So every
+	// generation of a chat uses a name no earlier generation used: the plain
+	// chat name plus a suffix from THIS start's instance token. Before
+	// 0.8.19 the plain name was reused and hisn refused it with "name is
+	// already in use" — the resumed-chat failure after a Wakil restart.
+	//
+	// A stopped or crashed directory of this id is NOT removed by Wakil:
+	// removal frees nothing (the name stays registered) and can hide a live
+	// session from `hisn ls`. `hisn run --session-id` replaces it itself, as
+	// the note above says.
 
 	startNet := "host"
 	if b.opts.Surface.Network == "open" {
 		startNet = "open"
 	}
-	rec := record{ID: s.ID, Pid: os.Getpid(), PidStart: procStart(os.Getpid()), Token: newToken(), Name: name, Cwd: s.HostCwd, Inst: b.inst, Network: startNet}
+	rec := record{ID: s.ID, Pid: os.Getpid(), PidStart: procStart(os.Getpid()), Token: token, Name: name, Cwd: s.HostCwd, Inst: b.inst, Network: startNet}
 	if err := b.createRecord(rec); err != nil {
 		if errors.Is(err, errSessionInUse) {
 			return nil, fmt.Errorf("%w: %w", sandbox.ErrSessionInUse, err)
@@ -452,6 +475,16 @@ func (b *Backend) adoptLocked(ctx context.Context, r record) (*live, error) {
 		// The session is gone; report it as in-use so startLocked's caller
 		// can retry or report the error.
 		return nil, fmt.Errorf("%w: adopt: session %s is not live", sandbox.ErrSessionInUse, r.ID)
+	}
+	// The id being live says nothing about WHOSE session it is: the token
+	// must match before the session (and later a stop of it) is adopted
+	// (0.8.19, C2). A mismatch is never an adoption.
+	ok, err = b.verifyInstance(ctx, r.ID, r.Token)
+	if err != nil {
+		return nil, fmt.Errorf("%w: adopt: session %s token check failed: %w", sandbox.ErrSessionInUse, r.ID, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: adopt: session %s is not this Wakil's instance", sandbox.ErrSessionInUse, r.ID)
 	}
 	sup := &supervisorProc{
 		stderr:    newRingBuffer(supervisorStderrCap),
@@ -762,12 +795,7 @@ func parentExists(dir string) bool {
 	return err == nil && fi.IsDir()
 }
 
-// shortHash returns the first 8 hex chars of sha256(s). It is used to make
-// a session name unique when the original is held by a dead hisn session.
-func shortHash(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:4])
-}
+// clientLabel is how this Wakil appears in hisn's per-client audit.
 
 // primaryRuntimeRoot is where THIS instance's session directory lives (the
 // first runtime root; hisn uses it for the run that just started).
@@ -1019,14 +1047,81 @@ func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 	if !b.reapSupervisor(sup) {
 		return false
 	}
-	// After the reap the dir is dead by construction (socket refused,
-	// supervisor gone). Wakil cleans up only the session it started, by exact
-	// id — never `hisn ls --prune` (not scoped to the caller's root). `hisn
-	// kill --session` on a stale dir removes it and exits 0 (hisn 0.2.1).
-	if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
+	// After the reap the dir is dead by construction ONLY when this start
+	// created it. `hisn kill --session` kills a LIVE session under that id
+	// (hisn 0.6.7, measured), and after a failed start the id's directory
+	// usually belongs to the OLDER session of this chat, not to anything
+	// this start made (0.8.19, docs/plans/session-resume-sandbox.md F4). So
+	// the directory is cleaned by exact id only when it provably carries
+	// this start's instance token; otherwise it is left alone.
+	if !b.dirCarriesToken(rec.ID, rec.Token) {
+		diagf("hisn: failed start of %s: leaving the session directory in place (it is not the one this start created)\n", rec.ID)
+	} else if err := b.killStaleDir(context.Background(), rec.ID); err != nil {
 		diagf("hisn: failed start of %s: could not clean stale dir: %v\n", rec.ID, err)
 	}
 	b.removeRecord(rec.ID)
+	return true
+}
+
+// dirCarriesToken reports whether the session directory of id carries
+// token as its instance hostname, read from the resolved policy hisn
+// writes at creation (policy.resolved.toml, kept by a stopped session
+// too). A missing or unreadable file is "not ours": nothing is ever
+// signalled or removed on a guess.
+func (b *Backend) dirCarriesToken(id, token string) bool {
+	if token == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(b.primaryRuntimeRoot(), id, "policy.resolved.toml"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(raw), hostnameFor(token))
+}
+
+// dirIsWakilLeftoverOf reports whether the session directory under id is
+// provably a dead leftover of THIS chat made by Wakil: its resolved policy
+// carries a Wakil instance hostname (wakil-<16 hex>) and its recorded name
+// is a Wakil generation name of the chat's plain name (plain or
+// plain-<6 hex>). Anything else — a foreign name, a foreign hostname, an
+// unreadable file — is not ours. Only ended directories are ever judged
+// this way; nothing is signalled on it.
+func (b *Backend) dirIsWakilLeftoverOf(id, plainName string) bool {
+	dir := filepath.Join(b.primaryRuntimeRoot(), id)
+	pol, err := os.ReadFile(filepath.Join(dir, "policy.resolved.toml"))
+	if err != nil {
+		return false
+	}
+	if !strings.Contains(string(pol), `hostname = "wakil-`) {
+		return false
+	}
+	nb, err := os.ReadFile(filepath.Join(dir, "name"))
+	if err != nil {
+		return false
+	}
+	n := strings.TrimSpace(string(nb))
+	if n == plainName {
+		return true
+	}
+	// A generation name is the plain name with a 6-hex suffix; when the
+	// plain name alone would exceed the cap the suffix REPLACES the tail
+	// (generationName). Judge both shapes against the plain name.
+	base := plainName
+	if len(base)+7 > maxSessionName {
+		base = plainName[:maxSessionName-7]
+	}
+	suf, ok := strings.CutPrefix(n, base+"-")
+	if !ok || (len(suf) != 6 && len(suf) != 8) {
+		// 6 hex is this release's generation suffix; 8 hex is the suffix
+		// 0.8.18 and earlier minted (shortHash): a genuine leftover of an
+		// older Wakil must still be recognised after an upgrade.
+		return false
+	}
+	for _, c := range suf {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
 	return true
 }
 
@@ -1092,8 +1187,13 @@ func (b *Backend) stopLocked(ctx context.Context, l *live) error {
 		case "crashed", "stale":
 			// Our supervisor is gone and the dir is dead. Clean it up by
 			// exact id — NOT `hisn ls --prune` (not scoped to the caller's
-			// root). `hisn kill --session` on a stale dir removes it.
-			if err := b.killStaleDir(ctx, l.id); err != nil {
+			// root) — and only when the directory provably carries our
+			// instance token: `hisn kill --session` kills a LIVE session
+			// (hisn 0.6.7), and the id may have been taken by a foreign one
+			// (0.8.19, C2). Not ours: left alone.
+			if !b.dirCarriesToken(l.id, l.token) {
+				diagf("hisn: session %s: leaving the session directory in place (it is not this Wakil's instance)\n", l.id)
+			} else if err := b.killStaleDir(ctx, l.id); err != nil {
 				diagf("hisn: session %s: could not clean stale dir: %v\n", l.id, err)
 			}
 		}
@@ -1201,6 +1301,12 @@ func (b *Backend) reconcileOneLocked(ctx context.Context, r record) error {
 		return err
 	}
 	ent, present := sessions[r.ID]
+	if present && !ent.Live() && !ent.Ended() {
+		// transitional (creating, stopping) or an unknown state word: not
+		// provably over, so the record — the only ownership proof — stays.
+		// The next Start refuses the id as in use (0.8.19, C2).
+		return fmt.Errorf("%w: hisn session %s is %s (not ended); owner record kept", sandbox.ErrSessionInUse, r.ID, ent.rawState())
+	}
 	if !present || !ent.Live() {
 		// Deliberately NOT removing a non-live directory here: unlike Stop, no
 		// supervisor of ours was reaped in this process, so it could belong to a
@@ -1215,8 +1321,10 @@ func (b *Backend) reconcileOneLocked(ctx context.Context, r record) error {
 		return err // unverifiable: keep the record
 	}
 	if !ok {
-		b.removeRecord(r.ID) // the id was reused by a session that is not ours
-		return nil
+		// A LIVE session under the chat id that is not ours (the id was
+		// reused). It is never stopped; the record stays so a later Start
+		// cannot adopt it, and the error gives the manual command.
+		return fmt.Errorf("%w: hisn session %s is live but not this Wakil's instance; to end it run: hisn stop --session %s", sandbox.ErrSessionInUse, r.ID, r.ID)
 	}
 	if err := b.killSession(ctx, r.ID, r.Token); err != nil {
 		return err // keep the record
@@ -1246,8 +1354,14 @@ func (b *Backend) reconcileNamedLocked(ctx context.Context, r record) error {
 		}
 	}
 	// The supervisor is gone: its directory is dead. Clean it up by exact id
-	// — NOT `hisn ls --prune` (not scoped to the caller's root).
-	if err := b.killStaleDir(ctx, r.ID); err != nil {
+	// — NOT `hisn ls --prune` (not scoped to the caller's root) — and only
+	// when the directory provably carries this session's instance token:
+	// `hisn kill --session` kills a LIVE session (hisn 0.6.7), and the id may
+	// have been taken by a foreign one since the named supervisor died
+	// (0.8.19, C2). Not ours: left alone.
+	if !b.dirCarriesToken(r.ID, r.Token) {
+		diagf("hisn: session %s: leaving the session directory in place (it is not this Wakil's instance)\n", r.ID)
+	} else if err := b.killStaleDir(ctx, r.ID); err != nil {
 		diagf("hisn: session %s: could not clean stale dir: %v\n", r.ID, err)
 	}
 	b.removeRecord(r.ID)

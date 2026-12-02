@@ -22,12 +22,32 @@ import (
 	"github.com/treeol/wakil/internal/sandbox"
 )
 
+// ensureDetachedSession starts the sandbox session for the bound chat when
+// the executor offers it, before the first detached call that needs a
+// session (the journal cursor). After a Wakil restart the backend has no
+// active session: without this the cursor read fails with "no active
+// session" and nothing ever starts one, so every later shell command fails
+// the same way (0.8.19, docs/plans/session-resume-sandbox.md RC1). The hook
+// is optional: executors without it (docker, the legacy route, fakes) behave
+// as before.
+func ensureDetachedSession(ctx context.Context, de exec.DetachedExecer) error {
+	es, ok := de.(exec.SessionEnsurer)
+	if !ok {
+		return nil
+	}
+	return es.EnsureSession(ctx)
+}
+
 // runDetachedShellWithDeadline is the detached counterpart of
-// runShellWithDeadline: journal cursor first (before the exec starts), a
-// `starting` record persisted via the serialized SaveSession, then the
-// detached start. The wait then follows the same shape as the legacy
-// path (deadline, then detached at the deadline).
+// runShellWithDeadline: the sandbox session is ensured first, then the
+// journal cursor (before the exec starts), a `starting` record persisted via
+// the serialized SaveSession, then the detached start. The wait then follows
+// the same shape as the legacy path (deadline, then detached at the
+// deadline).
 func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.DetachedExecer, userCmd, rawCommand string, readAction bool, bgID string, n int) string {
+	if err := ensureDetachedSession(ctx, de); err != nil {
+		return "ERROR: sandbox session could not be started (" + err.Error() + ")"
+	}
 	// Cursor BEFORE the exec starts, so it is at or before the exec's
 	// own journal records.
 	cursor, err := de.DetachedJournalCursor(ctx)
@@ -155,6 +175,9 @@ func detachedSessionID(de exec.DetachedExecer) string {
 
 // startDetachedBackground is the run_background detached path.
 func (a *App) startDetachedBackground(ctx context.Context, de exec.DetachedExecer, command, label string, notifyOnExit bool, bgID string) string {
+	if err := ensureDetachedSession(ctx, de); err != nil {
+		return "ERROR: sandbox session could not be started (" + err.Error() + ")"
+	}
 	cursor, err := de.DetachedJournalCursor(ctx)
 	if err != nil {
 		return "ERROR: detached start unavailable (" + err.Error() + ")"

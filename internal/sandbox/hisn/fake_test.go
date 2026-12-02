@@ -510,9 +510,11 @@ func fakeNameOwner(state, name string) string {
 	ents, _ := os.ReadDir(sessRoot(state))
 	for _, e := range ents {
 		d := filepath.Join(sessRoot(state), e.Name())
-		if fakeState(d) == "stopped" {
-			continue
-		}
+		// hisn 0.6.7 (measured, docs/plans/session-resume-sandbox.md F2/F3):
+		// a stopped OR crashed session keeps its name registered until
+		// `hisn ls --prune`; only a pruned (removed) directory releases it.
+		// The fake used to skip stopped sessions here, which hid the
+		// restart bug (a resumed chat reused a name the registry held).
 		if n, _ := os.ReadFile(filepath.Join(d, "name")); strings.TrimSpace(string(n)) == name {
 			return e.Name()
 		}
