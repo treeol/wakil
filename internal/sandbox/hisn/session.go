@@ -173,6 +173,21 @@ func (b *Backend) sessionName(id string) string {
 	return sessionName(key, id)
 }
 
+// generationName makes the hisn name of ONE session generation: the chat's
+// plain name plus a suffix from the instance token of this start, so two
+// generations of one chat never share a name (hisn 0.6.7 never releases a
+// name but through prune). The whole stays within maxSessionName: the suffix
+// replaces the tail, it is never appended past the cap.
+func generationName(plain, token string) string {
+	const suffixLen = 1 + 6 // "-" + 6 hex characters
+	sum := sha256.Sum256([]byte(token))
+	suffix := "-" + hex.EncodeToString(sum[:3])
+	if len(plain)+len(suffix) > maxSessionName {
+		return plain[:maxSessionName-suffixLen] + suffix
+	}
+	return plain + suffix
+}
+
 // clientLabel is how this Wakil appears in hisn's per-client audit.
 func (b *Backend) clientLabel() string {
 	if b.opts.ClientLabel != "" {
@@ -376,32 +391,24 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		notes = append(notes, note)
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
-	// registry (/tmp/hisn-$UID/names.json) until `hisn ls --prune` frees it
-	// (hisn 0.4.1+). Wakil no longer calls `hisn ls --prune` (not scoped to
-	// the caller's root). Removing the stale dir frees it from `ls --json`
-	// but NOT from the name registry. So if a dead dir of this id exists,
-	// suffix the name to make it unique (the old name is stuck in the
-	// registry until the user runs ls --prune manually).
-	root := b.primaryRuntimeRoot()
-	for _, e := range sessions {
-		if e.ID == s.ID && e.Ended() {
-			if dir := e.Dir; dir != "" {
-				_ = os.RemoveAll(dir)
-			}
-			name = name + "-" + shortHash(s.ID)
-		}
-	}
-	staleDir := filepath.Join(root, s.ID)
-	if _, err := os.Stat(staleDir); err == nil {
-		_ = os.RemoveAll(staleDir)
-		name = name + "-" + shortHash(s.ID)
-	}
+	// registry (hisn 0.6.7, measured: `hisn stop` and `hisn kill` both keep
+	// it; only `ls --prune` releases it, and Wakil never prunes). So every
+	// generation of a chat uses a name no earlier generation used: the plain
+	// chat name plus a suffix from THIS start's instance token. Before
+	// 0.8.19 the plain name was reused and hisn refused it with "name is
+	// already in use" — the resumed-chat failure after a Wakil restart.
+	//
+	// A stopped or crashed directory of this id is NOT removed by Wakil:
+	// removal frees nothing (the name stays registered) and can hide a live
+	// session from `hisn ls`. `hisn run --session-id` replaces it itself, as
+	// the note above says.
 
 	startNet := "host"
 	if b.opts.Surface.Network == "open" {
 		startNet = "open"
 	}
-	rec := record{ID: s.ID, Pid: os.Getpid(), PidStart: procStart(os.Getpid()), Token: newToken(), Name: name, Cwd: s.HostCwd, Inst: b.inst, Network: startNet}
+	token := newToken()
+	rec := record{ID: s.ID, Pid: os.Getpid(), PidStart: procStart(os.Getpid()), Token: token, Name: generationName(name, token), Cwd: s.HostCwd, Inst: b.inst, Network: startNet}
 	if err := b.createRecord(rec); err != nil {
 		if errors.Is(err, errSessionInUse) {
 			return nil, fmt.Errorf("%w: %w", sandbox.ErrSessionInUse, err)

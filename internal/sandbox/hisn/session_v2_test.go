@@ -50,6 +50,24 @@ func TestSessionNameIsValidDeterministicAndBounded(t *testing.T) {
 // hisn call addresses it by its ID (the identity the owner record and the
 // browser's argv ownership check are bound to; a name can be released and
 // reused).
+// generationName keeps the 64-character cap: a long chat id gets a shorter
+// tail, never a name past the cap (hisn refuses those).
+func TestGenerationNameStaysWithinTheCap(t *testing.T) {
+	long := sessionName("projkey0123456789", "01234567-89ab-cdef-0123-456789abcdef-extra-long-chat-id")
+	for _, tok := range []string{"00000000000000000000000000000000", "ffffffffffffffffffffffffffffffff"} {
+		n := generationName(long, tok)
+		if len(n) != maxSessionName {
+			t.Fatalf("generation name length = %d, want %d: %q", len(n), maxSessionName, n)
+		}
+	}
+	if a, b := generationName("wakil-k-chat", "00000000000000000000000000000000"), generationName("wakil-k-chat", "ffffffffffffffffffffffffffffffff"); a == b {
+		t.Fatalf("two generations of one chat got the same name %q", a)
+	}
+	if !strings.HasPrefix(generationName("wakil-k-chat", "00000000000000000000000000000000"), "wakil-k-chat-") {
+		t.Fatal("generation name lost the chat's plain prefix")
+	}
+}
+
 func TestSessionIsCreatedByNameAndAddressedByID(t *testing.T) {
 	fe := newFakeEnv(t)
 	b, err := openWith(t, fe, func(o *Options) { o.ProjectKey = "projkey0123456789" })
@@ -60,14 +78,18 @@ func TestSessionIsCreatedByNameAndAddressedByID(t *testing.T) {
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "chat-1", HostCwd: fe.cwd}); err != nil {
 		t.Fatal(err)
 	}
-	const name = "wakil-projkey0123456789-chat-1"
+	// The name is the chat's plain name plus a per-generation suffix (0.8.19:
+	// hisn never releases a name, so each generation gets its own).
+	const plain = "wakil-projkey0123456789-chat-1"
 	c := calls(t, fe)
-	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+name) {
-		t.Fatalf("run lacks --name %s:\n%s", name, c)
+	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+plain+"-") {
+		t.Fatalf("run lacks --name %s-<generation>:\n%s", plain, c)
 	}
-	if rec, err := b.readRecord("chat-1"); err != nil || rec.Name != name {
-		t.Fatalf("owner record name = %q (%v), want %s", rec.Name, err, name)
+	rec, err := b.readRecord("chat-1")
+	if err != nil || !strings.HasPrefix(rec.Name, plain+"-") || rec.Name == plain {
+		t.Fatalf("owner record name = %q (%v), want %s-<generation>", rec.Name, err, plain)
 	}
+	name := rec.Name
 	// ExecCLI (the CLI exec path), grant and revoke address the session by ID;
 	// the exec client labels itself.
 	h, err := b.ExecCLI(ctxT(t), sandbox.ExecSpec{Argv: []string{"true"}, Cwd: fe.cwd})
@@ -175,20 +197,37 @@ func TestStopUsesHisnStopAndKeepsTheDirectory(t *testing.T) {
 	}
 }
 
-// On hisn 0.4.0 a stopped session releases its name at once: the next chat session of the
-// same name starts. Wakil no longer prunes automatically, but hisn's `run --session-id`
-// replaces a stopped directory of the same id itself.
-func TestStartAfterStopReusesTheNameWithoutPruning(t *testing.T) {
+// hisn 0.6.7 keeps a stopped session's name registered (measured, F2 in
+// docs/plans/session-resume-sandbox.md); only `hisn ls --prune` releases it
+// and Wakil never prunes. So every generation of a chat must use a name no
+// earlier generation used: two Start/Stop cycles of one chat id both start,
+// under distinct names, with no prune. (Before 0.8.19 the second cycle reused
+// the plain name and hisn refused it: the resumed-chat "name is already in
+// use" failure.)
+func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 	fe := newFakeEnv(t)
 	setVersion(t, fe, "0.6.7")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	names := map[string]bool{}
+	for i := 0; i < 3; i++ {
 		if err := b.Start(ctxT(t), sandbox.Session{ID: "reuse", HostCwd: fe.cwd}); err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
+		m, err := b.listSessions(ctxT(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, ok := m["reuse"]
+		if !ok || !e.Live() {
+			t.Fatalf("cycle %d: session not live: %+v", i, e)
+		}
+		if names[e.Name] {
+			t.Fatalf("cycle %d reused the name %q (already used by an earlier generation)", i, e.Name)
+		}
+		names[e.Name] = true
 		if err := b.Stop(ctxT(t)); err != nil {
 			t.Fatal(err)
 		}
