@@ -125,7 +125,8 @@ else
   pass=$((pass+1))
 fi
 
-# --- 2. every commit signed (needs global git config for SSH sigs) ---
+# --- 2. every commit signed (needs SSH allowed-signers config + a
+# temp GNUPGHOME holding only the pinned GitHub web-flow key) ---
 # git log --format='%G?' needs gpg.ssh.allowedSignersFile for SSH
 # signature verification. If HOME is empty or the signing setup is
 # missing, SKIP with a reason — never FAIL for a missing setup.
@@ -133,27 +134,104 @@ fi
 # `echo "" | grep -v ' G$'` counts one blank line as one unsigned
 # commit. Skip empty lines so running on the base branch itself
 # (0.8.4 fix-forward on master) reports PASS, not a phantom FAIL.
-sig_errfile="$outdir/sig.err"
-sig_rc=0
-sig_stdout=$(git log --format='%h %G?' "$base_ref..HEAD" 2>"$sig_errfile" || sig_rc=$?)
-sig_err=$(cat "$sig_errfile" 2>/dev/null || true)
-if echo "$sig_err" | grep -q 'allowedSignersFile\|gpg.ssh\|no signing key\|secret key needed'; then
-  # git log ran but the signing setup is missing
-  echo "SKIP  signed-commits (signing setup unavailable)"
-  skip=$((skip+1))
-elif [ $sig_rc -ne 0 ]; then
-  echo "SKIP  signed-commits (git log failed: $(echo "$sig_err" | head -1))"
-  skip=$((skip+1))
-else
-  unsigned=$(printf '%s\n' "$sig_stdout" | grep -v '^$' | grep -vc ' G$' || true)
-  # grep -c returns 1 when no lines match; the logical count is then 0.
-  if [ "$unsigned" -eq 0 ]; then
-    echo "PASS  signed-commits"
-    pass=$((pass+1))
-  else
-    echo "FAIL  signed-commits ($unsigned unsigned)"
-    fail=$((fail+1))
+#
+# Every commit in base..HEAD is checked, including merges and
+# second parents (no --no-merges, no --first-parent, no author or
+# subject filter). A commit passes only if %G? is G and %GF matches
+# either an SSH signer from the allowed-signers file or the pinned
+# GitHub web-flow fingerprint in scripts/trust/github-web-flow.gpg.
+# GitHub signs web-UI merges and dependabot commits with its
+# web-flow GPG key (fingerprint 968479A1AFF927E37D1A566BB5690EEEBB952194,
+# see scripts/trust/README.md); the expired 2017 key in that file
+# (5DE3E0509C47EA3CF04A42D34AEE18F83AFDEB23) is not accepted.
+#
+# The GPG check runs in a throwaway GNUPGHOME holding only the
+# pinned web-flow key, with ownertrust installed so good GitHub
+# signatures report G (no ownertrust yields U, which is rejected).
+# The temp dir is deleted by sig_cleanup_gnupg on exit of this
+# block regardless of outcome. Never reads ~/.gnupg.
+sig_webflow_fpr=968479A1AFF927E37D1A566BB5690EEEBB952194
+sig_keyfile="$repo_root/scripts/trust/github-web-flow.gpg"
+sig_gnupg=""
+sig_cleanup_gnupg() {
+  if [ -n "$sig_gnupg" ] && [ -d "$sig_gnupg" ]; then
+    GNUPGHOME="$sig_gnupg" gpgconf --kill all 2>/dev/null || true
+    chmod -R u+w "$sig_gnupg" 2>/dev/null || true
+    rm -rf "$sig_gnupg" 2>/dev/null || true
   fi
+}
+sig_gnupg="$(mktemp -d "${TMPDIR:-/tmp}/hv-gnupg.XXXXXX")"
+chmod 700 "$sig_gnupg" 2>/dev/null || true
+if [ ! -f "$sig_keyfile" ]; then
+  echo "SKIP  signed-commits (web-flow key file missing: $sig_keyfile)"
+  skip=$((skip+1))
+  sig_cleanup_gnupg
+else
+  # Verify the committed key file contains the pinned fingerprint
+  # before importing trust from it. (It also holds the expired 2017
+  # key; that key gets no ownertrust and is not accepted.)
+  sig_fprs="$(gpg --batch --with-colons --show-keys "$sig_keyfile" 2>/dev/null | awk -F: '$1=="fpr" {print $10}' || true)"
+  case "$sig_fprs" in
+    *"$sig_webflow_fpr"*) ;;
+    *)
+      echo "SKIP  signed-commits (web-flow key file does not contain pinned fingerprint)"
+      skip=$((skip+1))
+      sig_cleanup_gnupg
+      sig_keyfile=""
+      ;;
+  esac
+fi
+if [ -n "$sig_keyfile" ]; then
+  GNUPGHOME="$sig_gnupg" gpg --batch --import "$sig_keyfile" >/dev/null 2>&1 || true
+  printf '%s:6:\n' "$sig_webflow_fpr" | GNUPGHOME="$sig_gnupg" gpg --batch --import-ownertrust >/dev/null 2>&1 || true
+  # Neutralise any user gpg.program/minTrustLevel for this log:
+  # verification must come from the default gpg + the temp home,
+  # never from caller config pointing elsewhere.
+  sig_gpg_env="GNUPGHOME=$sig_gnupg"
+  sig_errfile="$outdir/sig.err"
+  # Run git log without a pipeline so $? is the git exit code,
+  # outside any subshell. Output goes to a file; the parser below
+  # decides line by line. A failing git log (bad base-ref) is
+  # FAIL, never SKIP-with-total=0: the testbed allowlist has no
+  # SKIP, and a vacuous PASS would hide a broken range.
+  sig_fmt='%H %G? %GF'
+  env $sig_gpg_env git -c gpg.program=gpg -c gpg.minTrustLevel=never log --format="$sig_fmt" "$base_ref..HEAD" >"$outdir/sig.log" 2>"$sig_errfile"
+  sig_rc=$?
+  sig_err="$(cat "$sig_errfile" 2>/dev/null || true)"
+  if echo "$sig_err" | grep -q 'allowedSignersFile\|gpg.ssh\|no signing key\|secret key needed'; then
+    # git log ran but the SSH signing setup is missing
+    echo "SKIP  signed-commits (signing setup unavailable)"
+    skip=$((skip+1))
+  elif [ $sig_rc -ne 0 ]; then
+    echo "FAIL  signed-commits (git log failed: $(echo "$sig_err" | head -1))"
+    fail=$((fail+1))
+  else
+    sig_unsigned=0
+    sig_checked=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      sig_checked=$((sig_checked+1))
+      sig_status="$(printf '%s' "$line" | cut -d' ' -f2)"
+      sig_key="$(printf '%s' "$line" | cut -d' ' -f3)"
+      if [ "$sig_status" != "G" ]; then
+        sig_unsigned=$((sig_unsigned+1))
+        continue
+      fi
+      case "$sig_key" in
+        SHA256:*) ;;
+        "$sig_webflow_fpr") ;;
+        *) sig_unsigned=$((sig_unsigned+1)) ;;
+      esac
+    done < "$outdir/sig.log"
+    if [ "$sig_unsigned" -eq 0 ]; then
+      echo "PASS  signed-commits"
+      pass=$((pass+1))
+    else
+      echo "FAIL  signed-commits ($sig_unsigned unsigned of $sig_checked)"
+      fail=$((fail+1))
+    fi
+  fi
+  sig_cleanup_gnupg
 fi
 
 # ------------------------------------------------------------------
@@ -293,6 +371,7 @@ check bench-selftest sh -c 'mkdir -p "$TMPROOT/bench-cache" && XDG_CACHE_HOME="$
 # --- 8c. the failure summary of this script ---
 check host-verify-summary sh -c 'sh scripts/host_verify_summary_test.sh'
 check host-verify-hisn sh -c 'sh scripts/host_verify_hisn_test.sh'
+check host-verify-signed sh -c 'sh scripts/host_verify_signed_test.sh'
 # The testbed harness decision functions (rerun rule, pin parsing) and
 # the deadcode step: pure-shell, no ssh/network, self-tested here.
 check remote-test-selftest sh -c 'sh scripts/remote_test_selftest.sh'

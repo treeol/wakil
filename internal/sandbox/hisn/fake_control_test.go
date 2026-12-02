@@ -26,6 +26,10 @@ type fakeCtl struct {
 	mu    sync.Mutex
 	next  int64                   // exec counter
 	execs map[string]*fakeExecRec // exec_id → exec (finished ones kept: signal → E_NOT_FOUND)
+	// sessioninfoErr, when set, makes every sessioninfo request fail with
+	// this error code (the unknown-probe hook). It is set by fakeCtlServe
+	// from the fake state dir's run_mode file before serving starts.
+	sessioninfoErr string
 }
 
 // fakeClientField is the "client" object of a request, as hisn 0.4.0 parses it
@@ -71,6 +75,14 @@ type fakeExecRec struct {
 
 func fakeCtlServe(ln net.Listener, dir string) {
 	c := &fakeCtl{execs: map[string]*fakeExecRec{}, dir: dir}
+	// run_mode "sessioninfo-E_INTERNAL" (written by the test harness):
+	// sessioninfo requests fail with this code — a probe failure, never
+	// death — while execs serve normally.
+	if state := os.Getenv("HISN_FAKE_STATE"); state != "" {
+		if mode, _ := os.ReadFile(filepath.Join(state, "run_mode")); string(mode) == "sessioninfo-E_INTERNAL" {
+			c.sessioninfoErr = "E_INTERNAL"
+		}
+	}
 	go func() {
 		if exists(filepath.Join(dir, "refuse")) { // test hook: stop accepting (dial still works on a stream socket until the listener closes, so close it outright)
 			_ = ln.Close()
@@ -140,6 +152,18 @@ func (c *fakeCtl) serve(conn net.Conn) {
 				return
 			}
 			writeLine(uc, map[string]any{"ok": true})
+		case "sessioninfo":
+			if c.sessioninfoErr != "" {
+				writeLine(uc, map[string]any{"ok": false, "error": c.sessioninfoErr, "message": "sessioninfo failing"})
+				return
+			}
+			c.mu.Lock()
+			execs := []map[string]any{}
+			for id := range c.execs {
+				execs = append(execs, map[string]any{"exec_id": id})
+			}
+			c.mu.Unlock()
+			writeLine(uc, map[string]any{"ok": true, "execs": execs})
 		case "grant", "revoke", "list", "inspect", "kill":
 			writeLine(uc, map[string]any{"ok": true})
 		default:
@@ -173,6 +197,50 @@ func (c *fakeCtl) serveExec(uc *net.UnixConn, req struct {
 		// v0.2.0 semantics: the monitor is gone — no response, no exit line;
 		// the connection just drops. The client reports Lost.
 		return
+	}
+	if req.Argv[0] == "__noexit" {
+		// Wedge hook (0.8.18): the supervisor accepts the exec (the real
+		// program from argv[1:] is started) but never sends the exit
+		// line and holds the exec connection open no matter what the
+		// program does. With the exit line withheld, the ctl client's
+		// Wait can only return if something closes the connection.
+		// The exec is removed from the live set at once: the supervisor
+		// lost track of it, so sessioninfo no longer lists it as live,
+		// and the watchdog's liveness probe sees the absence and gives
+		// up the wait. (A supervisor stuck in hisn's drive loop keeps
+		// its exec_table entry instead; that shape is the named
+		// residual risk, and no liveness query can detect it.)
+		if len(req.Argv) < 2 {
+			writeLine(uc, map[string]any{"ok": false, "error": "E_BAD_REQUEST", "message": "__noexit needs the program argv"})
+			return
+		}
+		cmd := exec.Command(req.Argv[1], req.Argv[2:]...)
+		cmd.Dir = req.Cwd
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+		if err := cmd.Start(); err != nil {
+			writeLine(uc, map[string]any{"ok": false, "error": "E_EXEC", "message": err.Error()})
+			return
+		}
+		id := fmt.Sprintf("e-%d", atomic.AddInt64(&c.next, 1))
+		writeLine(uc, map[string]any{"ok": true, "pid": cmd.Process.Pid, "exec_id": id})
+		// Reap the program in the background (its stdio copies close with
+		// it, like the normal path) but never write the exit line. Hold
+		// the connection: block on reads until the client closes it. On
+		// that close, kill the program: in real hisn the close would
+		// cancel it (TERM, then KILL), and leaving it running leaks one
+		// process per run.
+		go func() {
+			_ = cmd.Wait()
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		for {
+			if _, _, err := readMsg(uc); err != nil {
+				_ = cmd.Process.Kill()
+				return
+			}
+		}
 	}
 	cmd := exec.Command(req.Argv[0], req.Argv[1:]...)
 	cmd.Dir = req.Cwd
@@ -208,6 +276,9 @@ func (c *fakeCtl) serveExec(uc *net.UnixConn, req struct {
 	// exec once the program does, and Wakil's Kill path signals on a fresh
 	// connection.
 	<-done
+	c.mu.Lock()
+	delete(c.execs, id)
+	c.mu.Unlock()
 	writeLine(uc, map[string]any{"exit": exitPayloadOf(cmd)})
 }
 

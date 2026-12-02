@@ -227,7 +227,13 @@ func (h *screenHarness) waitFor(what string, cond func() bool) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	h.settle()
+	// Only settle server-side output when assertions read the harness
+	// buffer; Update-driven tests assert on m.View() and settle() would
+	// race the program to a 2 s failure. settle() is a no-op (returns
+	// immediately) when no program is running.
+	if h.p != nil {
+		h.settle()
+	}
 }
 
 // nonzeroFraction reports, for each written byte since the last
@@ -304,6 +310,105 @@ func TestScreenStreamingAnswer(t *testing.T) {
 	})
 	if !strings.Contains(h.raw(), "hello stream") {
 		t.Fatalf("streaming text missing from final screen")
+	}
+}
+
+// TestScreenFinishedAnswerRenderedWhileBusy: a finished assistant
+// answer stays rendered as markdown while the app is busy (waiting on
+// async work, or streaming a new message). Only the still-streaming
+// message may show raw. Regression case: KindTurnSuspended did not
+// flush the streaming buffer, so the finished interim answer stayed in
+// m.streaming and rendered via renderStreaming as raw markdown
+// (literal "**", "## ") until the turn completed and flushStreaming
+// ran.
+//
+// The finished answer is committed first (KindTurnCompleted flushes
+// m.streaming into a committed iAsst item, rendered by glamour). The
+// busy states then arrive as a fresh turn: KindTurnStarted, then
+// KindTurnSuspended (waiting) or a new MessageDelta (streaming). Each
+// assertion waits on the SCREEN (h.raw()) via waitFor — never
+// time.Sleep. The Screen test drives the Update path via step(),
+// exactly like TestWiringTurnLifecycle (tui_wiring_test.go), because
+// h.p.Send would deliver the events into the stale captured model
+// (screen_harness_test.go:505) instead of this test's model; the
+// screen assertions then read what the Update-driven model produced
+// in the last rendered frame.
+func TestScreenFinishedAnswerRenderedWhileBusy(t *testing.T) {
+	h := newScreenHarness(t)
+	m := step(h.m, evt(event.KindTurnStarted, event.TurnStarted{TurnID: "trn1"}, h.m.sessionID))
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{
+		Text: "## Test Header\n\n**bold text**\n\n- item one\n",
+	}, h.m.sessionID))
+	// Commit the finished answer: TurnCompleted flushes the buffer
+	// into a committed item that glamour renders.
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{}, h.m.sessionID))
+	h.waitFor("finished answer rendered as markdown while busy state not yet set", func() bool {
+		raw := plain(m.View())
+		return strings.Contains(raw, "Test Header") && strings.Contains(raw, "bold text") && strings.Contains(raw, "item one")
+	})
+	// glamour's dark style renders "## " as a literal "# " prefix on
+	// the heading row (dark.json headings.prefix), so only the bold
+	// markers discriminate raw vs rendered. The heading test is
+	// exact: glamour merges multiple headings into one line, while
+	// renderStreaming (wrapAnsi) keeps the text as separate lines.
+	if raw := plain(m.View()); strings.Contains(raw, "**") {
+		t.Fatalf("finished answer shows raw markdown after commit:\n%s", raw)
+	}
+
+	// Interim-answer regression (the reported bug): the turn is
+	// streaming the answer, then the turn SUSPENDS on async work
+	// instead of completing. KindTurnSuspended must flush the finished
+	// interim text into a committed item so the waiting screen renders
+	// it as markdown, not raw via renderStreaming. Phase 1 of the
+	// amend: this suspends mid-answer and asserts the raw-markdown
+	// symptom is gone; without the flush the same text stays in
+	// m.streaming and the waiting View keeps literal "**" / "## ".
+	m = step(m, evt(event.KindTurnStarted, event.TurnStarted{TurnID: "trn2a"}, h.m.sessionID))
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "## Interim Header\n\n**interim bold**\n\n- interim item\n"}, h.m.sessionID))
+	m = step(m, evt(event.KindTurnSuspended, event.TurnSuspended{}, h.m.sessionID))
+	// The interim answer is committed at KindTurnSuspended
+	// (flushStreaming) and renders like any finished answer via
+	// glamour. glamour's heading prefix is "## " verbatim too, so
+	// only the bold markers distinguish raw from rendered: the
+	// waiting View must NOT contain the literal "**interim bold**".
+	h.waitFor("interim answer rendered while waiting", func() bool {
+		raw := plain(m.View())
+		return strings.Contains(raw, "Interim Header") && strings.Contains(raw, "interim bold") && strings.Contains(raw, "interim item")
+	})
+	if raw := plain(m.View()); strings.Contains(raw, "**interim bold**") {
+		t.Fatalf("interim answer shows raw markdown while waiting:\n%s", raw)
+	}
+
+	// Waiting state: a new turn starts and suspends on async work.
+	// The finished answer must remain rendered: its literal bold markers
+	// must not re-appear in the waiting View (the bug showed the
+	// finished answer as raw until the turn completed).
+	m = step(m, evt(event.KindTurnStarted, event.TurnStarted{TurnID: "trn2"}, h.m.sessionID))
+	m = step(m, evt(event.KindTurnSuspended, event.TurnSuspended{}, h.m.sessionID))
+	h.waitFor("finished answer rendered while waiting", func() bool {
+		raw := plain(m.View())
+		return strings.Contains(raw, "Test Header") && strings.Contains(raw, "bold text") && strings.Contains(raw, "item one") && !strings.Contains(raw, "**bold text**")
+	})
+	if raw := plain(m.View()); strings.Contains(raw, "**bold text**") {
+		t.Fatalf("finished answer shows raw markdown while waiting:\n%s", raw)
+	}
+
+	// Streaming state: another new turn starts streaming. The finished
+	// message must still be rendered, and the streaming message itself
+	// must be shown (it is raw via renderStreaming — only the
+	// still-streaming message may be raw). The finished message's
+	// literal bold markers must not re-appear as raw text.
+	m = step(m, evt(event.KindTurnStarted, event.TurnStarted{TurnID: "trn3"}, h.m.sessionID))
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "next chunk"}, h.m.sessionID))
+	h.waitFor("finished answer rendered while streaming new message", func() bool {
+		raw := plain(m.View())
+		return strings.Contains(raw, "Test Header") && strings.Contains(raw, "bold text") && strings.Contains(raw, "item one") && m.streaming.String() == "next chunk"
+	})
+	if m.streaming.String() != "next chunk" {
+		t.Fatalf("streaming message lost: %q", m.streaming.String())
+	}
+	if raw := plain(m.View()); strings.Contains(raw, "**bold text**") {
+		t.Fatalf("finished answer shows raw markdown while streaming:\n%s", raw)
 	}
 }
 

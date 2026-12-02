@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,7 +47,16 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("sqlstore: create db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// busy_timeout is set via the DSN (_busy_timeout, modernc shorthand)
+	// so every pooled connection gets it BEFORE the WAL switch, which is
+	// persistent (stored in the DB file) and needs an exclusive lock:
+	// concurrent openers racing the first WAL switch would otherwise
+	// fail with SQLITE_BUSY on an unprotected connection. busy_timeout
+	// alone does not wait on the switch — two SHARED connections cannot
+	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
+	// immediately — so the switch is retried until the peer's close
+	// releases the lock.
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("sqlstore: open db: %w", err)
 	}
@@ -56,14 +66,20 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	db.SetMaxOpenConns(1)
 
 	// Pragmas must be set per-connection before migrations. PRAGMA journal_mode
-	// is persistent (stored in the DB file); foreign_keys and busy_timeout are
-	// per-connection and must be re-applied on every Open.
+	// is persistent (stored in the DB file); foreign_keys is per-connection and
+	// must be re-applied on every Open. busy_timeout arrives via the DSN above,
+	// so the WAL switch below runs under a busy-waiting connection (and is
+	// retried, see the Open comment, since busy_timeout alone does not wait
+	// on a SHARED→EXCLUSIVE upgrade).
+	// The WAL switch is retried on SQLITE_BUSY: busy_timeout alone does
+	// not wait when two SHARED connections race the SHARED→EXCLUSIVE
+	// upgrade (SQLite returns SQLITE_BUSY immediately for that), so a
+	// concurrent open would otherwise fail once and never retry.
 	for _, pragma := range []string{
 		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
 		"PRAGMA foreign_keys = ON",
 	} {
-		if _, err := db.Exec(pragma); err != nil {
+		if err := ExecPragmaWithBusyRetry(ctx, db, pragma); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("sqlstore: set pragma %q: %w", pragma, err)
 		}
@@ -75,6 +91,76 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	}
 
 	return &SQLiteStore{db: db}, nil
+}
+
+// ExecPragmaWithBusyRetry runs a PRAGMA, retrying on SQLITE_BUSY with a
+// bounded backoff. Concurrent openers racing the WAL switch all hold
+// SHARED locks, so SQLite cannot grant the EXCLUSIVE the switch needs
+// and returns SQLITE_BUSY immediately — busy_timeout does not wait in
+// that case, so the caller must retry until the peer's close releases
+// the lock. The backoff starts at 10 ms, doubles up to 200 ms, and is
+// bounded by an overall 5 s deadline; the context is respected, and
+// only SQLITE_BUSY/SQLITE_LOCKED errors are retried (any other error
+// is returned immediately). Sleeping is injectable via
+// execPragmaWithBusyRetry for tests.
+func ExecPragmaWithBusyRetry(ctx context.Context, db *sql.DB, pragma string) error {
+	return execPragmaWithBusyRetry(ctx,
+		func() error { _, err := db.ExecContext(ctx, pragma); return err },
+		sleepCtx, 5*time.Second)
+}
+
+// execPragmaWithBusyRetry is the injectable core of
+// ExecPragmaWithBusyRetry: try runs one PRAGMA attempt, sleep waits
+// for the backoff interval and reports context cancellation. It
+// retries only on SQLITE_BUSY/SQLITE_LOCKED, starts the delay at
+// 10 ms, doubles it up to 200 ms, never lets total slept time exceed
+// the deadline, and returns ctx.Err() when the context is cancelled.
+func execPragmaWithBusyRetry(ctx context.Context, try func() error, sleep func(ctx context.Context, d time.Duration) error, deadline time.Duration) error {
+	var lastErr error
+	delay := 10 * time.Millisecond
+	var slept time.Duration
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := try(); err != nil {
+			lastErr = err
+			if !isBusyErr(err) {
+				return err
+			}
+		} else {
+			return nil
+		}
+		if slept+delay > deadline {
+			return fmt.Errorf("busy-retry deadline exceeded (slept %v): %w", slept, lastErr)
+		}
+		if err := sleep(ctx, delay); err != nil {
+			return err
+		}
+		slept += delay
+		delay *= 2
+		if delay > 200*time.Millisecond {
+			delay = 200 * time.Millisecond
+		}
+	}
+}
+
+// sleepCtx sleeps for d or until ctx is done, returning ctx.Err().
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// isBusyErr reports whether err is a SQLITE_BUSY ("database is locked").
+func isBusyErr(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 // WithScrubber sets a scrubber to apply to event payloads before persistence.

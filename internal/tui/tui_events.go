@@ -423,10 +423,18 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// shell, discovery subagent). Transition to stateWaiting so the
 		// status line shows "waiting" and Enter-while-waiting can
 		// cancel-and-send.
+		//
+		// The interim final text is already finished (the model produced
+		// it before the async work started), so it must be committed
+		// here like at every other collapse boundary (ToolCallCompleted,
+		// ApprovalRequested, TurnCompleted): otherwise it stays in
+		// m.streaming and renders via renderStreaming as raw markdown
+		// (literal "**", "## ") for the whole wait.
 		before := m.effectiveStatusRows()
 		if m.state == stateStreaming {
 			m.state = stateWaiting
 			m.asyncProgress = nil // clear any stale snapshot from a prior suspension
+			m.flushStreaming()
 			m = m.reflowIfStatusHeightChanged(before)
 		}
 

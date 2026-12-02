@@ -233,6 +233,7 @@ type Backend struct {
 	// Bounds (fields so tests can shorten them; never above the documented caps).
 	readyTimeout time.Duration // session readiness: socket + `hisn ls --session`
 	stopWait     time.Duration // per phase of Stop: after `hisn kill`, after SIGKILL
+	waitIdle     time.Duration // liveness probe interval for ctl Wait (never a kill)
 
 	// afterSpawn, when set (tests only), sees every supervisor right after it
 	// was spawned and before readiness is awaited.
@@ -246,6 +247,21 @@ const (
 	readyPoll = 100 * time.Millisecond
 	// stopCap bounds each phase of stopping the supervisor.
 	stopCap = 5 * time.Second
+	// waitIdleCap is the liveness probe interval for a ctl exec Wait:
+	// every waitIdle with no output and no exit line, Wait asks hisn
+	// (sessioninfo on hisn 0.6.7 supervisor.rs:2415) whether the exec is
+	// still registered as live. It is far longer than any silent pause a
+	// tool call makes in practice (the tool-call layer's own timeout
+	// governs), and far shorter than forever: a supervisor that accepted
+	// an exec but never sends the exit line (the wedge the fake's
+	// __noexit hook models) is abandoned once hisn no longer lists the
+	// exec as live — outcome Lost, never a signal. While output flows,
+	// the timer never fires, so a productive exec runs however long it
+	// needs; a silent-but-live exec (an idle LSP server, a quiet build,
+	// `sleep 150`) is probed, found alive, and kept waiting without
+	// limit. A probe failure is "unknown", never death: the exec is
+	// never signalled by the watchdog.
+	waitIdleCap = 90 * time.Second
 )
 
 var _ sandbox.Backend = (*Backend)(nil)
@@ -365,6 +381,7 @@ func New(opts Options) (*Backend, error) {
 		configNetwork:  configNetwork,
 		readyTimeout:   readyCap,
 		stopWait:       stopCap,
+		waitIdle:       waitIdleCap,
 		// hisn mounts cwd at the identical path and gives the sandbox a
 		// private /tmp: host /tmp is NOT the sandbox /tmp.
 		pm: sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),
@@ -469,13 +486,24 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 	if err != nil {
 		// Reconcile problems are reported, never fatal: they must not block a
 		// working session.
-		fmt.Fprintf(errWriter, "hisn: orphan reconcile: %v\n", err)
+		diagf("hisn: orphan reconcile: %v\n", err)
 	}
 	return b, nil
 }
 
-// errWriter receives non-fatal diagnostics (replaced in tests).
+// errWriter receives non-fatal diagnostics (replaced in tests). Every access
+// goes through a mutex: the liveness watchdog writes diagnostics from its
+// goroutine while SetDiagnostics may replace the writer concurrently.
 var errWriter io.Writer = discard{}
+
+var errWriterMu sync.Mutex
+
+// diagf writes one diagnostic line to errWriter under the mutex.
+func diagf(format string, args ...any) {
+	errWriterMu.Lock()
+	defer errWriterMu.Unlock()
+	fmt.Fprintf(errWriter, format, args...)
+}
 
 type discard struct{}
 
@@ -483,7 +511,11 @@ func (discard) Write(p []byte) (int, error) { return len(p), nil }
 
 // SetDiagnostics redirects non-fatal diagnostics (callers pass a diagWriter
 // that forwards to the diag package, not os.Stderr directly).
-func SetDiagnostics(w io.Writer) { errWriter = w }
+func SetDiagnostics(w io.Writer) {
+	errWriterMu.Lock()
+	defer errWriterMu.Unlock()
+	errWriter = w
+}
 
 // Grants returns the active grants of the current session: the backend's
 // ledger, which is the single source of truth for what the sandbox can reach.
@@ -564,7 +596,7 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 		if b.cur != nil && b.cur.id == s.ID {
 			grants = held
 		} else {
-			fmt.Fprintf(errWriter, "hisn: not carrying %d grant(s) over to session %s (they belonged to another session)\n", len(held), s.ID)
+			diagf("hisn: not carrying %d grant(s) over to session %s (they belonged to another session)\n", len(held), s.ID)
 		}
 	}
 	endPrev := timeline.Begin("stop previous hisn session")
@@ -575,7 +607,7 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 		// the new session is started regardless (a conflict on the SAME id is
 		// still caught by startLocked) and the leftover stays tracked and is
 		// retried by Stop/Close. One line says so.
-		fmt.Fprintf(errWriter, "hisn: starting %s although the previous session was not fully stopped: %v\n", s.ID, err)
+		diagf("hisn: starting %s although the previous session was not fully stopped: %v\n", s.ID, err)
 	}
 	hostCwd := s.HostCwd
 	if hostCwd == "" {
@@ -610,7 +642,7 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 		if _, err := b.output(ctx, false, args...); err != nil {
 			// Best-effort: a failed replay is a missing grant, not a
 			// start failure. The user re-grants if needed.
-			fmt.Fprintf(errWriter, "hisn: grant replay for %s failed: %v\n", g.Path, err)
+			diagf("hisn: grant replay for %s failed: %v\n", g.Path, err)
 			continue
 		}
 		b.pm.AddGrant(g.Path, g.RW)

@@ -214,7 +214,7 @@ func hasFlag(args []string, name string) bool {
 // after printing the ready line; the supervisor lives on as a child that
 // serves the control socket. run_mode (a file in the fake state) selects a
 // failure to inject: fail | refuseopen | hang | nosock | late:<ms> | crash:<ms> | ignoreterm
-// | detach041.
+// | detach041 | sessioninfo-E_INTERNAL.
 func fakeRun(state string, args []string) int {
 	id := flagVal(args, "--session-id")
 	verbose := hasFlag(args, "-v")
@@ -337,7 +337,10 @@ func fakeRun(state string, args []string) int {
 		defer fakeServices(string(pol))()
 	}
 	fakeCtlServe(ln, dir) // §7 protocol: exec/signal/grant/revoke/list/inspect/kill
-	if mode == "flood" {  // ready, floods stderr (to jam a stalled log), then dies
+	// run_mode "sessioninfo-E_INTERNAL" is picked up by the sig loop below
+	// (readyWrite already ran): sessioninfo requests fail with E_INTERNAL
+	// — a probe failure, never death — while execs serve normally.
+	if mode == "flood" { // ready, floods stderr (to jam a stalled log), then dies
 		fmt.Fprint(os.Stderr, strings.Repeat("hisn: flood line\n", 20000))
 		return 125
 	}

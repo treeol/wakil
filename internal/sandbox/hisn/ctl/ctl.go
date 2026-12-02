@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,6 +48,12 @@ var ErrSessionDead = errors.New("hisn ctl: control socket refused (session is de
 
 // maxLine is hisn's protocol line limit.
 const maxLine = 64 << 10
+
+// maxSessionInfoLine bounds the bigger sessioninfo reply (all clients,
+// execs and services of the session): hisn caps responses at 16 MiB
+// (control.rs), so the probe uses the larger cap and treats anything
+// over it as a probe failure, never as death.
+const maxSessionInfoLine = 16 << 20
 
 // SocketPath is the control socket path of session id under runtime root.
 func SocketPath(root, id string) string { return filepath.Join(root, id, "control.sock") }
@@ -263,6 +270,64 @@ func (c *Client) Inspect(ctx context.Context) (mountinfo, policy string, err err
 		return "", "", &Error{Op: "inspect", Code: raw.Error, Message: raw.Message}
 	}
 	return raw.Mountinfo, raw.Policy, nil
+}
+
+// LiveExecs lists the exec_id values of every live exec of this session
+// (plain and detached), from the sessioninfo reply (an observer op: it
+// counts as no client and needs no protocol_version). A successful reply
+// that has no entry for a given exec_id means that exec is no longer
+// registered as live — the only absence proof the watchdog acts on.
+// A dial refusal (ErrSessionDead / ErrNoSession) and a hisn error reply
+// (E_NOT_FOUND etc.) are returned as errors: the caller must distinguish
+// them, never treating every error as a probe failure.
+func (c *Client) LiveExecs(ctx context.Context) ([]string, error) {
+	conn, err := c.dialConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	// A blocked read must not outlive the caller's context (stop() cancels
+	// the watchdog context to join promptly).
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if err := writeLine(conn, "sessioninfo", nil, c.clientField()); err != nil {
+		return nil, err
+	}
+	// Bounded read: the buffer is small; the line cap is enforced by the
+	// limit itself, not after a whole line has been accumulated.
+	br := bufio.NewReader(io.LimitReader(conn, maxSessionInfoLine+1))
+	line, err := br.ReadString('\n')
+	if err != nil {
+		return nil, fmt.Errorf("hisn ctl sessioninfo: read: %w", err)
+	}
+	if len(line) > maxSessionInfoLine {
+		return nil, fmt.Errorf("hisn ctl sessioninfo: response line exceeds 16 MiB")
+	}
+	var raw struct {
+		OK      bool   `json:"ok"`
+		Error   string `json:"error"`
+		Message string `json:"message"`
+		Execs   *[]struct {
+			ExecID string `json:"exec_id"`
+		} `json:"execs"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &raw); err != nil {
+		return nil, fmt.Errorf("hisn ctl sessioninfo: malformed response: %w", err)
+	}
+	if !raw.OK {
+		return nil, &Error{Op: "sessioninfo", Code: raw.Error, Message: raw.Message}
+	}
+	if raw.Execs == nil {
+		return nil, fmt.Errorf("hisn ctl sessioninfo: reply has no execs")
+	}
+	ids := make([]string, len(*raw.Execs))
+	for i, e := range *raw.Execs {
+		ids[i] = e.ExecID
+	}
+	return ids, nil
 }
 
 // ---- exec ----
