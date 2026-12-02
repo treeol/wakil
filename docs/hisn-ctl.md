@@ -168,7 +168,12 @@ stop.**
   leftover of this chat (Wakil hostname in the resolved policy and a
   generation name of this chat). Anything else under the chat id — a
   live or transitional session, or an ended directory Wakil did not
-  make — is refused with `hisn stop --session <id>` and never touched.
+  make — is refused with the command that actually unblocks it:
+  `hisn stop --session <id>` while it is live (that ends it, after which
+  the next start replaces the stopped directory), or
+  `hisn kill --session <id>` once it is ended (`hisn stop` on an ended
+  session is a no-op — "already stopped" — and leaves the directory in
+  place). Nothing is touched by Wakil in either case.
 - **Stop.** The supervisor Wakil holds is reaped (exact handle). The
   post-stop cleanup (`hisn kill --session`, which kills a live session)
   runs only when the directory carries this instance's token; a

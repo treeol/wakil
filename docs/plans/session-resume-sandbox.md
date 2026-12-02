@@ -272,6 +272,7 @@ no creator pid (F7).
 | present | alive, SAME instance | live | adopt (existing 0.4.1 path; token verified first — test added) |
 | absent | — | live or transitional session with the chat's id | no stop, no adopt; error names the session and gives `hisn stop --session <id>` |
 | absent | — | ENDED session under the chat id | replaced only when provably a Wakil leftover of this chat (Wakil hostname + generation name); otherwise refused with `hisn kill --session <id>` (`stop` on an ended session is a no-op) |
+| absent | — | live or transitional session under the chat id | no stop, no adopt; refused with `hisn stop --session <id>` |
 
 Rule: STOP only on the first row. Everything else either starts fresh
 without touching the old session or errors with the manual command.
@@ -289,7 +290,8 @@ was YES through four paths; all closed in commit 02388a2:
 - An ended directory without an owner record was replaced whoever made it
   -> replaced only when provably a Wakil leftover of this chat (Wakil
   hostname + generation name of this chat, incl. the truncated long-id
-  shape), else refused with `hisn stop --session <id>`.
+  shape), else refused with `hisn kill --session <id>` (`stop` on an ended
+  session is a no-op).
 - A live foreign session under a dead owner's id: record dropped silently
   -> record kept, ErrSessionInUse with the manual command. Transitional /
   unknown states keep the record.

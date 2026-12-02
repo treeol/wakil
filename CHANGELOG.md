@@ -31,7 +31,9 @@ Upgrading from 0.8.18, in short (details below):
   ended directory of the chat id that Wakil did not create is refused
   instead of being replaced; and a live foreign session under a dead
   owner's id keeps its record instead of being silently forgotten. Every
-  refusal names the exact `hisn stop --session <id>` command. An orphan
+  refusal names the exact command to run: `hisn stop --session <id>`
+  while the session is live, or `hisn kill --session <id>` once it is
+  ended (`stop` on an ended session is a no-op). An orphan
   left by an earlier release (a live session with no owner record) is
   never stopped: the error names it and gives the command. See
   `docs/hisn-ctl.md` §5.

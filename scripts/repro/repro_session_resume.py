@@ -361,10 +361,9 @@ def main():
         w.kill9()
         log("first process killed -9 (pid", w.proc.pid, ")")
     time.sleep(1)
+    # Note: seq is a per-process counter; the pass criterion reads the whole
+    # event log, never a seq boundary.
     log("hisn ls after the first process ended:\n" + hisn_ls(env))
-    # Events after this seq belong to the resumed process (the pass criterion).
-    first_last_seq = max([r["seq"] for r in tool_results(root)] or [0])
-    log("last tool event seq of the first process:", first_last_seq)
     # What does hisn itself say about the stale session, and is its
     # supervisor process alive? (ls classifies by control socket; the name
     # registry is separate.)
@@ -460,14 +459,15 @@ def main():
     for r in statuses:
         log("  ", r["seq"], r["name"], r["status"], "|", r["preview"][:150])
     # The pass criterion: every tool call across all three processes is ok,
-    # and the expected commands are present. seq is per-process (each
-    # process restarts), so a seq boundary cannot separate the generations.
+    # and each result is its output, never an ERROR text. seq is per-process
+    # (each process restarts), so all events are judged together.
     resumed = list(statuses)
     names = [s["name"] for s in resumed]
     expected = ["run_shell", "write_file", "run_shell", "run_shell"] if case != "b" else \
         ["run_shell", "write_file", "run_shell", "run_background", "run_shell"]
     resumed_ok = (len(resumed) >= len(expected)
-                  and all(s["status"] == "ok" for s in resumed)
+                  and all(s["status"] == "ok" and not s["preview"].startswith("ERROR")
+                          for s in resumed)
                   and "run_shell" in names)
     log("resumed tool calls:", [(s["seq"], s["name"], s["status"]) for s in resumed])
     with open(os.path.join(root, "screen-resume.txt"), "w") as f:
@@ -486,7 +486,7 @@ def main():
         log("third process had to be killed")
     time.sleep(1)
     log("hisn ls at end (live wakil rows here are leaks):\n" + hisn_ls(env))
-    return 0 if (ok and ok3 and ok4 and done5 and resumed_ok) else 1
+    return 0 if (ok and ok3 and ok4 and done3 and done4 and done5 and resumed_ok) else 1
 
 
 if __name__ == "__main__":
