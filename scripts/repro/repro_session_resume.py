@@ -236,6 +236,30 @@ def wait_turn_completed(env_root, n=1, timeout=60):
     return False
 
 
+def tool_results(env_root):
+    """Every tool_call_completed event of the chat: (seq, name, status, preview)."""
+    out = []
+    for p in glob.glob(os.path.join(env_root, "data", "wakil", "sessionhost", "*", "sessionhost.db")):
+        d = tempfile.mkdtemp(prefix="wakwa-ev-", dir=env_root)
+        for f in (p, p + "-wal", p + "-shm"):
+            if os.path.exists(f):
+                shutil.copy(f, d)
+        try:
+            c = sqlite3.connect(os.path.join(d, "sessionhost.db"))
+            for seq, payload in c.execute("select seq,payload from events where kind='tool_call_completed' order by seq"):
+                try:
+                    j = json.loads(payload)
+                    out.append({"seq": seq, "name": j.get("Name"), "status": j.get("Status"),
+                                "preview": j.get("ResultPreview") or ""})
+                except ValueError:
+                    pass
+            c.close()
+        except sqlite3.Error:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
 def main():
     global BIN, HISN
     BIN, HISN, root, case = sys.argv[1:5]
@@ -277,13 +301,16 @@ def main():
     # A plain echo: no redirect (a redirect is destructive and prompts even
     # under approval auto), so the turn runs unattended to completion.
     sh_cmd = "echo shell-ok-12345"
-    sh_cmd3 = "echo shell3-ok-67890"
+    sh_cmd2 = "echo shell2-ok-67890"
+    sh_cmd3 = "echo shell3-ok-abcde"
+    sh_cmd4 = "echo shell4-ok-fghij"
     FakeModel.turns = {
         "run one": [tool_call("c1", "run_shell", json.dumps({"command": sh_cmd}))],
-        "run two": [tool_call("c2", "run_shell", json.dumps({"command": sh_cmd}))],
+        "run two": [tool_call("c2", "run_shell", json.dumps({"command": sh_cmd2}))],
         "run detached": [tool_call("c3", "run_background",
                                    json.dumps({"command": "sleep 120", "label": "sleepbg"}))],
         "run three": [tool_call("c4", "run_shell", json.dumps({"command": sh_cmd3}))],
+        "run four": [tool_call("c6", "run_shell", json.dumps({"command": sh_cmd4}))],
         "run sync": [tool_call("c5", "write_file",
                                json.dumps({"path": "probe.txt", "content": "probe"}))],
     }
@@ -334,6 +361,9 @@ def main():
         log("first process killed -9 (pid", w.proc.pid, ")")
     time.sleep(1)
     log("hisn ls after the first process ended:\n" + hisn_ls(env))
+    # Events after this seq belong to the resumed process (the pass criterion).
+    first_last_seq = max([r["seq"] for r in tool_results(root)] or [0])
+    log("last tool event seq of the first process:", first_last_seq)
     # What does hisn itself say about the stale session, and is its
     # supervisor process alive? (ls classifies by control socket; the name
     # registry is separate.)
@@ -380,7 +410,7 @@ def main():
         return 2
     time.sleep(1)
     w2.submit("run two")
-    ok = w2.wait(r"shell-ok", 60)
+    ok = w2.wait(r"shell2-ok", 60)
     done = wait_turn_completed(root, 2, 60) if ok else False
     log("resumed turn completed:", done)
     # Second probe after the first failure: a sandboxed file tool (the sync
@@ -392,37 +422,54 @@ def main():
     ok3 = w2.wait(r"shell3-ok", 60)
     done4 = wait_turn_completed(root, 4, 60)
     log("probe write after failure: completed =", done3, "; third shell: seen =", ok3, "completed =", done4)
-    log("tool_call_completed events after resume:")
-    for p in glob.glob(os.path.join(root, "data", "wakil", "sessionhost", "*", "sessionhost.db")):
-        d = tempfile.mkdtemp(prefix="wakwa-ev-", dir=root)
-        for f in (p, p + "-wal", p + "-shm"):
-            if os.path.exists(f):
-                shutil.copy(f, d)
-        try:
-            c = sqlite3.connect(os.path.join(d, "sessionhost.db"))
-            for seq, payload in c.execute("select seq,payload from events where kind='tool_call_completed' order by seq"):
-                log("  seq", seq, str(payload)[:700])
-            c.close()
-        except sqlite3.Error as e:
-            log("  event log read error:", e)
-        shutil.rmtree(d, ignore_errors=True)
+
+    # --- third process: a second restart + resume of the same chat ---
+    log("== case", case, ": second restart ==")
+    if case == "a":
+        w2.submit("/exit")
+        if not w2.wait_exit(30):
+            w2.kill9()
+    else:
+        w2.kill9()
+        log("second process killed -9 (pid", w2.proc.pid, ")")
+    time.sleep(1)
+    log("hisn ls after the second process ended:\n" + hisn_ls(env))
+    w3 = Wakil(env, work)
+    w3.start(args + ["--resume"])
+    if not w3.wait(r"type a task", 60):
+        log("FAIL: no prompt after the second resume\n", w3.text()[-3000:])
+        return 2
+    time.sleep(1)
+    w3.submit("run four")
+    ok4 = w3.wait(r"shell4-ok", 60)
+    log("second-resume shell seen =", ok4)
     time.sleep(2)
+
+    # The pass criterion is the durable event log, never the screen (the
+    # resumed screen replays earlier turns, whose text contains the same
+    # markers).
+    statuses = tool_results(root)
+    log("tool_call_completed events:")
+    for r in statuses:
+        log("  ", r["seq"], r["name"], r["status"], "|", r["preview"][:150])
+    resumed_ok = all(s["status"] == "ok" for s in statuses if s["seq"] > first_last_seq)
     with open(os.path.join(root, "screen-resume.txt"), "w") as f:
-        f.write(w2.text())
-    text = w2.text()
+        f.write(w3.text())
+    text = w3.text()
     errs = [l for l in text.splitlines()
             if re.search(r"unavailable|in use|failed|lost|exit status|no active", l, re.I)]
     log("shell command after resume: ", "OK" if ok else "FAILED")
+    log("shell command after the second resume: ", "OK" if ok4 else "FAILED")
     log("error-ish lines after resume:\n  " + "\n  ".join(dict.fromkeys(errs[-25:])))
     log("hisn ls after resume:\n" + hisn_ls(env))
     log("owner records after resume: ", json.dumps(owner_records(root)))
-    w2.submit("/exit")
-    if not w2.wait_exit(30):
-        w2.kill9()
-        log("second process had to be killed")
+    w3.submit("/exit")
+    if not w3.wait_exit(30):
+        w3.kill9()
+        log("third process had to be killed")
     time.sleep(1)
     log("hisn ls at end (live wakil rows here are leaks):\n" + hisn_ls(env))
-    return 0 if ok else 1
+    return 0 if (ok and ok3 and ok4 and resumed_ok) else 1
 
 
 if __name__ == "__main__":
