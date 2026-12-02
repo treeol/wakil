@@ -661,8 +661,8 @@ func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 // session context ever fires (the Step 2 goroutine-dump shape): Wait
 // would then block forever.
 //
-// This watchdog closes that hole without imposing a deadline on
-// legitimate execs: it is progress-based, not wall-clock-based. While
+// This watchdog closes that hole without imposing a fixed deadline:
+// it is progress-based, not wall-clock-based. While
 // the program's copiers keep writing output (e.out.last advances), the
 // timer resets and nothing happens, however long the exec runs. Only
 // when the process shows NO progress — no output and no exit line —
@@ -670,10 +670,11 @@ func (e *ctlExecHandle) Wait() (sandbox.ExitInfo, error) {
 // TERM → grace → KILL sequence Kill and watchCancel use, and then, if
 // that sequence still produced no latch, close the exec connection so
 // the dispatcher's read fails and the exit latches as Lost — exactly
-// like the context-cancel path. No fixed deadline ever kills a
-// still-productive exec; a silent exec that never exits is the only
-// thing this bounds, and its outcome is Lost (the program may still be
-// running), never a synthesized BackendError.
+// like the context-cancel path. A still-productive exec is never
+// killed by this bound; a silent exec past the budget is stopped
+// (the deliberate bound), and its outcome is the real signal status
+// from hisn, or Lost if hisn never delivers an exit line, never a
+// synthesized BackendError.
 func (e *ctlExecHandle) watchIdle() func() {
 	done := make(chan struct{})
 	// A zero or negative budget (a Backend built by struct literal, a test

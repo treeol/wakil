@@ -250,11 +250,13 @@ const (
 	// waitIdleCap bounds how long a ctl exec may show no progress — no
 	// stdio output and no exit line — before Wait treats it as wedged
 	// and stops it through the normal TERM → KILL sequence. It is far
-	// longer than any healthy silent pause a tool call makes, and far
-	// shorter than forever: a supervisor that accepted an exec but
-	// never sends the exit line (the Step 2 goroutine-dump shape) must
+	// longer than any silent pause a tool call makes in practice
+	// (the tool-call layer's own timeout governs), and far shorter
+	// than forever: a supervisor that accepted an exec but
+	// never sends the exit line (the never-exit-line supervisor shape
+	// modelled by the fake's __noexit hook) must
 	// not wedge Wait indefinitely. While output flows, the timer never
-	// fires, so a productive exec runs however long it needs. A exec
+	// fires, so a productive exec runs however long it needs. An exec
 	// that is silent for longer than this is stopped (the deliberate
 	// bound the brief ordered); the outcome is the real signal status
 	// from hisn, or Lost if hisn never delivers it, and the stop is
