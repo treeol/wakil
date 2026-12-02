@@ -32,6 +32,11 @@ func TestTUIPerfSummaryRealProgram(t *testing.T) {
 
 	e := startE2E(t, e2eOpts{})
 	e.waitScreen("type a task", 20*time.Second)
+	// The placeholder is rendered by the start-up (loading) model from
+	// the first frame, and that model ignores Enter until the async
+	// bootstrap swaps in the real model. Wait for the swap so /exit is
+	// dispatched as a command instead of being swallowed.
+	e.waitReady(20 * time.Second)
 	e.submit("/exit")
 	if !e.waitExit(10 * time.Second) {
 		t.Fatalf("TUI did not exit on /exit\n%s", e.tail(1000))
@@ -88,6 +93,7 @@ func TestTUISlowBootExitWaitsForRealModel(t *testing.T) {
 		t.Fatal("real model already installed while boot was delayed; test does not exercise the loading window")
 	default:
 	}
+	e.waitReady(20 * time.Second)
 	e.submit("/exit")
 	if !e.waitExit(10 * time.Second) {
 		t.Fatalf("TUI did not exit on /exit after the real model was ready\n%s", e.tail(1000))
