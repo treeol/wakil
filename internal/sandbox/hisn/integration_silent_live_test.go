@@ -53,8 +53,25 @@ func TestIntegrationSilentExecLiveness(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Wait did not finish after the caller cancel")
 	}
-	if !pidGone(pid) {
-		t.Fatalf("program %d still running after the caller cancel", pid)
+	// The process is reaped by the supervisor: poll hisn until the
+	// session reports no live execs (the exit line has arrived and the
+	// exec was removed from exec_table, supervisor.rs:1800). Host-side
+	// `syscall.Kill(pid, 0)` cannot tell: the pid lives in hisn's pid
+	// namespace, so a host-side check sees a different pid (or the
+	// supervisor's unreaped child).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ids, err := b.ctl().LiveExecs(context.Background())
+		if err != nil {
+			t.Fatalf("LiveExecs after cancel: %v", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exec still reported live after cancel: %v", ids)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	// Same session, second exec in the ambient caller context: it must
 	// also survive the shortened intervals.
