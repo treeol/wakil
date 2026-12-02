@@ -2,6 +2,7 @@ package hisn
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,11 +12,15 @@ import (
 
 // TestIntegrationSilentExecLiveness: a silent-but-live ctl exec keeps
 // being probed against real hisn and is NEVER signalled by the
-// watchdog. The exec sleeps silently while several shortened idle
-// intervals elapse; only the caller cancel (TERM) ends it, with the
-// real status. This is the runtime proof of the Block 1 liveness rule
-// against real hisn 0.6.7: `sessioninfo` (supervisor.rs:2415) lists
-// the exec by `exec_id` while it runs, so the probe keeps the wait.
+// watchdog. `Wait()` starts FIRST (the watchdog runs inside `Wait`,
+// exec.go:666-668) and stays running while several shortened idle
+// intervals elapse; only the caller cancel (TERM) ends the run, with
+// the real status. This is the runtime proof of the Block 1 liveness
+// rule against real hisn 0.6.7: `sessioninfo` (supervisor.rs:2415)
+// lists the exec by `exec_id` while it runs, so the probe keeps the
+// wait. A diag line on the `idle probe unknown` path would prove the
+// probe failed (E_UNSUPPORTED, schema mismatch, ...) — the test fails
+// if any such line appears.
 func TestIntegrationSilentExecLiveness(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits out several shortened idle intervals")
@@ -32,15 +37,26 @@ func TestIntegrationSilentExecLiveness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Let several idle intervals elapse: the watchdog probes via
-	// sessioninfo and must find the exec live every time.
-	time.Sleep(1500 * time.Millisecond)
+	// Watchdog diagnostics: any "unknown" probe line fails the test
+	// below. A probe that never fires its unknown branch either found
+	// the exec live (the expected shape) or never ran at all — the
+	// multi-interval wait below is what proves it ran (the probe is
+	// rate-bounded to one per idle interval, exec.go:749-753, so
+	// several intervals with no unknown line is exactly the live-probe
+	// shape). diagf writes under errWriterMu, so the test's read after
+	// Wait returns needs no extra lock.
+	var diagBuf strings.Builder
+	old := errWriter
+	SetDiagnostics(&diagBuf)
+	t.Cleanup(func() { SetDiagnostics(old) })
 	done := make(chan sandbox.ExitInfo, 1)
 	go func() { i, _ := h.Wait(); done <- i }()
+	// Several idle intervals elapse inside Wait (the probe fires once
+	// per 200 ms interval); nothing should finish.
 	select {
 	case info := <-done:
 		t.Fatalf("silent live exec finished early: %+v", info)
-	default:
+	case <-time.After(1500 * time.Millisecond):
 	}
 	// The caller cancels: TERM ends the run with the real status.
 	cancel()
@@ -57,6 +73,10 @@ func TestIntegrationSilentExecLiveness(t *testing.T) {
 	// nothing left to signal. Host-side `syscall.Kill(pid, 0)` cannot
 	// tell: the pid lives in hisn's pid namespace, so a host-side
 	// check sees a different pid (or the supervisor's unreaped child).
+	if n := strings.Count(diagBuf.String(), "idle probe unknown"); n != 0 {
+		t.Fatalf("%d unknown-probe diagnostic line(s) against real hisn: the sessioninfo probe did not find the exec live\n%s",
+			n, diagBuf.String())
+	}
 	// Same session, second exec in the ambient caller context: it must
 	// also survive the shortened intervals.
 	var wg sync.WaitGroup
