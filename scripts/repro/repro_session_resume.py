@@ -109,9 +109,10 @@ def tool_call(cid, name, args):
 
 
 class Wakil:
-    def __init__(self, env, cwd):
+    def __init__(self, env, cwd, bin=None):
         self.env = env
         self.cwd = cwd
+        self.bin = bin  # default: the module BIN (argv[1])
         self.out = b""
         self.proc = None
         self.master = None
@@ -119,7 +120,7 @@ class Wakil:
     def start(self, extra):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        self.proc = subprocess.Popen([BIN] + extra, cwd=self.cwd, env=self.env,
+        self.proc = subprocess.Popen([self.bin or BIN] + extra, cwd=self.cwd, env=self.env,
                                      stdin=slave, stdout=slave, stderr=slave,
                                      preexec_fn=os.setsid)
         os.close(slave)
@@ -341,8 +342,8 @@ def main():
         w.submit("run detached")
         time.sleep(3)
         log("hisn ls during detached exec:\n" + hisn_ls(env))
-    # --- end of the first process ---
-    if case == "a":
+    # first process ends by /exit (cases a and up) or kill -9 (b, c)
+    if case in ("a", "up"):
         w.submit("/exit")
         ended = w.wait_exit(15)
         log("after /exit: process ended =", ended, "code", w.proc.returncode)
@@ -402,7 +403,13 @@ def main():
     log("owner records after end: ", json.dumps(owner_records(root)))
 
     log(f"== case {case}: restart + resume ==")
-    w2 = Wakil(env, work)
+    # Upgrade case: the first process ran the OLD build (argv[1]); the resumed
+    # processes run the new build (REPRO_NEW_BIN).
+    newbin = os.environ.get("REPRO_NEW_BIN") if case == "up" else None
+    if case == "up" and not newbin:
+        log("FAIL: case 'up' needs REPRO_NEW_BIN set")
+        return 2
+    w2 = Wakil(env, work, bin=newbin)
     FakeModel.calls = {}
     w2.start(args + ["--resume"])
     if not w2.wait(r"type a task", 60):
@@ -434,7 +441,7 @@ def main():
         log("second process killed -9 (pid", w2.proc.pid, ")")
     time.sleep(1)
     log("hisn ls after the second process ended:\n" + hisn_ls(env))
-    w3 = Wakil(env, work)
+    w3 = Wakil(env, work, bin=newbin)
     w3.start(args + ["--resume"])
     if not w3.wait(r"type a task", 60):
         log("FAIL: no prompt after the second resume\n", w3.text()[-3000:])

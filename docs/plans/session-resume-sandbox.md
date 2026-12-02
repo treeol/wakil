@@ -215,6 +215,9 @@ whose name stays registered. Not provable as the field's second crash.
   driver exit 0 for a, b and c AND a second resume cycle (restart again,
   resume, shell command) — all recorded in this plan. Runs on the testbed
   before the merge; it is manual (two OS processes).
+- Case `up` (upgrade): the first process runs the PREVIOUS build
+  (8-hex name, shortHash), exits cleanly, and the new build resumes the
+  chat — the leftover marker must accept the old suffix shape.
 - `docs/hisn-ctl.md` + README sandbox section: resume behaviour, the
   ownership rule, the manual command; CHANGELOG `[Unreleased]`.
 
