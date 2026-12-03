@@ -15,12 +15,43 @@
 # Package pins (docs/plans/0.8.21-gpu.md §"ROCm version + package truth",
 # measured from AMD's Debian-12 Packages index, fetched 2026-12-03):
 # ROCm 10.2.0, packages at 10.2.0-2, gfx1100 (RX 7900 XTX) supported.
-# Only these four named debs are pinned; apt resolves the rest (the
-# tarball's sha256 compiled into the binary is the actual content pin).
+# Only these named debs are pinned; apt resolves the rest (the tarball's
+# sha256 compiled into the binary is the actual content pin).
+#
+# Layout note (verified from the .deb contents, 2026-12-03): ROCm 10.x
+# uses the "core" layout — binaries and libs under /opt/rocm/core-10.2/,
+# NOT the historical /opt/rocm/bin. rocminfo ships in amdrocm-base10.2
+# (core-10.2/bin/rocminfo); the rocm-smi CLI is `amd-smi`
+# (core-10.2/bin/amd-smi, a symlink to libexec/amdsmi_cli/amdsmi_cli.py,
+# from amdrocm-amdsmi10.2); the HIP runtime is libamdhip64.so in
+# amdrocm-runtime10.2; hipcc ships in amdrocm-llvm10.2 with its headers in
+# amdrocm-llvm-dev10.2 (build stage only).
 ARG BASE_IMAGE
-FROM ${BASE_IMAGE}
 
-# Minimal ROCm runtime on top of the sandbox toolchain.
+# ---- Build stage: everything needed to compile the probe, nothing shipped.
+FROM ${BASE_IMAGE} AS rocm-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://repo.amd.com/rocm/core/debian12/rocm.gpg \
+       | gpg --dearmor -o /usr/share/keyrings/amd-rocm.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amd-rocm.gpg] https://stable.repo.amd.com/rocm/core/debian12 stable main" \
+       > /etc/apt/sources.list.d/amd-rocm.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+           amdrocm-llvm-dev10.2=10.2.0-2 \
+           amdrocm-runtime10.2=10.2.0-2 \
+           amdrocm-base10.2=10.2.0-2 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /opt/rocm/core-10.2/bin/hipcc
+
+COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
+# hipcc is not on PATH (ROCm core layout) — call it by its full path.
+RUN /opt/rocm/core-10.2/bin/hipcc -O2 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
+    && rm /tmp/gpu-probe.hip
+
+# ---- Runtime stage: the sandbox toolchain + minimal ROCm runtime + probe.
+FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://repo.amd.com/rocm/core/debian12/rocm.gpg \
@@ -32,24 +63,20 @@ RUN mkdir -p /etc/apt/keyrings \
            amdrocm-base10.2=10.2.0-2 \
            amdrocm-runtime10.2=10.2.0-2 \
            amdrocm-amdsmi10.2=10.2.0-2 \
-           amdrocm-llvm10.2=10.2.0-2 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# GPU compute probe: compiled at build time from the in-repo HIP source
-# (scripts/gpu-probe/gpu-probe.hip) with hipcc from amdrocm-llvm10.2's
-# toolchain. Ships the BINARY only — no SDK, no headers, no download.
-COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
-RUN hipcc -O2 -o /usr/local/bin/gpu-probe /tmp/gpu-probe.hip \
-    && rm /tmp/gpu-probe.hip
+# The compiled probe only — no SDK, no headers, no download ever.
+COPY --from=rocm-builder /tmp/gpu-probe /usr/local/bin/gpu-probe
 
-# Sanity: rocminfo and rocm-smi must be present and the probe must run
-# its (device-free where no GPU is visible at build time) CPU path check
-# is NOT run here — rocminfo outside a GPU session prints "no devices";
-# presence of the binaries is the build assertion.
-RUN test -x /usr/local/bin/rocminfo \
-    && test -x /opt/rocm/bin/rocm-smi \
-    && test -x /usr/local/bin/gpu-probe
+# Sanity: tools must be present and invocable. rocminfo/amd-smi outside a
+# GPU session report "no devices" (exit 0 with empty output, or a clear
+# device error); presence + a version/help call is the build assertion.
+RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
+    && test -x /opt/rocm/core-10.2/bin/amd-smi \
+    && test -x /usr/local/bin/gpu-probe \
+    && /opt/rocm/core-10.2/bin/rocminfo --version >/dev/null 2>&1 \
+         || /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1
 
 # The tar export stage: `docker export` of a container FROM this image is
 # the exact filesystem tar `hisn rootfs import --from-tar` consumes (the

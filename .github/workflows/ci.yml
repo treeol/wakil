@@ -224,9 +224,10 @@ jobs:
           docker build --file ./Dockerfile.rocm \
             --build-arg BASE_IMAGE=wakil-dev:ci \
             --tag wakil-sandbox-rocm:ci .
-          # The probe and tools must be present in the fat image.
+          # The probe and tools must be present in the fat image (ROCm 10.x
+          # "core" layout: binaries under /opt/rocm/core-10.2/bin).
           docker run --rm wakil-sandbox-rocm:ci \
-            sh -c 'test -x /usr/local/bin/rocminfo && test -x /opt/rocm/bin/rocm-smi && test -x /usr/local/bin/gpu-probe'
+            sh -c 'test -x /opt/rocm/core-10.2/bin/rocminfo && test -x /opt/rocm/core-10.2/bin/amd-smi && test -x /usr/local/bin/gpu-probe'
 
   # Same Dockerfile, built exactly as release.yml builds it (buildx, amd64 +
   # arm64 via QEMU), but never pushed. Catches arm64-only breakage early.

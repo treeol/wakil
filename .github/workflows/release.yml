@@ -262,8 +262,10 @@ jobs:
           printf '%s' "$sha" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::bad tarball sha256 '$sha'"; exit 1; }
           echo "tarball $name sha256=$sha"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          tar -tzf "$name" | grep -Eq 'usr/local/bin/(rocminfo|gpu-probe)' \
+          tar -tzf "$name" | grep -Eq 'opt/rocm/core-10\.2/bin/(rocminfo|amd-smi)' \
             || { echo "::error::tarball missing the ROCm binaries"; exit 1; }
+          tar -tzf "$name" | grep -Eq 'usr/local/bin/gpu-probe' \
+            || { echo "::error::tarball missing gpu-probe"; exit 1; }
 
   # 2. Build + sign + publish the release, injecting the image digest.
   release:
