@@ -493,7 +493,17 @@ func TestPrepareKVRDirNeverUnlinksALiveServer(t *testing.T) {
 }
 
 func TestPrepareKVRDirSweepsDeadInstanceSockets(t *testing.T) {
-	cwd, _ := filepath.EvalSymlinks(t.TempDir())
+	// Socket paths must fit sockaddr_un (108 bytes): build the workspace
+	// under a short runtime-grade dir, not t.TempDir() (a long TMPDIR
+	// from the test harness would make bind fail with EINVAL).
+	rtBase, err := os.MkdirTemp("/tmp", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtBase) })
+	_ = os.Chmod(rtBase, 0o700)
+	t.Setenv("XDG_RUNTIME_DIR", rtBase)
+	cwd := filepath.Join(rtBase, "wd")
 	dir := filepath.Join(cwd, ".wakil")
 	_ = os.MkdirAll(dir, 0o700)
 	dead := filepath.Join(dir, "kvr-deadbeef.sock")

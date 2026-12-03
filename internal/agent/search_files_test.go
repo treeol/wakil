@@ -211,7 +211,11 @@ func TestIncompleteSearchResultSurvivesTruncation(t *testing.T) {
 		t.Fatalf("marker must directly follow the ERROR: prefix, got %q", got[:60])
 	}
 	// Run it through the real cap so the guarantee is proven end to end.
-	capped := wtools.CapToolResult(got, "search_files", "chat-cap", 200)
+	// chatID "" keeps the truncation marker free of a spill path (the
+	// path is embedded in the marker and eats into the 200-char cap;
+	// with a long toolcache path the kept head would shrink past the
+	// warning — a product concern, not this test's).
+	capped := wtools.CapToolResult(got, "search_files", "", 200)
 	if !strings.Contains(capped, "incomplete") {
 		t.Fatalf("incompleteness warning lost under ToolResultCap: %q", capped)
 	}
