@@ -1,7 +1,12 @@
 # Configuration
 
 Precedence: **defaults < config file < env < flags**. Config file is JSON at
-`~/.config/wakil/config.json`, overridable via `WAKIL_CONFIG` / `--config`.
+**`WAKIL_CONFIG`** if set, else **`$XDG_CONFIG_HOME/wakil/config.json`**
+(when `XDG_CONFIG_HOME` is set and absolute), else
+**`~/.config/wakil/config.json`**; `--config` names a path directly. When
+a config file exists at the legacy path but `XDG_CONFIG_HOME` points
+elsewhere, Wakil keeps using the legacy file and prints a one-time notice
+(it never moves your config).
 **Run `wakil init` to create it** (see [Setup: `wakil init`](#setup-wakil-init));
 since 0.6.3 wakil no longer writes a stub file on first start. Env vars use
 `WAKIL_*` (preferred) or `ILM_*` (legacy aliases, same precedence).
@@ -80,7 +85,7 @@ change. Nothing is written.
 | `--print-workspace-key` | — | — | print the workspace path, memory-store key, workspace key, sessionhost id/key and what `wakil plan gc` would resolve from this directory, each with its source (cwd / `WAKIL_WORKSPACE_PATH` / config / `WAKIL_WORKSPACE_KEY`), then exit. Read-only; creates no files |
 | `--all` | — | — | with `--resume`/`--list-sessions`: search all workspaces |
 | `--ssh-signing` | — | `off` | SSH commit signing in the sandbox: `off`\|`auto`\|`<path>`. Under `sandbox.hisn`: `auto` resolves the key **per repo, on the host, at plan time** — the repo's effective `commit.gpgsign`/`user.signingkey` decide (repo-local config wins, exactly as a host commit would); `commit.gpgsign` not true → no signing injected; `true` with an unset or unloadable key fails the plan. `sandbox.hisn.ssh_keys` gates only agent *forwarding*, not signing |
-| `--config` | `WAKIL_CONFIG` | `~/.config/wakil/config.json` | JSON config file path |
+| `--config` | `WAKIL_CONFIG` | `$XDG_CONFIG_HOME/wakil/config.json` *(if `XDG_CONFIG_HOME` is absolute-set, else `~/.config/wakil/config.json`)* | JSON config file path |
 | `--context-mode` | `WAKIL_CONTEXT_MODE` | `long-session` | context mode: `standard` (full history sent) \| `long-session` (collapse finished requests to question + answer + note); persisted per repo, beats the config file |
 
 `lsp_enabled` is config-file only, no flag — see [LSP code intelligence](features.md#lsp-code-intelligence).
