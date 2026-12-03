@@ -111,8 +111,18 @@ ENV DEBIAN_FRONTEND=noninteractive
 # - libexec: only the two python CLI dirs (amdsmi_cli, rocm_smi); the
 #   other libexec dirs (hipify, miopen, rdc, rocprofiler-*) never ship.
 COPY --from=rocm /opt/rocm/core-10.2/bin/rocminfo /opt/rocm/core-10.2/bin/rocminfo
-COPY --from=rocm /opt/rocm/core-10.2/bin/amd-smi /opt/rocm/core-10.2/bin/amd-smi
-COPY --from=rocm /opt/rocm/core-10.2/bin/rocm-smi /opt/rocm/core-10.2/bin/rocm-smi
+# amd-smi / rocm-smi are symlinks into libexec (bin/amd-smi ->
+# ../libexec/amdsmi_cli/amdsmi_cli.py, bin/rocm-smi ->
+# ../libexec/rocm_smi/rocm_smi.py). A plain COPY follows them and lands
+# a regular file, so they are created explicitly here and their
+# targets are asserted by the ABI gate. (The libexec dirs themselves
+# are copied below, so the targets exist by the time the gate runs.)
+COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /tmp/amdsmi_cli.py
+COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py /tmp/rocm_smi.py
+RUN ln -s ../libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/bin/amd-smi \
+    && ln -s ../libexec/rocm_smi/rocm_smi.py /opt/rocm/core-10.2/bin/rocm-smi \
+    && chmod +x /opt/rocm/core-10.2/bin/amd-smi /opt/rocm/core-10.2/bin/rocm-smi \
+    && rm /tmp/amdsmi_cli.py /tmp/rocm_smi.py
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so /opt/rocm/core-10.2/lib/libamdhip64.so
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7 /opt/rocm/core-10.2/lib/libamdhip64.so.7
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000
@@ -193,9 +203,10 @@ RUN set -eu; \
         echo "LDD VIOLATION: unresolved dependency in $f" >&2; exit 1; \
       fi; \
     done; \
-    echo "== smi symlinks preserved =="; \
-    test -L /opt/rocm/core-10.2/bin/amd-smi && test -x /opt/rocm/core-10.2/bin/amd-smi || { echo "amd-smi symlink missing" >&2; exit 1; }; \
-    test -L /opt/rocm/core-10.2/bin/rocm-smi && test -x /opt/rocm/core-10.2/bin/rocm-smi || { echo "rocm-smi symlink missing" >&2; exit 1; }; \
+    echo "== smi symlinks =="; \
+    test "$(readlink /opt/rocm/core-10.2/bin/amd-smi)" = "../libexec/amdsmi_cli/amdsmi_cli.py" || { echo "amd-smi symlink target wrong" >&2; exit 1; }; \
+    test "$(readlink /opt/rocm/core-10.2/bin/rocm-smi)" = "../libexec/rocm_smi/rocm_smi.py" || { echo "rocm-smi symlink target wrong" >&2; exit 1; }; \
+    test -x /opt/rocm/core-10.2/bin/amd-smi && test -x /opt/rocm/core-10.2/bin/rocm-smi || { echo "smi CLIs not executable" >&2; exit 1; }; \
     echo "ABI gate passed"
 
 # Sanity: tools must be present and invocable. rocminfo outside a GPU
