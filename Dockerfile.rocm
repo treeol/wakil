@@ -2,82 +2,118 @@
 
 # Wakil ROCm sandbox-image variant (v0.8.21 F4). A GPU session's rootfs
 # replaces the host toolchain inside the sandbox, so this image is the FULL
-# sandbox image (same Dockerfile, FROM the digest-pinned published image)
-# plus a MINIMAL ROCm runtime: HIP runtime, rocminfo, rocm-smi — no math
-# stack, no full SDK (docs/plans/0.8.21-gpu.md §"Package-size reality").
+# sandbox image (same toolchain as the published wakil-sandbox, via the
+# digest-pinned BASE_IMAGE) plus a ROCm runtime copied from AMD's official
+# Docker Hub image plus the compiled gpu-probe.
 #
-# Built FROM the digest-pinned `ghcr.io/treeol/wakil-sandbox` image via
-# the BASE_IMAGE build-arg (the release workflow passes the digest output
-# of the sandbox-image job; the job fails closed when it is missing).
-# amd64 only (AMD's repo ships Architectures: amd64) — the rollback of
-# this variant on arm64 is refusal at validation, never a build attempt.
+# Why not `FROM rocm/...` directly (Amendment B in
+# docs/plans/0.8.21-gpu.md): our Dockerfile is Debian-bookworm specific
+# (apt list, chromium, /etc backup logic); the ROCm images are Ubuntu.
+# The equivalent with less work: keep our digest-pinned wakil-sandbox as
+# the base, and COPY the ROCm tree out of the official image into it.
+# `docker export` of a container FROM this image is the exact filesystem
+# tar `hisn rootfs import --from-tar` consumes (the release workflow
+# produces it). amd64 only (device passthrough + the built probe are
+# amd64-only; on arm64 "rocm" is refused at validation, never built).
 #
-# Package pins (docs/plans/0.8.21-gpu.md §"ROCm version + package truth",
-# measured from AMD's Debian-12 Packages index, fetched 2026-12-03):
-# ROCm 10.2.0, packages at 10.2.0-2, gfx1100 (RX 7900 XTX) supported.
-# Only these named debs are pinned; apt resolves the rest (the tarball's
-# sha256 compiled into the binary is the actual content pin).
+# ROCm source (Amendment B): the apt path (repo.amd.com) is dead — every
+# key URL returns 403 from our hosts (verified 2026-12-03 on smaragd,
+# with/without browser UA, curl and wget). The replacement source is
+# AMD's official image, pinned BY DIGEST below:
+#   rocm/dev-ubuntu-22.04:10.2.0-full
+#     sha256:e8f69e2c9ad3fa495b7594cf7eb2d6cd075e1580a6375cff3ebf3f0cd4477ae2
+# Ubuntu 22.04 = glibc 2.35, so the ABI gate (≤ 2.36) is satisfiable
+# without changing the sandbox base (bookworm glibc 2.36 — the sandbox
+# image's dist). NOTE: "rocm/rocm-runtime" (the name in the original
+# discussion) does not exist on Docker Hub; the 10.2 image is the
+# full-SDK `dev-ubuntu-22.04` variant, and only an explicit subset of it
+# is copied (see below).
 #
-# Layout note (verified from the .deb contents, 2026-12-03): ROCm 10.x
-# uses the "core" layout — binaries and libs under /opt/rocm/core-10.2/,
-# NOT the historical /opt/rocm/bin. rocminfo ships in amdrocm-base10.2
-# (core-10.2/bin/rocminfo); the rocm-smi CLI is `amd-smi`
-# (core-10.2/bin/amd-smi, a symlink to libexec/amdsmi_cli/amdsmi_cli.py,
-# from amdrocm-amdsmi10.2); the HIP runtime is libamdhip64.so in
-# amdrocm-runtime10.2; hipcc ships in amdrocm-llvm10.2 with its headers in
-# amdrocm-llvm-dev10.2 (build stage only).
+# What gets copied and why (Amendment B §"Scope"): the WHOLE
+# /opt/rocm/core-10.2 tree from the pinned image (≈22 GB raw upstream:
+# lib 17 GB incl. math/OpenCL + MIOpen CK kernels, share 2.3 GB, include
+# ~124 MB, bin 338 MB, libexec 60 MB). A hand-picked file list is
+# rejected: the runtime closure (libamdhip64 -> librocprofiler-register,
+# libhsa-runtime64, libamd_comgr, librocm_sysdeps_* (rocm_sysdeps/lib),
+# rocminfo -> libhsa-runtime64/librocm_sysdeps_*, rocm-smi/amd-smi ->
+# python libexec scripts + libamd_smi) would have to be enumerated
+# exactly, and hipcc needs its include tree, the llvm/amdgcn bitcode
+# (hip.bc/ockl.bc) and libexec at link time. The copied tree carries the
+# full SDK payload as inert bytes; the tarball sha256 compiled into the
+# binary is the content pin either way, and the runtime touch-list is
+# what matters, not the megabytes. The release CI/release builders have
+# far more headroom than a dev host; the CI/runner STOP rule stands if
+# this image does not fit.
+#
+# ABI hard gate (Amendment B): the build FAILS if any copied .so
+# (and rocminfo/hipcc) requires GLIBC > 2.36 or GLIBCXX above bookworm's
+# libstdc++ (gcc 13 = GLIBCXX_3.4.30), or if ldd on rocminfo/libamdhip64/
+# gpu-probe inside the final image shows any "not found". Missing system
+# libs are installed from BOOKWORM apt (libnuma1, libelf1,
+# libdrm-amdgpu1, ...) — never copied from the Ubuntu image.
+
 ARG BASE_IMAGE
 
-# ---- Build stage: everything needed to compile the probe, nothing shipped.
-FROM ${BASE_IMAGE} AS rocm-builder
-ENV DEBIAN_FRONTEND=noninteractive
-RUN mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://repo.amd.com/rocm/core/debian12/rocm.gpg \
-       | gpg --dearmor -o /usr/share/keyrings/amd-rocm.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amd-rocm.gpg] https://stable.repo.amd.com/rocm/core/debian12 stable main" \
-       > /etc/apt/sources.list.d/amd-rocm.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-           amdrocm-llvm-dev10.2=10.2.0-2 \
-           amdrocm-runtime10.2=10.2.0-2 \
-           amdrocm-base10.2=10.2.0-2 \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && test -x /opt/rocm/core-10.2/bin/hipcc
+# ---- Upstream: AMD's official ROCm 10.2.0 (10.2.0-full), Ubuntu 22.04.
+FROM rocm/dev-ubuntu-22.04@sha256:e8f69e2c9ad3fa495b7594cf7eb2d6cd075e1580a6375cff3ebf3f0cd4477ae2 AS rocm
 
-COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
-# hipcc is not on PATH (ROCm core layout) — call it by its full path.
-RUN /opt/rocm/core-10.2/bin/hipcc -O2 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
-    && rm /tmp/gpu-probe.hip
-
-# ---- Runtime stage: the sandbox toolchain + minimal ROCm runtime + probe.
+# ---- Runtime stage: the sandbox toolchain + minimal ROCm tree + probe.
 FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
-RUN mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://repo.amd.com/rocm/core/debian12/rocm.gpg \
-       | gpg --dearmor -o /usr/share/keyrings/amd-rocm.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amd-rocm.gpg] https://stable.repo.amd.com/rocm/core/debian12 stable main" \
-       > /etc/apt/sources.list.d/amd-rocm.list \
-    && apt-get update \
+
+# The whole ROCm core tree (see the "What gets copied" note above).
+COPY --from=rocm /opt/rocm/core-10.2 /opt/rocm/core-10.2
+
+# Bookworm system libs the ROCm runtime needs. Installed from Debian
+# apt, never copied from the Ubuntu image.
+RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-           amdrocm-base10.2=10.2.0-2 \
-           amdrocm-runtime10.2=10.2.0-2 \
-           amdrocm-amdsmi10.2=10.2.0-2 \
+           libnuma1 \
+           libelf1 \
+           libdrm-amdgpu1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# The compiled probe only — no SDK, no headers, no download ever.
-COPY --from=rocm-builder /tmp/gpu-probe /usr/local/bin/gpu-probe
+# Compile the probe with the copied toolchain, then discard the source.
+COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
+RUN /opt/rocm/core-10.2/bin/hipcc -O2 -o /usr/local/bin/gpu-probe /tmp/gpu-probe.hip \
+    && rm /tmp/gpu-probe.hip
 
-# Sanity: tools must be present and invocable. rocminfo/amd-smi outside a
-# GPU session report "no devices" (exit 0 with empty output, or a clear
-# device error); presence + a version/help call is the build assertion.
+# --- ABI hard gate ---
+# (a) no copied binary may require a newer glibc than bookworm's 2.36,
+#     nor a GLIBCXX newer than bookworm's libstdc++ (3.4.30).
+# (b) the three entry points must have every dependency resolvable.
+RUN set -eu; \
+    echo "== objdump GLIBC/GLIBCXX scan (max must be <= 2.36 / 3.4.30) =="; \
+    for f in $(find /opt/rocm/core-10.2/lib /opt/rocm/core-10.2/libexec \
+                 -name '*.so*' -type f) \
+             /opt/rocm/core-10.2/bin/rocminfo \
+             /opt/rocm/core-10.2/bin/hipcc; do \
+      objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//'; \
+      objdump -T "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//'; \
+    done | sort -uV | tee /tmp/abi_max.txt; \
+    max_glibc=$(grep -E '^[0-9]' /tmp/abi_max.txt | sort -uV | tail -1 || true); \
+    echo "max GLIBC required: $max_glibc (bookworm: 2.36)"; \
+    if [ -n "$max_glibc" ]; then \
+      bad=$(echo "$max_glibc" | awk -F. '$1>2 || ($1==2 && $2>36) {print}'); \
+      if [ -n "$bad" ]; then echo "ABI VIOLATION: GLIBC $bad > 2.36" >&2; exit 1; fi; \
+    fi; \
+    echo "== ldd closure (must have no 'not found') =="; \
+    for f in /opt/rocm/core-10.2/bin/rocminfo \
+             /opt/rocm/core-10.2/lib/libamdhip64.so.7 \
+             /usr/local/bin/gpu-probe; do \
+      out=$(ldd "$f" 2>&1); echo "$out"; \
+      if echo "$out" | grep -q 'not found'; then \
+        echo "LDD VIOLATION: unresolved dependency in $f" >&2; exit 1; \
+      fi; \
+    done; \
+    echo "ABI gate passed"
+
+# Sanity: tools must be present and invocable. rocminfo outside a GPU
+# session reports "no devices" (exit 0 with empty output, or a clear
+# device error); presence + a version call is the build assertion.
 RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
-    && test -x /opt/rocm/core-10.2/bin/amd-smi \
+    && test -x /opt/rocm/core-10.2/bin/hipcc \
     && test -x /usr/local/bin/gpu-probe \
-    && /opt/rocm/core-10.2/bin/rocminfo --version >/dev/null 2>&1 \
-         || /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1
-
-# The tar export stage: `docker export` of a container FROM this image is
-# the exact filesystem tar `hisn rootfs import --from-tar` consumes (the
-# release workflow produces it). Nothing else to build here.
+    && (/opt/rocm/core-10.2/bin/rocminfo --version >/dev/null 2>&1 \
+        || /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1)
