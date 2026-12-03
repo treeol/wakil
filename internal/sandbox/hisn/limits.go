@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -191,12 +192,6 @@ func canonicalGPU(g *GPURequest) string {
 		uniq = append(uniq, n)
 	}
 	// small n: simple sort
-	for i := 0; i < len(uniq); i++ {
-		for j := i + 1; j < len(uniq); j++ {
-			if uniq[j] < uniq[i] {
-				uniq[i], uniq[j] = uniq[j], uniq[i]
-			}
-		}
-	}
+	sort.Strings(uniq)
 	return g.Vendor + "|" + strings.Join(uniq, ",")
 }

@@ -743,10 +743,23 @@ func (b *Backend) runSession(ctx context.Context, rec record, notes []string) (*
 // no DNS upstream, ...), hisn's line leads the error and the way back to
 // "host" follows it; the full stderr stays in the tail. (The kernel floor
 // is 6.7 since hisn 0.6.2, which enforces open mode via Landlock TCP rules.)
+//
+// Hisn 0.7.x: a supervisor stderr carrying E_GPU_UNAVAILABLE or
+// E_LIMITS_UNAVAILABLE maps to the typed GPUError / LimitsError (never a
+// bare "exit status 125"); every other 125 keeps the generic path.
 func (b *Backend) withSupervisorStderr(err error, sup *supervisorProc) error {
 	msg := sup.stderrText()
 	if msg == "" {
 		msg = "(no output)"
+	}
+	if mapped := mapSupervisorError(msg, ""); mapped != nil {
+		detail := supervisorDetail(msg)
+		switch mapped.(type) {
+		case *GPUError:
+			return &GPUError{Detail: detail}
+		case *LimitsError:
+			return &LimitsError{Detail: detail}
+		}
 	}
 	full := fmt.Errorf("%w (supervisor %s; log %s); stderr: %s", err, sup.exitStatus(), sup.logPath, msg)
 	if b.opts.Surface.Network == "open" {

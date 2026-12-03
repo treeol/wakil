@@ -1,0 +1,106 @@
+// Block 2: capability cache + stderr-code 125 mapping. Failing first.
+
+package hisn
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func resetCapsCache(t *testing.T) {
+	t.Helper()
+	capsCache = capsCacheEmpty()
+}
+
+func TestCheckCapabilitiesRefusesOldHisnForLimits(t *testing.T) {
+	resetCapsCache(t)
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.6.7")
+	// The fake's capabilities never list session-limits/gpu-rocm.
+	b, err := openWith(t, fe, func(o *Options) { o.Surface.Limits = &Limits{Memory: "512M"} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.checkCapabilities(ctxT(t), fe.bin)
+	if err == nil {
+		t.Fatal("limits on hisn 0.6.7 (no session-limits) must be refused")
+	}
+	var ce *CapabilityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("want CapabilityError, got %T %v", err, err)
+	}
+	if ce.Capability != CapabilityLimits || ce.Feature != "limits" || ce.Hisn != "0.6.7" {
+		t.Errorf("capability error must name feature, capability and hisn version: %+v", ce)
+	}
+	if !strings.Contains(err.Error(), "needs hisn >= 0.7.1") {
+		t.Errorf("error must point at 0.7.1: %v", err)
+	}
+}
+
+func TestCheckCapabilitiesSkippedWithoutLimitsOrGPU(t *testing.T) {
+	resetCapsCache(t)
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.6.7")
+	b, err := openWith(t, fe, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A plain surface must never invoke `capabilities --json` at all: a 0.8.19
+	// project behaves exactly as before (lazy gate).
+	before := calls(t, fe)
+	if err := b.checkCapabilities(ctxT(t), fe.bin); err != nil {
+		t.Fatal(err)
+	}
+	if calls(t, fe) != before {
+		t.Error("capabilities must not be probed without limits/gpu")
+	}
+}
+
+func TestParseCapabilitiesTolerant(t *testing.T) {
+	doc := `{"schema":"hisn-capabilities/v1","version":"0.7.1","protocol_revision":4,"declared_protocol_version":3,
+		"features":[{"name":"session-limits","available":true,"extra":"x"},{"name":"gpu-rocm","available":false,"reason":"no kfd"},
+		            {"name":"detached-exec","available":true}], "future_field": 1}`
+	avail, err := parseCapabilities([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !avail[CapabilityLimits] || avail[CapabilityGPU] {
+		t.Errorf("tolerant parse wrong: %v", avail)
+	}
+	if _, err := parseCapabilities([]byte(`{"schema":"other/v9","features":[]}`)); err == nil {
+		t.Error("an unknown schema must be refused")
+	}
+}
+
+func TestMapSupervisorErrorByCode(t *testing.T) {
+	gpu := mapSupervisorError("hisn: session failed to start: E_GPU_UNAVAILABLE: kfd-exists /dev/kfd: No such file or directory (os error 2)", "")
+	var ge *GPUError
+	if !errors.As(gpu, &ge) {
+		t.Fatalf("E_GPU_UNAVAILABLE must map to GPUError, got %T %v", gpu, gpu)
+	}
+	lim := mapSupervisorError("hisn: E_LIMITS_UNAVAILABLE: systemd-run exited before the session was ready: Failed to connect to user scope bus", "")
+	var le *LimitsError
+	if !errors.As(lim, &le) {
+		t.Fatalf("E_LIMITS_UNAVAILABLE must map to LimitsError, got %T %v", lim, lim)
+	}
+	if strings.Contains(lim.Error(), "needs hisn >=") {
+		t.Errorf("a bus failure must name the bus, not a version: %v", lim)
+	}
+	// Negative: a name collision is also exit 125 but must NOT become a GPU error.
+	name := mapSupervisorError(`hisn: session failed to start: name "x" is already in use`, "")
+	if name != nil {
+		t.Errorf("an unrelated 125 must not be mapped, got %v", name)
+	}
+}
+
+func TestCapabilityErrorNaming(t *testing.T) {
+	e := &CapabilityError{Feature: "limits", Capability: CapabilityLimits, Hisn: "0.6.7"}
+	if e.Error() == "" {
+		t.Error("empty capability error")
+	}
+	var _ = os.Getenv
+	var _ = filepath.Join
+}

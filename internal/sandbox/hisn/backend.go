@@ -613,6 +613,21 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 	if hostCwd == "" {
 		hostCwd = b.opts.HostCwd
 	}
+	// GPU bind check (fail CLOSED): an approved GPU is a one-time, one-config
+	// grant. Only an approved GPU may ever reach [gpu] — the request alone
+	// never grants. The Surface from wiring carries the approved GPU in
+	// b.opts.Surface.GPU; if the effective request differs from the approved
+	// one, strip rather than guess. /auto never changes this.
+	if b.opts.Surface.GPURequested != nil && b.opts.Surface.GPU == nil {
+		// Requested but not approved: no [gpu] table (the wiring side
+		// already stripped it); the one-time approve hint fired there.
+		diagf("hisn: .wakil/sandbox.json requests GPU access (vendor %q) but it is not approved for this workspace — starting without GPU. Run `wakil sandbox trust` to approve it.\n", b.opts.Surface.GPURequested.Vendor)
+	}
+	if b.opts.Surface.GPURequested != nil && b.opts.Surface.GPU != nil {
+		if canonicalGPU(b.opts.Surface.GPURequested) != canonicalGPU(b.opts.Surface.GPU) {
+			return fmt.Errorf("%w: the requested GPU config does not match the approved one; revoke with `wakil sandbox trust` and re-approve (the approved GPU is unchanged)", ErrCapability)
+		}
+	}
 	var l *live
 	err := b.withLock(func() (err error) {
 		l, err = b.startLocked(ctx, sandbox.Session{ID: s.ID, HostCwd: hostCwd})

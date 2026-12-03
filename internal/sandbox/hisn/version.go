@@ -73,6 +73,13 @@ func (b *Backend) Preflight(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("sandbox backend hisn: `hisn check` failed — this host cannot run hisn sessions:\n%s", tailLines(out, 12))
 	}
+	// Lazy capability gate (hisn 0.7.0/0.7.1): only when the effective
+	// surface requests limits or GPU. Runs before plan()/explain so a 0.6.7
+	// binary is refused with Wakil's clear wording, not hisn's
+	// "unknown field `limits`" parse error.
+	if err := b.checkCapabilities(ctx, b.opts.Binary); err != nil {
+		return err
+	}
 	// Open mode needs Landlock ABI v4 (kernel 6.7+) since hisn 0.6.2: name the
 	// floor HERE, at preflight, instead of as a supervisor refusal at Start.
 	// The ABI comes from the `hisn check` output captured above; when that
