@@ -149,6 +149,24 @@ func Parse(raw []byte) (File, error) {
 	if err := hisn.ValidateGPU(f.Hisn.GPU); err != nil {
 		return f, err
 	}
+	// Rootfs precedence (v0.8.21 F4, fail-closed at Parse so an invalid
+	// file never reaches the trust prompt): a GPU request with an image
+	// names the ROCm rootfs itself — combining it with hisn.rootfs (a
+	// second rootfs source) or hisn.profile (a named profile is used as
+	// is) is ambiguous and rejected. GPU without an image keeps today's
+	// precedence (project rootfs > global > host toolchain).
+	if f.Hisn.GPU != nil && f.Hisn.GPU.Image != "" {
+		if f.Hisn.Rootfs != "" {
+			return f, errors.New(`hisn.gpu.image and hisn.rootfs are two rootfs sources: remove hisn.rootfs (the ROCm image names the rootfs itself)`)
+		}
+		if f.Hisn.Profile != "" {
+			return f, errors.New(`hisn.gpu.image cannot be combined with hisn.profile (a named profile is used as is, without a ROCm image)`)
+		}
+	}
+	// GPU at all + named profile is equally ambiguous.
+	if f.Hisn.GPU != nil && f.Hisn.Profile != "" {
+		return f, errors.New(`hisn.gpu cannot be combined with hisn.profile (a named profile is used as is, without a GPU request)`)
+	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return f, errors.New("invalid JSON: unexpected data after the document")
 	}
@@ -226,7 +244,11 @@ func Summary(l Loaded) []string {
 		out = append(out, "sets cgroup limits (restricts only): "+strings.Join(parts, ", "))
 	}
 	if s.GPURequested != nil {
-		out = append(out, fmt.Sprintf("requests GPU access (vendor %q, render nodes %s) — this needs its own approval, the file approval alone does not grant it", s.GPURequested.Vendor, gpuNodesText(s.GPURequested.RenderNodes)))
+		img := ""
+		if s.GPURequested.Image != "" {
+			img = fmt.Sprintf(", image %q (name only: the digest is pinned in this binary)", s.GPURequested.Image)
+		}
+		out = append(out, fmt.Sprintf("requests GPU access (vendor %q%s, render nodes %s) — this needs its own approval, the file approval alone does not grant it", s.GPURequested.Vendor, img, gpuNodesText(s.GPURequested.RenderNodes)))
 	}
 	for _, v := range s.Services {
 		out = append(out, fmt.Sprintf("service %q runs INSIDE the sandbox: %s", v.Name, strings.Join(v.Exec, " ")))
