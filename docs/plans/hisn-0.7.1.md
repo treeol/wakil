@@ -1,6 +1,7 @@
 # Plan: hisn 0.7.1 — `limits` and `gpu` in `.wakil/sandbox.json`
 
-Status: pre-implementation. Base: `7c64562` (master, v0.8.19 merge commit;
+Status: implemented and merged to branch `feat/hisn-0.7.1` for PR #52 → v0.8.20
+release. Base: `7c64562` (master, v0.8.19 merge commit;
 branch `feat/hisn-0.7.1` created from `origin/master` at start of session).
 This plan was written before any implementation code exists. All hisn facts
 were verified against the 0.7.1 binary on the testbed (`/home/valon/wakil/bin/hisn-0.7.1`,
