@@ -660,7 +660,10 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 	// GPU re-runs the capability check (0.6.7: "needs hisn >= 0.7.1 with
 	// gpu-rocm") before it becomes effective; a revoke strips it and prints
 	// the one-time hint. Caller holds b.mu for writing; the store read takes
-	// the store flock (per-process, no deadlock).
+	// the store flock only on the writer side (ApproveGPU/RevokeGPU) — a
+	// lock-free read is safe because both writers publish by atomic
+	// temp-file + rename, so a reader sees the whole old or the whole new
+	// store, never a truncated one.
 	//
 	// Order matters: set Surface.GPU first, then let checkCapabilities see the
 	// effective request (it keys on Surface.GPU). restore on refusal.

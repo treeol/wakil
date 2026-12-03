@@ -29,11 +29,14 @@ type CapabilityError struct {
 }
 
 func (e *CapabilityError) Error() string {
-	// Old hisn that predates the 0.7.0 capability: the "needs hisn >= 0.7.1"
-	// wording is the actionable one. New hisn missing the capability names the
-	// capability itself.
+	// Floor per feature: limits is a 0.7.0 capability, gpu-rocm a 0.7.1 one,
+	// so "needs hisn >= <floor>" names the real first version that has it.
+	floor := "0.7.1"
+	if e.Capability == CapabilityLimits {
+		floor = "0.7.0"
+	}
 	if !VersionAtLeast(mustParseVersion(e.Hisn), [3]int{0, 7, 0}) {
-		return fmt.Sprintf("%s: %s needs hisn >= 0.7.1 with %s (found hisn %s)", ErrCapability, e.Feature, e.Capability, e.Hisn)
+		return fmt.Sprintf("%s: %s needs hisn >= %s with %s (found hisn %s)", ErrCapability, e.Feature, floor, e.Capability, e.Hisn)
 	}
 	return fmt.Sprintf("%s: %s needs %s (found hisn %s)", ErrCapability, e.Feature, e.Capability, e.Hisn)
 }
@@ -222,12 +225,14 @@ func mapSupervisorError(msg, _ string) error {
 	return nil
 }
 
-// supervisorDetail extracts the E_* line from a multi-line stderr for the
-// typed errors (hisn prints the code with the failed step on one line).
+// supervisorDetail extracts the first E_* `hisn:` line from a multi-line
+// stderr for the typed errors (hisn prints the code with the failed step on
+// one line). Earlier non-`hisn:` lines are never included.
 func supervisorDetail(msg string) string {
 	for _, l := range strings.Split(msg, "\n") {
-		if strings.Contains(l, "E_GPU_UNAVAILABLE") || strings.Contains(l, "E_LIMITS_UNAVAILABLE") {
-			return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(l), "hisn:"))
+		trimmed := strings.TrimSpace(l)
+		if strings.Contains(trimmed, "E_GPU_UNAVAILABLE") || strings.Contains(trimmed, "E_LIMITS_UNAVAILABLE") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "hisn:"))
 		}
 	}
 	return strings.TrimSpace(msg)

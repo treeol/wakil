@@ -37,8 +37,13 @@ func assertCapabilityError(t *testing.T, err error, feature, capability, hisnVer
 	if ce.Capability != capability || ce.Feature != feature || ce.Hisn != hisnVer {
 		t.Errorf("capability error must name feature, capability and hisn version: %+v", ce)
 	}
-	if !strings.Contains(err.Error(), "needs hisn >= 0.7.1") {
-		t.Errorf("error must point at 0.7.1: %v", err)
+	// The floor version is per-feature: limits is 0.7.0, gpu-rocm 0.7.1.
+	wantFloor := "0.7.0"
+	if feature == "gpu" {
+		wantFloor = "0.7.1"
+	}
+	if !strings.Contains(err.Error(), "needs hisn >= "+wantFloor) {
+		t.Errorf("error must point at %s: %v", wantFloor, err)
 	}
 }
 

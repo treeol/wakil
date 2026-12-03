@@ -752,7 +752,7 @@ profile as `[limits]` and `[gpu]`.
   version found:
 
   ```
-  hisn: capability unavailable: limits needs hisn >= 0.7.1 with session-limits (found hisn 0.6.7)
+  hisn: capability unavailable: limits needs hisn >= 0.7.0 with session-limits (found hisn 0.6.7)
   ```
 
   On hisn 0.6.7 (the `capabilities` command exists but lists neither
