@@ -120,6 +120,17 @@ type Surface struct {
 	// never set "host" or widen a user setting that is narrower. "" = use
 	// the global sandbox.hisn.network_mode.
 	Network string
+	// Limits is the project's [limits] request (hisn 0.7.0). Limits only
+	// restrict; they need no approval beyond the file approval that every
+	// non-empty project file goes through.
+	Limits *Limits
+	// GPU is the EFFECTIVE GPU request: the user's approved [gpu] request,
+	// or nil when unapproved. Only this field ever reaches TOML.
+	GPU *GPURequest
+	// GPURequested records that the project file asks for GPU access, whether
+	// or not it is approved. It drives the one-time approve hint; it never
+	// reaches TOML.
+	GPURequested *GPURequest
 }
 
 // Empty reports whether the surface asks for nothing.
@@ -127,7 +138,7 @@ func (s Surface) Empty() bool {
 	return len(s.Services) == 0 && len(s.Forward) == 0 && len(s.HostServices) == 0 &&
 		len(s.EnvSet) == 0 && len(s.MountsRO) == 0 && len(s.MountsRW) == 0 &&
 		len(s.Mask) == 0 && s.Profile == "" && s.Home == "" && s.Rootfs == "" &&
-		s.Network == ""
+		s.Network == "" && s.Limits == nil && s.GPURequested == nil
 }
 
 var (
@@ -194,6 +205,23 @@ func (s Surface) Normalize(cwd string) (Surface, error) {
 		if out.Home != "" && out.Home != HomePersist {
 			return out, fmt.Errorf("sandbox.hisn.home %q cannot be combined with hisn.profile %q: a named profile is used as is; remove one of them", out.Home, out.Profile)
 		}
+		// A named profile is used as is: it cannot carry Wakil's [limits] or
+		// [gpu]. Refuse, never drop silently.
+		if !out.Limits.empty() {
+			return out, fmt.Errorf("hisn.limits cannot be combined with hisn.profile %q: a named profile is used as is; remove one of them", out.Profile)
+		}
+		if out.GPURequested != nil {
+			return out, fmt.Errorf("hisn.gpu cannot be combined with hisn.profile %q: a named profile is used as is; remove one of them", out.Profile)
+		}
+	}
+	if err := ValidateLimits(out.Limits); err != nil {
+		return out, err
+	}
+	if err := ValidateGPU(out.GPURequested); err != nil {
+		return out, err
+	}
+	if err := ValidateGPU(out.GPU); err != nil {
+		return out, err
 	}
 	seen := map[string]bool{}
 	dup := func(kind, name string) error {
@@ -320,6 +348,8 @@ type profileFile struct {
 	Home         *homeTOML         `toml:"home,omitempty"`
 	Rootfs       *rootfsTOML       `toml:"rootfs,omitempty"`
 	SSH          *sshTOML          `toml:"ssh,omitempty"`
+	Limits       *limitsTOML       `toml:"limits,omitempty"`
+	GPU          *gpuTOML          `toml:"gpu,omitempty"`
 }
 
 // sshTOML is hisn 0.3.3's [ssh] table. Emitted only when the agent is on AND
@@ -447,6 +477,8 @@ func profileFor(pol policyFile, s Surface, homePersist string) profileFile {
 	if s.SSHAgent && len(s.SSHKeys) > 0 {
 		pf.SSH = &sshTOML{Agent: true, Keys: append([]string(nil), s.SSHKeys...)}
 	}
+	pf.Limits = limitsFor(s.Limits)
+	pf.GPU = gpuFor(s.GPU)
 	for _, v := range s.Services {
 		t := serviceTOML{Name: v.Name, Exec: v.Exec, Socket: v.Socket,
 			Ready: readyFor(v.ReadySocket, v.ReadyTimeout), Stop: stopFor(v.StopSignal, v.StopGrace), Restart: "none"}

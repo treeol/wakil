@@ -13,10 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/diag"
 	"github.com/treeol/wakil/internal/sandbox/hisn"
 	"github.com/treeol/wakil/internal/sandbox/project"
 	"github.com/treeol/wakil/internal/timeline"
@@ -49,7 +51,35 @@ func loadProjectSurface(cfg config.Config) (hisn.Surface, project.Loaded, error)
 	if l.Present && s.Profile == "" {
 		s.Mask = []string{l.Path}
 	}
+	// Effective GPU: the file's request becomes an effective [gpu] table ONLY
+	// when the GPU approval store approves exactly this config. Unapproved =
+	// stripped (start without GPU); the hint fires once per process.
+	applyGPUApproval(&s, cfg)
 	return s, l, nil
+}
+
+// gpuHintOnce makes the approve hint fire once per process (per state dir +
+// workspace key). The backend's Start also reports it; this is the wiring
+// side the trust/store tests exercise.
+var gpuHintOnce sync.Map
+
+// applyGPUApproval sets s.GPU from the approval store and reports the
+// unapproved-hint line when the file asks for GPU but it is stripped.
+func applyGPUApproval(s *hisn.Surface, cfg config.Config) {
+	if s.GPURequested == nil {
+		return
+	}
+	key := agent.WorkspaceKey(cfg.WorkspacePath())
+	stateDir := filepath.Join(hisnStateDir(), "hisn")
+	if project.GPUApproved(stateDir, key, s.GPURequested) {
+		s.GPU = s.GPURequested
+		return
+	}
+	s.GPU = nil
+	id := stateDir + "|" + key
+	if _, seen := gpuHintOnce.LoadOrStore(id, true); !seen {
+		diag.Printf("wakil: .wakil/sandbox.json requests GPU access (vendor %q) but it is not approved for this workspace — starting without GPU. Run `wakil sandbox trust` to approve it.\n", s.GPURequested.Vendor)
+	}
 }
 
 // SandboxTrust shows the project's sandbox file and, after an interactive
@@ -91,31 +121,71 @@ func sandboxTrustWith(out io.Writer, dir string, openTTY func() (io.ReadCloser, 
 		return fmt.Errorf("cannot derive a workspace key for %s", ws)
 	}
 	stateDir := filepath.Join(hisnStateDir(), "hisn")
-	if project.Approved(stateDir, key, l.Hash) {
-		fmt.Fprintf(out, "%s is already approved (sha256 %s).\n", project.RelPath, l.Hash[:16])
-		return nil
+	if !project.Approved(stateDir, key, l.Hash) {
+		fmt.Fprintf(out, "workspace: %s\n", ws)
+		fmt.Fprintf(out, "%s in %s\n\n%s\n\nIt asks for:\n", project.RelPath, ws, strings.TrimSpace(string(l.Raw)))
+		for _, line := range project.Summary(l) {
+			fmt.Fprintf(out, "  - %s\n", line)
+		}
+		fmt.Fprintf(out, "\nsha256 %s\nApprove this exact content for this workspace? Type 'yes' to approve: ", l.Hash)
+		tty, err := openTTY()
+		if err != nil {
+			fmt.Fprintln(out)
+			return fmt.Errorf("approval needs an interactive terminal (/dev/tty): %w", err)
+		}
+		line, _ := bufio.NewReader(tty).ReadString('\n')
+		tty.Close()
+		if strings.TrimSpace(line) != "yes" {
+			fmt.Fprintln(out, "not approved.")
+			return fmt.Errorf("not approved")
+		}
+		if err := project.Approve(stateDir, key, l.Hash); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "approved.")
 	}
-	fmt.Fprintf(out, "workspace: %s\n", ws)
-	fmt.Fprintf(out, "%s in %s\n\n%s\n\nIt asks for:\n", project.RelPath, ws, strings.TrimSpace(string(l.Raw)))
-	for _, line := range project.Summary(l) {
-		fmt.Fprintf(out, "  - %s\n", line)
+	// The GPU approval is a separate, independent gate. It runs after the
+	// file decision so a declined file never leaves a GPU record behind, and
+	// it stays reachable when the file is already approved (so revoke and the
+	// late GPU approve work). It never runs when the file was refused.
+	if l.Surface.GPURequested != nil {
+		if project.GPUApproved(stateDir, key, l.Surface.GPURequested) {
+			fmt.Fprintf(out, "\nGPU access is already approved for exactly this config.\n")
+			fmt.Fprint(out, "Revoke the GPU approval? Type 'revoke' (anything else keeps it): ")
+			tty, err := openTTY()
+			if err != nil {
+				fmt.Fprintln(out)
+				return fmt.Errorf("revocation needs an interactive terminal (/dev/tty): %w", err)
+			}
+			line, _ := bufio.NewReader(tty).ReadString('\n')
+			tty.Close()
+			if strings.TrimSpace(line) == "revoke" {
+				if err := project.RevokeGPU(stateDir, key); err != nil {
+					return err
+				}
+				fmt.Fprintln(out, "GPU approval revoked.")
+			} else {
+				fmt.Fprintln(out, "GPU approval kept.")
+			}
+		} else {
+			fmt.Fprintf(out, "\nThe file also REQUESTS GPU access (vendor %q). That is a separate, explicit approval: the file approval just given does not grant it. Approve GPU access for exactly this config? Type 'gpu-yes' to approve the GPU, or 'no' to stay GPU-less: ", l.Surface.GPURequested.Vendor)
+			tty, err := openTTY()
+			if err != nil {
+				fmt.Fprintln(out)
+				return fmt.Errorf("GPU approval needs an interactive terminal (/dev/tty): %w", err)
+			}
+			line, _ := bufio.NewReader(tty).ReadString('\n')
+			tty.Close()
+			if strings.TrimSpace(line) == "gpu-yes" {
+				if err := project.ApproveGPU(stateDir, key, l.Surface.GPURequested); err != nil {
+					return err
+				}
+				fmt.Fprintln(out, "GPU approval recorded.")
+			} else {
+				fmt.Fprintln(out, "GPU stays unapproved; the session will start without it.")
+			}
+		}
 	}
-	fmt.Fprintf(out, "\nsha256 %s\nApprove this exact content for this workspace? Type 'yes' to approve: ", l.Hash)
-	tty, err := openTTY()
-	if err != nil {
-		fmt.Fprintln(out)
-		return fmt.Errorf("approval needs an interactive terminal (/dev/tty): %w", err)
-	}
-	defer tty.Close()
-	line, _ := bufio.NewReader(tty).ReadString('\n')
-	if strings.TrimSpace(line) != "yes" {
-		fmt.Fprintln(out, "not approved.")
-		return fmt.Errorf("not approved")
-	}
-	if err := project.Approve(stateDir, key, l.Hash); err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "approved.")
 	return nil
 }
 

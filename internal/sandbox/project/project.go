@@ -57,6 +57,14 @@ type HisnSection struct {
 	// 0.6.0). A project may narrow to "open"; "host" is rejected (it would
 	// widen a user setting that is narrower). "" = use the global default.
 	Network string `json:"network,omitempty"`
+	// Limits is the project's [limits] request (hisn 0.7.0). Limits only
+	// restrict; they need no approval beyond the file approval that every
+	// non-empty project file goes through.
+	Limits *hisn.Limits `json:"limits,omitempty"`
+	// GPU asks for ROCm GPU access (hisn 0.7.1). The project file alone never
+	// grants GPU: the effective, approved GPU is decided separately from the
+	// GPU approval store and must be set on the Surface by the caller.
+	GPU *hisn.GPURequest `json:"gpu,omitempty"`
 }
 
 // Loaded is a parsed project file.
@@ -104,6 +112,12 @@ func Load(cwd string) (Loaded, error) {
 		EnvSet: h.EnvSet, MountsRO: h.MountsRO, MountsRW: h.MountsRW,
 		RiskAck: h.RiskAck, Profile: h.Profile, Home: h.Home, Rootfs: h.Rootfs,
 		Network: h.Network,
+		Limits:  h.Limits,
+		// The file's GPU is a REQUEST only: the effective GPU is set by the
+		// caller from the GPU approval store (see wiring.loadProjectSurface).
+		// Until then the surface carries no GPU, so it can never reach TOML:
+		// the project file alone never grants GPU access.
+		GPURequested: h.GPU,
 	}
 	return l, nil
 }
@@ -128,6 +142,12 @@ func Parse(raw []byte) (File, error) {
 	}
 	if err := hisn.ValidateRootfs(f.Hisn.Rootfs, false); err != nil {
 		return f, fmt.Errorf("hisn.rootfs: %w", err)
+	}
+	if err := hisn.ValidateLimits(f.Hisn.Limits); err != nil {
+		return f, err
+	}
+	if err := hisn.ValidateGPU(f.Hisn.GPU); err != nil {
+		return f, err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return f, errors.New("invalid JSON: unexpected data after the document")
@@ -188,6 +208,26 @@ func Summary(l Loaded) []string {
 	if s.Network != "" {
 		out = append(out, fmt.Sprintf("narrows the session network to %q (outbound TCP to public addresses only)", s.Network))
 	}
+	if s.Limits != nil {
+		l := s.Limits
+		var parts []string
+		if l.Memory != "" {
+			parts = append(parts, "memory "+l.Memory)
+		}
+		if l.Swap != "" {
+			parts = append(parts, "swap "+l.Swap)
+		}
+		if l.CPUs != 0 {
+			parts = append(parts, fmt.Sprintf("cpus %v", l.CPUs))
+		}
+		if l.PIDs != 0 {
+			parts = append(parts, fmt.Sprintf("pids %d", l.PIDs))
+		}
+		out = append(out, "sets cgroup limits (restricts only): "+strings.Join(parts, ", "))
+	}
+	if s.GPURequested != nil {
+		out = append(out, fmt.Sprintf("requests GPU access (vendor %q, render nodes %s) — this needs its own approval, the file approval alone does not grant it", s.GPURequested.Vendor, gpuNodesText(s.GPURequested.RenderNodes)))
+	}
 	for _, v := range s.Services {
 		out = append(out, fmt.Sprintf("service %q runs INSIDE the sandbox: %s", v.Name, strings.Join(v.Exec, " ")))
 	}
@@ -218,4 +258,12 @@ func Summary(l Loaded) []string {
 		out = append(out, "asks for nothing beyond the defaults")
 	}
 	return out
+}
+
+// gpuNodesText renders a render-node list for the summary.
+func gpuNodesText(nodes []string) string {
+	if len(nodes) == 0 {
+		return "all renderD* present on the host"
+	}
+	return strings.Join(nodes, ", ")
 }

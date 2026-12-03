@@ -252,6 +252,98 @@ func TestTrustPrecheck(t *testing.T) {
 
 // ---- named profile ----
 
+func TestLateGPUApprovalRechecksCapability(t *testing.T) {
+	// GPU unapproved at Open → Surface.GPU nil → no capability check. Approval
+	// written later (separate `wakil sandbox trust` process) must NOT become
+	// effective without the capability re-check (Mashūra C3 blocking 1):
+	// on hisn 0.6.7 the first Start after approval must refuse with
+	// ErrCapability, never start a GPU session.
+	resetCapsCache(t)
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.6.7")
+	approved := false
+	b, err := openWith(t, fe, func(o *Options) {
+		o.Surface = Surface{
+			GPU:          nil,
+			GPURequested: &GPURequest{Vendor: "rocm"},
+		}
+		o.GPUApproved = func(*GPURequest) bool { return approved }
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := startChat(t, b, fe, "late1"); err != nil {
+		t.Fatal(err)
+	}
+	if b.opts.Surface.GPU != nil {
+		t.Fatal("unapproved GPU must stay stripped after a plain Start")
+	}
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	// Now approve out-of-band and Start a fresh generation: the capability
+	// gate must run before any profile renders.
+	approved = true
+	before := len(strings.Split(strings.TrimSpace(strings.TrimSuffix(calls(t, fe), "\n")), "\n"))
+	err = startChat(t, b, fe, "late2")
+	after := len(strings.Split(strings.TrimSpace(strings.TrimSuffix(calls(t, fe), "\n")), "\n"))
+	var ce *CapabilityError
+	if !errors.As(err, &ce) {
+		t.Fatalf("late approval must re-run the capability check, got %v", err)
+	}
+	if b.opts.Surface.GPU != nil {
+		t.Error("a refused late approval must not become effective")
+	}
+	// late1's successful start already logged "run --detach"; late2 must not
+	// add one.
+	newCalls := strings.Join(strings.Split(strings.TrimSpace(strings.TrimSuffix(calls(t, fe), "\n")), "\n")[before:after], "\n")
+	if strings.Contains(newCalls, "run --detach") {
+		t.Errorf("no session may be attempted after a late-approval refusal; got:\n%s", newCalls)
+	}
+}
+
+func TestLateGPURevokeStripsNextGeneration(t *testing.T) {
+	resetCapsCache(t)
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.7.1")
+	// The fake lists gpu-rocm only for a 0.7.1 report.
+	if err := os.MkdirAll(filepath.Join(fe.state, "detached"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fe.state, "detached", "cap_ver"), []byte("0.7.1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	approved := true
+	b, err := openWith(t, fe, func(o *Options) {
+		o.Surface = Surface{
+			GPU:          &GPURequest{Vendor: "rocm"},
+			GPURequested: &GPURequest{Vendor: "rocm"},
+		}
+		o.GPUApproved = func(*GPURequest) bool { return approved }
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := startChat(t, b, fe, "rev1"); err != nil {
+		t.Fatal(err)
+	}
+	if b.opts.Surface.GPU == nil {
+		t.Fatal("approved GPU must be effective")
+	}
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatal(err)
+	}
+	// Revoke out-of-band; the next generation must come up GPU-less.
+	approved = false
+	if err := startChat(t, b, fe, "rev2"); err != nil {
+		t.Fatal(err)
+	}
+	if b.opts.Surface.GPU != nil {
+		t.Error("a revoked GPU must be stripped before the next generation")
+	}
+	b.Stop(ctxT(t))
+}
+
 func TestNamedProfile(t *testing.T) {
 	fe := newFakeEnv(t)
 	setVersion(t, fe, "0.6.7")

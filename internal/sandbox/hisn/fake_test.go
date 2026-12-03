@@ -49,7 +49,20 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		_ = os.Chmod(rt, 0o700)
-		_ = os.Setenv("XDG_RUNTIME_DIR", rt)
+		// hisn 0.7.x's limits launcher creates its per-session lock under
+		// $XDG_RUNTIME_DIR/hisn/; that subdirectory must exist.
+		_ = os.MkdirAll(filepath.Join(rt, "hisn"), 0o700)
+		// Bus-reachable exemption: hisn 0.7.0's [limits] launcher needs the
+		// real user bus ($XDG_RUNTIME_DIR itself, not just DBUS_SESSION_BUS_
+		// ADDRESS — limits.rs/systemd-run), so a limits integration test must
+		// inherit the host's user runtime dir when the harness sets
+		// WAKIL_HISN_BUS_RUNTIME=/run/user/$UID. Only the runtime dir is
+		// inherited; state stays per-test (XDG_STATE_HOME below).
+		if busRT := os.Getenv("WAKIL_HISN_BUS_RUNTIME"); busRT != "" {
+			_ = os.Setenv("XDG_RUNTIME_DIR", busRT)
+		} else {
+			_ = os.Setenv("XDG_RUNTIME_DIR", rt)
+		}
 		defer os.RemoveAll(rtTmp)
 
 		stateTmp, err := os.MkdirTemp("", "hisn-it-state")

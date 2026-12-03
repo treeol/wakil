@@ -104,6 +104,30 @@ type Options struct {
 	// b.Reconcile (off the start path). The caller is responsible for running
 	// it. Preflight, plan and the risk check still run at Open.
 	SkipReconcile bool
+	// GPUApproved, when non-nil, re-tests the GPU approval store at every
+	// non-idempotent Start so a revoke/approve written by a separate
+	// `wakil sandbox trust` process takes effect on the next session
+	// generation in this running process. It receives the requested GPU
+	// config; the returned bool is the result. Nil = the Surface decision at
+	// startup stands (tests). A running session is never changed in place.
+	//
+	// `json:"-"`: Options is marshalled into the parent-helper test fixture
+	// (supervisor_test.go), and a func field cannot marshal.
+	GPUApproved func(*GPURequest) bool `json:"-"`
+}
+
+// hintOnce prints the Start-time revoke hint once per process per key.
+var hintOnceMu sync.Mutex
+var hintOnceSeen = map[string]bool{}
+
+func hintOnce(_ *Backend, key, msg string) {
+	hintOnceMu.Lock()
+	defer hintOnceMu.Unlock()
+	if hintOnceSeen[key] {
+		return
+	}
+	hintOnceSeen[key] = true
+	diagf("%s", msg)
 }
 
 // live is one running session instance.
@@ -220,6 +244,9 @@ type Backend struct {
 	// inst identifies THIS Wakil process in per-process names (the default kvr
 	// socket), so concurrent Wakil processes on one workspace never collide.
 	inst string
+	// gpuApproved is the store re-reader (Options.GPUApproved), used at every
+	// Start to re-decide the effective GPU.
+	gpuApproved func(*GPURequest) bool
 
 	mu      sync.RWMutex
 	cur     *live
@@ -384,7 +411,8 @@ func New(opts Options) (*Backend, error) {
 		waitIdle:       waitIdleCap,
 		// hisn mounts cwd at the identical path and gives the sandbox a
 		// private /tmp: host /tmp is NOT the sandbox /tmp.
-		pm: sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),
+		pm:          sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),
+		gpuApproved: opts.GPUApproved,
 	}, nil
 }
 
@@ -612,6 +640,50 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 	hostCwd := s.HostCwd
 	if hostCwd == "" {
 		hostCwd = b.opts.HostCwd
+	}
+	// GPU bind check (fail CLOSED): an approved GPU is a one-time, one-config
+	// grant. Only an approved GPU may ever reach [gpu] — the request alone
+	// never grants. The Surface from wiring carries the approved GPU in
+	// b.opts.Surface.GPU and the request in b.opts.Surface.GPURequested; when
+	// both are present their canonical forms must match. The one-time approve
+	// hint fires in wiring.
+	if b.opts.Surface.GPURequested != nil && b.opts.Surface.GPU != nil {
+		if canonicalGPU(b.opts.Surface.GPURequested) != canonicalGPU(b.opts.Surface.GPU) {
+			return fmt.Errorf("%w: the requested GPU config does not match the approved one; revoke with `wakil sandbox trust` and re-approve (the approved GPU is unchanged)", ErrCapability)
+		}
+	}
+	// Re-decide the effective GPU before any profile renders (Mashūra C3
+	// blocking 1). A running session is never upgraded or stripped in place:
+	// an idempotent Start returns early above, so reaching here is a fresh
+	// generation, where approval/revoke written by a separate
+	// `wakil sandbox trust` process takes effect. A newly effective approved
+	// GPU re-runs the capability check (0.6.7: "needs hisn >= 0.7.1 with
+	// gpu-rocm") before it becomes effective; a revoke strips it and prints
+	// the one-time hint. Caller holds b.mu for writing; the store read takes
+	// the store flock only on the writer side (ApproveGPU/RevokeGPU) — a
+	// lock-free read is safe because both writers publish by atomic
+	// temp-file + rename, so a reader sees the whole old or the whole new
+	// store, never a truncated one.
+	//
+	// Order matters: set Surface.GPU first, then let checkCapabilities see the
+	// effective request (it keys on Surface.GPU). restore on refusal.
+	if b.gpuApproved != nil && b.opts.Surface.GPURequested != nil {
+		newE := (*GPURequest)(nil)
+		if b.gpuApproved(b.opts.Surface.GPURequested) {
+			newE = b.opts.Surface.GPURequested
+		}
+		if (newE == nil) != (b.opts.Surface.GPU == nil) {
+			if newE == nil {
+				b.opts.Surface.GPU = nil
+				hintOnce(b, "gpu-revoke:"+s.ID, "hisn: GPU approval is no longer in force for this workspace — starting without GPU. Run `wakil sandbox trust` to approve it.\n")
+			} else {
+				b.opts.Surface.GPU = newE
+				if err := b.checkCapabilities(ctx, b.opts.Binary); err != nil {
+					b.opts.Surface.GPU = nil
+					return err
+				}
+			}
+		}
 	}
 	var l *live
 	err := b.withLock(func() (err error) {

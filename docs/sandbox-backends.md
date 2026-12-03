@@ -708,6 +708,8 @@ Absent file = nothing extra. Unknown keys are errors (the message names the key)
 | `hisn.home` | `"persist"` or `"tmpfs"` | override `sandbox.hisn.home` for this project (name only; the persistent path is never set per project) |
 | `hisn.rootfs` | store name | rootfs for this project (store name only; the absolute-path form is global-only, `sandbox.hisn.rootfs`) |
 | `hisn.network` | `"open"` | narrow the session network to public TCP only (hisn 0.6.0). A project may narrow to `"open"`; `"host"` is not allowed (it would widen a user setting that is narrower). See [Network precedence](#network-precedence) |
+| `hisn.limits` | `{}` (hisn 0.7.0) | session resource limits, mapped 1:1 into hisn's `[limits]` table. Keys (exact hisn names, units): `memory` (string, e.g. `"512M"`), `swap` (string, `"0"` or e.g. `"128M"`), `cpus` (float, 0.01–1024), `pids` (int, >= 16). Limits only restrict and need no approval; they are still bound by the file approval above. hisn 0.7.0+ with the `session-limits` capability is required; on hisn 0.6.7 (or 0.7.0 without the capability) Wakil refuses at Preflight with `needs hisn >= 0.7.0 with session-limits` |
+| `hisn.gpu` | `{}` (hisn 0.7.1) | what the project *asks* for: `{vendor}` (vendor first-class, today only `"rocm"`), with optional `render_nodes[]` (hisn `renderDNNN` names, e.g. `"renderD128"`; empty/absent = all `renderD*`). **The project file alone never grants GPU access.** It takes a separate, explicit user approval stored in your own state (not the repo), keyed by workspace plus a hash of the exact GPU config, revocable via `wakil sandbox trust` (type `revoke` there). `/auto` (including destructive) never approves GPU. Without approval the session starts **without** GPU and Wakil tells you once, clearly, how to approve. hisn 0.7.1+ with the `gpu-rocm` capability is required; see the clear errors below |
 
 One complete example (a project that runs a database inside the sandbox, reads
 reference data, and uses the host docker daemon for deploys):
@@ -736,6 +738,47 @@ replaces. `grantable_rw`, `env_pass`, `home_root`, sizes and the binary always
 come from the config; `env_set`, mounts, services, forwards and the
 acknowledgement only from the project file. A project `mounts_rw` is a static
 rw bind, separate from `grantable_rw` (which only bounds dynamic grants).
+
+### `hisn.limits` and `hisn.gpu` (hisn 0.7.0/0.7.1)
+
+The project file keys mirror hisn's `[limits]` and `[gpu]` profile tables 1:1
+(same names, same units — no invented keys), and are written into the generated
+profile as `[limits]` and `[gpu]`.
+
+* **Capabilities, checked before any session starts.** Wakil runs
+  `hisn capabilities --json` (cached per process) and verifies the capability
+  for each requested feature is reported available. A missing one refuses the
+  start with a clear error naming the feature, the capability and the hisn
+  version found:
+
+  ```
+  hisn: capability unavailable: limits needs hisn >= 0.7.0 with session-limits (found hisn 0.6.7)
+  ```
+
+  On hisn 0.6.7 (the `capabilities` command exists but lists neither
+  `session-limits` nor `gpu-rocm`) configs with `limits`/`gpu` get the same
+  `needs hisn >= 0.7.x with <capability>` error (0.7.0 for limits, 0.7.1 for GPU).
+  Durable: a project without `limits`/`gpu` never invokes the probe, so it
+  behaves exactly as before on both binaries.
+* **Exit-125 mapping.** Both features make hisn exit 125 when the capability
+  is unavailable. A 125 with the supervisor's `E_GPU_UNAVAILABLE` / `E_LIMITS_UNAVAILABLE` diagnostic is mapped to a clear error naming the cause — never a raw `exit status 125`. A 125 with a different cause (e.g. a session name already in use) is **not** mapped: only the two capability codes are.
+* **The GPU trust boundary.** The `gpu` key in the project file is a *request*,
+  not a grant. Only an explicit user approval stored in your own state
+  (`~/.local/share/wakil/hisn/gpu-approvals.json`, outside the repo) and keyed
+  by workspace hash + config hash grants GPU; the file approval above does not.
+  "To approve GPU access for exactly this config, run `wakil sandbox trust` and
+  answer the GPU question." Without approval the session starts without GPU and
+  Wakil says so once, clearly. Any change to the GPU config changes the hash
+  and needs a fresh approval; revocation is in `wakil sandbox trust` (`revoke`).
+  A repository file, a prompt, model output or `/auto` can never grant GPU access.
+* **The approval store format** (for reference only — you never edit it):
+
+```json
+{"schema": "wakil-gpu-approvals/v1", "approvals": [{"workspace": "<hex>", "config": "<hex>"}]}
+```
+
+`config` is `sha256` of `canonical(gpu)`: `vendor`, then deduped sorted
+`renderD*` nodes, with empty ≡ omitted.
 
 ### The agent cannot change it, and a changed file needs your approval
 

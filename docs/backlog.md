@@ -5,6 +5,11 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.20
+
+- hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true` (a static binary fact, not a host probe — `/dev/kfd` is absent on the testbed and a start still fails with `E_GPU_UNAVAILABLE`), `session-limits: available=true`; `[limits]`/`[gpu]` schema quoted in `docs/plans/hisn-0.7.1.md`. hisn 0.7.1 does NOT free a session name on `stop` or `kill` (verified: a second `hisn run --name` on the same name still fails, the session is defined by a manifest listing names) — the 0.8.19 generation-name scheme stays. Only `hisn ls --prune` frees names (Wakil never runs it).
+- A real GPU test on a GPU host (a host with `/dev/kfd` + a ROCm GPU) is pending Valon's decision: the testbed has no GPU, so an approved GPU session was verified only as the clear `E_GPU_UNAVAILABLE` error. `docs/plans/hisn-0.7.1.md` §"Open risks".
+
 ## 0.8.19
 
 - hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md` §9 (open risks).
