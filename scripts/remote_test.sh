@@ -484,18 +484,18 @@ cache_trim() {
 }
 
 quota_gate() {
-  # Stop with a clear message below 3 GB free on /home/valon/wakil
+  # Stop with a clear message below 10 GB free on /home/valon/wakil
   # AND on /tmp (they are different filesystems on the testbed: root
   # 98G and a tmpfs with a per-user quota). Both checks use df's
   # filesystem availability; a per-user /tmp quota is not measured
   # by df — that gap is disclosed in §11 (open point), and the gate
   # is the filesystem-availability evidence available.
   #
-  # The /tmp sub-check is a 512 MB safety floor, not the 3 GB gate:
+  # The /tmp sub-check is a 512 MB safety floor, not the 10 GB gate:
   # /tmp is shared with other testbed users (and carries a per-user
   # quota). Since 0.8.21 the harness's per-run temp dir lives under
   # $WAKIL_HOME/tmp, so /tmp is no longer where the tests write; the
-  # floor only guards the host condition. The 3 GB gate stays on
+  # floor only guards the host condition. The 10 GB gate stays on
   # /home/valon/wakil (the run tree, caches and checkouts).
   # The gate is NOT lowered: WAKIL_QUOTA_MIN_BYTES (explicit manual
   # override, reported) exists for the operator only; gate runs never
@@ -503,14 +503,14 @@ quota_gate() {
   # cache when it exceeds 4 GB, and reports the freed bytes. If the
   # floor still fails after trimming, stop and report.
   cache_trim
-  limit="${WAKIL_QUOTA_MIN_BYTES:-3221225472}"
+  limit="${WAKIL_QUOTA_MIN_BYTES:-10737418240}"
   if [ -n "${WAKIL_QUOTA_MIN_BYTES:-}" ]; then
     red "quota: WAKIL_QUOTA_MIN_BYTES override set to $limit (explicit manual use, reported — not a gate default)"
   fi
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
-    die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 3 GB gate); free space and re-run"
+    die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 10 GB gate); free space and re-run"
   fi
   tmp_limit=536870912
   avail_tmp="$($SSH "df --output=avail -B1 /tmp | tail -1" 2>/dev/null || true)"
