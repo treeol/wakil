@@ -181,8 +181,8 @@ func TestIntegrationOldBinaryLimits(t *testing.T) {
 	if !errors.As(err, &ce) {
 		t.Fatalf("want CapabilityError, got %T %v", err, err)
 	}
-	if !strings.Contains(err.Error(), "needs hisn >= 0.7.1") {
-		t.Errorf("must say needs hisn >= 0.7.1: %v", err)
+	if !strings.Contains(err.Error(), "needs hisn >= 0.7.0 with session-limits") {
+		t.Errorf("must say needs hisn >= 0.7.0 with session-limits: %v", err)
 	}
 }
 
