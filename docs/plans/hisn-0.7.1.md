@@ -419,6 +419,14 @@ via `remote_test.sh` on the testbed (all 27 checks, pinned golangci-lint).
 
 ## 5. Open risks
 
+> Implementation addendum (2026-12-03, after Mashūra C2): the trust-flow fix
+> moved the GPU prompt after the file decision; `ApproveGPU` now replaces
+> (one config per workspace) and refuses an unparseable store; one canonical
+> form (`hisn.CanonicalGPU`); `Start` re-reads the store via
+> `Options.GPUApproved`; both features are capability-checked when both are
+> requested; old-hisn wording is version-based (`<0.7.0`). No open-risk
+> section changed.
+
 1. **User-bus reachability for limits sessions**: with a custom
    `XDG_RUNTIME_DIR` (Wakil's fake-test harness sets one), `systemd-run
    --user` cannot connect to the user bus and every limits session fails with
