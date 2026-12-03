@@ -30,8 +30,10 @@ empty before/after.
 - Wakil config: `sandbox.hisn.network_mode: "open"` for the GPU cases
   (see Known limits). Both isolated config copies were `open` during the
   matrix; the test runner reads `isol/.config/wakil/config.json` (via
-  `WAKIL_CONFIG`, because 0.8.20 `defaultConfigPath` ignores
-  `XDG_CONFIG_HOME`).
+  `WAKIL_CONFIG` explicitly set in `scripts/tmp-gpu-wakil.sh` line 16,
+  because 0.8.20 `defaultConfigPath` ignores `XDG_CONFIG_HOME`). If trust is
+  run without `WAKIL_CONFIG`, it reads the same file via the default
+  `$HOME/.config/wakil/config.json` path.
 
 Generated hisn profile shape (verified in the isolated state dir):
 
@@ -42,6 +44,8 @@ vendor = "rocm"
 ```
 
 ## Test matrix — results
+
+Executed order (Step 2, Wakil level): **h → j → f → i → k** (after a:–e, f0, f1 at hisn level; g was Valon's trust run between f and h). With the GPU store empty after j, case i (config change with no record) also satisfies "GPU-less, ABSENT", but it does **not** isolate hash-mismatch from empty-store. The hash-mismatch mechanism is proven by the code (`GPUApproved` compares the canonical config hash; any config change makes it return false) and by the i outcome (GPU-less with a changed file), but the matrix did not distinguish the two signals.
 
 | Case | Setup | Result | Key output |
 |---|---|---|---|
@@ -54,7 +58,7 @@ vendor = "rocm"
 | f1) file untrusted | fresh state, `gpu: rocm` | PASS | refused `project.ErrNotApproved` — GPU hint never fires |
 | f) trusted, unapproved | Valon trusted file (`yes`/`no`) | PASS | session starts GPU-less, devices ABSENT, one-time hint printed |
 | h) approved | Valon `gpu-yes`, fresh generation | PASS | devices PRESENT, `ls --json` `nodes:[renderD128,renderD129] vendor:rocm`, open rc0, `kernel-surface` risk |
-| i) config changed | `render_nodes=["renderD128"]` edit, file re-trusted (Valon `yes`/`no`), GPU not re-approved | PASS | approval mismatch → GPU-less, ABSENT via `ls --json` `gpu: null`, hint re-appears |
+| i) config changed | `render_nodes=["renderD128"]` edit, file re-trusted (Valon `yes`/`no`), GPU not approved (store already empty after j) | PASS (store-empty) | approval lookup returns false → GPU-less, ABSENT via `ls --json` `gpu: null`, hint re-appears; the hash-mismatch path is the same false branch (`GPUApproved` compares canonical hashes) — see note above |
 | j) revoke | Valon `wakil sandbox trust` → `revoke` | PASS | store empty → GPU-less, ABSENT |
 | k) `/auto` | unapproved, `--auto --allow-destructive` | PASS | GPU-less, ABSENT, approval store still empty — `/auto` never approves |
 

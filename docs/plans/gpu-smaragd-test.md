@@ -1,11 +1,13 @@
 # Plan: real GPU test of Wakil v0.8.20 + hisn 0.7.1 (ROCm) on smaragd
 
-Status: draft for Mashūra C1 (2026-12-03). This is a **test-and-document only**
+Status: complete (2026-12-03). This is a **test-and-document only**
 task: no code changes except documentation, no release. Base: `e2a9c75d`
 (master, v0.8.20 CHANGELOG commit; verified against `origin/master` at start
 of session). Branch `test/gpu-smaragd` created from `origin/master`.
 
-This plan was written BEFORE any test on real hardware. The task's "facts
+This plan was written BEFORE any test on real hardware (drafted 2026-12-03,
+Mashūra C1 reviewed), then executed on smaragd. Results below (§3 C2,
+§5 findings, `docs/gpu.md`) reflect the executed run. The task's "facts
 reported by the hisn side" are quoted from `docs/plans/hisn-0.7.1.md`
 (implementation plan for 0.8.20); each claim used below cites its § there or
 is marked as a hypothesis to be verified against the binary on smaragd.
@@ -24,7 +26,7 @@ All findings below are from read-only commands run on smaragd over
 - GPU devices: `/dev/kfd` (`crw-rw-rw- root render`) and exactly two render
   nodes, `renderD128` (`crw-rw-rw- root render`) and `renderD129`
   (`crw-rw-rw- root render`). The `card0`/`card1`/`card2` nodes exist only as
-  `crw-rw---- root video` (**0600, not user-accessible** — the user is NOT in
+  `crw-rw---- root video` (**0660, not user-accessible** — the user is NOT in
   `render`/`video` only, and even group `render` would not open `card*`
   because of the mode; hisn promises to expose only `renderD*`/`kfd`, never
   `card*` — see §1.2 of the implementation plan).
@@ -129,7 +131,7 @@ smaragd is the first host where the second layer can pass.
 ### 0.4 Network, user bus, cgroup (for limits case e)
 
 - `XDG_RUNTIME_DIR=/run/user/1000`, `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus` (verified in the ssh session env); `systemctl --user status`-style bus reachability is a login-session property (smaragd runs a graphical session). This matches the 0.8.20 pre-probe: limits sessions need the real user bus; a custom `XDG_RUNTIME_DIR` makes `systemd-run --user` fail with `E_LIMITS_UNAVAILABLE`.
-- **Isolation dilemma (OPEN — see §5 Finding 1):** the task requires isolated `HOME/XDG_CONFIG_HOME/XDG_STATE_HOME/XDG_RUNTIME_DIR` under the work dir for every Wakil and hisn run. §1.1 of the 0.8.20 plan proves that hisn isolates the session dir from the bus when `XDG_RUNTIME_DIR` is custom. The task ALSO requires the limits case (e) to prove limits are enforced. The plan therefore runs Hisn-level cases (a–e) in **two env modes** (see §4) and does NOT pretend one env serves both: device/isolation cases use the isolated dirs; the limits case (e) uses the **real** user runtime dir for the hisn client (`XDG_RUNTIME_DIR=/run/user/1000`), with session state still under the work dir's `XDG_STATE_HOME`. A wakil-level limits proof is NOT in the task matrix and is not claimed.
+- **Isolation dilemma (OPEN — see §5 Finding 1):** the task requires isolated `HOME/XDG_CONFIG_HOME/XDG_STATE_HOME/XDG_RUNTIME_DIR` under the work dir for every Wakil and hisn run. §1.1 of the 0.8.20 plan proves that hisn isolates the session dir from the bus when `XDG_RUNTIME_DIR` is custom. The task ALSO requires the limits case (e) to prove limits are enforced. The plan therefore runs Hisn-level cases (a–e) in **two env modes** (see §4) and does NOT pretend one env serves both: device/isolation cases use the isolated dirs; the limits case (e) uses the **real** user runtime dir for the hisn client (`XDG_RUNTIME_DIR=/run/user/1000`), with hisn state still under the work dir (`XDG_STATE_HOME`). A wakil-level limits proof is NOT in the task matrix and is not claimed.
 - `hisn check` on smaragd: `container runtime` probe passes; `this host can run hisn` (rc 0, verbatim tail line). `cgroup v2 mounted (used for limits in v1) [ok]` and `systemd-run --user` is reachable (implicit in the bus check above).
 
 ## 1. Verified claims from the implementation plan (quoted, to be re-proven here)
@@ -337,7 +339,7 @@ visibility (`/dev/kfd` + `renderD*` open) is proven; GPU **compute** is not
 deny direction (f, i, j, k) but the allow direction (h) needed undocumented
 workarounds (`risk_ack`, `network_mode: "open"`), so the allow proof is
 qualified. Panel BLOCKING-level missing evidence: in-session sysfs topology +
-one real `rocminfo`/HIP job in a ROCm-userspace image; the `card*` 0600/0660
+one real `rocminfo`/HIP job in a ROCm-userspace image; the `card*` mode wording
 contradiction; preflight outputs (`getenforce`, `getfacl`, `rpm -qa | grep
 rocm`, `ls /opt/rocm`) not recorded; case order/reorder not stated; VRAM
 pre-check covered `renderD128` only; no in-session tampering / approval-store
@@ -375,7 +377,7 @@ docs-only task.
 - `docs/backlog.md`: mark "real GPU test" done, add follow-ups (ROCm
   userspace recommendation from C2; anything from C2).
 - `AGENTS.md`: add the rule "never run `hisn ls --prune`; if a finding needs
-  it, stop and ask" (the testbmp 0.8.20 prune rule break must not be
+  it, stop and ask" (the 0.8.20 prune rule break must not be
   repeated; this plan explicitly forbids prune in every case).
 
 ## 5. Open risks
@@ -442,8 +444,9 @@ docs-only task.
    the scripted endpoint must not leak traffic to a real API. Mitigation:
    endpoint is `http://127.0.0.1:<port>` (closed port if no server) or a
    local python socket that returns fixed tool-call JSON. No external egress
-   from the test processes (hisn network mode is `none` by default in the
-   minimal profile).
+   from the test processes. (Note: Finding 2 shows the Wakil config validator
+   rejects `network_mode: "none"`; the matrix therefore ran with
+   `sandbox.hisn.network_mode: "open"` — this is not a hisn requirement for GPU.)
 5. **Shared-host safety.** Other services run on smaragd (llama-hip,
    vllm, docker daemons — read-only `docker images` shows them, never
    touched). GPU jobs are tiny (≤60 s). If `fuser /dev/kfd` ever shows a new
