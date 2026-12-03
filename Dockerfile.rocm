@@ -117,12 +117,11 @@ COPY --from=rocm /opt/rocm/core-10.2/bin/rocminfo /opt/rocm/core-10.2/bin/rocmin
 # a regular file, so they are created explicitly here and their
 # targets are asserted by the ABI gate. (The libexec dirs themselves
 # are copied below, so the targets exist by the time the gate runs.)
-COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /tmp/amdsmi_cli.py
-COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py /tmp/rocm_smi.py
+COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py
+COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py
 RUN ln -s ../libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/bin/amd-smi \
     && ln -s ../libexec/rocm_smi/rocm_smi.py /opt/rocm/core-10.2/bin/rocm-smi \
-    && chmod +x /opt/rocm/core-10.2/bin/amd-smi /opt/rocm/core-10.2/bin/rocm-smi \
-    && rm /tmp/amdsmi_cli.py /tmp/rocm_smi.py
+    && chmod +x /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so /opt/rocm/core-10.2/lib/libamdhip64.so
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7 /opt/rocm/core-10.2/lib/libamdhip64.so.7
 COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000
