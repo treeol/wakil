@@ -19,20 +19,22 @@ func TestCheckCapabilitiesRefusesOldHisnForLimits(t *testing.T) {
 	resetCapsCache(t)
 	fe := newFakeEnv(t)
 	setVersion(t, fe, "0.6.7")
-	// The fake's capabilities never list session-limits/gpu-rocm.
-	b, err := openWith(t, fe, func(o *Options) { o.Surface.Limits = &Limits{Memory: "512M"} })
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = b.checkCapabilities(ctxT(t), fe.bin)
+	// The fake's capabilities never list session-limits/gpu-rocm. The check
+	// runs at Open (Preflight, before plan()), so Open itself refuses.
+	_, err := openWith(t, fe, func(o *Options) { o.Surface.Limits = &Limits{Memory: "512M"} })
 	if err == nil {
-		t.Fatal("limits on hisn 0.6.7 (no session-limits) must be refused")
+		t.Fatal("limits on hisn 0.6.7 (no session-limits) must be refused at Open")
 	}
+	assertCapabilityError(t, err, "limits", CapabilityLimits, "0.6.7")
+}
+
+func assertCapabilityError(t *testing.T, err error, feature, capability, hisnVer string) {
+	t.Helper()
 	var ce *CapabilityError
 	if !errors.As(err, &ce) {
 		t.Fatalf("want CapabilityError, got %T %v", err, err)
 	}
-	if ce.Capability != CapabilityLimits || ce.Feature != "limits" || ce.Hisn != "0.6.7" {
+	if ce.Capability != capability || ce.Feature != feature || ce.Hisn != hisnVer {
 		t.Errorf("capability error must name feature, capability and hisn version: %+v", ce)
 	}
 	if !strings.Contains(err.Error(), "needs hisn >= 0.7.1") {
@@ -57,6 +59,22 @@ func TestCheckCapabilitiesSkippedWithoutLimitsOrGPU(t *testing.T) {
 	if calls(t, fe) != before {
 		t.Error("capabilities must not be probed without limits/gpu")
 	}
+}
+
+func TestCheckCapabilitiesBothFeatures(t *testing.T) {
+	// When both limits and GPU are requested, both are checked (the first
+	// missing one is named).
+	resetCapsCache(t)
+	fe := newFakeEnv(t)
+	setVersion(t, fe, "0.6.7")
+	_, err := openWith(t, fe, func(o *Options) {
+		o.Surface.Limits = &Limits{Memory: "512M"}
+		o.Surface.GPU = &GPURequest{Vendor: "rocm"}
+	})
+	if err == nil {
+		t.Fatal("limits+gpu on 0.6.7 must be refused at Open")
+	}
+	assertCapabilityError(t, err, "gpu", CapabilityGPU, "0.6.7")
 }
 
 func TestParseCapabilitiesTolerant(t *testing.T) {

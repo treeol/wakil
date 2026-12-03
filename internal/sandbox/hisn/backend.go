@@ -104,6 +104,12 @@ type Options struct {
 	// b.Reconcile (off the start path). The caller is responsible for running
 	// it. Preflight, plan and the risk check still run at Open.
 	SkipReconcile bool
+	// GPUApproved, when non-nil, re-tests the GPU approval store at every
+	// Start so a revoke/approve written by a separate `wakil sandbox trust`
+	// process takes effect on the next session generation in this running
+	// process. It receives the requested GPU config; the returned bool is the
+	// result. Nil = the Surface decision at startup stands (tests).
+	GPUApproved func(*GPURequest) bool
 }
 
 // live is one running session instance.
@@ -220,6 +226,9 @@ type Backend struct {
 	// inst identifies THIS Wakil process in per-process names (the default kvr
 	// socket), so concurrent Wakil processes on one workspace never collide.
 	inst string
+	// gpuApproved is the store re-reader (Options.GPUApproved), used at every
+	// Start to re-decide the effective GPU.
+	gpuApproved func(*GPURequest) bool
 
 	mu      sync.RWMutex
 	cur     *live
@@ -384,7 +393,8 @@ func New(opts Options) (*Backend, error) {
 		waitIdle:       waitIdleCap,
 		// hisn mounts cwd at the identical path and gives the sandbox a
 		// private /tmp: host /tmp is NOT the sandbox /tmp.
-		pm: sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),
+		pm:          sandbox.NewPathMap(opts.HostCwd, opts.HostCwd, "/tmp"),
+		gpuApproved: opts.GPUApproved,
 	}, nil
 }
 
@@ -616,16 +626,24 @@ func (b *Backend) Start(ctx context.Context, s sandbox.Session) error {
 	// GPU bind check (fail CLOSED): an approved GPU is a one-time, one-config
 	// grant. Only an approved GPU may ever reach [gpu] — the request alone
 	// never grants. The Surface from wiring carries the approved GPU in
-	// b.opts.Surface.GPU; if the effective request differs from the approved
-	// one, strip rather than guess. /auto never changes this.
-	if b.opts.Surface.GPURequested != nil && b.opts.Surface.GPU == nil {
-		// Requested but not approved: no [gpu] table (the wiring side
-		// already stripped it); the one-time approve hint fired there.
-		diagf("hisn: .wakil/sandbox.json requests GPU access (vendor %q) but it is not approved for this workspace — starting without GPU. Run `wakil sandbox trust` to approve it.\n", b.opts.Surface.GPURequested.Vendor)
-	}
+	// b.opts.Surface.GPU and the request in b.opts.Surface.GPURequested; when
+	// both are present their canonical forms must match. The one-time approve
+	// hint fires in wiring.
 	if b.opts.Surface.GPURequested != nil && b.opts.Surface.GPU != nil {
 		if canonicalGPU(b.opts.Surface.GPURequested) != canonicalGPU(b.opts.Surface.GPU) {
 			return fmt.Errorf("%w: the requested GPU config does not match the approved one; revoke with `wakil sandbox trust` and re-approve (the approved GPU is unchanged)", ErrCapability)
+		}
+	}
+	// Re-check the store at every Start: approve/revoke written by a separate
+	// `wakil sandbox trust` process takes effect on the next session
+	// generation even in this still-running process (the Surface above is the
+	// one wiring resolved at startup). No store reader is configured in tests.
+	if b.gpuApproved != nil && b.opts.Surface.GPURequested != nil {
+		if approved := b.gpuApproved(b.opts.Surface.GPURequested); !approved {
+			b.opts.Surface.GPU = nil
+			diagf("hisn: GPU approval is no longer in force for this workspace — starting without GPU. Run `wakil sandbox trust` to approve it.\n")
+		} else {
+			b.opts.Surface.GPU = b.opts.Surface.GPURequested
 		}
 	}
 	var l *live

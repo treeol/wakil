@@ -14,6 +14,7 @@ import (
 	"github.com/treeol/wakil/internal/diag"
 	"github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/sandbox/hisn"
+	"github.com/treeol/wakil/internal/sandbox/project"
 	"github.com/treeol/wakil/internal/timeline"
 )
 
@@ -92,6 +93,13 @@ func hisnOptionsWith(cfg config.Config, surface hisn.Surface) (hisn.Options, err
 		KVR:          kvrOptions(cfg, h),
 		Network:      h.NetworkMode,
 		DetachedExec: h.HisnDetachedExec(),
+		// The store re-reader: approve/revoke in a separate `wakil sandbox
+		// trust` process takes effect on the next session generation in this
+		// running process (Start re-checks).
+		GPUApproved: func(g *hisn.GPURequest) bool {
+			key := agent.WorkspaceKey(cfg.WorkspacePath())
+			return project.GPUApproved(filepath.Join(state, "hisn"), key, g)
+		},
 	}, nil
 }
 

@@ -176,7 +176,11 @@ func gpuFor(g *GPURequest) *gpuTOML {
 }
 
 // canonicalGPU is the canonical form of a GPU config for the approval hash:
-// vendor, then deduped sorted render nodes, with empty ≡ omitted.
+// vendor, then deduped sorted render nodes, with empty ≡ omitted. This is the
+// single canonical form: internal/sandbox/project's CanonicalGPU delegates to
+// it, so the store hash and the backend compare always agree.
+func CanonicalGPU(g *GPURequest) string { return canonicalGPU(g) }
+
 func canonicalGPU(g *GPURequest) string {
 	if g == nil {
 		return ""
@@ -193,5 +197,8 @@ func canonicalGPU(g *GPURequest) string {
 	}
 	// small n: simple sort
 	sort.Strings(uniq)
+	if len(uniq) == 0 {
+		return g.Vendor
+	}
 	return g.Vendor + "|" + strings.Join(uniq, ",")
 }

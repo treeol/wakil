@@ -14,9 +14,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 
 	"github.com/treeol/wakil/internal/sandbox/hisn"
 )
@@ -37,38 +37,9 @@ type gpuStore struct {
 
 // CanonicalGPU returns the canonical form of a GPU config for the approval
 // hash: vendor, then deduped sorted render nodes, with empty ≡ omitted.
-// Exported: the wiring layer needs the same form for display.
-func CanonicalGPU(g *hisn.GPURequest) string {
-	if g == nil {
-		return ""
-	}
-	nodes := append([]string(nil), g.RenderNodes...)
-	uniq := make([]string, 0, len(nodes))
-	seen := map[string]bool{}
-	for _, n := range nodes {
-		if !seen[n] {
-			seen[n] = true
-			uniq = append(uniq, n)
-		}
-	}
-	sort.Strings(uniq)
-	out := g.Vendor
-	if len(uniq) > 0 {
-		out += "|" + join(uniq, ",")
-	}
-	return out
-}
-
-func join(xs []string, sep string) string {
-	s := ""
-	for i, x := range xs {
-		if i > 0 {
-			s += sep
-		}
-		s += x
-	}
-	return s
-}
+// Exported: the wiring layer needs the same form for display. It delegates to
+// hisn.canonicalGPU so there is exactly one canonical form.
+func CanonicalGPU(g *hisn.GPURequest) string { return hisn.CanonicalGPU(g) }
 
 // GPUConfigHash is the approval hash for a GPU config.
 func GPUConfigHash(g *hisn.GPURequest) string {
@@ -105,6 +76,11 @@ func GPUApproved(stateDir, wsKey string, g *hisn.GPURequest) bool {
 // ApproveGPU records the user's GPU approval for exactly this config. A config
 // change therefore needs a fresh approval. Callers must have obtained it
 // interactively (`wakil sandbox trust` on /dev/tty); /auto never calls this.
+//
+// A workspace holds at most one approved GPU config: approving a new config
+// REPLACES the previous one for that workspace (stale approvals cannot
+// accumulate). An unparseable store is refused, never silently overwritten —
+// other workspaces' approvals must not be destroyed.
 func ApproveGPU(stateDir, wsKey string, g *hisn.GPURequest) error {
 	if g == nil || wsKey == "" || stateDir == "" {
 		return errors.New("nothing to approve")
@@ -118,28 +94,21 @@ func ApproveGPU(stateDir, wsKey string, g *hisn.GPURequest) error {
 	p := filepath.Join(stateDir, GPUApprovalsFile)
 	store := gpuStore{Schema: "wakil-gpu-approvals/v1"}
 	if b, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(b, &store)
-		if store.Schema != "wakil-gpu-approvals/v1" {
-			store = gpuStore{Schema: "wakil-gpu-approvals/v1"}
+		var existing gpuStore
+		if json.Unmarshal(b, &existing) != nil || existing.Schema != "wakil-gpu-approvals/v1" {
+			return fmt.Errorf("gpu approvals store %s is corrupt or has an unknown schema; refusing to overwrite it (delete the file to start fresh)", p)
 		}
+		store = existing
 	}
 	want := GPUConfigHash(g)
+	kept := make([]gpuApproval, 0, len(store.Approvals)+1)
 	for _, a := range store.Approvals {
-		if a.Workspace == wsKey && a.Config == want {
-			return nil
+		if a.Workspace != wsKey {
+			kept = append(kept, a)
 		}
 	}
-	store.Approvals = append(store.Approvals, gpuApproval{Workspace: wsKey, Config: want})
-	b, err := json.Marshal(store)
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	store.Approvals = append(kept, gpuApproval{Workspace: wsKey, Config: want})
+	return writeGPUStore(p, store)
 }
 
 // RevokeGPU removes the GPU approval for a workspace. After revocation the
@@ -157,6 +126,9 @@ func RevokeGPU(stateDir, wsKey string) error {
 	if err := json.Unmarshal(b, &store); err != nil {
 		return err
 	}
+	if store.Schema != "wakil-gpu-approvals/v1" {
+		return fmt.Errorf("gpu approvals store %s has an unknown schema; refusing to overwrite it", p)
+	}
 	kept := store.Approvals[:0]
 	for _, a := range store.Approvals {
 		if a.Workspace != wsKey {
@@ -164,14 +136,31 @@ func RevokeGPU(stateDir, wsKey string) error {
 		}
 	}
 	store.Approvals = kept
-	b2, err := json.Marshal(store)
+	return writeGPUStore(p, store)
+}
+
+// writeGPUStore writes the store atomically to a unique temp file.
+func writeGPUStore(p string, store gpuStore) error {
+	b, err := json.Marshal(store)
 	if err != nil {
 		return err
 	}
-	b2 = append(b2, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b2, 0o600); err != nil {
+	b = append(b, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".gpu-approvals-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, p)
 }

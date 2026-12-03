@@ -29,13 +29,24 @@ type CapabilityError struct {
 }
 
 func (e *CapabilityError) Error() string {
-	if e.Hisn == "0.6.7" {
+	// Old hisn that predates the 0.7.0 capability: the "needs hisn >= 0.7.1"
+	// wording is the actionable one. New hisn missing the capability names the
+	// capability itself.
+	if !VersionAtLeast(mustParseVersion(e.Hisn), [3]int{0, 7, 0}) {
 		return fmt.Sprintf("%s: %s needs hisn >= 0.7.1 with %s (found hisn %s)", ErrCapability, e.Feature, e.Capability, e.Hisn)
 	}
 	return fmt.Sprintf("%s: %s needs %s (found hisn %s)", ErrCapability, e.Feature, e.Capability, e.Hisn)
 }
 
 func (e *CapabilityError) Is(target error) bool { return target == ErrCapability }
+
+func mustParseVersion(s string) [3]int {
+	v, err := ParseVersion(s)
+	if err != nil {
+		return [3]int{}
+	}
+	return v
+}
 
 // ErrGPU / ErrGPUUndefined mark a start that failed because the GPU could not
 // be exposed on this host (E_GPU_UNAVAILABLE, e.g. /dev/kfd absent).
@@ -148,25 +159,27 @@ func (b *Backend) capabilitiesOf(ctx context.Context) (map[string]bool, string, 
 // checkCapabilities verifies that the effective surface's requested features
 // are reported available. Lazy: when nothing is requested this is a no-op —
 // a 0.8.19 project never invokes `capabilities --json`, so it behaves exactly
-// as before.
+// as before. When both limits and GPU are requested, both are checked.
 func (b *Backend) checkCapabilities(ctx context.Context, bin string) error {
 	s := b.opts.Surface
-	want := ""
-	cap := ""
-	switch {
-	case s.GPU != nil:
-		want, cap = "gpu", CapabilityGPU
-	case !s.Limits.empty():
-		want, cap = "limits", CapabilityLimits
-	default:
+	var wants []struct{ feature, capability string }
+	if s.GPU != nil {
+		wants = append(wants, struct{ feature, capability string }{"gpu", CapabilityGPU})
+	}
+	if !s.Limits.empty() {
+		wants = append(wants, struct{ feature, capability string }{"limits", CapabilityLimits})
+	}
+	if len(wants) == 0 {
 		return nil
 	}
 	avail, ver, err := b.capabilitiesOf(ctx)
 	if err != nil {
 		return err
 	}
-	if !avail[cap] {
-		return &CapabilityError{Feature: want, Capability: cap, Hisn: ver}
+	for _, w := range wants {
+		if !avail[w.capability] {
+			return &CapabilityError{Feature: w.feature, Capability: w.capability, Hisn: ver}
+		}
 	}
 	return nil
 }

@@ -121,18 +121,34 @@ func sandboxTrustWith(out io.Writer, dir string, openTTY func() (io.ReadCloser, 
 		return fmt.Errorf("cannot derive a workspace key for %s", ws)
 	}
 	stateDir := filepath.Join(hisnStateDir(), "hisn")
-	if project.Approved(stateDir, key, l.Hash) {
-		fmt.Fprintf(out, "%s is already approved (sha256 %s).\n", project.RelPath, l.Hash[:16])
-		return nil
+	if !project.Approved(stateDir, key, l.Hash) {
+		fmt.Fprintf(out, "workspace: %s\n", ws)
+		fmt.Fprintf(out, "%s in %s\n\n%s\n\nIt asks for:\n", project.RelPath, ws, strings.TrimSpace(string(l.Raw)))
+		for _, line := range project.Summary(l) {
+			fmt.Fprintf(out, "  - %s\n", line)
+		}
+		fmt.Fprintf(out, "\nsha256 %s\nApprove this exact content for this workspace? Type 'yes' to approve: ", l.Hash)
+		tty, err := openTTY()
+		if err != nil {
+			fmt.Fprintln(out)
+			return fmt.Errorf("approval needs an interactive terminal (/dev/tty): %w", err)
+		}
+		line, _ := bufio.NewReader(tty).ReadString('\n')
+		tty.Close()
+		if strings.TrimSpace(line) != "yes" {
+			fmt.Fprintln(out, "not approved.")
+			return fmt.Errorf("not approved")
+		}
+		if err := project.Approve(stateDir, key, l.Hash); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "approved.")
 	}
-	fmt.Fprintf(out, "workspace: %s\n", ws)
-	fmt.Fprintf(out, "%s in %s\n\n%s\n\nIt asks for:\n", project.RelPath, ws, strings.TrimSpace(string(l.Raw)))
-	for _, line := range project.Summary(l) {
-		fmt.Fprintf(out, "  - %s\n", line)
-	}
+	// The GPU approval is a separate, independent gate. It runs after the
+	// file decision so a declined file never leaves a GPU record behind, and
+	// it stays reachable when the file is already approved (so revoke and the
+	// late GPU approve work). It never runs when the file was refused.
 	if l.Surface.GPURequested != nil {
-		stateDir := filepath.Join(hisnStateDir(), "hisn")
-		key := agent.WorkspaceKey(ws)
 		if project.GPUApproved(stateDir, key, l.Surface.GPURequested) {
 			fmt.Fprintf(out, "\nGPU access is already approved for exactly this config.\n")
 			fmt.Fprint(out, "Revoke the GPU approval? Type 'revoke' (anything else keeps it): ")
@@ -141,8 +157,8 @@ func sandboxTrustWith(out io.Writer, dir string, openTTY func() (io.ReadCloser, 
 				fmt.Fprintln(out)
 				return fmt.Errorf("revocation needs an interactive terminal (/dev/tty): %w", err)
 			}
-			defer tty.Close()
 			line, _ := bufio.NewReader(tty).ReadString('\n')
+			tty.Close()
 			if strings.TrimSpace(line) == "revoke" {
 				if err := project.RevokeGPU(stateDir, key); err != nil {
 					return err
@@ -152,7 +168,7 @@ func sandboxTrustWith(out io.Writer, dir string, openTTY func() (io.ReadCloser, 
 				fmt.Fprintln(out, "GPU approval kept.")
 			}
 		} else {
-			fmt.Fprintf(out, "\nThe file also REQUESTS GPU access (vendor %q). That is a separate, explicit approval: the file approval below does not grant it. Approve GPU access for exactly this config? Type 'gpu-yes' to approve the GPU, or 'no' to stay GPU-less: ", l.Surface.GPURequested.Vendor)
+			fmt.Fprintf(out, "\nThe file also REQUESTS GPU access (vendor %q). That is a separate, explicit approval: the file approval just given does not grant it. Approve GPU access for exactly this config? Type 'gpu-yes' to approve the GPU, or 'no' to stay GPU-less: ", l.Surface.GPURequested.Vendor)
 			tty, err := openTTY()
 			if err != nil {
 				fmt.Fprintln(out)
@@ -170,22 +186,6 @@ func sandboxTrustWith(out io.Writer, dir string, openTTY func() (io.ReadCloser, 
 			}
 		}
 	}
-	fmt.Fprintf(out, "\nsha256 %s\nApprove this exact content for this workspace? Type 'yes' to approve: ", l.Hash)
-	tty, err := openTTY()
-	if err != nil {
-		fmt.Fprintln(out)
-		return fmt.Errorf("approval needs an interactive terminal (/dev/tty): %w", err)
-	}
-	defer tty.Close()
-	line, _ := bufio.NewReader(tty).ReadString('\n')
-	if strings.TrimSpace(line) != "yes" {
-		fmt.Fprintln(out, "not approved.")
-		return fmt.Errorf("not approved")
-	}
-	if err := project.Approve(stateDir, key, l.Hash); err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "approved.")
 	return nil
 }
 

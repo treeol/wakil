@@ -54,6 +54,43 @@ func TestGPUStoreCorruptFailsClosed(t *testing.T) {
 	if GPUApproved(dir, "ws1", &hisn.GPURequest{Vendor: "rocm"}) {
 		t.Error("a corrupt store must fail closed")
 	}
+	// And approving over a corrupt store must refuse, not wipe it.
+	if err := ApproveGPU(dir, "ws1", &hisn.GPURequest{Vendor: "rocm"}); err == nil {
+		t.Error("ApproveGPU over a corrupt store must refuse")
+	}
+	// The other workspace's records must survive a new approval.
+	dir2 := t.TempDir()
+	g := &hisn.GPURequest{Vendor: "rocm"}
+	if err := ApproveGPU(dir2, "wsA", g); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApproveGPU(dir2, "wsB", g); err != nil {
+		t.Fatal(err)
+	}
+	if !GPUApproved(dir2, "wsA", g) {
+		t.Error("approving wsB must not drop wsA")
+	}
+}
+
+func TestGPUApproveReplaces(t *testing.T) {
+	// A workspace holds at most one approved GPU config: approving a new one
+	// replaces the old, so a tightened-then-rewidened config can never
+	// silently re-activate a stale approval.
+	dir := t.TempDir()
+	a := &hisn.GPURequest{Vendor: "rocm"}                                      // all renderD*
+	b := &hisn.GPURequest{Vendor: "rocm", RenderNodes: []string{"renderD128"}} // tightened
+	if err := ApproveGPU(dir, "ws1", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApproveGPU(dir, "ws1", b); err != nil {
+		t.Fatal(err)
+	}
+	if GPUApproved(dir, "ws1", a) {
+		t.Error("the replaced config A must no longer be approved")
+	}
+	if !GPUApproved(dir, "ws1", b) {
+		t.Error("the new config B must be approved")
+	}
 }
 
 func TestCanonicalGPU(t *testing.T) {
