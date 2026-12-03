@@ -131,11 +131,14 @@ func ValidateGPU(g *GPURequest) error {
 
 // ---- TOML ----
 
+// limitsTOML is the [limits] table as emitted. Pointer fields: a zero numeric
+// field must be OMITTED, not rendered as 0 (hisn rejects a `cpus` of 0). Do
+// not make these values again.
 type limitsTOML struct {
-	Memory string  `toml:"memory,omitempty"`
-	Swap   string  `toml:"swap,omitempty"`
-	CPUs   float64 `toml:"cpus,omitempty"`
-	PIDs   uint64  `toml:"pids,omitempty"`
+	Memory string   `toml:"memory,omitempty"`
+	Swap   string   `toml:"swap,omitempty"`
+	CPUs   *float64 `toml:"cpus,omitempty"`
+	PIDs   *uint64  `toml:"pids,omitempty"`
 }
 
 type gpuTOML struct {
@@ -158,10 +161,12 @@ func limitsFor(l *Limits) *limitsTOML {
 		out.Swap = l.Swap
 	}
 	if l.CPUs != 0 {
-		out.CPUs = l.CPUs
+		cpus := l.CPUs
+		out.CPUs = &cpus
 	}
 	if l.PIDs != 0 {
-		out.PIDs = l.PIDs
+		pids := l.PIDs
+		out.PIDs = &pids
 	}
 	return out
 }

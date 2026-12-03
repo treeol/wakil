@@ -53,6 +53,27 @@ func TestSurfaceEmptyWithLimits(t *testing.T) {
 	}
 }
 
+func TestBuildProfileLimitsOmitsUnset(t *testing.T) {
+	// Unset numeric fields must be OMITTED, not rendered as 0 (hisn rejects a
+	// `cpus` of 0 with E_PROFILE_PARSE).
+	s := Surface{Limits: &Limits{PIDs: 32}}
+	out, err := buildProfile(policyParams{Cwd: "/work", Home: "/h", Hostname: "wakil-x", ShmSize: 64, TmpSize: 1024}, s, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(out)
+	for _, want := range []string{"[limits]", "pids = 32"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("profile missing %q:\n%s", want, body)
+		}
+	}
+	for _, bad := range []string{"cpus = 0", "memory = \"\"", "swap = \"\""} {
+		if strings.Contains(body, bad) {
+			t.Errorf("profile must not contain %q:\n%s", bad, body)
+		}
+	}
+}
+
 func TestNormalizeRefusesLimitsWithNamedProfile(t *testing.T) {
 	_, err := (Surface{Profile: "p", Limits: &Limits{Memory: "512M"}}).Normalize("/work")
 	if err == nil {
