@@ -754,10 +754,12 @@ func (b *Backend) withSupervisorStderr(err error, sup *supervisorProc) error {
 	}
 	if mapped := mapSupervisorError(msg, ""); mapped != nil {
 		detail := supervisorDetail(msg)
-		switch mapped.(type) {
-		case *GPUError:
+		var ge *GPUError
+		var le *LimitsError
+		switch {
+		case errors.As(mapped, &ge):
 			return &GPUError{Detail: detail}
-		case *LimitsError:
+		case errors.As(mapped, &le):
 			return &LimitsError{Detail: detail}
 		}
 	}

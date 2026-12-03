@@ -14,13 +14,6 @@ import (
 	"github.com/treeol/wakil/internal/sandbox/project"
 )
 
-func gpuCfg(ws string) config.Config {
-	cfg := config.Config{}
-	cfg.HostWorkDir = ws
-	cfg.WorkDir = ws
-	return cfg
-}
-
 func TestApplyGPUApprovalStripsUnapproved(t *testing.T) {
 	gpuHintOnce.Delete(filepath.Join(os.Getenv("XDG_DATA_HOME"), "wakil", "hisn") + "|" + agent.WorkspaceKey(t.TempDir()))
 	ws := t.TempDir()
@@ -29,11 +22,6 @@ func TestApplyGPUApprovalStripsUnapproved(t *testing.T) {
 	applyGPUApproval(s, config.Config{HostWorkDir: ws, WorkDir: ws})
 	if s.GPU != nil {
 		t.Errorf("unapproved GPU must be stripped: %+v", s.GPU)
-	}
-	// The state dir used by applyGPUApproval is XDG_DATA_HOME/wakil/hisn (via
-	// hisnStateDir); the strip must hold whatever the hint state is.
-	if strings.Contains(t.Name(), "") && s.GPU != nil {
-		t.Error("unapproved must strip")
 	}
 }
 
