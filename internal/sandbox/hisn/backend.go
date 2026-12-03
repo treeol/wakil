@@ -109,7 +109,10 @@ type Options struct {
 	// process takes effect on the next session generation in this running
 	// process. It receives the requested GPU config; the returned bool is the
 	// result. Nil = the Surface decision at startup stands (tests).
-	GPUApproved func(*GPURequest) bool
+	//
+	// `json:"-"`: Options is marshalled into the parent-helper test fixture
+	// (supervisor_test.go), and a func field cannot marshal.
+	GPUApproved func(*GPURequest) bool `json:"-"`
 }
 
 // live is one running session instance.
