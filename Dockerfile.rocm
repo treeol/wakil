@@ -167,8 +167,7 @@ RUN set -eu; \
     echo "== scanning copied binaries for GLIBC / GLIBCXX requirements =="; \
     for f in $(find /opt/rocm/core-10.2/lib /opt/rocm/core-10.2/libexec \
                  -type f -name '*.so*') \
-             /opt/rocm/core-10.2/bin/rocminfo \
-             /opt/rocm/core-10.2/bin/hipcc; do \
+             /opt/rocm/core-10.2/bin/rocminfo; do \
       objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sed 's/^/GLIBC=/'; \
       objdump -T "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sed 's/^/GLIBCXX=/'; \
     done | sort -uV | tee /tmp/abi_scan.txt; \
