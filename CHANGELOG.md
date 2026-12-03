@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Upgrading from 0.8.19, in short (details below):
+
+- **Wakil supports hisn 0.7.1 `limits` and `gpu`.** `.wakil/sandbox.json` gains
+  two keys, mapped 1:1 into hisn's `[limits]` and `[gpu]` profile tables
+
+```json
+{
+  "hisn": {
+    "limits": {"cpu_quota": "50%", "memory": "512M", "pids": 64},
+    "gpu": {"vendor": "rocm", "render_nodes": ["renderD128"]}
+  }
+}
+```
+
+  (`render_nodes` omitted means all `renderD*`). Limits only restrict and need
+  no approval. GPU takes a separate, explicit user approval stored outside the
+  repo (keyed by workspace + a hash of the exact GPU config, revocable with
+  `wakil sandbox trust`); the project file alone never grants GPU. Without
+  approval the session starts without GPU and Wakil tells you once how to
+  approve; `/auto` never approves GPU. A capabilities check runs before any
+  session starts (`hisn capabilities --json`, cached per process) and refuses
+  with a clear error naming the feature, the capability and the hisn version
+  found (`needs hisn >= 0.7.1 with session-limits`). A start that still exits
+  125 with `E_GPU_UNAVAILABLE`/`E_LIMITS_UNAVAILABLE` is mapped to the same
+  clear error — never a raw `exit status 125`. The hisn minimum stays 0.6.7:
+  a project without `limits`/`gpu` behaves exactly as in 0.8.19 on both 0.6.7
+  and 0.7.1. See `docs/sandbox-backends.md`
+  [§ `hisn.limits`/`hisn.gpu`](docs/sandbox-backends.md#hisnlmitshisngpu-hisn-070071)
+  and `docs/plans/hisn-0.7.1.md`.
+
+---
+
 Upgrading from 0.8.18, in short (details below):
 
 - **A resumed chat gets a working sandbox after a Wakil restart.** Before,
