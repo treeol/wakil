@@ -464,7 +464,7 @@ func PlannedRisk(ctx context.Context, opts Options) (Risk, error) {
 	if err != nil {
 		return Risk{}, err
 	}
-	return Risk{Label: d.Risk, Ack: ackFor(d, planPersist, b.opts.HomeRoot), Capabilities: d.Capabilities}, nil
+	return Risk{Label: d.Risk, Ack: ackFor(d, planPersist, b.opts.HomeRoot, b.gpuCovered()), Capabilities: d.Capabilities}, nil
 }
 
 // Risk is the result of PlannedRisk.

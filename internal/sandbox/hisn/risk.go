@@ -34,21 +34,57 @@ func parseExplain(out string) (explainDoc, error) {
 	return d, nil
 }
 
+// gpuExplainCapability is the `hisn profile explain` capability name for the
+// GPU feature (verified against hisn 0.7.1: `profile explain` of a [gpu]
+// profile emits {"capability": "gpu:rocm", "label": "kernel-surface"}).
+// This is the explain namespace; the `capabilities --json` feature name
+// ("gpu-rocm", CapabilityGPU) is a different namespace (capability
+// preflight) — the two are never interchangeable.
+const gpuExplainCapability = "gpu:rocm"
+
 // checkAck enforces the user's acknowledgement: any label above `none` must be
 // acknowledged by the project file with exactly that label. hisn itself only
 // demands an ack for signing, host-exec and root-equivalent; Wakil asks for
 // `data` and `kernel-surface` too. Wakil never supplies the ack.
 //
-// need is the label to acknowledge (ackFor); top is the profile's full label,
-// used in messages.
-func checkAck(need, ack, top string) error {
+// GPU exception (v0.8.21 F1): the `gpu:rocm` capability is exempt from the
+// ack mechanism entirely — its only authorizer is the effective GPU approval
+// (Surface.GPU != nil, set only when project.GPUApproved passes; the backend
+// never sets it from GPURequested). When GPU is effectively approved, its
+// kernel-surface is covered by that approval and ackFor has already
+// recomputed the acknowledged label over the remaining capabilities. But the
+// rule is bidirectional (C2-B5): a `gpu:rocm` capability appearing WITHOUT an
+// effective approved GPU is a hard refusal that NO risk_ack can satisfy — a
+// repo file can never reach the GPU through the risk_ack route.
+//
+// need is the label to acknowledge (ackFor, already GPU-filtered); top is the
+// profile's full label, used in messages.
+func checkAck(d explainDoc, need, ack, top string, gpuApproved bool) error {
+	if !gpuApproved {
+		// Inverse rule: gpu:rocm is not ackable. Refuse before any ack
+		// comparison so even an ack of "kernel-surface" cannot open it.
+		for _, c := range d.Capabilities {
+			if c.Capability == gpuExplainCapability && c.Label == "kernel-surface" {
+				return &RiskAckError{Label: top, Detail: fmt.Sprintf("the profile carries the GPU capability %q (kernel-surface), which only an effective GPU approval authorizes — it cannot be acknowledged with hisn.risk_ack; run `wakil sandbox trust` to review and approve GPU access for this workspace", gpuExplainCapability)}
+			}
+		}
+	}
 	if need == "none" || need == ack {
 		return nil
 	}
 	if ack == "" {
-		return &RiskAckError{Label: top, Detail: fmt.Sprintf("the profile's risk is %q; run `wakil sandbox trust` to review and acknowledge it", top)}
+		// Name the label that actually needs the ack: after the GPU waiver
+		// it may be below the top (e.g. host-exec under an approved GPU).
+		return &RiskAckError{Label: top, Detail: fmt.Sprintf("the profile's risk is %q (acknowledgement due: %q); run `wakil sandbox trust` to review and acknowledge it", top, need)}
 	}
-	return &RiskAckError{Label: top, Detail: fmt.Sprintf("the acknowledged risk is %q but the profile's risk is %q; run `wakil sandbox trust` to review and acknowledge it", ack, top)}
+	return &RiskAckError{Label: top, Detail: fmt.Sprintf("the acknowledged risk is %q but the profile's risk is %q (acknowledgement due: %q); run `wakil sandbox trust` to review and acknowledge it", ack, top, need)}
+}
+
+// checkAckWithGPU is checkAck with the need computed from the doc (no
+// home-persist to self-ack): the shape tests exercise when calling
+// checkAck directly against a capability list.
+func checkAckWithGPU(d explainDoc, ack, top string, gpuApproved bool) error {
+	return checkAck(d, ackFor(d, "", "", gpuApproved), ack, top, gpuApproved)
 }
 
 // selfAckedHome reports whether the only thing lifting the profile above
@@ -81,11 +117,33 @@ func selfAckedHome(d explainDoc, persist, homeRoot string) bool {
 // ackFor returns the label the project must acknowledge. The label Wakil asks
 // for is the profile's risk, except that Wakil's own default home mount is
 // self-acknowledged (the banner still shows it, marked "(wakil default)").
-func ackFor(d explainDoc, persist, homeRoot string) string {
+// When gpuApproved is set, the `gpu:rocm` capability is waived first (its
+// kernel-surface is covered by the GPU approval) and the top label is
+// recomputed over the remaining capabilities: leftover kernel-surface or
+// host-exec still demands its own ack.
+func ackFor(d explainDoc, persist, homeRoot string, gpuApproved bool) string {
+	if gpuApproved {
+		d = explainDoc{Risk: d.Risk, Capabilities: excludingGPU(d.Capabilities)}
+	}
 	if selfAckedHome(d, persist, homeRoot) {
 		return "none"
 	}
+	if gpuApproved {
+		return highestOf(d.Capabilities)
+	}
 	return d.Risk
+}
+
+// excludingGPU returns the capabilities with the GPU's own covered.
+func excludingGPU(caps []sandbox.Capability) []sandbox.Capability {
+	out := make([]sandbox.Capability, 0, len(caps))
+	for _, c := range caps {
+		if c.Capability == gpuExplainCapability && c.Label == "kernel-surface" {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // evaluateRisk is the plan-time check: it asks hisn for the profile's label
@@ -104,8 +162,13 @@ func (b *Backend) evaluateRisk(ctx context.Context, target, persist string) (exp
 	if err != nil {
 		return d, err
 	}
-	return d, checkAck(ackFor(d, persist, b.opts.HomeRoot), b.opts.Surface.RiskAck, d.Risk)
+	return d, checkAck(d, ackFor(d, persist, b.opts.HomeRoot, b.gpuCovered()), b.opts.Surface.RiskAck, d.Risk, b.gpuCovered())
 }
+
+// gpuCovered reports whether the effective surface carries an approved GPU:
+// only the EFFECTIVE Surface.GPU (never GPURequested) counts. Wiring sets
+// Surface.GPU only when project.GPUApproved passes.
+func (b *Backend) gpuCovered() bool { return b.opts.Surface.GPU != nil }
 
 // inspectDoc is the part of `hisn inspect --json` Wakil reads.
 type inspectDoc struct {
@@ -150,7 +213,7 @@ func (b *Backend) verifyRisk(ctx context.Context, id string, persist string) (in
 	}
 	if h := highestOf(d.Risk); h != "none" {
 		ex := explainDoc{Risk: h, Capabilities: d.Risk}
-		if err := checkAck(ackFor(ex, persist, b.opts.HomeRoot), b.opts.Surface.RiskAck, h); err != nil {
+		if err := checkAck(ex, ackFor(ex, persist, b.opts.HomeRoot, b.gpuCovered()), b.opts.Surface.RiskAck, h, b.gpuCovered()); err != nil {
 			return d, err
 		}
 	}

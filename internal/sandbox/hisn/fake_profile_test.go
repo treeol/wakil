@@ -117,6 +117,16 @@ func fakeProfileRisks(text string) ([]fakeRisk, error) {
 	if h, ok := doc["home"].(map[string]any); ok && str(h, "persist") != "" {
 		risks = append(risks, fakeRisk{"home-persist", "data"})
 	}
+	// hisn 0.7.1 [gpu]: capability gpu:rocm, label kernel-surface (measured
+	// against the 0.7.1 binary: `profile explain` of a [gpu] profile emits
+	// exactly {"capability": "gpu:rocm", "label": "kernel-surface"}). [limits]
+	// emits NO capability (risk stays none for limits alone, measured) — only
+	// a note — so the fake emits nothing for it either.
+	if g, ok := doc["gpu"].(map[string]any); ok {
+		if en, _ := g["enabled"].(bool); en {
+			risks = append(risks, fakeRisk{"gpu:rocm", "kernel-surface"})
+		}
+	}
 	return risks, nil
 }
 
