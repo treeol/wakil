@@ -5,7 +5,6 @@ package wiring
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/treeol/wakil/internal/agent"
