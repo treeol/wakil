@@ -20,5 +20,10 @@ func printVersion(w io.Writer) {
 	fmt.Fprintf(w, "commit:        %s\n", buildinfo.Commit)
 	fmt.Fprintf(w, "date:          %s\n", buildinfo.Date)
 	fmt.Fprintf(w, "sandbox image: %s\n", img)
+	// The ROCm rootfs digest is meaningful on amd64 only (ROcm is
+	// amd64-only); arm64 never promises it.
+	if runtime.GOARCH == "amd64" && buildinfo.SandboxImageROCm != "" {
+		fmt.Fprintf(w, "rocm rootfs:   sha256:%s\n", buildinfo.SandboxImageROCm)
+	}
 	fmt.Fprintf(w, "go:            %s %s/%s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }

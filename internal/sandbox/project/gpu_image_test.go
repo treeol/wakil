@@ -31,13 +31,13 @@ func TestLoadGPUImageShape(t *testing.T) {
 
 func TestLoadGPUImageRejects(t *testing.T) {
 	for name, body := range map[string]string{
-		"image ref":         `{"hisn":{"gpu":{"vendor":"rocm","image":"ghcr.io/treeol/wakil-sandbox-rocm"}}}`,
-		"image digest":      `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm@sha256:deadbeef"}}}`,
-		"image tag":         `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm:latest"}}}`,
-		"image case":        `{"hisn":{"gpu":{"vendor":"rocm","image":"ROCM"}}}`,
-		"image + rootfs":    `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm"},"rootfs":"wakil-dev"}}`,
-		"image + profile":   `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm"},"profile":"custom"}}`,
-		"gpu + profile":     `{"hisn":{"gpu":{"vendor":"rocm"},"profile":"custom"}}`,
+		"image ref":                      `{"hisn":{"gpu":{"vendor":"rocm","image":"ghcr.io/treeol/wakil-sandbox-rocm"}}}`,
+		"image digest":                   `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm@sha256:deadbeef"}}}`,
+		"image tag":                      `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm:latest"}}}`,
+		"image case":                     `{"hisn":{"gpu":{"vendor":"rocm","image":"ROCM"}}}`,
+		"image + rootfs":                 `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm"},"rootfs":"wakil-dev"}}`,
+		"image + profile":                `{"hisn":{"gpu":{"vendor":"rocm","image":"rocm"},"profile":"custom"}}`,
+		"gpu + profile":                  `{"hisn":{"gpu":{"vendor":"rocm"},"profile":"custom"}}`,
 		"gpu unknown image key spelling": `{"hisn":{"gpu":{"vendor":"rocm","image_name":"rocm"}}}`,
 	} {
 		dir := t.TempDir()

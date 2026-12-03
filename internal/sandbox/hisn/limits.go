@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -136,6 +137,11 @@ func ValidateGPU(g *GPURequest) error {
 	}
 	if g.Image != "" && !ValidGPUImage(g.Image) {
 		return fmt.Errorf(`hisn.gpu.image %q: must name the ROCm image variant by name only ("rocm"), never an image reference or digest`, g.Image)
+	}
+	// ROCm is amd64-only (AMD's repo ships `Architectures: amd64`);
+	// arm64 never runs the rocm image — refuse at validation (fail-closed).
+	if g.Image == GPUImageROCm && runtime.GOARCH != "amd64" {
+		return fmt.Errorf(`hisn.gpu.image %q: the ROCm image is amd64-only (this binary is %s/%s)`, g.Image, runtime.GOOS, runtime.GOARCH)
 	}
 	for _, n := range g.RenderNodes {
 		if !renderNodeRe.MatchString(n) {

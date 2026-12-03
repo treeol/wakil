@@ -15,9 +15,9 @@ import (
 // the image form is vendor|image|nodes….
 func TestCanonicalGPUImageGoldens(t *testing.T) {
 	cases := map[string]string{
-		`{"vendor":"rocm"}`:                                              "rocm",
+		`{"vendor":"rocm"}`: "rocm",
 		`{"vendor":"rocm","render_nodes":["renderD128"]}`:                "rocm|renderD128",
-		`{"vendor":"rocm","image":"rocm"}`:                                "rocm|rocm",
+		`{"vendor":"rocm","image":"rocm"}`:                               "rocm|rocm",
 		`{"vendor":"rocm","image":"rocm","render_nodes":["renderD129"]}`: "rocm|rocm|renderD129",
 		// empty image is indistinguishable from absent (empty ≡ omitted).
 		`{"vendor":"rocm","image":"","render_nodes":["renderD128"]}`: "rocm|renderD128",

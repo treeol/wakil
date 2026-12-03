@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1
+
+# Wakil ROCm sandbox-image variant (v0.8.21 F4). A GPU session's rootfs
+# replaces the host toolchain inside the sandbox, so this image is the FULL
+# sandbox image (same Dockerfile, FROM the digest-pinned published image)
+# plus a MINIMAL ROCm runtime: HIP runtime, rocminfo, rocm-smi — no math
+# stack, no full SDK (docs/plans/0.8.21-gpu.md §"Package-size reality").
+#
+# Built FROM the digest-pinned `ghcr.io/treeol/wakil-sandbox` image via
+# the BASE_IMAGE build-arg (the release workflow passes the digest output
+# of the sandbox-image job; the job fails closed when it is missing).
+# amd64 only (AMD's repo ships Architectures: amd64) — the rollback of
+# this variant on arm64 is refusal at validation, never a build attempt.
+#
+# Package pins (docs/plans/0.8.21-gpu.md §"ROCm version + package truth",
+# measured from AMD's Debian-12 Packages index, fetched 2026-12-03):
+# ROCm 10.2.0, packages at 10.2.0-2, gfx1100 (RX 7900 XTX) supported.
+# Only these four named debs are pinned; apt resolves the rest (the
+# tarball's sha256 compiled into the binary is the actual content pin).
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+# Minimal ROCm runtime on top of the sandbox toolchain.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://repo.amd.com/rocm/core/debian12/rocm.gpg \
+       | gpg --dearmor -o /usr/share/keyrings/amd-rocm.gpg \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/amd-rocm.gpg] https://stable.repo.amd.com/rocm/core/debian12 stable main" \
+       > /etc/apt/sources.list.d/amd-rocm.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+           amdrocm-base10.2=10.2.0-2 \
+           amdrocm-runtime10.2=10.2.0-2 \
+           amdrocm-amdsmi10.2=10.2.0-2 \
+           amdrocm-llvm10.2=10.2.0-2 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# GPU compute probe: compiled at build time from the in-repo HIP source
+# (scripts/gpu-probe/gpu-probe.hip) with hipcc from amdrocm-llvm10.2's
+# toolchain. Ships the BINARY only — no SDK, no headers, no download.
+COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
+RUN hipcc -O2 -o /usr/local/bin/gpu-probe /tmp/gpu-probe.hip \
+    && rm /tmp/gpu-probe.hip
+
+# Sanity: rocminfo and rocm-smi must be present and the probe must run
+# its (device-free where no GPU is visible at build time) CPU path check
+# is NOT run here — rocminfo outside a GPU session prints "no devices";
+# presence of the binaries is the build assertion.
+RUN test -x /usr/local/bin/rocminfo \
+    && test -x /opt/rocm/bin/rocm-smi \
+    && test -x /usr/local/bin/gpu-probe
+
+# The tar export stage: `docker export` of a container FROM this image is
+# the exact filesystem tar `hisn rootfs import --from-tar` consumes (the
+# release workflow produces it). Nothing else to build here.

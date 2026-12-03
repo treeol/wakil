@@ -33,6 +33,12 @@ builds:
       # fallback); release.yml refuses to run goreleaser unless SANDBOX_IMAGE is
       # a digest reference.
       - -X github.com/treeol/wakil/internal/buildinfo.SandboxImage={{ envOrDefault "SANDBOX_IMAGE" "" }}
+      # sha256 hex of the ROCm rootfs tarball (wakil-sandbox-rocm-<tag>-linux-
+      # amd64.tar.gz) published alongside. Empty only for local snapshot
+      # builds; release.yml refuses to run goreleaser without
+      # SANDBOX_IMAGE_ROCM (a release binary with an empty ROCm digest is a
+      # release failure, never a quiet refusal at runtime).
+      - -X github.com/treeol/wakil/internal/buildinfo.SandboxImageROCm={{ envOrDefault "SANDBOX_IMAGE_ROCM" "" }}
 
 archives:
   - id: wakil
@@ -51,6 +57,10 @@ checksum:
   extra_files:
     - glob: ./install.sh
     - glob: ./config.quickstart.json
+    # The ROCm rootfs tarball: cover it in checksums.txt so its sha256 is
+    # under the cosign signature (it is the GPU runtime pin downloaded at
+    # import time).
+    - glob: ./wakil-sandbox-rocm-*.tar.gz
 
 nfpms:
   - id: packages
@@ -98,9 +108,14 @@ release:
   prerelease: auto
   # Attached so https://github.com/treeol/wakil/releases/latest/download/install.sh
   # exists, and so the installer can fetch the quickstart config from the same tag.
+  # The ROCm rootfs tarball (wakil-sandbox-rocm-*.tar.gz) is the artifact the
+  # binary downloads at GPU-session import time (URL derived from the binary's
+  # version; sha256 compiled in). It is also listed in `checksum.extra_files`
+  # below so checksums.txt covers it.
   extra_files:
     - glob: ./install.sh
     - glob: ./config.quickstart.json
+    - glob: ./wakil-sandbox-rocm-*.tar.gz
 
 changelog:
   sort: asc
