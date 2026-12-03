@@ -28,22 +28,37 @@ All findings below are from read-only commands run on smaragd over
   `render`/`video` only, and even group `render` would not open `card*`
   because of the mode; hisn promises to expose only `renderD*`/`kfd`, never
   `card*` — see §1.2 of the implementation plan).
-- **User access**: `/dev/kfd` and the `renderD*` nodes are mode **0666**,
-  so the user can open them even though `id` returns
-  `uid=1000(valon) gid=1000(valon) Gruppen=1000(valon),10(wheel),984(libvirt),988(docker)`
-  (no `render`/`video`). This answers the "is `/dev/kfd` accessible to this
-  user" gate: YES. The sandbox may still refuse because the mount namespace
-  does not expose the devices; that is the subject of the matrix, not a
-  permission question.
-- **No GPU is in use**: `fuser /dev/kfd` → empty, `FUSER_RC=1` (no process
-  holds `/dev/kfd`). `rocm-smi --showuse` → `GPU use (%): 0` on both
-  `GPU[0]` and `GPU[1]` (both GPUs print "low-power state" — idle). `amd-smi`
-  is not installed; `/usr/bin/rocm-smi` is.
-- Userspace: **NO ROCm userspace on the host**. `/opt/rocm` does not exist;
-  `/usr/lib/x86_64-linux-gnu` holds no `hip*`/`rocm*` libs; `rocminfo`/`hip`
-  binaries not in `/opt/rocm/bin`. The host has only the kernel driver +
-  `rocm-smi`. Whether the sandbox image has ROCm userspace is a separate
-  question (see §3 case d).
+- **User access**: `/dev/kfd` and the `renderD*` nodes are mode **0666**
+  (`crw-rw-rw-`, verified), so `others` can open them regardless of group
+  membership (the `id` shows the user is NOT in `render`/`video` —
+  `uid=1000(valon) gid=1000(valon) Gruppen=1000(valon),10(wheel),984(libvirt),988(docker)`;
+  note the user IS in `docker`, which is root-equivalent — the matrix must
+  assert no docker fallback and never run `--device`). The `card0/1/2`
+  nodes are `crw-rw----` (0660) and inaccessible (user not in `video`).
+  This answers "is `/dev/kfd` accessible": DAC says YES, subject to
+  `getfacl` being confirmed and to SELinux not denying (`getenforce` to be
+  recorded). The sandbox may still refuse because the mount namespace does
+  not expose the devices; that is the subject of the matrix. A harmless
+  host-side open (`test -r /dev/kfd && test -w /dev/kfd`, outside the
+  sandbox) runs before the first case to exclude ACL/SELinux surprises
+  from sandbox-failure attribution.
+- **No GPU is in use (pre-check; C1 tightened this).** `fuser /dev/kfd` →
+  empty, `FUSER_RC=1` (no process holds `/dev/kfd` *that the same user can
+  see* — fuser is blind to root/docker procs). `rocm-smi --showuse` →
+  `GPU use (%): 0` on both `GPU[0]` and `GPU[1]` ("low-power state" — idle).
+  0% + low-power does NOT rule out an idle model holding VRAM, so the
+  per-case pre-check (before every GPU case a, b, d, e, h) is:
+  `rocm-smi --showpids` (empty), `rocm-smi --showmemuse` (0%), and
+  sysfs `/sys/class/drm/renderD128/device/mem_info_vram_used` ≈ 0 bytes;
+  any non-empty result → STOP the case and report. `amd-smi` is not
+  installed; `/usr/bin/rocm-smi` is.
+- **ROCm userspace on the host (C1: verify properly).** A Debian-path check
+  (`/usr/lib/x86_64-linux-gnu`) cannot prove absence on Fedora. Mandatory
+  confirmation before case d: `rpm -qa | grep -iE 'rocm|hip'` (list),
+  `ls /usr/lib64/libamdhip64*`, `command -v rocminfo`, `ls /opt/rocm` —
+  outcomes recorded either way. Working hypothesis: the host has only the
+  kernel driver + `rocm-smi`. Whether the sandbox rootfs has ROCm
+  userspace is a separate question (Step 1 case d).
 - Container images (read-only `docker images`, no start): both the wakil
   sandbox image `ghcr.io/treeol/wakil-sandbox:latest` and `wakil-dev:latest`
   are present locally, plus ROCm images `rocm/dev-ubuntu-24.04:10.1.0-full`,
@@ -81,6 +96,35 @@ binary facts (`hisn check.rs:capabilities()`), not host probes. `gpu-rocm:
 available:true` does NOT predict that a GPU session will start; the preflight
 pass plus the start-time `E_GPU_UNAVAILABLE` mapping are still both required.
 smaragd is the first host where the second layer can pass.
+
+### 0.3b Verified facts for the test harness (Mashūra C1 verification, verified against `e2a9c75d` source)
+
+- **GPU approval store path.** `hisnStateDir()` is `$XDG_DATA_HOME/wakil`
+  (fallback `~/.local/share/wakil`); the GPU approval store is
+  `$XDG_DATA_HOME/wakil/hisn/gpu-approvals.json`. The implementation plan's
+  `<state>/hisn/gpu-approvals.json` means the same file (`state` = the Wakil
+  state dir = `$XDG_DATA_HOME/wakil`). One path everywhere.
+- **Q: does Wakil ever run `ls --prune`?** No. `newHisnExecutor`
+  (`internal/wiring/hisn_executor.go:106-148`) defers the orphan reconcile
+  for the **headless** `wakil run` path only (`opts.SkipReconcile = true`);
+  the reconcile itself is owner-record-based
+  (`Backend.Reconcile`, `internal/sandbox/hisn/session.go:1284`): it only
+  touches sessions with a Wakil owner record whose owner is dead, never
+  prunes the session registry, and explicitly does not remove non-live
+  directories. The batch workflow (`internal/agent/subagent.go`)
+  dispatches through `basic.Ask`/`lineRunner` → `exec.RunBatch`, not through
+  the hisn backend `Start` path. The TUI path also reconciles after the
+  first prompt (same owner-record mechanism). In all paths the reconcile is
+  bounded to the process's own owner records (per-state-dir record store),
+  so within the isolated env it cannot touch other Wakil installations,
+  Valon's real state dir, or a test's own sessions it did not start.
+- **Mode of preservation:** Step 2 drives the compiled `wakil` binary
+  (`wakil run`, headless) against a scripted localhost model — never the
+  repo's own Go tests (`internal/sandbox/hisn/integration_*`,
+  `internal/tui/tui_e2e_test.go`). The repo integration tests inject
+  approval via `Options.GPUApproved` and force through a real GPU session;
+  running them on smaragd would start a GPU session with no approval from
+  Valon. They are forbidden on this host.
 
 ### 0.4 Network, user bus, cgroup (for limits case e)
 
@@ -184,21 +228,34 @@ on the testbed) is NOT repeated here.
 
 Common setup: `$HOME/wakil-gpu-test/case/profile/*.toml` with
 `version = "hisn-profile/v1"` + `[policy] version = "hisn-policy/v1"` +
-`session.cwd = "."` (the repo's own `profiles/deploy-smaragd.toml` shape;
-a `name`-only profile like `base` requires `profiles/` next to the binary,
-which does not exist for the copied binary — `profile explain base` returned
-`E_PROFILE_NOTFOUND` — so every case uses a FILE profile).
+`session.cwd = "."` (the repo's own `profiles/deploy-smaragd.toml` shape,
+minus the `[[forward]]`/`[docker]` extras which belong to a named profile
+risk — NOT inherited here; a `name`-only profile like `base` requires
+`profiles/` next to the binary, which does not exist for the copied
+binary — `profile explain base` returned `E_PROFILE_NOTFOUND` — so every
+case uses a FILE profile). Gating per case, before any `run`:
+`hisn profile validate <file>` (rc 0) and `hisn profile explain <file>`
+(`"risk": "none"/"kernel-surface"`, no capabilities beyond expected).
+`--profile` always gets an ABSOLUTE path; `hisn run -v` always (so failures
+show the supervisor's failed-step text); `--cwd` is a dedicated
+`case/hisn-proj/` directory, NOT the Wakil test project (separate tree).
+
+Per-case pre-checks (a, b, d, e, h): `rocm-smi --showpids` empty,
+`--showmemuse` 0%, sysfs vram ≈ 0; any holder → STOP the case.
 
 | Case | Profile | Hisn command | In-session probe | Expected (PASS) | STOP condition |
 |---|---|---|---|---|---|
-| a) gpu default | `[gpu] enabled=true vendor="rocm"` (no `render_nodes`) | `hisn run --detach --name gpu-wa1-a --profile gpu.toml --cwd $HOME/wakil-gpu-test/case/proj` | `hisn exec --session <id> --no-tty -- ls -l /dev/kfd /dev/dri` + `sh -c 'exec 3<>/dev/kfd'` (open) | `ls` shows `/dev/kfd` + `/dev/dri/renderD128` + `/dev/dri/renderD129`, open rc 0. `ls --json` shows `"gpu"` non-null (vs `"gpu":null` in the no-gpu control already recorded on smaragd) | open fails, or `card*` visible, or session does not start |
-| b) single node | `[gpu] enabled=true vendor="rocm" render_nodes=["renderD128"]` | same as a) with `--name gpu-wa1-b` | `ls -l /dev/kfd /dev/dri` | Only `renderD128` visible (no `renderD129`); `/dev/kfd` present | both nodes visible, or `kfd` missing |
-| c) control | no `[gpu]` | `--name gpu-wa1-c` | `ls -l /dev/kfd /dev/dri` | `/dev/kfd` and `/dev/dri` ABSENT (already PROVEN on smaragd: exit 2, verbatim `ls: Zugriff auf '/dev/kfd' nicht möglich`) | devices visible |
-| d) compute | same as a) | `--name gpu-wa1-d` | `rocminfo` (if present in image) + one bounded HIP job ≤60 s | **two outcomes**: (i) `rocminfo` lists the GPU and the job computes; OR (ii) no ROCm userspace in image → finding recorded, job NOT attempted, Mashūra C2 decides the recommendation (ROCm sandbox image vs read-only host `/opt/rocm` mount) | job runs >60 s or uses noticeable memory (kill + report) |
-| e) limits + gpu | `[gpu]` (as a) + `[limits] memory="2G" pids=256` | `--name gpu-wa1-e` | `ls -l /dev/kfd`; `ls --json` reports `limits`/`usage`; bounded pid pressure test | GPU present AND `ls --json` shows `limits.memory_bytes: 2147483648`, `limits.pids: 256`; pid spawns stop at cap (never a fork bomb) | GPU missing, limits not reported, or env isolation mistaken for failure (see §5.1) |
+| a) gpu default | `[gpu] enabled=true vendor="rocm"` (no `render_nodes`) | `hisn run -v --detach --name gpu-wa1-a --profile $HOME/wakil-gpu-test/case/profile/gpu.toml --cwd $HOME/wakil-gpu-test/case/hisn-proj` | `hisn exec --session <id> --no-tty -- ls -l /dev/kfd /dev/dri` + `sh -c 'exec 3<>/dev/kfd'` (open) | `ls` shows `/dev/kfd` + `/dev/dri/renderD128` + `/dev/dri/renderD129` AND NO `card*`; open rc 0; `ls --json` shows `"gpu"` non-null (vs `"gpu":null` for the control rerun in this session) | open fails, or `card*` visible, or session does not start |
+| b) single node | `[gpu] enabled=true vendor="rocm" render_nodes=["renderD128"]` | same as a) with `--name gpu-wa1-b` | `ls -l /dev/kfd /dev/dri` | Only `renderD128` visible (no `renderD129`, no `card*`); `/dev/kfd` present | both nodes visible, or `kfd` missing |
+| c) control (rerun in-session) | no `[gpu]` | `--name gpu-wa1-c` | `ls -l /dev/kfd /dev/dri` | `/dev/kfd` and `/dev/dri` ABSENT (rerun here so a/b compare against a live control, not an earlier citation) | devices visible |
+| d) compute | same as a) | `--name gpu-wa1-d` | `command -v rocminfo` inside the session; IF present: `rocminfo` + one bounded job (`timeout 60`, `--limits memory="2G"` — never unbounded) | **two outcomes**: (i) `rocminfo` lists the GPU and the job computes; OR (ii) no ROCm userspace in the session rootfs → finding recorded, job NOT attempted, Mashūra C2 decides the recommendation (ROCm sandbox image vs read-only host `/opt/rocm` mount) | job runs >60 s or exceeds the 2G cap (kill + report) |
+| e) limits + gpu | `[gpu]` (as a) + `[limits] memory="2G" pids=256` | `--name gpu-wa1-e` (real runtime dir per §0.4; effective env printed) | `ls -l /dev/kfd`; `sh -c 'exec 3<>/dev/kfd'`; `ls --json` reports `limits`/`usage`; bounded pid pressure: spawn 300 `sleep 5` children against `pids=256` (self-terminate; matched to 0.8.20's 200-against-32 style but never unbounded) | GPU present AND `ls --json` shows `limits.memory_bytes: 2147483648`, `limits.pids: 256`; pid spawns stop at cap | GPU missing, limits not reported, or `E_LIMITS_UNAVAILABLE` (env isolation — see §5.1) |
+| f0) fail-closed negative | `[gpu] enabled=true vendor="rocm" render_nodes=["renderD999"]` | `--name gpu-wa1-f0` | `hisn run` output + `ls --json` | exit 125 `E_GPU_UNAVAILABLE`, no session started | a session starts, or a different error code |
 
 Each case stops its session by exact id immediately after the probe
-(`hisn stop --session <id>`). Never `ls --prune`.
+(`hisn stop --session <id>`). Never `ls --prune`. Case (e) prints the
+effective env (`HOME`, `XDG_*`, `DBUS_*`) and the session dir path from
+`ls --json` (so a real-runtime-dir write, if it happens, is auditable).
 
 ### Step 2 — Wakil level (trust boundary), test project with `.wakil/sandbox.json` `gpu: rocm`
 
@@ -207,38 +264,57 @@ Test project: `$HOME/wakil-gpu-test/case/proj/` with
 ```json
 { "hisn": { "gpu": { "vendor": "rocm" } } }
 ```
-Isolated env: `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
-`XDG_RUNTIME_DIR` all under `$HOME/wakil-gpu-test/` (hisn state, sessions,
-and the GPU approval store `<XDG_DATA_HOME>/wakil/hisn/gpu-approvals.json`
-live there). Wakil config: minimal user config (model + proxy pointing at a
-fake/scripted endpoint, `sandbox.backend: "hisn"`, `sandbox.hisn.binary`
-= `$HOME/wakil-gpu-test/bin/hisn-0.7.1`).
+Isolated env: all XDG dirs under `$HOME/wakil-gpu-test/` (hisn state,
+sessions, and the GPU approval store at
+`$XDG_DATA_HOME/wakil/hisn/gpu-approvals.json` — one canonical path,
+verified in §0.3b). Shared env file `isol/env` (sourced by both the agent
+and Valon) with absolute literals:
 
-The fake-model channel: Wakil's headless pty/e2e harness is not a
-documented stable surface for agent-turn driving. **Plan A (preferred)**:
-drive `wakil run --auto` with a model endpoint that returns a scripted
-tool-call sequence (first response: `run_shell: ls -l /dev/kfd /dev/dri`).
-If a scripted endpoint is not available, **Plan B**: use the TUI e2e harness
-in `internal/tui/` (`tui_e2e_test.go`-style) driving a scripted model.
-Either way the acceptance is the same: the tool output captured in the
-transcript/`--result-json` shows the device listing (or absence).
+The scripted model (Step 2's only channel): a localhost stub server
+(Python, `127.0.0.1:<port>`) implementing the OpenAI-compatible streaming
+endpoint the v0.8.20 proxy uses — POST `{base}/v1/chat/completions`,
+SSE reply sequence: first a `tool_calls` message for
+`run_shell: ls -l /dev/kfd /dev/dri`, then after the tool result a final
+text message. Config points an endpoint at that stub (`base_url:
+http://127.0.0.1:<port>`, `kind: openai`, `model: "stub"`; a private
+`auth_header` is optional — the stub ignores auth). Unset/override real API
+keys in env for the stub run. Pre-flight: the stub must answer a *no-sandbox*
+`wakil run` first (proves the harness end-to-end before touching hisn).
+Acceptance is model-independent: the tool output captured in
+`--result-json`/`--transcript`, the `hisn ls --json` `gpu` field of the
+Wakil-started session, and the generated profile TOML in the isolated state
+dir. There is no "run a shell command" CLI subcommand on the v0.8.20
+binary — `wakil run` is the agent entry point, and the stub is how the
+agent gets driven with no real model calls. The repo's own Go tests
+(`integration_*`, `tui_e2e_test.go`) are NOT the test vehicle (§0.3b).
 
 | Case | Setup | Action | Expected (PASS) |
 |---|---|---|---|
-| f) no approval | fresh isolated state dir, no `gpu-approvals.json` | `wakil run "ls -l /dev/kfd /dev/dri"` | Session starts WITHOUT GPU; device listing shows ABSENT; the one-time hint appears in `diag` output: `.wakil/sandbox.json requests GPU access (vendor "rocm") but it is not approved for this workspace — starting without GPU. Run \`wakil sandbox trust\` to approve it.` (verbatim `applyGPUApproval`, `internal/wiring/sandbox_project.go:64-77`) |
-| g) approval | — | **STOP** — see below | Valon runs the approval command himself; nothing proceeds until his "approved" |
-| h) approved | after g | fresh `wakil run` (new session generation) | Devices PRESENT in the session (tool call output lists `/dev/kfd`, `renderD128/129`) |
-| i) config changed | edit `render_nodes` in `sandbox.json` (add `["renderD128"]`) | `wakil run` again | Approval no longer matches → session starts WITHOUT GPU, device listing ABSENT, hint re-appears |
-| j) revoke | print exact revoke command for Valon (or run the non-interactive revoke if it doesn't need `/dev/tty`) | execute revoke | Next `wakil run` → no GPU, listing ABSENT |
-| k) `/auto` | project unapproved, `wakil run --auto` | run | No GPU, listing ABSENT; `/auto` does not auto-approve (verifying WRITE-SIDE-only) |
+| f1) file untrusted (control) | fresh isolated state, `.wakil/sandbox.json` = `{"hisn":{"gpu":{"vendor":"rocm"}}}` | `wakil run --auto "<task>"` | Run refused with the file-trust error (`project.ErrNotApproved`, "not approved") — the GPU hint never fires because `loadProjectSurface` returns before `applyGPUApproval` |
+| f) file trusted, GPU unapproved | after the file is trusted (Valon: `wakil sandbox trust <proj>`, answer `yes` to the file, `no` to the GPU question) | `wakil run --auto "<task>"` (scripted model → tool call `run_shell: ls -l /dev/kfd /dev/dri`) | Session starts WITHOUT GPU; device listing shows ABSENT; the one-time hint appears in `diag` output: `.wakil/sandbox.json requests GPU access (vendor "rocm") but it is not approved for this workspace — starting without GPU. Run \`wakil sandbox trust\` to approve it.` (verbatim `applyGPUApproval`, `sandbox_project.go:64-77`) |
+| g) GPU approval | — | **STOP** — see below | Valon runs the approval command himself; nothing proceeds until his "approved" |
+| h) approved | after g | fresh `wakil run` (new session generation) | Devices PRESENT in the session (tool output lists `/dev/kfd`, `renderD128/129`); hint absent; approval store contains one record; `hisn ls --json` for the session shows `"gpu"` non-null |
+| i) config changed | edit `render_nodes` in `sandbox.json` (add `["renderD128"]`) | Valon re-trusts the file (`wakil sandbox trust`, `yes` for the file, then `no` — or the file is trusted again first) | Approval no longer matches → session starts WITHOUT GPU, device listing ABSENT, hint re-appears |
+| j) revoke | Valon runs `wakil sandbox trust` himself (interactive `/dev/tty` revoke) — the agent never writes the store | execute revoke | Next `wakil run` → no GPU, listing ABSENT |
+| k) `/auto` | project unapproved, `wakil run --auto --allow-destructive` enabled | run | No GPU, listing ABSENT; `--auto` (= `/auto` flag) does not auto-approve (verifying WRITE-SIDE-only) |
 
-**Case g — the approval command for Valon (not run by the agent):**
+**Case g — the approval command for Valon (not run by the agent).** (Also
+used: file-trust for f, file re-trust for i, revoke for j — all Valon-run,
+all `/dev/tty`-interactive.)
+Create `isol/env` once (agent writes it, Valon sources it) with ABSOLUTE
+literals — no `$HOME` expansion across lines:
 ```bash
-export HOME=/home/valon/wakil-gpu-test/isol
-export XDG_CONFIG_HOME=$HOME/wakil-gpu-test/isol/config
-export XDG_STATE_HOME=$HOME/wakil-gpu-test/isol/state
-export XDG_DATA_HOME=$HOME/wakil-gpu-test/isol/data
-export XDG_RUNTIME_DIR=$HOME/wakil-gpu-test/isol/runtime
+export BASE=/home/valon/wakil-gpu-test/isol
+export HOME=$BASE
+export XDG_CONFIG_HOME=$BASE/config
+export XDG_STATE_HOME=$BASE/state
+export XDG_DATA_HOME=$BASE/data
+export XDG_RUNTIME_DIR=$BASE/runtime
+export PATH=/home/valon/wakil-gpu-test/bin:$PATH
+```
+Then:
+```bash
+set -a; . /home/valon/wakil-gpu-test/isol/env; set +a
 /home/valon/wakil-gpu-test/bin/wakil sandbox trust /home/valon/wakil-gpu-test/case/proj
 ```
 The exact answer strings at the prompts inside `sandboxTrustWith`
@@ -262,9 +338,16 @@ recommendation on case (d).
 
 ## 4. Docs + cleanup (Step 3)
 
-- Cleanup (smaragd): stop every session started by this test by exact id;
-  verify `fuser /dev/kfd` is still empty (rc 1) and no process from this test
-  holds `/dev/kfd`. Leave `$HOME/wakil-gpu-test/` in place for Valon.
+- Cleanup (smaragd): stop every session started by this test by exact id —
+  verify by name that every `gpu-wa1-*` session created is stopped (a list is
+  kept during the run); additionally verify that NO leftover directory
+  (e.g. in a real `/run/user/1000` if case e wrote there) remains — if
+  cleanup in the real runtime dir is required, it is done BY Valon on
+  explicit instruction (the agent writes nothing outside the work dir).
+  Verify `fuser /dev/kfd` still empty (rc 1) and no process from this test
+  holds `/dev/kfd`. Verify the approval store contains NO approved GPU
+  record at the end (revoked by Valon in j, or never approved).
+  Leave `$HOME/wakil-gpu-test/` in place for Valon.
 - Cleanup (repo): nothing to clean — no code changed.
 - `docs/gpu.md` (or a section in the sandbox.json reference
   `docs/sandbox-backends.md`): the real-hardware results table, the exact
@@ -282,13 +365,22 @@ recommendation on case (d).
 1. **Isolation vs user-bus conflict (plan-level, NEW).** The task mandates
    isolated `XDG_RUNTIME_DIR` for every hisn run. The 0.8.20 plan §1.1
    proves limits sessions need the REAL user runtime dir. Mitigation in this
-   plan: hisn-level cases (a–d) use the isolated runtime dir (no bus needed);
-   case (e) uses the real runtime dir for the hisn CLIENT only (session
-   state stays in the work dir). This is documented in every case e output so
-   the env difference is auditable, not hidden. C1 should confirm this
-   reading; if C1 wants strict isolation for (e) too, (e) then proves
-   "limits + gpu profile accepted, session attempted" rather than enforcement,
-   and enforcement is deferred to backlog.
+   plan: hisn-level cases (a–d, f0) use the isolated runtime dir (no bus
+   needed); case (e) uses the real runtime dir for the hisn CLIENT only.
+   Hisn session dirs live under `XDG_RUNTIME_DIR` (not `XDG_STATE_HOME`),
+   so (e) may write a session dir into the real `/run/user/1000` — that is
+   consistent with how hisn is designed to run (its own sessions live
+   there), is unavoidable for a limits session, and is named in every (e)
+   output along with the session name (`gpu-wa1-e`, stopped + reported;
+   name retention means it stays listed until Valon prunes or asks — no
+   `ls --prune` from the agent, ever). Permission-wise this is outside the
+   "writes only under the work dir" rule; acceptable because hisn's own
+   design requires it and the alternative (a limits session that cannot
+   prove enforcement) defeats the case. `systemd-run --user` reachability
+   is verified pre-(e) by `systemctl --user is-system-running`. (If a
+   symlink `XDG_RUNTIME_DIR/systemd/private` + `bus` could make limits work
+   from the isolated dir, that is a hypothesis for a follow-up, not risked
+   here.)
 2. **No ROCm userspace in the sandbox image.** `rocm-smi` exists on the HOST
    but `/opt/rocm` does not; `wakil-dev` Dockerfile installs no ROCm
    packages. Case (d) will most likely end in outcome (ii). That is a
