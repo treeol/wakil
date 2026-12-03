@@ -151,7 +151,7 @@ func writeGPUStore(p string, store gpuStore) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }
+	defer func() { _ = os.Remove(tmpName) }()
 	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
 		return err
