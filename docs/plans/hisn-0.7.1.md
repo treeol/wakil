@@ -65,6 +65,23 @@ Notes:
   supervisor inside a systemd scope); `hisn check` never probes systemd-run"
   for side-effect freedom). There is no hisn probing of the bus at
   capabilities time; the same holds for `gpu-rocm`.
+- **Pre-probe results (testbed, block 0, decisive):** with
+  `XDG_RUNTIME_DIR=/run/user/1000` (the real user runtime dir, bus at
+  `/run/user/1000/bus`) a limits session starts and enforces:
+  - `memory = "512M"` session: `ls --json` reported
+    `limits.memory_bytes: 536870912` and live `usage.memory_current: 520192`.
+  - `pids = 32` session: in-session `sh` spawning 200 `sleep` children got
+    `fork: Die Ressource ist zur Zeit nicht verfügbar` and
+    `usage.pids_current: 30` at the cap. Enforcement verified through the
+    session's exec path, not only the supervisor's init process.
+  - The working env is the real runtime dir; a custom `XDG_RUNTIME_DIR`
+    (the fake-test harness's per-package dir) fails with
+    `E_LIMITS_UNAVAILABLE` (bus unreachable — `systemd-run --user` needs
+    `$XDG_RUNTIME_DIR` itself, not just `DBUS_SESSION_BUS_ADDRESS`).
+  - Pre-probe sessions (`probe-lim-real-2`, `probe-lim-pids`) were stopped by
+    exact id after the probe. The `cap-probe/`/`state-x/` probes remain for
+    the integration tests of block 4; the `name-rt` probe area from §1.5
+    keeps the one reported rule break there.
 - A production limits session must reach the user bus. Hisn's limits
   launcher (`supervisor.rs:run_limits_scoped`) forks and execs
   `systemd-run --user --scope -p Delegate=yes` INHERITING the hisn client
