@@ -92,14 +92,50 @@ RUN /opt/rocm/core-10.2/bin/hipcc -O2 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
 FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 
-# The measured runtime closure (Amendment B §"Scope"). Three explicit
-# COPY lines: the tool dir (rocminfo + the smi symlinks), the lib dir
-# (the HIP/HSA/COMGR closure + the whole sysdeps dir + libamd_smi +
-# an empty llvm/lib dir for the RPATH), and the two libexec python
-# CLIs. Nothing else from the upstream image is copied.
-COPY --from=rocm /opt/rocm/core-10.2/bin /opt/rocm/core-10.2/bin
-COPY --from=rocm /opt/rocm/core-10.2/lib /opt/rocm/core-10.2/lib
-RUN rm -rf /opt/rocm/core-10.2/lib/llvm/* 2>/dev/null || true; mkdir -p /opt/rocm/core-10.2/lib/llvm/lib
+# The measured runtime closure (Amendment B §"Scope"). Every file is
+# copied EXPLICITLY — there is no whole-directory COPY of /opt/rocm, so
+# the runtime set is an enumerated list the ABI/ldd gate can validate:
+# - bin: only rocminfo + the two smi entries (smi entries are symlinks
+#   into libexec; the COPY preserves them, verified by the ABI gate's
+#   smi-symlink assertion). The other 68 bin entries (MIOpen,
+#   amdclang, hipcc, rccl probes, …) NEVER ship.
+# - lib: exactly the 6 libs whose NEEDED the entry points name (verified
+#   by readelf -d on the pinned image: libamdhip64 -> librocprofiler-
+#   register/libamd_comgr/libhsa-runtime64/librocm_kpack; libhsa-
+#   runtime64 -> rocm_sysdeps/{elf,drm,drm_amdgpu,numa} + librocprofiler-
+#   register; libamd_comgr -> rocm_sysdeps/{z,zstd}; librocprofiler-
+#   register -> librocm_sysdeps_zstd; libamd_smi -> sysdeps
+#   {nl_genl_3,mnl,nl_3}) + the whole rocm_sysdeps/lib dir (61 MB,
+#   83 libs — the sysdeps set those binaries name) + libamd_smi.so* +
+#   an empty llvm/lib dir for the RPATH. NOTHING else in lib/ ships.
+# - libexec: only the two python CLI dirs (amdsmi_cli, rocm_smi); the
+#   other libexec dirs (hipify, miopen, rdc, rocprofiler-*) never ship.
+COPY --from=rocm /opt/rocm/core-10.2/bin/rocminfo /opt/rocm/core-10.2/bin/rocminfo
+COPY --from=rocm /opt/rocm/core-10.2/bin/amd-smi /opt/rocm/core-10.2/bin/amd-smi
+COPY --from=rocm /opt/rocm/core-10.2/bin/rocm-smi /opt/rocm/core-10.2/bin/rocm-smi
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so /opt/rocm/core-10.2/lib/libamdhip64.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7 /opt/rocm/core-10.2/lib/libamdhip64.so.7
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so /opt/rocm/core-10.2/lib/libhsa-runtime64.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1 /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1.21.0 /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1.21.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so /opt/rocm/core-10.2/lib/librocprofiler-register.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so.0 /opt/rocm/core-10.2/lib/librocprofiler-register.so.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so.0.6.0 /opt/rocm/core-10.2/lib/librocprofiler-register.so.0.6.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so /opt/rocm/core-10.2/lib/libamd_comgr.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so.3 /opt/rocm/core-10.2/lib/libamd_comgr.so.3
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so.3.5.0 /opt/rocm/core-10.2/lib/libamd_comgr.so.3.5.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so /opt/rocm/core-10.2/lib/librocm_kpack.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so.0 /opt/rocm/core-10.2/lib/librocm_kpack.so.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so.0.1.0 /opt/rocm/core-10.2/lib/librocm_kpack.so.0.1.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so /opt/rocm/core-10.2/lib/libhiprtc.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so.7 /opt/rocm/core-10.2/lib/libhiprtc.so.7
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libhiprtc.so.7.17.26434-0000000
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so /opt/rocm/core-10.2/lib/libamd_smi.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so.27 /opt/rocm/core-10.2/lib/libamd_smi.so.27
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so.27.2.0 /opt/rocm/core-10.2/lib/libamd_smi.so.27.2.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/rocm_sysdeps /opt/rocm/core-10.2/lib/rocm_sysdeps
+RUN mkdir -p /opt/rocm/core-10.2/lib/llvm/lib && chown root:root /opt/rocm/core-10.2/lib/llvm
 COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli /opt/rocm/core-10.2/libexec/amdsmi_cli
 COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi /opt/rocm/core-10.2/libexec/rocm_smi
 
