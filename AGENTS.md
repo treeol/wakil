@@ -93,6 +93,7 @@ Core packages (`internal/`):
 - TUI: Bubble Tea architecture — `View()` must be cheap; expensive computations deduped or throttled
 - Secrets: never hardcode, never pass to external tools; `.env` and credential files are toxic payload
 - Config: every key in `config.example.json` must be documented in `docs/configuration.md` (CI-enforced)
+- GPU/sandbox (test discipline): never run `hisn ls --prune` (it is not scoped by `XDG_RUNTIME_DIR`); if a finding needs it, stop and ask. Check GPU approval state by reading `$XDG_DATA_HOME/wakil/hisn/gpu-approvals.json` directly — never by running `wakil sandbox trust` (even read-only / `< /dev/null` is too close to the "never approve yourself" rule). Never write the approval store except via a user-run `wakil sandbox trust` on `/dev/tty`. See `docs/gpu.md`.
 - Dependencies: Dependabot opens weekly PRs with `deps:` prefix; SHAs are pinned in CI workflows
 - Release tags: annotated (`git tag -a vX.Y.Z -m "wakil X.Y.Z" <sha>`), created only on a green master commit, and pushed individually by name (`git push origin vX.Y.Z`). Never use `git push --tags`: GitHub creates no push event when more than three tags are pushed at once, so the Release workflow silently does not run
 - Snapshot/backup refs go under `refs/archive/`, not `refs/tags/`. Never push `refs/archive/*` to `origin`; back it up with `git bundle create <file> --glob='refs/archive/*'`
