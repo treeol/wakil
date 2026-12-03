@@ -54,7 +54,7 @@ vendor = "rocm"
 | f1) file untrusted | fresh state, `gpu: rocm` | PASS | refused `project.ErrNotApproved` — GPU hint never fires |
 | f) trusted, unapproved | Valon trusted file (`yes`/`no`) | PASS | session starts GPU-less, devices ABSENT, one-time hint printed |
 | h) approved | Valon `gpu-yes`, fresh generation | PASS | devices PRESENT, `ls --json` `nodes:[renderD128,renderD129] vendor:rocm`, open rc0, `kernel-surface` risk |
-| i) config changed | `render_nodes=["renderD128"]`, file re-trusted, GPU not re-approved | PASS | approval mismatch → GPU-less, ABSENT, hint re-appears |
+| i) config changed | `render_nodes=["renderD128"]` edit, file re-trusted (Valon `yes`/`no`), GPU not re-approved | PASS | approval mismatch → GPU-less, ABSENT via `ls --json` `gpu: null`, hint re-appears |
 | j) revoke | Valon `wakil sandbox trust` → `revoke` | PASS | store empty → GPU-less, ABSENT |
 | k) `/auto` | unapproved, `--auto --allow-destructive` | PASS | GPU-less, ABSENT, approval store still empty — `/auto` never approves |
 
@@ -89,10 +89,7 @@ for (A).
   not a hisn requirement. The earlier-quoted "session network_mode none is
   not allowed when the workspace requests a GPU" string does not exist in
   Wakil 0.8.20 or hisn 0.7.1 (binary `strings` searched); it was a
-  misremembered paraphrase. The matrix ran with `network_mode: "open"`.
-  Cleanup restored `"none"` (the value the test-bed configs were found in;
-  earlier sessions recorded the runner config as `host` before I first read
-  it as `none` — discrepancy unexplained).
+  misremembered paraphrase.
 - **`defaultConfigPath` ignores `XDG_CONFIG_HOME`** (`internal/config/config.go:1904`).
   Only `WAKIL_CONFIG` or `~/.config/wakil/config.json` is read. Two isolated
   config paths diverge; set `network_mode`/`binary` in both.

@@ -402,18 +402,7 @@ docs-only task.
 >    `checkAck` accept the GPU approval as covering `kernel-surface`). Add a test
 >    that goes through `Open()` (or at least `plan()`) with GPU, not just `New()`.
 >
-> 2. **`network_mode none` with GPU:** A `session network_mode none is not
->    allowed when the workspace requests a GPU` error was observed in the
->    previous session (case h attempt 1) but the exact code location was not
->    found in the 0.8.20 codebase (searched `internal/` and `.tmp/hisn-src/`
->    for "network_mode none", "is not allowed when", "requests a GPU" — no
->    matches). The isolated config had `sandbox.hisn.network_mode` unset
->    (defaulting to none). The test proceeded by setting
->    `sandbox.hisn.network_mode: "open"` in the isolated config
->    (`isol/config/wakil.json`). This must be re-investigated: if it is a
->    Wakil rule without a hisn requirement, it is a bug. If it is a hisn-side
->    rule, it should be documented. State in every case result: the cases ran
->    with `network_mode: "open"` in the isolated config.
+> 2. **`network_mode "none"` with GPU:** Repro confirmed: setting the runner config `sandbox.hisn.network_mode: "none"` + a GPU case → `executor error: hisn backend: sandbox.hisn.network_mode "none": want "host" or "open"` at `internal/sandbox/hisn/backend.go:373` (`New()` validator, before session start). That is a Wakil-side validator (`host`/`open`/`""` only). The earlier-quoted "session network_mode none is not allowed when the workspace requests a GPU" string does not exist in Wakil 0.8.20 or hisn 0.7.1 (binary `strings` searched) — misremembered paraphrase.
 >
 > Cleanup note: The isolated config `network_mode` will be reverted to its
 > previous value during cleanup.
