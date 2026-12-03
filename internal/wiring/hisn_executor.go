@@ -22,17 +22,15 @@ import (
 // newHisnExecutor builds the executor for sandbox.backend "hisn". Every
 // failure is returned: there is no fallback to docker and never an unsandboxed
 // executor. The session itself starts lazily, once a chat is bound.
-// rootfsFor returns the session rootfs: the project's store name wins over
-// sandbox.hisn.rootfs; "" = host toolchain. Only the global config may name a
-// path (the loader rejects it in the project file). The rocm entry (only
-// ever set when the EFFECTIVE approved GPU carries image "rocm") wins over
-// everything — a named profile and a project rootfs are already rejected with
-// an image at Parse, and the global config rootfs loses to the approved ROCm
-// entry ([C2-B4], never to the request).
-func rootfsFor(global string, s hisn.Surface) string {
-	return rootfsForWithROCm(global, s, "")
-}
 
+// rootfsForWithROCm returns the session rootfs: the approved ROCm entry
+// wins over everything, then the project's store name wins over
+// sandbox.hisn.rootfs; "" = host toolchain. Only the global config may name a
+// path (the loader rejects it in the project file). The rocm entry is only
+// ever set when the EFFECTIVE approved GPU carries image "rocm" — a named
+// profile and a project rootfs are already rejected with an image at Parse,
+// and the global config rootfs loses to the approved ROCm entry ([C2-B4],
+// never to the request).
 func rootfsForWithROCm(global string, s hisn.Surface, rocm string) string {
 	if rocm != "" {
 		return rocm
