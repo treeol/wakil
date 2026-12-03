@@ -18,6 +18,15 @@
 
 constexpr size_t kN = 256;
 
+static hipError_t check(hipError_t err, const char* what) {
+    if (err != hipSuccess) {
+        std::fprintf(stderr, "gpu-probe: %s failed: %d (\"%s\")\n", what,
+                     (int)err, hipGetErrorString(err));
+        return err;
+    }
+    return hipSuccess;
+}
+
 __global__ void vector_add(const float* a, const float* b, float* c) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < kN) c[i] = a[i] + b[i];
@@ -35,17 +44,21 @@ int main() {
         hA[i] = 1.0f;
         hB[i] = 2.0f;
     }
+    if (check(hipSetDevice(0), "hipSetDevice")) return 3;
     float *dA, *dB, *dC;
-    if (hipMalloc(&dA, kN * sizeof(float)) != hipSuccess) {
-        std::fprintf(stderr, "gpu-probe: hipMalloc failed (no GPU?)\n");
-        return 3;
-    }
-    hipMalloc(&dB, kN * sizeof(float));
-    hipMalloc(&dC, kN * sizeof(float));
-    hipMemcpy(dA, hA, kN * sizeof(float), hipMemcpyHostToDevice);
-    hipMemcpy(dB, hB, kN * sizeof(float), hipMemcpyHostToDevice);
+    if (check(hipMalloc(&dA, kN * sizeof(float)), "hipMalloc(dA)")) return 3;
+    if (check(hipMalloc(&dB, kN * sizeof(float)), "hipMalloc(dB)")) return 3;
+    if (check(hipMalloc(&dC, kN * sizeof(float)), "hipMalloc(dC)")) return 3;
+    if (check(hipMemcpy(dA, hA, kN * sizeof(float), hipMemcpyHostToDevice), "hipMemcpy(dA,H2D)")) return 3;
+    if (check(hipMemcpy(dB, hB, kN * sizeof(float), hipMemcpyHostToDevice), "hipMemcpy(dB,H2D)")) return 3;
     vector_add<<<(kN + 255) / 256, 256>>>(dA, dB, dC);
-    hipMemcpy(hC, dC, kN * sizeof(float), hipMemcpyDeviceToHost);
+    hipError_t le = hipGetLastError();
+    if (le != hipSuccess) {
+        std::fprintf(stderr, "gpu-probe: kernel launch failed: %d (\"%s\")\n", (int)le, hipGetErrorString(le));
+        return 5;
+    }
+    if (check(hipDeviceSynchronize(), "hipDeviceSynchronize")) return 6;
+    if (check(hipMemcpy(hC, dC, kN * sizeof(float), hipMemcpyDeviceToHost), "hipMemcpy(hC,D2H)")) return 3;
     double sum = 0.0;
     for (size_t i = 0; i < kN; i++) {
         if (hC[i] != 3.0f) {

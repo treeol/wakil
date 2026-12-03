@@ -97,20 +97,21 @@ func TestResolveROCmImportsStateDirTarball(t *testing.T) {
 	bin, calls := writeFakeHisn(t, 1, 0) // not in store; import succeeds
 	state := t.TempDir()
 	tarball := filepath.Join(state, "wakil-sandbox-rocm.tar.gz")
-	if err := os.WriteFile(tarball, []byte("wakil-sandbox-rocm-test-tarball"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	got, err := resolveROCmRootfs(context.Background(), bin, state, testDigest(), "v0.8.21")
+	digest := writeGzipTar(t, tarball)
+	got, err := resolveROCmRootfs(context.Background(), bin, state, digest, "v0.8.21")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := rocmRootfsName(testDigest())
+	want, _ := rocmRootfsName(digest)
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	log, _ := os.ReadFile(calls)
-	if !strings.Contains(string(log), "rootfs import "+want+" --from-tar "+tarball) {
-		t.Errorf("want the digest-named import of the state-dir tarball, calls:\n%s", log)
+	// hisn imports a PLAIN tar: the .tar.gz is unwrapped to a sibling
+	// .tar before the --from-tar call.
+	plain := tarball[:len(tarball)-len(".gz")]
+	if !strings.Contains(string(log), "rootfs import "+want+" --from-tar "+plain) {
+		t.Errorf("want the digest-named import of the state-dir tarball (plain .tar), calls:\n%s", log)
 	}
 }
 

@@ -85,8 +85,12 @@ FROM ${BASE_IMAGE} AS rocm-builder
 COPY --from=rocm /opt/rocm/core-10.2 /opt/rocm/core-10.2
 COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
 # hipcc is not on PATH (ROCm core layout) — call it by its full path.
-RUN /opt/rocm/core-10.2/bin/hipcc -O2 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
-    && rm /tmp/gpu-probe.hip
+# --offload-arch is mandatory: without it the build silently emits the
+# compiler's default arch (gfx906 in the pinned 10.2.0 image), never gfx1100.
+RUN /opt/rocm/core-10.2/bin/hipcc -O2 --offload-arch=gfx1100 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
+    && rm /tmp/gpu-probe.hip \
+    && strings /tmp/gpu-probe | grep -q gfx1100 \
+    || { echo "gpu-probe does not contain gfx1100 code objects (is hipcc missing --offload-arch=gfx1100?)"; exit 1; }
 
 # ---- Runtime stage: the sandbox toolchain + runtime closure + probe.
 FROM ${BASE_IMAGE}
