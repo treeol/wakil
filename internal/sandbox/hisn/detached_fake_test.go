@@ -138,7 +138,16 @@ func fakeCapabilities(state string, args []string) int {
 		"run_json":         feat(true),
 		"stop_json":        feat(true),
 	}
+	// hisn 0.7.x capabilities (session-limits 0.7.0, gpu-rocm 0.7.1): present
+	// only when the fake reports a 0.7.x version (cap_ver state file).
 	ver := detRead(state, "cap_ver", "0.6.7")
+	if ver >= "0.7.0" {
+		feat70 := feat(mode == "new" || mode == "limits")
+		features["session-limits"] = feat70
+	}
+	if ver >= "0.7.1" {
+		features["gpu-rocm"] = feat(mode != "gpu-missing")
+	}
 	// hisn-capabilities/v1 (check.rs:677-717): features is a list of
 	// {name, available, reason?}, not a map.
 	featList := make([]any, 0, len(features))

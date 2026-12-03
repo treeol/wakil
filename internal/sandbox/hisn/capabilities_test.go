@@ -112,6 +112,18 @@ func TestMapSupervisorErrorByCode(t *testing.T) {
 	if name != nil {
 		t.Errorf("an unrelated 125 must not be mapped, got %v", name)
 	}
+	// Negative: the token OUTSIDE a hisn: diagnostic line must not map (a repo
+	// service printing E_GPU_UNAVAILABLE, or the code inside a path, must not
+	// relabel an unrelated start failure).
+	leak := mapSupervisorError("/work/E_GPU_UNAVAILABLE-report.txt: service line\nwakil: starting hisn\nservice: E_GPU_UNAVAILABLE\n", "")
+	if leak != nil {
+		t.Errorf("an unanchored token must not map, got %v", leak)
+	}
+	// Negative: the token on a wakila-prefixed note is not a hisn diagnostic.
+	notes := mapSupervisorError("wakil: E_GPU_UNAVAILABLE noted\n", "")
+	if notes != nil {
+		t.Errorf("a wakil: note must not map, got %v", notes)
+	}
 }
 
 func TestCapabilityErrorNaming(t *testing.T) {

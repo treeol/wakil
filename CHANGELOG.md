@@ -15,7 +15,7 @@ Upgrading from 0.8.19, in short (details below):
 ```json
 {
   "hisn": {
-    "limits": {"cpu_quota": "50%", "memory": "512M", "pids": 64},
+    "limits": {"memory": "512M", "pids": 64},
     "gpu": {"vendor": "rocm", "render_nodes": ["renderD128"]}
   }
 }

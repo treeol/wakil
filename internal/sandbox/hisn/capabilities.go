@@ -184,16 +184,40 @@ func (b *Backend) checkCapabilities(ctx context.Context, bin string) error {
 	return nil
 }
 
-// mapSupervisorError maps a supervisor stderr to a typed error when it carries
-// an E_GPU_UNAVAILABLE / E_LIMITS_UNAVAILABLE code, preserving hisn's text.
-// Everything else (including the exit-125 name collision) is nil: today's
-// behaviour, never a capability error.
-func mapSupervisorError(msg, _ string) error {
+// surfaceRequests reports whether the mapped feature is in the effective
+// surface (GPU: an approved GPU is in the profile; limits: a non-empty limits
+// request). A capability failure for a feature nobody asked for is never
+// mapped.
+func (b *Backend) surfaceRequests(mapped error) bool {
+	var ge *GPUError
+	var le *LimitsError
 	switch {
-	case strings.Contains(msg, "E_GPU_UNAVAILABLE"):
-		return &GPUError{Detail: strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg), "hisn:"))}
-	case strings.Contains(msg, "E_LIMITS_UNAVAILABLE"):
-		return &LimitsError{Detail: strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(msg), "hisn:"))}
+	case errors.As(mapped, &ge):
+		return b.opts.Surface.GPU != nil
+	case errors.As(mapped, &le):
+		return b.opts.Surface.Limits != nil && !b.opts.Surface.Limits.empty()
+	}
+	return false
+}
+
+// mapSupervisorError maps a supervisor stderr to a typed error when it carries
+// an E_GPU_UNAVAILABLE / E_LIMITS_UNAVAILABLE code ON A `hisn:` diagnostic line
+// (hisn prints `hisn: session failed to start: E_X: ...`). A token inside a
+// path or a repo service's own line must not map: an unanchored substring could
+// relabel any start failure (Mashūra C3 blocking 2). Everything else (including
+// the exit-125 name collision) is nil.
+func mapSupervisorError(msg, _ string) error {
+	for _, l := range strings.Split(msg, "\n") {
+		trimmed := strings.TrimSpace(l)
+		if !strings.HasPrefix(trimmed, "hisn:") {
+			continue
+		}
+		switch {
+		case strings.Contains(trimmed, "E_GPU_UNAVAILABLE"):
+			return &GPUError{Detail: strings.TrimSpace(strings.TrimPrefix(trimmed, "hisn:"))}
+		case strings.Contains(trimmed, "E_LIMITS_UNAVAILABLE"):
+			return &LimitsError{Detail: strings.TrimSpace(strings.TrimPrefix(trimmed, "hisn:"))}
+		}
 	}
 	return nil
 }

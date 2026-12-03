@@ -708,7 +708,7 @@ Absent file = nothing extra. Unknown keys are errors (the message names the key)
 | `hisn.home` | `"persist"` or `"tmpfs"` | override `sandbox.hisn.home` for this project (name only; the persistent path is never set per project) |
 | `hisn.rootfs` | store name | rootfs for this project (store name only; the absolute-path form is global-only, `sandbox.hisn.rootfs`) |
 | `hisn.network` | `"open"` | narrow the session network to public TCP only (hisn 0.6.0). A project may narrow to `"open"`; `"host"` is not allowed (it would widen a user setting that is narrower). See [Network precedence](#network-precedence) |
-| `hisn.limits` | `{}` (hisn 0.7.0) | session resource limits, mapped 1:1 into hisn's `[limits]` table. Keys (exact hisn names, units): `cpu_quota` (string, e.g. `"50%"`), `cpu_period` (string, e.g. `"100ms"`), `memory` (string, e.g. `"512M"`), `memory_swap` (string), `pids` (int), `tasks` (int). Limits only restrict and need no approval; they are still bound by the file approval above. hisn 0.7.1+ with the `session-limits` capability is required; on hisn 0.6.7 (or 0.7.1 without the capability) Wakil refuses at Preflight with `needs hisn >= 0.7.1 with session-limits` |
+| `hisn.limits` | `{}` (hisn 0.7.0) | session resource limits, mapped 1:1 into hisn's `[limits]` table. Keys (exact hisn names, units): `memory` (string, e.g. `"512M"`), `swap` (string, `"0"` or e.g. `"128M"`), `cpus` (float, 0.01–1024), `pids` (int, >= 16). Limits only restrict and need no approval; they are still bound by the file approval above. hisn 0.7.0+ with the `session-limits` capability is required; on hisn 0.6.7 (or 0.7.0 without the capability) Wakil refuses at Preflight with `needs hisn >= 0.7.0 with session-limits` |
 | `hisn.gpu` | `{}` (hisn 0.7.1) | what the project *asks* for: `{vendor}` (vendor first-class, today only `"rocm"`), with optional `render_nodes[]` (hisn `renderDNNN` names, e.g. `"renderD128"`; empty/absent = all `renderD*`). **The project file alone never grants GPU access.** It takes a separate, explicit user approval stored in your own state (not the repo), keyed by workspace plus a hash of the exact GPU config, revocable via `wakil sandbox trust` (type `revoke` there). `/auto` (including destructive) never approves GPU. Without approval the session starts **without** GPU and Wakil tells you once, clearly, how to approve. hisn 0.7.1+ with the `gpu-rocm` capability is required; see the clear errors below |
 
 One complete example (a project that runs a database inside the sandbox, reads
@@ -755,8 +755,9 @@ profile as `[limits]` and `[gpu]`.
   hisn: capability unavailable: limits needs hisn >= 0.7.1 with session-limits (found hisn 0.6.7)
   ```
 
-  On hisn 0.6.7 (no `capabilities` command, no such capability) configs with
-  `limits`/`gpu` get the same `needs hisn >= 0.7.1 with <capability>` error.
+  On hisn 0.6.7 (the `capabilities` command exists but lists neither
+  `session-limits` nor `gpu-rocm`) configs with `limits`/`gpu` get the same
+  `needs hisn >= 0.7.x with <capability>` error (0.7.0 for limits, 0.7.1 for GPU).
   Durable: a project without `limits`/`gpu` never invokes the probe, so it
   behaves exactly as before on both binaries.
 * **Exit-125 mapping.** Both features make hisn exit 125 when the capability

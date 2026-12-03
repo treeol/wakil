@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 
 	"github.com/treeol/wakil/internal/sandbox/hisn"
+
+	"golang.org/x/sys/unix"
 )
 
 // GPUApprovalsFile is the store file name under the hisn state dir.
@@ -73,6 +75,29 @@ func GPUApproved(stateDir, wsKey string, g *hisn.GPURequest) bool {
 	return false
 }
 
+// lockGPUStore takes the per-store exclusive lock (flock on a lock file beside
+// the store). ApproveGPU/RevokeGPU callers hold it for the whole read-modify-
+// write, so a concurrent `wakil sandbox trust` in another process cannot
+// interleave and resurrect a revoked record (Mashūra C3 blocking 2). Returns
+// the unlock func.
+func lockGPUStore(stateDir string) (func(), error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(stateDir, GPUApprovalsFile+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 // ApproveGPU records the user's GPU approval for exactly this config. A config
 // change therefore needs a fresh approval. Callers must have obtained it
 // interactively (`wakil sandbox trust` on /dev/tty); /auto never calls this.
@@ -88,9 +113,11 @@ func ApproveGPU(stateDir, wsKey string, g *hisn.GPURequest) error {
 	if err := hisn.ValidateGPU(g); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	unlock, err := lockGPUStore(stateDir)
+	if err != nil {
 		return err
 	}
+	defer unlock()
 	p := filepath.Join(stateDir, GPUApprovalsFile)
 	store := gpuStore{Schema: "wakil-gpu-approvals/v1"}
 	if b, err := os.ReadFile(p); err == nil {
@@ -117,6 +144,11 @@ func RevokeGPU(stateDir, wsKey string) error {
 	if wsKey == "" || stateDir == "" {
 		return errors.New("nothing to revoke")
 	}
+	unlock, err := lockGPUStore(stateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p := filepath.Join(stateDir, GPUApprovalsFile)
 	b, err := os.ReadFile(p)
 	if err != nil {

@@ -752,15 +752,21 @@ func (b *Backend) withSupervisorStderr(err error, sup *supervisorProc) error {
 	if msg == "" {
 		msg = "(no output)"
 	}
+	// Gate: exit 125, the feature in the effective surface, and the code on a
+	// `hisn:` diagnostic line. Unanchored the token could be printed by a repo
+	// service or appear in a path, relabelling an unrelated start failure
+	// (Mashūra C3 blocking 2).
 	if mapped := mapSupervisorError(msg, ""); mapped != nil {
-		detail := supervisorDetail(msg)
-		var ge *GPUError
-		var le *LimitsError
-		switch {
-		case errors.As(mapped, &ge):
-			return &GPUError{Detail: detail}
-		case errors.As(mapped, &le):
-			return &LimitsError{Detail: detail}
+		if sup.exitStatus() == "exit status 125" && b.surfaceRequests(mapped) {
+			detail := supervisorDetail(msg)
+			var ge *GPUError
+			var le *LimitsError
+			switch {
+			case errors.As(mapped, &ge):
+				return &GPUError{Detail: detail}
+			case errors.As(mapped, &le):
+				return &LimitsError{Detail: detail}
+			}
 		}
 	}
 	full := fmt.Errorf("%w (supervisor %s; log %s); stderr: %s", err, sup.exitStatus(), sup.logPath, msg)

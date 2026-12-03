@@ -103,3 +103,28 @@ func TestCanonicalGPU(t *testing.T) {
 		t.Error("nil canonical must be empty")
 	}
 }
+
+func TestGPUStoreConcurrentWriters(t *testing.T) {
+	// Two writers (two `wakil sandbox trust` processes) must not lose a revoke:
+	// the per-store flock serializes the read-modify-write, so approving wsB
+	// after revoking wsA cannot resurrect wsA.
+	dir := t.TempDir()
+	g := &hisn.GPURequest{Vendor: "rocm"}
+	if err := ApproveGPU(dir, "wsA", g); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	go func() { done <- RevokeGPU(dir, "wsA") }()
+	go func() { done <- ApproveGPU(dir, "wsB", g) }()
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if GPUApproved(dir, "wsA", g) {
+		t.Error("the revoke must not be resurrected by the concurrent approve")
+	}
+	if !GPUApproved(dir, "wsB", g) {
+		t.Error("the concurrent approve must survive")
+	}
+}
