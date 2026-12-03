@@ -325,16 +325,34 @@ approve the GPU, or 'no' to stay GPU-less:` → `gpu-yes`. This instruction
 is given to Valon as-is; the agent NEVER writes the approval store, never
 fakes `/dev/tty`, never approves itself.
 
-## 3. Mashūra C2 — results (placeholder, to be filled after Step 2)
+## 3. Mashūra C2 — results (2026-12-03, 1 round, 3/3 reviewers)
 
 Open question: "Do these results prove GPU access works and the trust
 boundary holds on real hardware, and what's missing?" Max 2 rounds,
-BLOCKING only. On the ROCm-userspace finding (case d), get a recommendation
-(e.g. a ROCm sandbox image vs a read-only host `/opt/rocm` mount) and record
-it. Don't implement it.
+BLOCKING only.
 
-Expected panel input: the full matrix (a–k) with verbatim outputs; the C2
-recommendation on case (d).
+**Verdict (unanimous, all three reviewers): NOT PROVEN as stated.** Device
+visibility (`/dev/kfd` + `renderD*` open) is proven; GPU **compute** is not
+(case d: no ROCm userspace in the sandbox). The trust boundary holds in the
+deny direction (f, i, j, k) but the allow direction (h) needed undocumented
+workarounds (`risk_ack`, `network_mode: "open"`), so the allow proof is
+qualified. Panel BLOCKING-level missing evidence: in-session sysfs topology +
+one real `rocminfo`/HIP job in a ROCm-userspace image; the `card*` 0600/0660
+contradiction; preflight outputs (`getenforce`, `getfacl`, `rpm -qa | grep
+rocm`, `ls /opt/rocm`) not recorded; case order/reorder not stated; VRAM
+pre-check covered `renderD128` only; no in-session tampering / approval-store
+read test; no Wakil-level fail-closed with `renderD999`; no docker-fallback
+assertion.
+
+**ROCm-userspace recommendation (unanimous): (A) a separate opt-in ROCm
+sandbox image**, pinned by digest, named in `.wakil/sandbox.json` and covered
+by the same GPU approval + canonical-config hash; non-GPU users keep the
+default image. **Reject (B)** read-only host `/opt/rocm` mount (no host
+`/opt/rocm` on smaragd; distro/glibc mismatch; widens host→sandbox surface).
+Optional **(C)**: one bounded probe of a workspace venv with a PyTorch-ROCm
+wheel (bundles its own ROCm libs) — worth trying, not a substitute for (A).
+Recorded in `docs/gpu.md` and `docs/backlog.md`. Not implemented in this
+docs-only task.
 
 ## 4. Docs + cleanup (Step 3)
 
@@ -361,6 +379,44 @@ recommendation on case (d).
   repeated; this plan explicitly forbids prune in every case).
 
 ## 5. Open risks
+
+> **Finding recorded 2026-12-03 (post-reorder h→j→f→i→k):** Two Wakil 0.8.20
+> findings emerged from the code review and the case-h attempt. Fix in a later
+> session, not now.
+>
+> 1. **kernel-surface double gate:** The GPU approval should cover the GPU
+>    profile's `kernel-surface` risk, but `checkAck` in
+>    `internal/sandbox/hisn/risk.go:44` still demands a separate
+>    `hisn.risk_ack: "kernel-surface"` in `.wakil/sandbox.json`. `applyGPUApproval`
+>    in `internal/wiring/sandbox_project.go:74-76` sets `Surface.GPU` when
+>    approved but never sets `Surface.RiskAck`. `evaluateRisk` (risk.go:107) →
+>    `plan()` (risk.go:201) → `Open()` (backend.go:503) calls `checkAck` and
+>    returns `RiskAckError` when `Surface.RiskAck == ""` for a `kernel-surface`
+>    profile. The integration test `TestIntegrationGPUUnavailableNoKfd`
+>    (`integration_limits_gpu_test.go:130`) creates `Surface{GPU: ..., GPURequested: ...}`
+>    directly via `New()` (backend.go:298) which does NOT call `plan()`, so it
+>    bypasses `checkAck`. A real Wakil session through `Open()` with GPU
+>    approved but no `risk_ack` in sandbox.json fails with
+>    "the profile's risk is 'kernel-surface'; run `wakil sandbox trust` to review and acknowledge it".
+>    Fix: make GPU approval set `Surface.RiskAck = "kernel-surface"` (or make
+>    `checkAck` accept the GPU approval as covering `kernel-surface`). Add a test
+>    that goes through `Open()` (or at least `plan()`) with GPU, not just `New()`.
+>
+> 2. **`network_mode none` with GPU:** A `session network_mode none is not
+>    allowed when the workspace requests a GPU` error was observed in the
+>    previous session (case h attempt 1) but the exact code location was not
+>    found in the 0.8.20 codebase (searched `internal/` and `.tmp/hisn-src/`
+>    for "network_mode none", "is not allowed when", "requests a GPU" — no
+>    matches). The isolated config had `sandbox.hisn.network_mode` unset
+>    (defaulting to none). The test proceeded by setting
+>    `sandbox.hisn.network_mode: "open"` in the isolated config
+>    (`isol/config/wakil.json`). This must be re-investigated: if it is a
+>    Wakil rule without a hisn requirement, it is a bug. If it is a hisn-side
+>    rule, it should be documented. State in every case result: the cases ran
+>    with `network_mode: "open"` in the isolated config.
+>
+> Cleanup note: The isolated config `network_mode` will be reverted to its
+> previous value during cleanup.
 
 1. **Isolation vs user-bus conflict (plan-level, NEW).** The task mandates
    isolated `XDG_RUNTIME_DIR` for every hisn run. The 0.8.20 plan §1.1
