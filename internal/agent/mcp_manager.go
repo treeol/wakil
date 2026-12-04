@@ -966,6 +966,20 @@ func collapseContextToolDef() proxy.Tool {
 // NOT by the __ separator alone: built-in tools such as mashura__review
 // also contain "__" and must never be mistaken for MCP.
 func (a *App) toolsForTurn() []proxy.Tool {
+	// Reader role (0.8.24): the read_raw schema is advertised ONLY when
+	// the reader is enabled or has produced a spill this session — so a
+	// session with the reader off carries a byte-identical tools array
+	// (golden), and /model reader off mid-session doesn't strand refs.
+	if a.readerSchemaAdvertised() {
+		return withReaderTool(a.toolsForTurnCore())
+	}
+	return a.toolsForTurnCore()
+}
+
+// toolsForTurnCore is toolsForTurn without the reader schema injection.
+// Kept as a separate method so the reader gate stays a pure, testable
+// branch around the unchanged assembly.
+func (a *App) toolsForTurnCore() []proxy.Tool {
 	// When context modules are on, MCP tools live in modules, not in the
 	// core tool array. toolsForTurn must NOT re-inject live MCP tools —
 	// they are reached through load_module + call_tool. The core array

@@ -53,6 +53,17 @@ type ResultJSON struct {
 	// on commas are not broken. Omitted when the switch is off or no modules
 	// were loaded.
 	ModulesLoaded string `json:"modules_loaded,omitempty"`
+	// Per-role attribution (0.8.24, Block 2): cost and tokens split by the
+	// model role that spent them, so an A/B run can compare main vs reader
+	// arms. Omitted when no role spend was recorded.
+	CostByRole   map[string]float64 `json:"cost_by_role,omitempty"`
+	TokensByRole map[string]struct {
+		In  int64 `json:"in"`
+		Out int64 `json:"out"`
+	} `json:"tokens_by_role,omitempty"`
+	ReaderCalls     *int `json:"reader_calls,omitempty"`
+	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
+	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
 }
 
 // exitReasonName maps a headless exit code to the bench-facing reason
@@ -109,10 +120,31 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 			total, rows := app.Costs.Snapshot()
 			if len(rows) > 0 {
 				var inTok, outTok, cachedTok int64
+				roleCost := map[string]float64{}
+				roleTok := map[string]struct {
+					In  int64 `json:"in"`
+					Out int64 `json:"out"`
+				}{}
 				for _, r := range rows {
 					inTok += r.InputTok
 					outTok += r.OutputTok
 					cachedTok += r.CachedTok
+					for c, v := range r.CatUSD {
+						roleCost[c] += v
+					}
+					// Roles with only unpriced calls still show their
+					// tokens (never a fake $0): tokens_by_role tracks
+					// every record, priced or not.
+					for c, v := range r.CatInTok {
+						t := roleTok[c]
+						t.In += v
+						roleTok[c] = t
+					}
+					for c, v := range r.CatOutTok {
+						t := roleTok[c]
+						t.Out += v
+						roleTok[c] = t
+					}
 				}
 				res.TokensIn = &inTok
 				res.TokensOut = &outTok
@@ -120,6 +152,23 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 					res.TokensCached = &cachedTok
 				}
 				res.CostUSD = &total
+				if len(roleCost) > 0 {
+					res.CostByRole = roleCost
+				}
+				if len(roleTok) > 0 {
+					res.TokensByRole = roleTok
+				}
+			}
+			// Reader counters (session-scoped; zero when the reader never
+			// fired, which is the common case — the fields stay absent).
+			if c := app.ReaderCallCount(); c > 0 {
+				res.ReaderCalls = &c
+			}
+			if f := app.ReaderFallbackCount(); f > 0 {
+				res.ReaderFallbacks = &f
+			}
+			if rc := app.ReadRawCallCount(); rc > 0 {
+				res.ReadRawCalls = &rc
 			}
 		}
 		toolCalls := 0

@@ -105,6 +105,10 @@ func (a *App) prepareTurn() {
 	a.stopReason = ""
 	a.turnBudgetStubbed = false
 	a.turnBudgetStubbedIter = -1
+	// Per-turn reader call cap (0.8.24): readerCallsThisTurn scopes the
+	// 8-calls-per-turn cap to one turn. readerCalls/readerFallbacks/etc.
+	// are session-scoped and are NOT reset here.
+	a.readerCallsThisTurn = 0
 	// NOTE: budgetExhausted is NOT reset here — it's session-scoped. Once
 	// the budget is breached, all subsequent turns are force-finished
 	// immediately to prevent further spending.

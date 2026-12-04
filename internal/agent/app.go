@@ -2599,6 +2599,27 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 	if toolName == "read_file_full" || toolName == "load_skill" {
 		return wtools.SpillFullResult(result, toolName, a.chatID())
 	}
+	// Reader role (0.8.24): when the reader is enabled and this result is
+	// condensable, the reader step replaces today's CapToolResult call in
+	// the remaining non-exempt branch (the exemption gauntlet above has
+	// already run). The gate is a pure function of (toolName, result) +
+	// session state; when it returns false we fall through to the exact
+	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
+	// never blocks the turn beyond its timeout and never fails it.
+	// capResult carries ok=true (CapOrStub receives only successful
+	// results on this path — failures are typed earlier); the per-tool
+	// ok/failure distinction for the reader is made inside readerEligible
+	// via the failure-shape check, whose ok=false cases are unreachable
+	// here but kept as belt-and-braces for future callers.
+	if a.readerEligible(toolName, toolResult{
+		ok: true, text: result, capToolName: toolName,
+	}) {
+		if text, ok := a.tryReaderForCap(toolName, result); ok {
+			return text
+		}
+		// tryReader counts its own fallback and returns false; fall
+		// through to CapToolResult below (single spill, reused).
+	}
 	return wtools.CapToolResult(result, toolName, a.chatID(), a.Cfg.ToolResultCap)
 }
 
@@ -3646,6 +3667,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleOpenURL(ctx, tc))
 	case "read_file":
 		return stringToToolResult(a.handleReadFile(ctx, tc))
+	case "read_raw":
+		return stringToToolResult(a.handleReadRaw(tc))
 	case "read_file_full":
 		return stringToToolResult(a.handleReadFileFull(ctx, tc))
 	case "list_dir":

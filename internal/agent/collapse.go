@@ -2376,6 +2376,30 @@ func (a *App) DeclinedCallCount() int {
 	return a.declinedCalls
 }
 
+// ReaderCallCount returns the session-cumulative number of reader calls
+// made (0.8.24). Used by the headless ResultJSON writer.
+func (a *App) ReaderCallCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerCalls
+}
+
+// ReaderFallbackCount returns the session-cumulative number of reader
+// fallbacks (error/timeout/empty/length/no-benefit). Used by ResultJSON.
+func (a *App) ReaderFallbackCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerFallbacks
+}
+
+// ReadRawCallCount returns the session-cumulative number of read_raw
+// calls served. Used by ResultJSON.
+func (a *App) ReadRawCallCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readRawCalls
+}
+
 // SetDeclinedCallCount sets the declined-call counter. Test helper for
 // wiring-package tests that cannot access the unexported field directly.
 func (a *App) SetDeclinedCallCount(n int) {
