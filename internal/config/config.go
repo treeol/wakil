@@ -1907,7 +1907,7 @@ func defaultConfigPath() string {
 	if x := os.Getenv("WAKIL_CONFIG"); x != "" {
 		return x
 	}
-	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" && filepath.IsAbs(x) {
 		return filepath.Join(x, "wakil", "config.json")
 	}
 	return legacyConfigPath()
@@ -1941,7 +1941,7 @@ var xdgConfigMovedNoticeOnce sync.Once
 // resolved path and the notice text directly.
 func resolveXDGConfigPath(cfgPath string) (string, string) {
 	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" || cfgPath == "" {
+	if xdg == "" || !filepath.IsAbs(xdg) || cfgPath == "" {
 		return cfgPath, ""
 	}
 	legacy := legacyConfigPath()

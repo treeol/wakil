@@ -36,16 +36,15 @@ Upgrading from 0.8.20, in short (details below):
 
 - **ROCm sandbox-image variant.** `Dockerfile.rocm` builds
   `ghcr.io/treeol/wakil-sandbox-rocm` on top of the digest-pinned sandbox
-  image: pinned `amdrocm-base10.2=10.2.0-2`, `amdrocm-runtime10.2=10.2.0-2`,
-  `amdrocm-amdsmi10.2=10.2.0-2`, `amdrocm-llvm10.2=10.2.0-2` (source:
-  AMD's Debian-12 Packages index, fetched 2026-12-03) and `gpu-probe`
+  image: ROCm runtime copied from the digest-pinned
+  `rocm/dev-ubuntu-22.04:10.2.0-full` image (source: AMD's official Docker
+  Hub image, pinned by digest, fetched 2026-12-03) and `gpu-probe`
   (HIP vector-add, compiled at build time from `scripts/gpu-probe/`). The
   release workflow exports the rootfs tarball
-  (`wakil-sandbox-rocm-<tag>-linux-amd64.tar.gz`, ~200 MB download /
-  ~1.1 GB installed), publishes it as a release asset, and compiles its
-  sha256 into the binary as the single runtime pin (`wakil version`
-  prints it on amd64). `docs/gpu.md` has the working setup and the
-  "How to use the GPU in Wakil" section.
+  (`wakil-sandbox-rocm-<tag>-linux-amd64.tar.gz`), publishes it as a
+  release asset, and compiles its sha256 into the binary as the single
+  runtime pin (`wakil version` prints it on amd64). `docs/gpu.md` has
+  the working setup and the "How to use the GPU in Wakil" section.
 - **`gpu.image` in the GPU canonical form + validation.** Name-only
   values (`""`, `"rocm"`); Parse rejects image combined with
   `hisn.rootfs`/`hisn.profile` before the trust prompt; the trust Summary

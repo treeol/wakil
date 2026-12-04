@@ -112,9 +112,14 @@ func resolveROCmRootfs(ctx context.Context, hisnBinary, stateDir, digest, versio
 	tarball := filepath.Join(stateDir, "wakil-sandbox-rocm.tar.gz")
 	if _, err := os.Stat(tarball); err == nil {
 		if err := verifyTarball(tarball, digest); err != nil {
-			return "", err
+			// Stale tarball from a previous version: delete it and fall
+			// through to download. A wrong-digest tarball must not brick
+			// upgrades — the user cannot manually delete it from inside a
+			// sandboxed session.
+			_ = os.Remove(tarball)
+		} else {
+			return importTarball(ctx, hisnBinary, name, tarball)
 		}
-		return importTarball(ctx, hisnBinary, name, tarball)
 	}
 	url, err := rocmTarballURL(version)
 	if err != nil {
@@ -161,6 +166,7 @@ func importTarball(ctx context.Context, hisnBinary, name, tarball string) (strin
 	if err != nil {
 		return "", err
 	}
+	defer os.Remove(plain)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, hisnBinary, "rootfs", "import", name, "--from-tar", plain).CombinedOutput()

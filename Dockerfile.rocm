@@ -185,6 +185,7 @@ RUN set -eu; \
       objdump -T "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sed 's/^/GLIBCXX=/'; \
     done | sort -uV | tee /tmp/abi_scan.txt; \
     echo "== max GLIBC / GLIBCXX =="; \
+    if [ ! -s /tmp/abi_scan.txt ]; then echo "ABI VIOLATION: scan produced no results" >&2; exit 1; fi; \
     max_glibc=$(grep '^GLIBC=' /tmp/abi_scan.txt | sed 's/^GLIBC=//' | sort -uV | tail -1 || true); \
     max_glibcxx=$(grep '^GLIBCXX=' /tmp/abi_scan.txt | sed 's/^GLIBCXX=//' | sort -uV | tail -1 || true); \
     echo "max GLIBC required: ${max_glibc:-none} (bookworm: 2.36)"; \
@@ -210,7 +211,8 @@ RUN set -eu; \
     test "$(readlink /opt/rocm/core-10.2/bin/amd-smi)" = "../libexec/amdsmi_cli/amdsmi_cli.py" || { echo "amd-smi symlink target wrong" >&2; exit 1; }; \
     test "$(readlink /opt/rocm/core-10.2/bin/rocm-smi)" = "../libexec/rocm_smi/rocm_smi.py" || { echo "rocm-smi symlink target wrong" >&2; exit 1; }; \
     test -x /opt/rocm/core-10.2/bin/amd-smi && test -x /opt/rocm/core-10.2/bin/rocm-smi || { echo "smi CLIs not executable" >&2; exit 1; }; \
-    echo "ABI gate passed"
+    echo "ABI gate passed" \
+    && rm -f /tmp/abi_scan.txt
 
 # Sanity: tools must be present and invocable. rocminfo outside a GPU
 # session reports "no devices" and exits nonzero BY DESIGN — a nonzero
@@ -220,4 +222,4 @@ RUN set -eu; \
 RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
     && test -x /usr/local/bin/gpu-probe \
     && (/opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1 || true) \
-    && /usr/local/bin/gpu-probe --help >/dev/null 2>&1 || true
+    && /usr/local/bin/gpu-probe --help >/dev/null 2>&1

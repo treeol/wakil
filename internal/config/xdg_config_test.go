@@ -128,6 +128,20 @@ func TestResolveXDGConfigPathNoXDG(t *testing.T) {
 	}
 }
 
+// TestDefaultConfigPathRelativeXDGIgnored: a relative XDG_CONFIG_HOME is
+// invalid per the XDG spec and must be ignored — the legacy path wins.
+func TestDefaultConfigPathRelativeXDGIgnored(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "relative/xdg")
+	t.Setenv("WAKIL_CONFIG", "")
+
+	legacy := filepath.Join(home, ".config", "wakil", "config.json")
+	if got := defaultConfigPath(); got != legacy {
+		t.Errorf("relative XDG: default = %q, want legacy %q (relative XDG must be ignored)", got, legacy)
+	}
+}
+
 // TestLoadConfigKeepsLegacyConfigUnderXDG: end-to-end (through LoadConfig,
 // not only through the pure helper): a legacy-path config is still loaded
 // when XDG_CONFIG_HOME points elsewhere and the XDG path is empty — the
