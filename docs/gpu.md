@@ -47,7 +47,12 @@ wakil sandbox trust
    key — invalidates the approval (re-approve). A Wakil upgrade that
    changes only the pinned ROCm rootfs digest does **not** invalidate the
    approval (the image name `"rocm"` is unchanged; the rootfs is
-   re-downloaded automatically). Revoke with `wakil sandbox trust` (answer
+   re-downloaded automatically). This name-only binding is by design:
+   the binary only ever imports its own pinned, sha256-verified rootfs
+   (the tarball digest is compiled into the binary and verified before
+   import), so the name `"rocm"` always resolves to the same approved
+   content for a given binary — the user approves the name, and the
+   binary guarantees the content. Revoke with `wakil sandbox trust` (answer
    `revoke`). `/auto` never approves GPU.
 
 3. Run. The first GPU session imports the pinned tarball (download
