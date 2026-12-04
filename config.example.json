@@ -67,6 +67,15 @@
   "subagent_endpoint": "",
   "subagent_backend": "inherit",
 
+  "_comment_roles": "Per-role model bindings for cost optimization (0.8.24). roles.reader.model enables the reader role: large tool results above roles.reader.threshold_tokens are condensed by the reader model before they reach the main model (the reader runs on the active endpoint; same backend/provider mechanism as main). Empty = off, byte-identical behavior. threshold_tokens defaults to 2000 (~8000 chars, aligned with the tool-result cap). roles.writer is RESERVED: setting it (even an empty object) is a config-load error until the writer role ships. The session override is /model reader <model> | off. See docs/configuration.md.",
+
+  "roles": {
+    "reader": {
+      "model": "",
+      "threshold_tokens": 0
+    }
+  },
+
   "_comment_costs": "Per-source pricing for the cost-tracking sidebar. Unpriced sources show '—', not '$0.00'. inference is a single rate over local proxy tokens (compute estimate). inference_backends holds real per-token rates for external providers routed through the proxy. mashura is keyed by oracle model ID.",
 
   "costs": {

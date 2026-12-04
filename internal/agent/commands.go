@@ -902,11 +902,39 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 
 	case "/model":
 		// /model [<name>] — set or show the model override for this session.
-		// Unlike /backend <name/model>, /model acts on the model field only,
-		// leaving the current backend selection unchanged. A model switch also
-		// re-resolves context limits so compaction thresholds scale to the
-		// new model's real window (not the previous model's).
-		//
+		// /model reader <model|off> — set the session reader-role override
+		// (0.8.24). The reader scope is parsed here (not as a top-level
+		// command) because /model already owns the model surface; plain
+		// /model lists main + reader + writer lines.
+		if len(fields) >= 2 && fields[1] == "reader" {
+			// /model reader [<model>|off] — set, show, or disable the
+			// session reader-role model. The reader runs on the active
+			// endpoint; the override is session-scoped and persisted in
+			// RepoState like /model. No server-side validation: a bad name
+			// surfaces as a reader fallback at runtime, honestly.
+			if len(fields) >= 3 {
+				name := fields[2]
+				if name == "off" {
+					app.SetReaderDisabled(true)
+					app.saveRepoState(func(s *RepoState) {
+						s.ReaderDisabled = true
+						s.ReaderModel = app.ReaderModelOverrideLocked()
+					})
+					return true, false, note("reader: off")
+				}
+				app.SetReaderModelOverride(name)
+				app.saveRepoState(func(s *RepoState) {
+					s.ReaderModel = name
+					s.ReaderDisabled = false
+				})
+				return true, false, note("reader: set to " + name)
+			}
+			cur := app.EffectiveReaderModel()
+			if cur == "" {
+				cur = "off"
+			}
+			return true, false, note("reader: " + cur)
+		}
 		// kind=openai: pass A forces ConfiguredModel into every request, which
 		// would make /model a silent no-op (apparent success, zero effect).
 		// Instead, update the endpoint's effective model for the session —
@@ -943,7 +971,11 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		if cur == "" {
 			cur = app.EffectiveModelLocked()
 		}
-		return true, false, note("model: " + cur)
+		reader := app.EffectiveReaderModel()
+		if reader == "" {
+			reader = "off"
+		}
+		return true, false, note("model: " + cur + "\nreader: " + reader + "\nwriter: not available")
 
 	case "/subagent":
 		// /subagent [<endpoint-name>|inherit] — set, show, or reset which

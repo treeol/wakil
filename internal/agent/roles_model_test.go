@@ -1,0 +1,196 @@
+package agent
+
+// /model reader subcommand tests (0.8.24, Block 1). The roles block binds
+// an optional reader model; /model reader <model> / /model reader off set
+// a session override. Plain /model lists main + reader + writer lines.
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/treeol/wakil/internal/config"
+)
+
+// runModelCmd executes a /model command and returns (handled, noteText).
+func runModelCmd(t *testing.T, line string, app *App) (bool, string) {
+	t.Helper()
+	handled, _, cmd := HandleTUICommand(line, app)
+	if !handled {
+		return false, ""
+	}
+	if cmd == nil {
+		return true, ""
+	}
+	msg := cmd()
+	if sn, ok := msg.(SysNoteMsg); ok {
+		return true, sn.Text
+	}
+	if bm, ok := msg.(BatchMsg); ok {
+		// Batch (model set path): concatenate sub-note texts.
+		var out []string
+		for _, c := range bm.Cmds {
+			if c == nil {
+				continue
+			}
+			if sn, ok := c().(SysNoteMsg); ok {
+				out = append(out, sn.Text)
+			}
+		}
+		return true, strings.Join(out, "\n")
+	}
+	return true, ""
+}
+
+func TestModelReader_SetOverride(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	handled, res := runModelCmd(t, "/model reader gpt-4o-mini", app)
+	if !handled {
+		t.Fatal("/model reader was not handled")
+	}
+	if !strings.Contains(res, "gpt-4o-mini") {
+		t.Errorf("reader set output = %q, want it to name the model", res)
+	}
+	if got := app.EffectiveReaderModel(); got != "gpt-4o-mini" {
+		t.Errorf("EffectiveReaderModel = %q, want gpt-4o-mini", got)
+	}
+}
+
+func TestModelReader_OffDisablesSession(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Roles.Reader.Model = "cfg-model"
+	if got := app.EffectiveReaderModel(); got != "cfg-model" {
+		t.Fatalf("pre: EffectiveReaderModel = %q, want cfg-model", got)
+	}
+	_, res := runModelCmd(t, "/model reader off", app)
+	if !strings.Contains(res, "off") {
+		t.Errorf("reader off output = %q, want off notice", res)
+	}
+	if got := app.EffectiveReaderModel(); got != "" {
+		t.Errorf("after off: EffectiveReaderModel = %q, want empty", got)
+	}
+	// Setting a model after off re-enables.
+	_, _ = runModelCmd(t, "/model reader cheap", app)
+	if got := app.EffectiveReaderModel(); got != "cheap" {
+		t.Errorf("after re-enable: EffectiveReaderModel = %q, want cheap", got)
+	}
+}
+
+func TestModelReader_ShowLine(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	_, res := runModelCmd(t, "/model reader", app)
+	if !strings.Contains(res, "reader:") {
+		t.Errorf("/model reader output = %q, want a reader line", res)
+	}
+	if !strings.Contains(res, "off") {
+		t.Errorf("/model reader output = %q, want off when unset", res)
+	}
+}
+
+func TestModelReader_PlainListsRoles(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	_, res := runModelCmd(t, "/model", app)
+	if !strings.Contains(res, "model:") {
+		t.Errorf("plain /model = %q, want model line", res)
+	}
+	if !strings.Contains(res, "reader:") {
+		t.Errorf("plain /model = %q, want reader line", res)
+	}
+	if !strings.Contains(res, "writer: not available") {
+		t.Errorf("plain /model = %q, want writer reservation line", res)
+	}
+}
+
+func TestModelReader_ConfigFallback(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	cfg := config.DefaultConfig()
+	cfg.Roles.Reader.Model = "config-reader"
+	app.Cfg = cfg
+	if got := app.EffectiveReaderModel(); got != "config-reader" {
+		t.Errorf("config fallback = %q, want config-reader", got)
+	}
+	// Override beats config.
+	_, _ = runModelCmd(t, "/model reader session-reader", app)
+	if got := app.EffectiveReaderModel(); got != "session-reader" {
+		t.Errorf("override = %q, want session-reader", got)
+	}
+}
+
+func TestModelReader_PersistedInRepoState(t *testing.T) {
+	withRepoStateDir(t)
+	ws := t.TempDir()
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.HostWorkDir = ws
+	app.Cfg.ExecMode = "direct"
+	app.Cfg.WorkDir = ws
+
+	_, _ = runModelCmd(t, "/model reader persisted-model", app)
+	st, err := LoadRepoState(ws)
+	if err != nil || st == nil {
+		t.Fatalf("expected saved repo-state, got %+v, %v", st, err)
+	}
+	if st.ReaderModel != "persisted-model" {
+		t.Errorf("RepoState.ReaderModel = %q, want persisted-model", st.ReaderModel)
+	}
+	if st.ReaderDisabled {
+		t.Error("RepoState.ReaderDisabled must be false after a set")
+	}
+	// off persists the disabled flag.
+	_, _ = runModelCmd(t, "/model reader off", app)
+	st2, err := LoadRepoState(ws)
+	if err != nil || st2 == nil {
+		t.Fatalf("expected saved repo-state after off, got %+v, %v", st2, err)
+	}
+	if !st2.ReaderDisabled {
+		t.Error("RepoState.ReaderDisabled must be true after off")
+	}
+	// Restore path: a fresh App loads both fields.
+	app2 := &App{Cfg: config.DefaultConfig()}
+	app2.Cfg.HostWorkDir = ws
+	app2.Cfg.ExecMode = "direct"
+	app2.Cfg.WorkDir = ws
+	RestoreRepoStateApply(app2, mustLoadRepoState(t, ws))
+	if app2.ReaderModelOverride != "persisted-model" {
+		t.Errorf("restored ReaderModelOverride = %q, want persisted-model", app2.ReaderModelOverride)
+	}
+	if !app2.ReaderDisabled {
+		t.Error("restored ReaderDisabled must be true")
+	}
+}
+
+func TestModelReader_ResetBreakerOnSet(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Roles.Reader.Model = "m"
+	app.readerFallbackStreak = 3
+	app.readerLatched = true
+	_, _ = runModelCmd(t, "/model reader new-model", app)
+	if app.readerLatched {
+		t.Error("/model reader <model> must clear the breaker latch")
+	}
+	if app.readerFallbackStreak != 0 {
+		t.Errorf("breaker streak = %d, want 0 after re-set", app.readerFallbackStreak)
+	}
+}
+
+func TestFormatCostSummary_RolesTail(t *testing.T) {
+	app := newBudgetApp(0, ioForRolesTest())
+	app.Costs.RecordCategorized("src-main", "main", 1000, 500, 0.10, true, "exact", config.TokenDetail{})
+	app.Costs.RecordCategorized("src-reader", "reader", 2000, 300, 0.02, true, "exact", config.TokenDetail{})
+	summary := app.FormatCostSummary()
+	if !strings.Contains(summary, "main $") || !strings.Contains(summary, "reader $") {
+		t.Errorf("summary with reader spend must split by role, got: %s", summary)
+	}
+	// Without any reader record the summary is the single-line form (golden).
+	app2 := newBudgetApp(0, ioForRolesTest())
+	app2.Costs.RecordCategorized("src-main", "main", 1000, 500, 0.10, true, "exact", config.TokenDetail{})
+	plain := app2.FormatCostSummary()
+	if strings.Contains(plain, "reader $") {
+		t.Errorf("summary without reader spend must not show a role tail, got: %s", plain)
+	}
+}
+
+// ioForRolesTest returns a discard writer without importing io at every use.
+func ioForRolesTest() discardW { return discardW{} }
+
+type discardW struct{}
+
+func (discardW) Write(p []byte) (int, error) { return len(p), nil }

@@ -620,6 +620,30 @@ type App struct {
 	// the model within it. Empty = use the resolved endpoint's model.
 	SubagentModelOverride string
 
+	// ReaderModelOverride is the session-scoped reader-model override, set
+	// by /model reader <model> (cleared by /model reader inherit). When
+	// non-empty it wins over Cfg.Roles.Reader.Model. Empty = config value.
+	ReaderModelOverride string
+
+	// ReaderDisabled is the session-scoped reader kill switch set by
+	// /model reader off. It wins over both the override and the config
+	// until /model reader <model> re-enables. Persisted in RepoState.
+	ReaderDisabled bool
+
+	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
+	// surfaced in headless ResultJSON. readerFallbackStreak drives the
+	// circuit breaker (3 consecutive fallbacks latch the reader off for
+	// the session); readerLatched is the breaker state, reset by
+	// /model reader <model>.
+	readerCalls          int
+	readerFallbacks      int
+	readerFallbackStreak int
+	readerLatched        bool
+	readerRawBytes       int64
+	readerDigestBytes    int64
+	readRawCalls         int
+	readerCallsThisTurn  int
+
 	// ReasoningEffort is the session-scoped OpenRouter reasoning effort level,
 	// set by /thinking <effort>. Empty = not set (the model's default behavior
 	// applies). Valid values: "max", "xhigh", "high", "medium", "low",
@@ -1897,6 +1921,79 @@ func (a *App) RecordAuxInferenceCost(client *proxy.Client, sourceKey string, err
 		CachedTok:     u.CachedTok,
 		CacheWriteTok: u.CacheWriteTok,
 	})
+}
+
+// RecordReaderInferenceCost records one reader-role Stream call's usage
+// under the reader category (0.8.24). It mirrors RecordAuxInferenceCost —
+// same provider-cost-wins pricing from the servicing reader client, same
+// failed-side rules — but with category reader and the per-backend/model
+// source, so reader spend splits out from main and aux. A nil client
+// records nothing (never falls back to a.Client).
+func (a *App) RecordReaderInferenceCost(client *proxy.Client, err ...error) {
+	if a.Costs == nil {
+		return
+	}
+	if client == nil {
+		return
+	}
+	for _, e := range err {
+		if e == nil {
+			continue
+		}
+		if errors.Is(e, context.Canceled) || proxy.IsPreStreamStatus(e) {
+			return
+		}
+	}
+	c := client
+	u := c.LastUsage()
+	if u.InputTok == 0 && u.OutputTok == 0 {
+		return
+	}
+	usd, priced, conf, source := a.priceUsage(c, u)
+	a.Costs.RecordCategorized(source, proxy.CostCatReader, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
+		CachedTok:     u.CachedTok,
+		CacheWriteTok: u.CacheWriteTok,
+	})
+}
+
+// EffectiveReaderModel returns the model the reader role runs on: the
+// session override if set, else roles.reader.model from config, else ""
+// (off). ReaderDisabled wins over both.
+func (a *App) EffectiveReaderModel() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.effectiveReaderModelLocked()
+}
+
+// effectiveReaderModelLocked is EffectiveReaderModel without the lock.
+// Caller MUST hold stateMu (read or write).
+func (a *App) effectiveReaderModelLocked() string {
+	if a.ReaderDisabled {
+		return ""
+	}
+	if a.ReaderModelOverride != "" {
+		return a.ReaderModelOverride
+	}
+	return a.Cfg.Roles.Reader.Model
+}
+
+// SetReaderModelOverride sets the session reader-model override and clears
+// the disabled flag + the breaker latch (a fresh model resets the
+// failure streak). Mirrors SetSubagentModelOverride's lock discipline.
+func (a *App) SetReaderModelOverride(name string) {
+	a.stateMu.Lock()
+	a.ReaderModelOverride = name
+	a.ReaderDisabled = false
+	a.readerLatched = false
+	a.readerFallbackStreak = 0
+	a.stateMu.Unlock()
+}
+
+// SetReaderDisabled sets the session reader kill switch (/model reader off).
+func (a *App) SetReaderDisabled(off bool) {
+	a.stateMu.Lock()
+	a.ReaderDisabled = off
+	a.stateMu.Unlock()
 }
 
 // externalInferenceCost resolves the cost of one external-inference call with

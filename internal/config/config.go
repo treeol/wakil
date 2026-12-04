@@ -197,6 +197,31 @@ func NormalizeContextMode(s string) (string, bool) {
 	}
 }
 
+// DefaultReaderThresholdTokens is the reader trigger default when
+// roles.reader.threshold_tokens is unset (0). At ~4 chars per token this
+// aligns with the 8000-char tool-result cap: the reader fires exactly
+// where truncation would start, so results below threshold still hit
+// today's lossy truncation — the reader never replaces truncation for the
+// common case.
+const DefaultReaderThresholdTokens = 2000
+
+// RoleConfig is one per-role model binding. Model empty = the role is
+// off. ThresholdTokens is only meaningful for roles that condense input
+// (the reader); 0 means "use the default".
+type RoleConfig struct {
+	Model           string `json:"model,omitempty"`
+	ThresholdTokens int    `json:"threshold_tokens,omitempty"`
+}
+
+// RolesConfig holds the per-role bindings. Writer is pointer-typed on
+// purpose: nil = the block is absent (fine), non-nil = the block is
+// present (even as `{}`) and must be rejected as not implemented. A value
+// struct could not distinguish absent from present-but-empty.
+type RolesConfig struct {
+	Reader RoleConfig  `json:"reader,omitempty"`
+	Writer *RoleConfig `json:"writer,omitempty"`
+}
+
 // Config is resolved with precedence: defaults < config file < env < flags.
 // base_url takes precedence over host+port; if only host (and optionally port)
 // are set, the URL is constructed as http://{host}:{port}.
@@ -785,6 +810,13 @@ type Config struct {
 	// default to zero (unpriced): an unpriced source shows its call/token counts
 	// but "—" for cost rather than a misleading "$0.00".
 	Costs CostsConfig `json:"costs,omitempty"`
+
+	// Roles holds per-role model bindings for cost optimization (0.8.24).
+	// The reader role condenses large tool results on a cheaper model
+	// before they reach the main model; the writer role is reserved
+	// (parsed, rejected as not implemented). Empty/absent = roles off,
+	// byte-identical behavior to pre-0.8.24.
+	Roles RolesConfig `json:"roles,omitempty"`
 
 	// Hooks holds user-configurable shell commands triggered on lifecycle
 	// events. Hooks run on the HOST (not the sandbox), with user privileges,
@@ -2607,6 +2639,9 @@ func LoadConfig(argv []string) (Config, error) {
 	if err := validateEnums(cfg); err != nil {
 		return cfg, err
 	}
+	if err := validateRolesConfig(&cfg); err != nil {
+		return cfg, err
+	}
 	if err := validateTimeouts(cfg); err != nil {
 		return cfg, err
 	}
@@ -3874,4 +3909,33 @@ func validateTimeouts(cfg Config) error {
 		return fmt.Errorf("lsp_index_timeout_seconds must be >= 0 (got %d)", cfg.LSPIndexTimeoutSeconds)
 	}
 	return nil
+}
+
+// validateRolesConfig validates the roles block and normalizes it in
+// place: the reader model is whitespace-trimmed. Any writer block (even
+// empty) is rejected as not implemented — fail-fast is the honest
+// signal for a future config on an older binary. A threshold without a
+// model stays off (no error) so partial hand-written config is forgiven.
+// The roles block is never carried into subagent children (DefaultConfig
+// only), so reader never leaks into dispatch_subagent.
+func validateRolesConfig(cfg *Config) error {
+	r := cfg.Roles.Reader
+	r.Model = strings.TrimSpace(r.Model)
+	if r.ThresholdTokens < 0 {
+		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
+	}
+	cfg.Roles.Reader = r
+	if cfg.Roles.Writer != nil {
+		return fmt.Errorf("roles.writer: not implemented yet")
+	}
+	return nil
+}
+
+// EffectiveReaderThreshold returns the reader trigger threshold in tokens,
+// applying the default when unset (0).
+func (c Config) EffectiveReaderThreshold() int {
+	if c.Roles.Reader.ThresholdTokens <= 0 {
+		return DefaultReaderThresholdTokens
+	}
+	return c.Roles.Reader.ThresholdTokens
 }
