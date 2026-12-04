@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.21] - 2026-12-04
+
 Upgrading from 0.8.20, in short (details below):
 
 - **GPU usable for real: pinned ROCm sandbox image.** `hisn.gpu` in
