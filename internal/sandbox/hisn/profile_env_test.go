@@ -1,6 +1,7 @@
 package hisn
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -16,11 +17,6 @@ func TestBuildProfileGPUEnvInjected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pp := profileFor(policyFor(policyParams{EnvSet: s.EnvSet}), s, "")
-	_ = pp
-	_ = prof
-	// The profile TOML must contain the env vars. Parse the TOML output.
-	// We check via the rendered TOML string since buildProfile returns bytes.
 	body := string(prof)
 	for _, key := range []string{"ROCM_PATH", "HIP_PATH", "CUBECL_ROCM_DEVICE_LIB_PATH", "HIP_DEVICE_LIB_PATH"} {
 		if !containsKey(body, key) {
@@ -109,10 +105,11 @@ func TestBuildProfileGPUEnvOverridesUser(t *testing.T) {
 	if !containsKey(body, "ROCM_PATH") {
 		t.Errorf("profile must contain ROCM_PATH:\n%s", body)
 	}
-	// The value must be the correct path, not /wrong.
-	// TOML: ROCM_PATH = "/opt/rocm/core-10.2" (or quoted variant)
-	if !containsVal(body, rocmCorePath) {
-		t.Errorf("ROCM_PATH must be %q, not /wrong:\n%s", rocmCorePath, body)
+	if strings.Contains(body, "/wrong") {
+		t.Errorf("ROCM_PATH must be overridden to %q, not /wrong:\n%s", rocmCorePath, body)
+	}
+	if !strings.Contains(body, rocmCorePath) {
+		t.Errorf("ROCM_PATH must be %q:\n%s", rocmCorePath, body)
 	}
 }
 
@@ -139,7 +136,21 @@ func containsKey(body, key string) bool {
 	return strings.Contains(body, key+" = \"")
 }
 
-// containsVal checks whether the TOML body contains a value.
-func containsVal(body, val string) bool {
-	return strings.Contains(body, val)
+// TestRocmCorePathTiesToDockerfile: the Go constant rocmCorePath must match
+// the literal in Dockerfile.rocm (the FROM/COPY paths). A drift between
+// the Go constant and the Dockerfile would silently break env injection.
+func TestRocmCorePathTiesToDockerfile(t *testing.T) {
+	dockerfile, err := os.ReadFile("../../../Dockerfile.rocm")
+	if err != nil {
+		t.Skip("Dockerfile.rocm not readable (not in a checkout?): ", err)
+	}
+	body := string(dockerfile)
+	// The Dockerfile must contain the rocmCorePath literal as a path.
+	if !strings.Contains(body, rocmCorePath) {
+		t.Errorf("Dockerfile.rocm does not contain rocmCorePath %q", rocmCorePath)
+	}
+	// The bitcode path must also appear (COPY destination).
+	if !strings.Contains(body, rocmBitcodePath) {
+		t.Errorf("Dockerfile.rocm does not contain rocmBitcodePath %q", rocmBitcodePath)
+	}
 }

@@ -197,7 +197,7 @@ RUN apt-get update \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# The compiled probe only — no SDK, no headers, no download ever.
+# The compiled probe only — no SDK, no compiler, no download ever.
 COPY --from=rocm-builder /tmp/gpu-probe /usr/local/bin/gpu-probe
 
 # --- ABI hard gate ---

@@ -43,9 +43,11 @@ wakil sandbox trust
    sha256 of the canonical GPU form `vendor|image|nodes…`). **No
    `risk_ack` is needed**: an effective GPU approval covers the
    `kernel-surface` risk of the GPU profile (hisn itself requires no ack
-   for it). Any change to the GPU config — nodes, vendor, or the `image`
-   key — invalidates the approval (re-approve after upgrade; old
-   approvals fail closed). Revoke with `wakil sandbox trust` (answer
+   for it). A change to the GPU config — nodes, vendor, or the `image`
+   key — invalidates the approval (re-approve). A Wakil upgrade that
+   changes only the pinned ROCm rootfs digest does **not** invalidate the
+   approval (the image name `"rocm"` is unchanged; the rootfs is
+   re-downloaded automatically). Revoke with `wakil sandbox trust` (answer
    `revoke`). `/auto` never approves GPU.
 
 3. Run. The first GPU session imports the pinned tarball (download
