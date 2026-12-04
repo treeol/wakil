@@ -263,10 +263,13 @@ jobs:
           printf '%s' "$sha" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::bad tarball sha256 '$sha'"; exit 1; }
           echo "tarball $name sha256=$sha"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          tar -tzf "$name" | grep -Eq 'opt/rocm/core-10\.2/bin/(rocminfo|amd-smi)' \
+          tar -tzf "$name" > /tmp/rocm-tar-list.txt \
+            || { echo "::error::failed to list tarball"; exit 1; }
+          grep -Eq 'opt/rocm/core-10\.2/bin/(rocminfo|amd-smi)' /tmp/rocm-tar-list.txt \
             || { echo "::error::tarball missing the ROCm binaries"; exit 1; }
-          tar -tzf "$name" | grep -Eq 'usr/local/bin/gpu-probe' \
+          grep -Eq 'usr/local/bin/gpu-probe' /tmp/rocm-tar-list.txt \
             || { echo "::error::tarball missing gpu-probe"; exit 1; }
+          rm -f /tmp/rocm-tar-list.txt
 
       - name: upload tarball artifact
         uses: actions/upload-artifact@b4b2555791f42bb555f0cc0c4f731c7c8685cb32 # v4.4.3

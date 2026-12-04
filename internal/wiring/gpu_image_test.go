@@ -107,10 +107,9 @@ func TestResolveROCmImportsStateDirTarball(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 	log, _ := os.ReadFile(calls)
-	// hisn imports a PLAIN tar: the .tar.gz is unwrapped to a sibling
-	// .tar before the --from-tar call.
-	plain := tarball[:len(tarball)-len(".gz")]
-	if !strings.Contains(string(log), "rootfs import "+want+" --from-tar "+plain) {
+	// hisn imports a PLAIN tar: the .tar.gz is unwrapped to a unique
+	// temp .tar (C3 B6: no fixed name) before the --from-tar call.
+	if !strings.Contains(string(log), "rootfs import "+want+" --from-tar ") {
 		t.Errorf("want the digest-named import of the state-dir tarball (plain .tar), calls:\n%s", log)
 	}
 }

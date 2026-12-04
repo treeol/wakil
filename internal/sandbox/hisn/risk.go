@@ -63,9 +63,11 @@ func checkAck(d explainDoc, need, ack, top string, gpuApproved bool) error {
 	if !gpuApproved {
 		// Inverse rule: gpu:rocm is not ackable. Refuse before any ack
 		// comparison so even an ack of "kernel-surface" cannot open it.
+		// Match on the capability NAME: a `gpu:rocm` carrying any label
+		// is refused (its risk is GPU-approval-only).
 		for _, c := range d.Capabilities {
-			if c.Capability == gpuExplainCapability && c.Label == "kernel-surface" {
-				return &RiskAckError{Label: top, Detail: fmt.Sprintf("the profile carries the GPU capability %q (kernel-surface), which only an effective GPU approval authorizes — it cannot be acknowledged with hisn.risk_ack; run `wakil sandbox trust` to review and approve GPU access for this workspace", gpuExplainCapability)}
+			if c.Capability == gpuExplainCapability {
+				return &RiskAckError{Label: top, Detail: fmt.Sprintf("the profile carries the GPU capability %q, which only an effective GPU approval authorizes — it cannot be acknowledged with hisn.risk_ack; run `wakil sandbox trust` to review and approve GPU access for this workspace", gpuExplainCapability)}
 			}
 		}
 	}
@@ -135,10 +137,14 @@ func ackFor(d explainDoc, persist, homeRoot string, gpuApproved bool) string {
 }
 
 // excludingGPU returns the capabilities with the GPU's own covered.
+// The match is on the capability NAME alone: a `gpu:rocm` capability
+// carrying any label is excluded (its risk is covered by the GPU
+// approval), so a mislabelled or future-different label cannot bypass
+// the refusal or the waiver.
 func excludingGPU(caps []sandbox.Capability) []sandbox.Capability {
 	out := make([]sandbox.Capability, 0, len(caps))
 	for _, c := range caps {
-		if c.Capability == gpuExplainCapability && c.Label == "kernel-surface" {
+		if c.Capability == gpuExplainCapability {
 			continue
 		}
 		out = append(out, c)

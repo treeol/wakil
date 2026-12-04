@@ -181,12 +181,16 @@ func importTarball(ctx context.Context, hisnBinary, name, tarball string) (strin
 // (tar::Archive::new) and does NOT decompress gzip (verified 2026-12-03 on
 // smaragd with hisn 0.7.1: every .tar.gz fails "numeric field did not have
 // utf-8 text" / "failed to read entire block"). The release workflow
-// publishes *.tar.gz (`docker export | gzip`); this unwraps it to a sibling
-// *.tar beside the pinned file (same uid, 0600, beside the tarball — never
-// into a store position hisn walks). A plain tar resolves to itself.
+// publishes *.tar.gz (`docker export | gzip`); this unwraps it to a unique
+// temp file beside the pinned file (same uid, 0600, same dir — never into a
+// store position hisn walks). A plain tar resolves to itself.
 // The digest still pins the .tar.gz bytes; the .tar is a derived
 // decompression of verified bytes, removed on the import's success by the
 // caller when the store entry now exists. Unknown extensions fail closed.
+//
+// The temp file name is unique (os.CreateTemp), so two concurrent
+// `resolveROCmRootfs` calls do not overwrite each other's plain tar
+// (C3 review B6: the old fixed-name `wakil-sandbox-rocm.tar` could race).
 func resolvePlainTar(tarball string) (string, error) {
 	if strings.HasSuffix(tarball, ".tar") {
 		return tarball, nil
@@ -194,7 +198,6 @@ func resolvePlainTar(tarball string) (string, error) {
 	if !strings.HasSuffix(tarball, ".tar.gz") {
 		return "", fmt.Errorf("wakil-sandbox-rocm tarball: unexpected extension in %s (want .tar.gz or .tar)", tarball)
 	}
-	plain := strings.TrimSuffix(tarball, ".gz")
 	f, err := os.Open(tarball)
 	if err != nil {
 		return "", fmt.Errorf("wakil-sandbox-rocm tarball: %w", err)
@@ -205,12 +208,19 @@ func resolvePlainTar(tarball string) (string, error) {
 		return "", fmt.Errorf("wakil-sandbox-rocm tarball: decompress: %w", err)
 	}
 	defer gz.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(plain), ".rocm-plain-*.tar")
+	tmp, err := os.CreateTemp(filepath.Dir(tarball), ".rocm-plain-*.tar")
 	if err != nil {
 		return "", fmt.Errorf("wakil-sandbox-rocm plain tar: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
+	// Clean up the temp file ONLY on error — the caller (importTarball)
+	// owns the returned file and defers its own os.Remove.
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err := io.Copy(tmp, gz); err != nil {
 		tmp.Close()
 		return "", fmt.Errorf("wakil-sandbox-rocm plain tar: %w", err)
@@ -221,10 +231,8 @@ func resolvePlainTar(tarball string) (string, error) {
 	if err := os.Chmod(tmpName, 0o600); err != nil {
 		return "", fmt.Errorf("wakil-sandbox-rocm plain tar: %w", err)
 	}
-	if err := os.Rename(tmpName, plain); err != nil {
-		return "", fmt.Errorf("wakil-sandbox-rocm plain tar: %w", err)
-	}
-	return plain, nil
+	success = true
+	return tmpName, nil
 }
 
 // downloadTarball fetches the pinned tarball to a temp file beside the
