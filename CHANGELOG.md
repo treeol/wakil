@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.24] - 2026-12-05
+
+Model roles: per-role model bindings for cost optimization. This release
+is roles + per-role cost tracking + the reader role (+ an A/B harness);
+the writer role is a later release (the config shape is reserved and
+rejected until it ships).
+
+- **`roles.reader.model` (off by default).** When set (or via session
+  `/model reader <model>`), large tool results above
+  `roles.reader.threshold_tokens` (default 2000 tokens ≈ 8000 chars,
+  aligned with the tool-result cap) are condensed by a cheaper model —
+  the reader — before they reach the main model. The reader runs on the
+  active endpoint with the same backend/provider mechanism as main.
+  Off by default: with the reader unset, the request/response flow is
+  byte-identical to 0.8.23 (golden-tested).
+- **Tool allowlist, never-condense by construction.** Only
+  `run_shell` (exit-0), `search_files`, `list_dir`, `find_files`,
+  `git_log`, `git_status` are condensable. Everything else — `read_file`,
+  edits, errors (`ok=false`), failed-command shapes, diffs — is never
+  condensed. Existing truncation/collapse rules still apply.
+- **`read_raw(ref, start_line, end_line)`.** A new tool to fetch exact
+  passages of a condensed result's toolcache spill by line window
+  (400 lines / 32 KiB per call, both server-side; no whole-file mode;
+  own-session toolcache confinement via `OwnToolCachePath` + `os.Root`,
+  same as `search_files`). The schema is gated: advertised only when the
+  reader is on or has spilled this session.
+- **Reliability.** One Stream call, 30s turn-derived timeout, no retry;
+  any failure/empty/length/no-benefit digest falls back to today's
+  behavior; 3 consecutive fallbacks latch the reader off until
+  `/model reader <model>`; ≤8 calls per turn; never blocks or fails a
+  turn. Subagent children don't run the reader.
+- **Per-role costs.** Every call is recorded under its role
+  (main/reader/mashura/subagent/aux) with a per-category token split;
+  the session cost display gains a per-role tail that sums to the total;
+  headless runs carry `cost_by_role`, `tokens_by_role`, `reader_calls`,
+  `reader_fallbacks` and `read_raw_calls`.
+- **`roles.writer` reserved.** Setting it (even `{}`) is a config-load
+  error ("not implemented yet"); `/model` lists `writer: not available`.
+- **`scripts/ab-roles.sh`.** A/B harness: headless `wakil run --auto`
+  over `bench/tasks/` in interleaved main/reader arms with a required
+  `--budget` (per-run `--budget`, stop-starting at cap, pessimistic
+  timeout charging). Emits `runs.jsonl` + `summary.md` (median/mean cost
+  split by role, pass rate, cost ratio, underpowered and
+  never-fired flags). See `docs/roles-reader.md`.
+
 ## [0.8.23] - 2026-12-04
 
 ROCm image completeness: GPU sessions now ship device bitcode (`ocml.bc`,
