@@ -18,8 +18,8 @@ func writeGzipTar(t *testing.T, path string) string {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	for name, body := range map[string]string{
-		"usr/bin/a":                     "hello-gpu\n",
-		"etc/hostname":                  "smaragd\n",
+		"usr/bin/a":                       "hello-gpu\n",
+		"etc/hostname":                    "smaragd\n",
 		"opt/rocm/core-10.2/bin/rocminfo": "#!/bin/sh\nrocm\n",
 	} {
 		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))}
