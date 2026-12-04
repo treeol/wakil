@@ -5,6 +5,10 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.22
+
+- `TestHostProcessOwnershipNeedsMarker` (`internal/browser/session_test.go:258`) failed once on PR CI (run `47294711916`, `feat/0.8.21-gpu` branch) and passed on rerun. Not in `known_flaky.txt` (not added per release rules). The failure is a CI timing issue on shared runners, not a product regression. `docs/plans/0.8.21-gpu.md`.
+
 ## 0.8.20
 
 - hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true` (a static binary fact, not a host probe — `/dev/kfd` is absent on the testbed and a start still fails with `E_GPU_UNAVAILABLE`), `session-limits: available=true`; `[limits]`/`[gpu]` schema quoted in `docs/plans/hisn-0.7.1.md`. hisn 0.7.1 does NOT free a session name on `stop` or `kill` (verified: a second `hisn run --name` on the same name still fails, the session is defined by a manifest listing names) — the 0.8.19 generation-name scheme stays. Only `hisn ls --prune` frees names (Wakil never runs it).
