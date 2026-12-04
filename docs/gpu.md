@@ -179,6 +179,20 @@ for (A). A shipped in 0.8.21.
   `wakil-dev` locally; results are for that image, not the pinned release
   image. The same applies to the ROCm image: dev builds refuse
   `image: "rocm"`.
+- **Sandbox `/tmp` size (v0.8.21+).** The session `/tmp` is a tmpfs
+  whose size is controlled by `sandbox.hisn.tmp_size_mb` (default 1024 MB).
+  Rust/cargo builds can fill it — if builds fail with "no space left on
+  device", raise it in the config:
+  ```json
+  {"sandbox": {"hisn": {"tmp_size_mb": 8192}}}
+  ```
+  The tmpfs counts against the session's memory limit (`limits.memory`),
+  so keep it within the session budget.
+- **Unused `wakil-rocm-*` rootfs entries.** After an upgrade, old
+  `wakil-rocm-<digest>` entries remain in the hisn rootfs store. They are
+  never auto-deleted; to remove them, run `hisn rootfs remove <name>`
+  manually for entries you no longer need (never run `hisn ls --prune` —
+  it is not scoped by `XDG_RUNTIME_DIR`).
 - Device nodes are 0666 on this host (`others` can open) — host DAC, not
   Wakil policy. Trust boundary is the approval store + file hash, not group
   membership.
