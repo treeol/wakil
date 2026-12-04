@@ -166,7 +166,7 @@ func importTarball(ctx context.Context, hisnBinary, name, tarball string) (strin
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(plain)
+	defer func() { _ = os.Remove(plain) }()
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, hisnBinary, "rootfs", "import", name, "--from-tar", plain).CombinedOutput()
