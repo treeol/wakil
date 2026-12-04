@@ -634,3 +634,7 @@ recent one; `wakil --resume-id <prefix>` targets a specific `chat_id`.
 memory, and starts a fresh session with a continuation prompt — so you can
 rotate sessions without losing context. The old session remains on disk;
 `/resume <id>` returns to it.
+
+For the model roles (0.8.24): enabling the reader, the tool allowlist and
+never-condense categories, `read_raw`, and the per-role cost display, see
+[roles-reader.md](roles-reader.md).
