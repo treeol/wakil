@@ -504,6 +504,26 @@ func profileFor(pol policyFile, s Surface, homePersist string) profileFile {
 func buildProfile(p policyParams, s Surface, homePersist string) ([]byte, error) {
 	p.EnvSet = s.EnvSet
 	p.MountsRO, p.MountsRW, p.Mask = s.MountsRO, s.MountsRW, s.Mask
+	// v0.8.23: inject ROCm env vars into GPU sessions with Image "rocm".
+	// The rootfs tree is at a fixed path; the user's env values for these
+	// four keys are overridden (the binary pins the path, not the user).
+	// Non-ROCm user env vars are preserved. The clone prevents mutating
+	// the caller's EnvSet (s.EnvSet is the caller's map).
+	if s.GPU != nil && s.GPU.Image == GPUImageROCm {
+		if p.EnvSet == nil {
+			p.EnvSet = map[string]string{}
+		} else {
+			cloned := make(map[string]string, len(p.EnvSet)+4)
+			for k, v := range p.EnvSet {
+				cloned[k] = v
+			}
+			p.EnvSet = cloned
+		}
+		p.EnvSet["ROCM_PATH"] = rocmCorePath
+		p.EnvSet["HIP_PATH"] = rocmCorePath
+		p.EnvSet["CUBECL_ROCM_DEVICE_LIB_PATH"] = rocmBitcodePath
+		p.EnvSet["HIP_DEVICE_LIB_PATH"] = rocmBitcodePath
+	}
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(profileFor(policyFor(p), s, homePersist)); err != nil {
 		return nil, fmt.Errorf("encoding hisn profile: %w", err)

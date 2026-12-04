@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.23] - 2026-12-04
+
+ROCm image completeness: GPU sessions now ship device bitcode (`ocml.bc`,
+`ockl.bc`, `oclc_*.bc`), HIP headers, `librocm_smi64.so` (for `rocm-smi`),
+`libhiprtc-builtins.so` (for JIT), and `/etc/ld.so.conf.d/rocm.conf` (so
+ROCm libs resolve without `LD_LIBRARY_PATH`). The session profile injects
+`ROCM_PATH`, `HIP_PATH`, `CUBECL_ROCM_DEVICE_LIB_PATH`, and
+`HIP_DEVICE_LIB_PATH` pointing at the shipped paths — no manual env vars
+needed for cubecl/burn workloads.
+
+The ROCm rootfs tarball digest changes from 0.8.22; **GPU approvals stay
+valid** (the image name `"rocm"` is unchanged — the canonical GPU approval
+form binds the name, not the digest). The rootfs is re-downloaded on first
+GPU start after upgrade.
+
+`tmp_size_mb` config key (v0.8.21) is documented: Rust/cargo builds can
+fill the default 1 GB tmpfs `/tmp`; raise it or put `TMPDIR` on disk if
+builds fail with "no space left on device".
+
 ## [0.8.22] - 2026-12-04
 
 Same as 0.8.21, plus a release-workflow fix (corrected
