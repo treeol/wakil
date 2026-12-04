@@ -54,11 +54,20 @@
 #   - lib/llvm/lib/ as an EMPTY directory (libamdhip64's RPATH names
 #     $ORIGIN/llvm/lib — a missing plugin dir is a tolerated resolution
 #     miss; the 2.97 GB of compiler internals are build-stage-only)
+# v0.8.23: device bitcode (lib/llvm/amdgcn/bitcode/, ~3.5 MB) and HIP
+# headers (include/hip/, ~2.7 MB) are now shipped — cubecl-hip-sys
+# needs ocml.bc for device-side bitcode linking, and build scripts
+# include hip/ headers. librocm_smi64.so (~1.6 MB, for rocm-smi) and
+# libhiprtc-builtins.so (~0.9 MB, for JIT) are added. Total v0.8.23
+# addition: ~14 MB on top of v0.8.22's ~250 MB. hipcc/amdclang remain
+# build-stage-only (v0.8.24 will measure the ldd closure for a possible
+# hipcc ship). The math stack remains excluded.
+#
 # Explicitly NEVER copied into the final image: the math stack
 # (MIOpen/hipblas/rocblas/rccl/OpenCL/hipsparselt/host-math/python*),
-# include/, share/{miopen,doc,samples,cmake}, lib/llvm/bin/*
-# (amdclang et al.) and the amdgcn bitcode. hipcc/amdclang are
-# build-stage-only tools. Sizing from the pinned image (all measured):
+# share/{miopen,doc,samples,cmake}, lib/llvm/bin/*
+# (amdclang et al.) and lib/llvm/lib/* (compiler internals). hipcc/amdclang
+# are build-stage-only tools. Sizing from the pinned image (all measured):
 # runtime set ≈ ~250 MB raw (169 MB COMGR + 61 MB sysdeps + ~20 MB core
 # libs + 39 MB libexec/tools); the whole-tree fear (~22 GB) is rejected
 # by the narrowed list, which the ABI/ldd gate below self-validates: a
@@ -152,6 +161,27 @@ RUN mkdir -p /opt/rocm/core-10.2/lib/llvm/lib && chown root:root /opt/rocm/core-
 COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli /opt/rocm/core-10.2/libexec/amdsmi_cli
 COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi /opt/rocm/core-10.2/libexec/rocm_smi
 
+# v0.8.23 additions: librocm_smi64 (for rocm-smi), libhiprtc-builtins
+# (for JIT), device bitcode (for cubecl/burn), HIP headers (for build
+# scripts), and ld.so.conf so ROCm libs resolve without LD_LIBRARY_PATH.
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_smi64.so /opt/rocm/core-10.2/lib/librocm_smi64.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_smi64.so.1 /opt/rocm/core-10.2/lib/librocm_smi64.so.1
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_smi64.so.1.0 /opt/rocm/core-10.2/lib/librocm_smi64.so.1.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc-builtins.so /opt/rocm/core-10.2/lib/libhiprtc-builtins.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7 /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7.17.26434-0000000
+# Device bitcode (cubecl-hip-sys finds ocml.bc via CUBECL_ROCM_DEVICE_LIB_PATH
+# or HIP_DEVICE_LIB_PATH, injected by buildProfile; ~3.5 MB).
+COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode
+# HIP headers (for build scripts that include hip/; ~2.7 MB).
+COPY --from=rocm /opt/rocm/core-10.2/include/hip /opt/rocm/core-10.2/include/hip
+# ld.so.conf: ROCm libs at /opt/rocm/core-10.2/lib resolve without
+# LD_LIBRARY_PATH (the RPATH on the shipped .so files points at
+# $ORIGIN/../lib and $ORIGIN/rocm_sysdeps/lib, but librocm_smi64 and
+# libhiprtc-builtins are new and may not have RPATH covering all deps).
+RUN echo "/opt/rocm/core-10.2/lib" > /etc/ld.so.conf.d/rocm.conf \
+    && ldconfig
+
 # Bookworm system libs the ROCm runtime needs. Installed from Debian
 # apt, never copied from the Ubuntu image. (All six verified to exist
 # in bookworm: libnuma1, libelf1, libdrm-amdgpu1, libzstd1, liblzma5,
@@ -201,6 +231,8 @@ RUN set -eu; \
     echo "== ldd closure (must have no 'not found') =="; \
     for f in /opt/rocm/core-10.2/bin/rocminfo \
              /opt/rocm/core-10.2/lib/libamdhip64.so.7 \
+             /opt/rocm/core-10.2/lib/librocm_smi64.so.1 \
+             /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7 \
              /usr/local/bin/gpu-probe; do \
       out=$(ldd "$f" 2>&1); echo "$out"; \
       if echo "$out" | grep -q 'not found'; then \
@@ -221,4 +253,8 @@ RUN set -eu; \
 # above already carries the linkage guarantee.
 RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
     && test -x /usr/local/bin/gpu-probe \
+    && test -e /opt/rocm/core-10.2/lib/llvm/amdgcn/bitcode/ocml.bc \
+    && test -e /opt/rocm/core-10.2/include/hip/hip_runtime.h \
+    && test -e /opt/rocm/core-10.2/lib/librocm_smi64.so.1 \
+    && test -e /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7 \
     && { /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1 || true; }
