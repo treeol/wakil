@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/treeol/wakil/internal/buildinfo"
 	"github.com/treeol/wakil/internal/sandbox"
@@ -207,10 +208,14 @@ const DefaultReaderThresholdTokens = 2000
 
 // RoleConfig is one per-role model binding. Model empty = the role is
 // off. ThresholdTokens is only meaningful for roles that condense input
-// (the reader); 0 means "use the default".
+// (the reader); 0 means "use the default". TimeoutSeconds and
+// MaxCallsPerTurn bound the reader's per-call and per-turn spend and are
+// exposed so the A/B harness can sweep them; 0 = defaults.
 type RoleConfig struct {
 	Model           string `json:"model,omitempty"`
 	ThresholdTokens int    `json:"threshold_tokens,omitempty"`
+	TimeoutSeconds  int    `json:"timeout_seconds,omitempty"`
+	MaxCallsPerTurn int    `json:"max_calls_per_turn,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed on
@@ -3924,6 +3929,12 @@ func validateRolesConfig(cfg *Config) error {
 	if r.ThresholdTokens < 0 {
 		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
 	}
+	if r.TimeoutSeconds < 0 {
+		return fmt.Errorf("roles.reader.timeout_seconds must be >= 0 (got %d)", r.TimeoutSeconds)
+	}
+	if r.MaxCallsPerTurn < 0 {
+		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
+	}
 	cfg.Roles.Reader = r
 	if cfg.Roles.Writer != nil {
 		return fmt.Errorf("roles.writer: not implemented yet")
@@ -3938,4 +3949,22 @@ func (c Config) EffectiveReaderThreshold() int {
 		return DefaultReaderThresholdTokens
 	}
 	return c.Roles.Reader.ThresholdTokens
+}
+
+// EffectiveReaderTimeout returns the reader's per-call timeout, applying
+// the 30s default when unset (0).
+func (c Config) EffectiveReaderTimeout() time.Duration {
+	if c.Roles.Reader.TimeoutSeconds <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.Roles.Reader.TimeoutSeconds) * time.Second
+}
+
+// EffectiveReaderMaxCallsPerTurn returns the reader's per-turn call cap,
+// applying the 8 default when unset (0).
+func (c Config) EffectiveReaderMaxCallsPerTurn() int {
+	if c.Roles.Reader.MaxCallsPerTurn <= 0 {
+		return 8
+	}
+	return c.Roles.Reader.MaxCallsPerTurn
 }

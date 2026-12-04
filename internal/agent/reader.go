@@ -112,7 +112,7 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 	if a.EffectiveReaderModel() == "" {
 		return false
 	}
-	if callsThisTurn >= readerMaxCallsPerTurn {
+	if callsThisTurn >= a.Cfg.EffectiveReaderMaxCallsPerTurn() {
 		return false
 	}
 	if a.checkBudgetExhausted() {
@@ -284,7 +284,9 @@ func (a *App) tryReader(ctx context.Context, tc proxy.ToolCall, result toolResul
 
 	// Timeout derived from the TURN context: a user interrupt cancels the
 	// reader and is NOT a fallback (the turn itself was interrupted).
-	callCtx, cancel := context.WithTimeout(ctx, readerTimeout)
+	// The per-call budget is config-driven (roles.reader.timeout_seconds,
+	// default 30s) so the A/B harness can sweep it.
+	callCtx, cancel := context.WithTimeout(ctx, a.Cfg.EffectiveReaderTimeout())
 	defer cancel()
 
 	// Untrusted fence around the raw result.

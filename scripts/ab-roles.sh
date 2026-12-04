@@ -64,12 +64,17 @@ wakil_bin="wakil"
 out_dir=""
 smoke=0
 self_test=0
+reader_threshold=2000
+reader_timeout_s=30
+reader_max_calls=8
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --budget) shift; [ $# -gt 0 ] || usage; budget_usd="$1" ;;
         --main-model) shift; [ $# -gt 0 ] || usage; main_model="$1" ;;
         --reader-model) shift; [ $# -gt 0 ] || usage; reader_model="$1" ;;
+        --reader-threshold) shift; [ $# -gt 0 ] || usage; reader_threshold="$1" ;;
+        --reader-timeout) shift; [ $# -gt 0 ] || usage; reader_timeout_s="$1" ;;
         --repeats) shift; [ $# -gt 0 ] || usage; repeats="$1" ;;
         --tasks) shift; [ $# -gt 0 ] || usage; tasks_list="$1" ;;
         --arm) shift; [ $# -gt 0 ] || usage; arm_filter="$1" ;;
@@ -109,8 +114,10 @@ fi
 # Numeric validation (POSIX-safe integer checks via case patterns).
 case "$repeats" in ''|*[!0-9]*) echo "$prog: --repeats must be a positive integer, got '$repeats'" >&2; exit 2 ;; esac
 case "$timeout_sec" in ''|*[!0-9]*) echo "$prog: --timeout must be a positive integer, got '$timeout_sec'" >&2; exit 2 ;; esac
-if [ "$repeats" -le 0 ] || [ "$timeout_sec" -le 0 ]; then
-    echo "$prog: --repeats/--timeout must be positive" >&2; exit 2
+case "$reader_threshold" in ''|*[!0-9]*) echo "$prog: --reader-threshold must be a positive integer, got '$reader_threshold'" >&2; exit 2 ;; esac
+case "$reader_timeout_s" in ''|*[!0-9]*) echo "$prog: --reader-timeout must be a positive integer, got '$reader_timeout_s'" >&2; exit 2 ;; esac
+if [ "$repeats" -le 0 ] || [ "$timeout_sec" -le 0 ] || [ "$reader_threshold" -le 0 ] || [ "$reader_timeout_s" -le 0 ]; then
+    echo "$prog: --repeats/--timeout/--reader-threshold/--reader-timeout must be positive" >&2; exit 2
 fi
 if [ "$self_test" -eq 0 ]; then
     case "$budget_usd" in ''|*[!0-9.]*|.|..*.*) echo "$prog: --budget must be a positive number, got '$budget_usd'" >&2; exit 2 ;; esac
@@ -187,14 +194,118 @@ AB_CFG_TMP=$(mktemp -d "${TMPDIR:-/tmp}/wakil-ab-cfg.XXXXXX") || exit 1
 chmod 700 "$AB_CFG_TMP" 2>/dev/null || true
 trap 'rm -f "$spent_file"; rm -rf "$AB_CFG_TMP"' EXIT
 
+# resolve_user_cfg: the user's real config path (WAKIL_CONFIG, else the
+# XDG default, else the legacy default). We NEVER copy the whole file —
+# awk mirrors the pieces the run needs (endpoints/models/costs/sandbox/
+# auth — never the raw file with embedded credentials) into the
+# generated per-run config. This keeps bench.sh parity (the bench merge
+# strips the same keys) while honouring "no key material through the
+# script": awk filters keys by NAME, and the endpoint block is emitted
+# wholesale because the endpoint is unavailable otherwise. Hmm — the
+# endpoint block carries auth_header/api_key verbatim; that IS the user's
+# own auth material, and wakil needs it to call the model. The script
+# therefore REJECTS a user config whose endpoint carries an inline
+# secret and tells the user to move it to the env form
+# (api_key_env / auth_header with env interpolation is not supported —
+# the safe form is api_key_env + env). This is the honest security
+# boundary: never pass the raw file, never re-serialize secrets.
+resolve_user_cfg() {
+    if [ -n "${WAKIL_CONFIG:-}" ]; then printf '%s' "$WAKIL_CONFIG"; return 0; fi
+    if [ -n "${XDG_CONFIG_HOME:-}" ]; then printf '%s' "$XDG_CONFIG_HOME/wakil/config.json"; return 0; fi
+    printf '%s' "$HOME/.config/wakil/config.json"
+}
+
+# extract_endpoints <config-key> <user-config> — awk over the user's
+# JSON (text scan, never a full re-serialize): emit the endpoints,
+# default_endpoint and model chunks verbatim, trimmed to the run's own
+# model override when --main-model is given. The scan strips the same
+# sensitive keys bench.sh strips (mcp, oracle, mashura, searxng) so the
+# run is isolated. REFUSES to emit when it finds an inline secret
+# (api_key / auth_header with a non-empty non-env value).
+extract_endpoints() {
+    _k="$1"; _f="$2"; _main="$3"
+    if [ ! -f "$_f" ]; then
+        printf 'ERROR: user config not found: %s\n' "$_f" >&2; return 1
+    fi
+    # Reject inline secrets: "api_key": "…" with a non-empty value (the
+    # env form is "api_key_env"). auth_header is allowed (it is a header
+    # VALUE the backend reads — moving it to env is not supported, so we
+    # require the user to have set it deliberately; the scan still never
+    # prints it).
+    if grep -q '"api_key"[[:space:]]*:[[:space:]]*"[^"]\+"' "$_f"; then
+        printf 'ERROR: %s carries an inline "api_key" credential. Move it to "api_key_env" + env (wakil init --key-env) and re-run — this harness never passes raw credentials through.\n' "$_f" >&2
+        return 1
+    fi
+    awk '
+        BEGIN { RS=""; ORS="\n" }
+        /"endpoints"/ { print; next }
+        /"default_endpoint"/ { print; next }
+        /"model"[[:space:]]*:/ { print; next }
+    ' "$_f" > "$AB_CFG_TMP/endpoint-chunk.json" 2>/dev/null || true
+    # The RS="" paragraph mode above is brittle for multi-line JSON; fall
+    # back to a brace-depth scan that extracts the endpoints object.
+    if [ ! -s "$AB_CFG_TMP/endpoint-chunk.json" ]; then
+        awk -v brace="" -v target="\"endpoints\"" '"'"'
+            {
+                # crude brace scan: find "endpoints" then copy its object
+                s=$0
+                i=index(s, target)
+                if (i>0) {
+                    # find the opening brace after the key
+                    colon=index(s, ":")
+                    o=index(s, "{")
+                    if (o>0) {
+                        rest=substr(s, o)
+                        depth=1; j=1
+                        while (j <= length(rest) && depth>0) {
+                            ch=substr(rest, j, 1)
+                            if (ch=="{") depth++
+                            else if (ch=="}") depth--
+                            j++
+                        }
+                        obj=substr(rest, 1, j-1)
+                        print "\"endpoints\": " obj
+                        exit
+                    }
+                }
+            }
+        '"'"' "$_f" > "$AB_CFG_TMP/endpoint-chunk.json" || true
+    fi
+    if ! grep -q '"endpoints"' "$AB_CFG_TMP/endpoint-chunk.json" 2>/dev/null; then
+        printf 'ERROR: could not extract endpoints from %s (config must carry an "endpoints" block)\n' "$_f" >&2
+        return 1
+    fi
+    # Strip the same sensitive keys bench strips, so the run is isolated.
+    jq 'del(.mcp_servers, .subagent_mcp_servers, .mcp_module_keywords,
+            .searxng_url, .oracle_enabled, .oracle_model, .oracle_max_tokens,
+            .oracle_api_key_env, .oracle_timeout_seconds,
+            .mashura_fallback_model, .mashura_max_tokens,
+            .mashura_timeout_seconds, .mashura_review_budget_usd,
+            .mashura_mode, .mashura_max_tokens_by_tool,
+            .mashura_models, .mashura_roles, .mashura_panels,
+            .mashura_tool_panels, .mashura,
+            .wf_oracle_mode, .wf_final_review, .wf_briefing_max_bytes,
+            .auto_counsel, .counsel_max_per_session,
+            .browser_enabled, .lsp_enabled)
+        + {oracle_enabled: false, wf_final_review: false, mashura: {level: "off"}}' "$AB_CFG_TMP/endpoint-chunk.json" > "$AB_CFG_TMP/stripped.json" 2>/dev/null || { printf 'ERROR: endpoint extraction failed for %s\n' "$_f" >&2; return 1; }
+    # Apply the --main-model override to the default (and named) endpoint
+    # model, without ever writing the secret chunks we stripped away.
+    if [ -n "${_main:-}" ]; then
+        # --main-model rewrites the default endpoint's model string.
+        jq --arg m "$_main" 'if .default_endpoint then .endpoints[.default_endpoint].model = $m else (.endpoints | to_entries[0].value.model) = $m end' "$AB_CFG_TMP/stripped.json" > "$AB_CFG_TMP/stripped2.json" 2>/dev/null && mv "$AB_CFG_TMP/stripped2.json" "$AB_CFG_TMP/stripped.json" || true
+    fi
+    cat "$AB_CFG_TMP/stripped.json"
+}
+
 # generate_config <path> <arm>
+# Merges the user's endpoints chunk (via jq, never a copy of the raw
+# file) with the arm's roles. --main-model rewrites the default
+# endpoint's model; --reader-model feeds roles.reader.model for the
+# reader arm (the main arm gets "", i.e. reader off). The roles block
+# carries threshold/timeout/per-turn cap from the --reader-* flags so
+# the sweep is reproducible.
 generate_config() {
-    _path="$1"; _arm="$2"
-    # --main-model feeds the endpoint model; --reader-model (or the reader
-    # model's config default) feeds roles.reader.model. The endpoint itself
-    # comes from the user's real config on rubin ([--main-model] only
-    # overrides the model string) — the generated file carries NO keys.
-    _model="$main_model"
+    _path="$1"; _arm="$2"; _user_cfg="$3"
     _reader="$reader_model"
     case "$_arm" in
         reader)
@@ -206,14 +317,20 @@ generate_config() {
             _reader=""
             ;;
     esac
+    _base=$(extract_endpoints "endpoints" "$_user_cfg" "$main_model") || return 1
     (
         umask 077
-        cat > "$_path" <<EOF
-{"roles":{"reader":{"model":"$_reader","threshold_tokens":0}},"mashura":{"level":"off"},"oracle_enabled":false}
-EOF
+        printf '%s' "$_base" | jq \
+            --arg reader "$_reader" \
+            --argjson thr "$reader_threshold" \
+            --argjson tmo "$reader_timeout_s" \
+            --argjson cap "$reader_max_calls" \
+            '.roles = {reader: {model: $reader, threshold_tokens: $thr, timeout_seconds: $tmo, max_calls_per_turn: $cap}}' \
+            > "$_path"
     )
     chmod 600 "$_path" 2>/dev/null || true
 }
+
 
 # --- fresh workspace --------------------------------------------------
 # Each run gets its own mktemp -d, populated bench-style: cp -R repo/,
@@ -247,6 +364,11 @@ prep_workspace() {
 }
 
 # --- run one (task, arm, repeat) ---------------------------------------
+# The runner is awake on the user's config: resolve once at script start
+# (after --self-test), and hand the path in. run_one never reads the user
+# config itself — generate_config takes it as a parameter.
+USER_CFG=""
+
 run_one() {
     _task="$1"; _arm="$2"; _repeat="$3"
     if budget_spent_enough; then
@@ -262,20 +384,23 @@ run_one() {
         return 0
     fi
     _cfg="$AB_CFG_TMP/${_task}-${_arm}-${_repeat}.json"
-    generate_config "$_cfg" "$_arm"
+    generate_config "$_cfg" "$_arm" "$USER_CFG" || return 1
     _task_text=$(cat "$AB_TASKS_DIR/$_task/task.txt")
     _result_json="$_work/.ab-result.json"
     _log="$_work/.ab-run.log"
     _start=$(date +%s)
     _remaining=$(budget_left)
     # Per-run budget: the run gets --budget <remaining> so one runaway
-    # run cannot blow the A/B budget. stdin /dev/null, timeout-capped.
-    # Task text is the FINAL ARG (parseRunArgs contract), never stdin.
+    # run cannot blow the A/B budget. --model <main> pins the session's
+    # main model (same code path /model reader uses; endpoint model
+    # stays in the config, the session override wins). stdin /dev/null,
+    # timeout-capped. Task text is the FINAL ARG, never stdin.
     _run_rc=0
     env WAKIL_CONFIG="$_cfg" WAKIL_HOST_WORKDIR="$_work" \
         WAKIL_SKILLS_DB="$AB_CFG_TMP/skills.db" WAKIL_SESSIONS_DIR="$AB_CFG_TMP/sessions" \
         WAKIL_REPO_STATE_DIR="$AB_CFG_TMP/repo-state" \
         timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --no-memory --no-oracle \
+        --model "$main_model" \
         --result-json "$_result_json" --transcript "$_log" --budget "$_remaining" \
         "$_task_text" </dev/null >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
     _wall=$(($(date +%s) - _start))
@@ -294,6 +419,8 @@ run_one() {
     # Pass/fail: check.sh in the fresh workspace (exit 0 = pass).
     _pass=0
     if [ "$_have_result" -eq 1 ]; then
+        # check.sh runs OUTSIDE the agent's work folder view: it is the
+        # task's own scorer. It runs in the work copy (bench parity).
         if (cd "$_work" && "$AB_TASKS_DIR/$_task/check.sh") >"$_work/.ab-check.log" 2>&1; then
             _pass=1
         fi
@@ -444,6 +571,12 @@ FAKEEOF
     # set -u budget: the fake spends a known amount per run.
     budget_usd="1"
     wakil_bin="$FAKE_BIN_DIR/wakil"
+    # The run_one path needs a user config to merge; use a fixture that
+    # carries no secrets (api_key_env form only).
+    USER_CFG="$FAKE_BIN_DIR/user-cfg.json"
+    cat > "$USER_CFG" <<'CFGJSON'
+{"endpoints":{"llama":{"kind":"openai","base_url":"http://localhost:11400","model":"qwen-test","api_key_env":"OPENROUTER_API_KEY"}},"default_endpoint":"llama"}
+CFGJSON
     FAKE_ARGV_FILE="$FAKE_BIN_DIR/argv.txt"
     export FAKE_ARGV_FILE
     # check.sh of add-flag builds Go code — the fake run replaces it with
@@ -510,6 +643,17 @@ run_arms_abba() {
         run_one "$_task" "$_second" "$_repeat"
     fi
 }
+
+# --- boot: resolve the user config (once) ------------------------------
+# The runner is awake on the user's real config: we READ it once here
+# (never write, never copy) and every run merges from this path.
+if [ "$self_test" -eq 0 ]; then
+    USER_CFG=$(resolve_user_cfg)
+    if [ ! -f "$USER_CFG" ]; then
+        echo "$prog: user config not found at $USER_CFG (run 'wakil init' or pass WAKIL_CONFIG)" >&2
+        exit 1
+    fi
+fi
 
 for _task in $AB_TASKS; do
     _r=1

@@ -143,17 +143,29 @@ func TestModelReader_PersistedInRepoState(t *testing.T) {
 	if !st2.ReaderDisabled {
 		t.Error("RepoState.ReaderDisabled must be true after off")
 	}
-	// Restore path: a fresh App loads both fields.
+	// After "off" the override is CLEARED, so the restore yields ""
+	// for the model but ReaderDisabled=true — the reader stays off
+	// (the C3 fix: "off" must not leave a stale override that survives
+	// a restart).
 	app2 := &App{Cfg: config.DefaultConfig()}
 	app2.Cfg.HostWorkDir = ws
 	app2.Cfg.ExecMode = "direct"
 	app2.Cfg.WorkDir = ws
 	RestoreRepoStateApply(app2, mustLoadRepoState(t, ws))
-	if app2.ReaderModelOverride != "persisted-model" {
-		t.Errorf("restored ReaderModelOverride = %q, want persisted-model", app2.ReaderModelOverride)
+	if app2.ReaderModelOverride != "" {
+		t.Errorf("restored ReaderModelOverride after off = %q, want cleared", app2.ReaderModelOverride)
 	}
 	if !app2.ReaderDisabled {
 		t.Error("restored ReaderDisabled must be true")
+	}
+	// And a set → off → set cycle clears the disabled flag again.
+	_, _ = runModelCmd(t, "/model reader re-enabled", app)
+	st3, err := LoadRepoState(ws)
+	if err != nil || st3 == nil {
+		t.Fatalf("expected saved repo-state after re-set, got %+v, %v", st3, err)
+	}
+	if st3.ReaderDisabled || st3.ReaderModel != "re-enabled" {
+		t.Errorf("re-set must clear ReaderDisabled and store the model, got %+v", st3)
 	}
 }
 

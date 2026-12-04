@@ -1946,6 +1946,13 @@ func (a *App) RecordReaderInferenceCost(client *proxy.Client, err ...error) {
 	}
 	c := client
 	u := c.LastUsage()
+	// Zero usage means the client published nothing for this request
+	// (policy refusal, build error, or a pre-stream failure) — nothing
+	// to attribute, the same no-row rule RecordFailedStreamCost uses.
+	// A timeout MID-stream publishes a provisional input estimate
+	// (Exact=false), so it lands in the nonzero branch below via
+	// priceUsage and is recorded as approx — never as a fake $0 billed
+	// row. Cancellation and pre-stream statuses returned above.
 	if u.InputTok == 0 && u.OutputTok == 0 {
 		return
 	}
@@ -2559,7 +2566,7 @@ func (a *App) reasoningSink() proxy.Sink {
 	return func(s string) { a.OnReasoning(s) }
 }
 
-// capOrStub applies the per-turn budget gate to a single tool result.
+// CapOrStub applies the per-turn budget gate to a single tool result.
 // While the turn budget is not yet exhausted, the normal ToolResultCap applies.
 // Once the budget is exhausted the result is fully spilled to disk and only a
 // ~50-char pointer stub enters ctx — zero raw bytes, deterministic bound.
@@ -2569,6 +2576,19 @@ func (a *App) reasoningSink() proxy.Sink {
 // so the subagent processes overflow content independently, keeping the parent
 // ctx lean. The stub pointer becomes the handoff token.
 func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string {
+	return a.capOrStubImpl(result, toolName, turnToolBytesSoFar, true)
+}
+
+// CapOrStubTyped is the typed-result variant: ok carries the handler's
+// authoritative success flag (handleToolCall's toolResult.ok), so a
+// failed command never reaches the reader even when its text is large
+// and failure-shaped-free. The untyped CapOrStub passes ok=true (its
+// callers — simulation, subagents, tests — only see text).
+func (a *App) CapOrStubTyped(res toolResult, turnToolBytesSoFar int) string {
+	return a.capOrStubImpl(res.text, res.capToolName, turnToolBytesSoFar, res.ok)
+}
+
+func (a *App) capOrStubImpl(result, toolName string, turnToolBytesSoFar int, ok bool) string {
 	// Mashūra responses are precision-crafted answers; truncating them mid-sentence
 	// produces a worse outcome than no counsel call at all — always keep in full.
 	//
@@ -2606,13 +2626,8 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 	// session state; when it returns false we fall through to the exact
 	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
 	// never blocks the turn beyond its timeout and never fails it.
-	// capResult carries ok=true (CapOrStub receives only successful
-	// results on this path — failures are typed earlier); the per-tool
-	// ok/failure distinction for the reader is made inside readerEligible
-	// via the failure-shape check, whose ok=false cases are unreachable
-	// here but kept as belt-and-braces for future callers.
 	if a.readerEligible(toolName, toolResult{
-		ok: true, text: result, capToolName: toolName,
+		ok: ok, text: result, capToolName: toolName,
 	}) {
 		if text, ok := a.tryReaderForCap(toolName, result); ok {
 			return text
@@ -2622,6 +2637,14 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 	}
 	return wtools.CapToolResult(result, toolName, a.chatID(), a.Cfg.ToolResultCap)
 }
+
+// CapOrStubTyped is the typed-result entry point for the cap/stub gate:
+// it threads the tool result's ok flag (from handleToolCall's typed
+// result) into the reader eligibility so a `run_shell` failure that
+// surfaced as ok=false is never condensed. It delegates to CapOrStub
+// when the reader is off/never-eligible (byte-identical). The untyped
+// CapOrStub keeps its contract for every other caller (simulation,
+// subagents, tests) and always passes ok=true there.
 
 // evictStaleToolResults replaces the content of tool-result messages that are
 // older than ToolResultTTL turns with a compact stub. The model already

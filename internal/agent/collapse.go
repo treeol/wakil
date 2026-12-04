@@ -2392,6 +2392,15 @@ func (a *App) ReaderFallbackCount() int {
 	return a.readerFallbacks
 }
 
+// ReaderBytes returns the session-cumulative (rawBytes, digestBytes) the
+// reader has condensed. Used by the headless ResultJSON writer so the
+// A/B harness can compare compressed sizes without re-reading spills.
+func (a *App) ReaderBytes() (int64, int64) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerRawBytes, a.readerDigestBytes
+}
+
 // ReadRawCallCount returns the session-cumulative number of read_raw
 // calls served. Used by ResultJSON.
 func (a *App) ReadRawCallCount() int {

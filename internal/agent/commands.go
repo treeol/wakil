@@ -915,10 +915,18 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			if len(fields) >= 3 {
 				name := fields[2]
 				if name == "off" {
+					// "off" clears the session override AND disables the
+					// reader for the session. The disabled flag wins over
+					// both the override and the config until the next
+					// /model reader <model> re-enables (which clears it
+					// via SetReaderModelOverride). The RepoState save
+					// carries the cleared override so off survives a
+					// restart (RepoState restore applies ReaderDisabled).
+					app.SetReaderModelOverride("")
 					app.SetReaderDisabled(true)
 					app.saveRepoState(func(s *RepoState) {
+						s.ReaderModel = ""
 						s.ReaderDisabled = true
-						s.ReaderModel = app.ReaderModelOverrideLocked()
 					})
 					return true, false, note("reader: off")
 				}
