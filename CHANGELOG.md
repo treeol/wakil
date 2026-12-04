@@ -33,9 +33,11 @@ Same as 0.8.21, plus a release-workflow fix (corrected
 0.8.21 tag exists but has no release — its release workflow failed on
 the wrong pins — use 0.8.22).
 
-**Re-approve GPU after upgrade**: the image is part of the canonical
-GPU approval form (`vendor|image|nodes…`), so an existing approval for
-the imageless config (or for a different image) fails closed.
+**Re-approve GPU after upgrade from 0.8.20**: the image key was newly
+introduced in 0.8.21; an approval for the imageless config fails closed.
+A Wakil upgrade that changes only the pinned ROCm rootfs digest does
+**not** invalidate the approval (the image name `"rocm"` is unchanged;
+the rootfs is re-downloaded automatically).
 
 ## [0.8.21] - 2026-12-04
 
