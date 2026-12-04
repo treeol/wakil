@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.22] - 2026-12-04
+
+Same as 0.8.21, plus a release-workflow fix (corrected
+`upload-artifact`/`download-artifact` SHA pins in `release.yml`; the
+0.8.21 tag exists but has no release — its release workflow failed on
+the wrong pins — use 0.8.22).
+
+**Re-approve GPU after upgrade**: the image is part of the canonical
+GPU approval form (`vendor|image|nodes…`), so an existing approval for
+the imageless config (or for a different image) fails closed.
+
 ## [0.8.21] - 2026-12-04
 
 Upgrading from 0.8.20, in short (details below):
