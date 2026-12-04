@@ -43,6 +43,18 @@ type GPURequest struct {
 // GPUImageROCm is the only known ROCm sandbox-image name (v0.8.21 F4).
 const GPUImageROCm = "rocm"
 
+// rocmCorePath is the path to the ROCm runtime tree inside the sandbox
+// rootfs. It is hard-coded in Dockerfile.rocm and used here to inject
+// env vars into GPU sessions (v0.8.23). The Dockerfile must use the same
+// literal; a test ties them.
+const rocmCorePath = "/opt/rocm/core-10.2"
+
+// rocmBitcodePath is the path to the device bitcode directory inside the
+// rootfs. cubecl-hip-sys finds ocml.bc via CUBECL_ROCM_DEVICE_LIB_PATH or
+// HIP_DEVICE_LIB_PATH (verified from cubecl-hip-sys build.rs, version pinned
+// by burn 0.22.1).
+const rocmBitcodePath = rocmCorePath + "/lib/llvm/amdgcn/bitcode"
+
 // ValidGPUImage reports whether img names the ROCm image variant. The
 // empty string (host toolchain) is valid but not an image.
 func ValidGPUImage(img string) bool { return img == GPUImageROCm }
