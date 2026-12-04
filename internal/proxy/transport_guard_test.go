@@ -69,6 +69,10 @@ var outboundAllowlist = map[string]string{
 	// sandbox-local Chromium; no key, no prompt/session content, no body —
 	// the same shape as the metadata probes above).
 	"internal/browser/lifecycle.go": "CDP readiness GET /json/version on the loopback tunnel to the sandbox Chromium (no key, no prompt/session content, no body)",
+	// Pinned ROCm rootfs tarball download (GET of a fixed release asset
+	// URL; the bytes are verified against the sha256 compiled into the
+	// binary before use). No API key, no prompt/session content, no body.
+	"internal/wiring/gpu_image.go": "pinned ROCm rootfs tarball download (GET of a fixed release asset; sha256-verified before use; no key, no prompt/session content)",
 }
 
 // outboundHTTPShapes lists the selector names that signal outbound HTTP.

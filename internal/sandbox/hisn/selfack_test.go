@@ -54,12 +54,12 @@ func TestSelfAckDecisionTable(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			need := ackFor(c.d, c.persist, c.homeRoot)
+			need := ackFor(c.d, c.persist, c.homeRoot, false)
 			if need != c.want {
 				t.Fatalf("ackFor = %q, want %q", need, c.want)
 			}
 			// Refused without an ack unless it is none.
-			err := checkAck(need, "", c.d.Risk)
+			err := checkAck(c.d, need, "", c.d.Risk, false)
 			if need == "none" {
 				if err != nil {
 					t.Fatalf("self-acked label must pass with no ack: %v", err)
@@ -70,7 +70,7 @@ func TestSelfAckDecisionTable(t *testing.T) {
 			if !errors.As(err, &re) {
 				t.Fatalf("label %q must need the ack, got %v", need, err)
 			}
-			if checkAck(need, need, c.d.Risk) != nil {
+			if checkAck(c.d, need, need, c.d.Risk, false) != nil {
 				t.Fatalf("matching ack %q must pass", need)
 			}
 		})

@@ -1,5 +1,65 @@
 # GPU (ROCm via hisn 0.7.1)
 
+## How to use the GPU in Wakil
+
+You need: amd64 Linux, hisn ≥ 0.7.1, a ROCm-capable GPU (e.g. RX 7900 XTX /
+gfx1100), and a Wakil release binary (a dev build refuses
+`image: "rocm"`: the pinned ROCm rootfs digest is compiled into release
+binaries only).
+
+1. In the project, write `.wakil/sandbox.json`:
+
+```json
+{
+  "hisn": {
+    "gpu": { "vendor": "rocm", "image": "rocm", "render_nodes": ["renderD128"] }
+  }
+}
+```
+
+   - `image: "rocm"` selects the ROCm sandbox-image variant **by NAME
+     only**. A repo file can never name an image reference or digest —
+     anything other than `""` and `"rocm"` is refused at parse. The name
+     resolves on your host to the rootfs tarball whose sha256 is compiled
+     into this binary (the store entry is named
+     `wakil-rocm-<sha256[:12]>`, so an upgrade never reuses an old
+     rootfs). On first GPU start after approval, Wakil downloads the
+     pinned tarball from the release host, verifies the digest, and
+     imports it (`hisn rootfs import --from-tar`). A dev build (no
+     compiled-in digest) refuses the image, fail-closed.
+   - `render_nodes` omitted means all `renderD*` present on the host.
+   - Do NOT combine `gpu.image` with `hisn.rootfs` or `hisn.profile`
+     (two rootfs sources); a named profile is used as is, without GPU.
+
+2. Approve it — this is your decision, always interactive:
+
+```
+wakil sandbox trust
+```
+
+   Type `yes` for the file, then `gpu-yes` for the GPU. The GPU approval
+   is a separate store outside the repo
+   (`$XDG_DATA_HOME/wakil/hisn/gpu-approvals.json`, keyed by workspace +
+   sha256 of the canonical GPU form `vendor|image|nodes…`). **No
+   `risk_ack` is needed**: an effective GPU approval covers the
+   `kernel-surface` risk of the GPU profile (hisn itself requires no ack
+   for it). Any change to the GPU config — nodes, vendor, or the `image`
+   key — invalidates the approval (re-approve after upgrade; old
+   approvals fail closed). Revoke with `wakil sandbox trust` (answer
+   `revoke`). `/auto` never approves GPU.
+
+3. Run. The first GPU session imports the pinned tarball (download
+   ~200 MB, then local import); later sessions reuse the store entry.
+   Inside the session: `rocminfo` lists the GPU agents, `gpu-probe`
+   runs the shipped HIP compute check.
+
+Arm64: ROCm is amd64-only; `image: "rocm"` is refused at validation.
+Network: GPU sessions run with the documented `sandbox.hisn.network_mode`
+values (`host`/`open`) — `"none"` is not a Wakil network mode at all
+(see the Known limits below), so GPU is not special here.
+
+## Real-hardware results — v0.8.20 matrix (device visibility)
+
 Real-hardware results from smaragd (192.168.1.135, 2026-12-03): Wakil v0.8.20
 (`e2a9c75d`, built on smaragd) + hisn 0.7.1 (official release binary,
 sha256 `1818df79…e3a068ed568`, verified against the release SHA256SUMS),
@@ -9,7 +69,7 @@ Host: kernel `7.2.13-200.fc44`, `/dev/kfd` + `renderD128`/`renderD129` mode
 0666 (user not in render/video), `card*` 0660 (never exposed), `fuser /dev/kfd`
 empty before/after.
 
-## Exact working config
+## Exact working config (0.8.20 matrix)
 
 `.wakil/sandbox.json` (project file):
 
@@ -19,9 +79,7 @@ empty before/after.
 
 - `risk_ack: "kernel-surface"` is **required in 0.8.20** because of the
   double-gate finding (below): a GPU profile is labelled `kernel-surface`,
-  and `checkAck` demands it. This will be removed when the double gate is
-  fixed — until then, approve with `wakil sandbox trust` (file `yes`,
-  GPU `gpu-yes`).
+  and `checkAck` demands it. Fixed in 0.8.21 (see "How to use the GPU").
 - GPU approval is a separate store outside the repo:
   `$XDG_DATA_HOME/wakil/hisn/gpu-approvals.json`, keyed by workspace +
   sha256 of the canonical GPU form (`vendor` + sorted `render_nodes`).
@@ -71,20 +129,25 @@ separate opt-in ROCm sandbox image** (pinned by digest, named in
 (B)** read-only host `/opt/rocm` mount (host has no `/opt/rocm`; distro /
 glibc mismatch). Optional (C) probe: a workspace venv with a PyTorch-ROCm
 wheel (bundles its own ROCm libs) is worth one bounded probe, not a substitute
-for (A).
+for (A). A shipped in 0.8.21.
 
 ## Known limits
 
-- **No ROCm userspace in the sandbox image.** `rocminfo`/HIP/host `/opt/rocm`
-  are absent; a compute job was not attempted. First fix: ship (A).
-- **kernel-surface double gate (0.8.20 bug).** `checkAck`
-  (`internal/sandbox/hisn/risk.go:44`) demands `risk_ack: "kernel-surface"`;
-  `applyGPUApproval` (`internal/wiring/sandbox_project.go:74`) sets
-  `Surface.GPU` but never `Surface.RiskAck`. Workaround today: add
-  `risk_ack` manually (as above). Fix plan: let the GPU approval cover
-  `kernel-surface` (do not blindly ack other kernel-surface features — verify
-  no other such feature is present). Add a test through `Open()`/`plan()`,
-  not just `New()`.
+- **No ROCm userspace in the sandbox image (fixed in 0.8.21).** Was
+  `rocminfo`/HIP/host `/opt/rocm` absent in the session. The 0.8.21 ROCm
+  image (Dockerfile.rocm) carries the minimal runtime (ROCm 10.2.0-2:
+  `amdrocm-runtime10.2`, `amdrocm-base10.2`, `amdrocm-amdsmi10.2`,
+  `amdrocm-llvm10.2` — no math stack, no SDK) plus the `gpu-probe` HIP
+  binary compiled at build time.
+- **kernel-surface double gate (0.8.20 bug, fixed in 0.8.21).** Was
+  `checkAck` (`internal/sandbox/hisn/risk.go:44`) demanding
+  `risk_ack: "kernel-surface"` while `applyGPUApproval`
+  (`internal/wiring/sandbox_project.go:74`) never sets `Surface.RiskAck`.
+  In 0.8.21 an effective GPU approval covers the `kernel-surface` risk of
+  the GPU capability (`gpu:rocm`) only — any other kernel-surface
+  capability (e.g. from `[limits]`) or `host-exec`/`root-equivalent`
+  still demands its own exact ack, and a `gpu:rocm` capability without an
+  effective approved GPU is a hard refusal that no `risk_ack` satisfies.
 - **`network_mode "none"` with GPU is invalid.** Repro (2026-12-03):
   `sandbox.hisn.network_mode: "none"` + a GPU case → `executor error: hisn
   backend: sandbox.hisn.network_mode "none": want "host" or "open"` at
@@ -93,10 +156,17 @@ for (A).
   not a hisn requirement. The earlier-quoted "session network_mode none is
   not allowed when the workspace requests a GPU" string does not exist in
   Wakil 0.8.20 or hisn 0.7.1 (binary `strings` searched); it was a
-  misremembered paraphrase.
-- **`defaultConfigPath` ignores `XDG_CONFIG_HOME`** (`internal/config/config.go:1904`).
-  Only `WAKIL_CONFIG` or `~/.config/wakil/config.json` is read. Two isolated
-  config paths diverge; set `network_mode`/`binary` in both.
+  misremembered paraphrase. No hisn rule ties network `"none"` to GPU
+  (`grep` over hisn 0.7.1 `src/` for any gpu/network cross-reference is
+  empty), and `"none"` was never a documented Wakil network mode, so this
+  is documented as not-a-Wakil-mode rather than fixed as a bug (plan §F2).
+- **`defaultConfigPath` ignores `XDG_CONFIG_HOME` (0.8.20; fixed in 0.8.21).**
+  Was `internal/config/config.go:1904`: only `WAKIL_CONFIG` or
+  `~/.config/wakil/config.json` read. In 0.8.21 the order is `WAKIL_CONFIG`
+  → `$XDG_CONFIG_HOME/wakil/config.json` (absolute XDG_CONFIG_HOME only)
+  → the legacy path, with a one-time notice (and the legacy file kept in
+  use) when a config exists at the old path but XDG_CONFIG_HOME points
+  elsewhere.
 - **Runtime dir must be 0700.** `isol/runtime/hisn` mode `0755` → hisn
   `session failed to start: … must be mode 0700` (first h attempt). `chmod
   0700` fixed it.
@@ -107,7 +177,8 @@ for (A).
 - **Unpinned dev image warning.** The v0.8.20 dev build (no `SANDBOX_IMAGE`
   ldflags) warns `unpinned dev sandbox image (wakil-dev)` and used
   `wakil-dev` locally; results are for that image, not the pinned release
-  image.
+  image. The same applies to the ROCm image: dev builds refuse
+  `image: "rocm"`.
 - Device nodes are 0666 on this host (`others` can open) — host DAC, not
   Wakil policy. Trust boundary is the approval store + file hash, not group
   membership.

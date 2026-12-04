@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/treeol/wakil/internal/agent"
+	"github.com/treeol/wakil/internal/buildinfo"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/diag"
 	"github.com/treeol/wakil/internal/exec"
@@ -21,10 +22,19 @@ import (
 // newHisnExecutor builds the executor for sandbox.backend "hisn". Every
 // failure is returned: there is no fallback to docker and never an unsandboxed
 // executor. The session itself starts lazily, once a chat is bound.
-// rootfsFor returns the session rootfs: the project's store name wins over
+
+// rootfsForWithROCm returns the session rootfs: the approved ROCm entry
+// wins over everything, then the project's store name wins over
 // sandbox.hisn.rootfs; "" = host toolchain. Only the global config may name a
-// path (the loader rejects it in the project file).
-func rootfsFor(global string, s hisn.Surface) string {
+// path (the loader rejects it in the project file). The rocm entry is only
+// ever set when the EFFECTIVE approved GPU carries image "rocm" — a named
+// profile and a project rootfs are already rejected with an image at Parse,
+// and the global config rootfs loses to the approved ROCm entry ([C2-B4],
+// never to the request).
+func rootfsForWithROCm(global string, s hisn.Surface, rocm string) string {
+	if rocm != "" {
+		return rocm
+	}
 	if s.Rootfs != "" {
 		return s.Rootfs
 	}
@@ -70,12 +80,27 @@ func hisnOptionsWith(cfg config.Config, surface hisn.Surface) (hisn.Options, err
 	if err != nil {
 		return hisn.Options{}, err
 	}
+	// The approved ROCm image: when the EFFECTIVE (approved) GPU carries
+	// image "rocm", resolve the pinned rootfs store entry (post-approval
+	// only — an unapproved project never reaches here, so it never
+	// downloads). Fail-closed: refuse the options when the pinned tarball
+	// cannot be obtained or verified; never start on a wrong rootfs.
+	rocmEntry := ""
+	if surface.GPU != nil && surface.GPU.Image == hisn.GPUImageROCm {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		name, rerr := resolveROCmRootfs(ctx, h.Binary, state, buildinfo.SandboxImageROCm, "")
+		cancel()
+		if rerr != nil {
+			return hisn.Options{}, fmt.Errorf("sandbox backend hisn: ROCm rootfs: %w", rerr)
+		}
+		rocmEntry = name
+	}
 	return hisn.Options{
 		Binary:       h.Binary,
 		StateDir:     filepath.Join(state, "hisn"),
 		HomeRoot:     home,
 		Home:         h.Home,
-		Rootfs:       rootfsFor(h.Rootfs, surface),
+		Rootfs:       rootfsForWithROCm(h.Rootfs, surface, rocmEntry),
 		SSHAgent:     h.SSHAgent,
 		SSHKeys:      sshKeys,
 		GitName:      gitName,

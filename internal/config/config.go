@@ -1898,18 +1898,64 @@ func DefaultSandboxImage() string {
 }
 
 // DefaultConfigPath returns the config file path used when --config is not
-// given (WAKIL_CONFIG, else ~/.config/wakil/config.json).
+// given (WAKIL_CONFIG, else $XDG_CONFIG_HOME/wakil/config.json, else
+// ~/.config/wakil/config.json). Since v0.8.21 the XDG_CONFIG_HOME is honored:
+// the resolution order is WAKIL_CONFIG > XDG_CONFIG_HOME > ~/.config.
 func DefaultConfigPath() string { return defaultConfigPath() }
 
 func defaultConfigPath() string {
 	if x := os.Getenv("WAKIL_CONFIG"); x != "" {
 		return x
 	}
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" && filepath.IsAbs(x) {
+		return filepath.Join(x, "wakil", "config.json")
+	}
+	return legacyConfigPath()
+}
+
+// legacyConfigPath is the pre-v0.8.21 default config file location. It is
+// the fallback when XDG_CONFIG_HOME is not set, and the location checked by
+// the one-time notice (and the no-silent-switch fallback) when it is.
+func legacyConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
 	return filepath.Join(home, ".config", "wakil", "config.json")
+}
+
+// xdgConfigMovedNoticeOnce guarantees the XDG transition notice fires at most
+// once per process (one session), like the other removed-key notices.
+var xdgConfigMovedNoticeOnce sync.Once
+
+// resolveXDGConfigPath applies the XDG transition rule (v0.8.21 F3) to a
+// default-resolved cfgPath (no --config, no WAKIL_CONFIG). When
+// XDG_CONFIG_HOME redirects the default config location and the user still
+// has a config file at the legacy ~/.config/wakil path, Wakil never
+// silently switches away from it: if the XDG path has no file yet, the
+// legacy file stays in use until the user moves it themselves, and a
+// one-time notice says so (Wakil never moves, copies or deletes user
+// config files). When the XDG path has a file, that file wins (the
+// resolution order) and the notice still warns that the legacy file is
+// now ignored. Pure decision logic (no output), so tests assert the
+// resolved path and the notice text directly.
+func resolveXDGConfigPath(cfgPath string) (string, string) {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" || !filepath.IsAbs(xdg) || cfgPath == "" {
+		return cfgPath, ""
+	}
+	legacy := legacyConfigPath()
+	if legacy == "" || legacy == cfgPath {
+		return cfgPath, ""
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		return cfgPath, ""
+	}
+	notice := fmt.Sprintf("note: config found at %s; Wakil now uses %s (per XDG_CONFIG_HOME) — move it yourself if you want; Wakil never moved it", legacy, cfgPath)
+	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
+		return legacy, notice
+	}
+	return cfgPath, notice
 }
 
 // NoConfigError reports that there is no usable configuration: the default
@@ -1943,8 +1989,9 @@ func ApplyConfigApproval(cfg *Config) {
 }
 
 // ConfigPathFromArgs returns the config file path LoadConfig would read for
-// argv (the --config flag, else WAKIL_CONFIG, else ~/.config/wakil/config.json)
-// and whether it was given explicitly with --config.
+// argv (the --config flag, else WAKIL_CONFIG, else $XDG_CONFIG_HOME/wakil/
+// config.json, else ~/.config/wakil/config.json) and whether it was given
+// explicitly with --config.
 func ConfigPathFromArgs(argv []string) (path string, explicit bool) {
 	path = defaultConfigPath()
 	for i := 0; i < len(argv); i++ {
@@ -1974,6 +2021,17 @@ func LoadConfig(argv []string) (Config, error) {
 	// 1) config file (explicit --config handled by pre-scan; else default path)
 	cfgPath, cfgPathExplicit := ConfigPathFromArgs(argv)
 	cfgFileExists := false
+	// XDG transition (v0.8.21 F3): never silently switch away from a config
+	// the user still has at the legacy path (see resolveXDGConfigPath).
+	if cfgPath != "" && !cfgPathExplicit && os.Getenv("WAKIL_CONFIG") == "" {
+		resolved, notice := resolveXDGConfigPath(cfgPath)
+		cfgPath = resolved
+		if notice != "" {
+			xdgConfigMovedNoticeOnce.Do(func() {
+				fmt.Fprintln(os.Stderr, notice)
+			})
+		}
+	}
 	if cfgPath != "" {
 		b, err := os.ReadFile(cfgPath)
 		if err != nil {

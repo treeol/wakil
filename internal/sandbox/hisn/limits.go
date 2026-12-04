@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,10 +30,22 @@ type Limits struct {
 // GPURequest is the per-project [gpu] request (hisn 0.7.1, gpu.rs
 // GpuConfig). Only vendor "rocm" exists in 0.7.1; RenderNodes empty means
 // "all renderD* present on the host" (hisn None/empty semantics).
+// Image names the ROCm sandbox-image variant by NAME ONLY (v0.8.21 F4):
+// "" (no image, host-toolchain rootfs) or "rocm" (the digested ROCm rootfs
+// compiled into this binary). A repo file can never name an image
+// reference or digest.
 type GPURequest struct {
 	Vendor      string   `json:"vendor"`
+	Image       string   `json:"image,omitempty"`
 	RenderNodes []string `json:"render_nodes,omitempty"`
 }
+
+// GPUImageROCm is the only known ROCm sandbox-image name (v0.8.21 F4).
+const GPUImageROCm = "rocm"
+
+// ValidGPUImage reports whether img names the ROCm image variant. The
+// empty string (host toolchain) is valid but not an image.
+func ValidGPUImage(img string) bool { return img == GPUImageROCm }
 
 // Capabilities for the two 0.7.x features (their `capabilities --json` names).
 const (
@@ -110,7 +123,8 @@ var renderNodeRe = regexp.MustCompile(`^renderD[0-9]+$`)
 
 // ValidateGPU checks a GPU request against hisn 0.7.1 (gpu.rs
 // validate_gpu_config): vendor must be "rocm", every render node must be
-// exactly renderD<digits> (never a path component).
+// exactly renderD<digits> (never a path component), and image must name
+// the ROCm variant by NAME only (never a reference or digest).
 func ValidateGPU(g *GPURequest) error {
 	if g == nil {
 		return nil
@@ -120,6 +134,14 @@ func ValidateGPU(g *GPURequest) error {
 	}
 	if g.Vendor != "rocm" {
 		return fmt.Errorf(`hisn.gpu.vendor %q: is not supported (only "rocm" is accepted in 0.7.1)`, g.Vendor)
+	}
+	if g.Image != "" && !ValidGPUImage(g.Image) {
+		return fmt.Errorf(`hisn.gpu.image %q: must name the ROCm image variant by name only ("rocm"), never an image reference or digest`, g.Image)
+	}
+	// ROCm is amd64-only (AMD's repo ships `Architectures: amd64`);
+	// arm64 never runs the rocm image — refuse at validation (fail-closed).
+	if g.Image == GPUImageROCm && runtime.GOARCH != "amd64" {
+		return fmt.Errorf(`hisn.gpu.image %q: the ROCm image is amd64-only (this binary is %s/%s)`, g.Image, runtime.GOOS, runtime.GOARCH)
 	}
 	for _, n := range g.RenderNodes {
 		if !renderNodeRe.MatchString(n) {
@@ -181,9 +203,12 @@ func gpuFor(g *GPURequest) *gpuTOML {
 }
 
 // canonicalGPU is the canonical form of a GPU config for the approval hash:
-// vendor, then deduped sorted render nodes, with empty ≡ omitted. This is the
-// single canonical form: internal/sandbox/project's CanonicalGPU delegates to
-// it, so the store hash and the backend compare always agree.
+// vendor, then the image (omitted when empty), then deduped sorted render
+// nodes (omitted when empty). Empty ≡ omitted for both image and nodes, so
+// an image-less config's form is byte-identical to the pre-v0.8.21 form
+// (vendor|nodes…). This is the single canonical form:
+// internal/sandbox/project's CanonicalGPU delegates to it, so the store
+// hash and the backend compare always agree.
 func CanonicalGPU(g *GPURequest) string { return canonicalGPU(g) }
 
 func canonicalGPU(g *GPURequest) string {
@@ -202,8 +227,15 @@ func canonicalGPU(g *GPURequest) string {
 	}
 	// small n: simple sort
 	sort.Strings(uniq)
-	if len(uniq) == 0 {
-		return g.Vendor
+	// The image, when set, binds the approval to that image name: changing
+	// the image (or adding/removing it) changes the form and therefore the
+	// approval hash — a fresh approval is mandatory for a different image.
+	out := g.Vendor
+	if g.Image != "" {
+		out += "|" + g.Image
 	}
-	return g.Vendor + "|" + strings.Join(uniq, ",")
+	if len(uniq) > 0 {
+		out += "|" + strings.Join(uniq, ",")
+	}
+	return out
 }

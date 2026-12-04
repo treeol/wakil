@@ -1,0 +1,224 @@
+# syntax=docker/dockerfile:1
+
+# Wakil ROCm sandbox-image variant (v0.8.21 F4, Amendment B). A GPU
+# session's rootfs replaces the host toolchain inside the sandbox, so
+# this image is the FULL sandbox image (same toolchain as the published
+# wakil-sandbox, via the digest-pinned BASE_IMAGE) plus a minimal ROCm
+# runtime copied from AMD's official Docker Hub image plus the compiled
+# gpu-probe. `docker export` of a container FROM this image is the exact
+# filesystem tar `hisn rootfs import --from-tar` consumes (the release
+# workflow produces it). amd64 only (device passthrough + the built
+# probe are amd64-only; on arm64 "rocm" is refused at validation).
+#
+# Why not `FROM rocm/...` directly (Amendment B): our Dockerfile is
+# Debian-bookworm specific (apt list, chromium, /etc backup logic); the
+# ROCm images are Ubuntu. The equivalent with less work: keep our
+# digest-pinned wakil-sandbox as the base, and COPY the ROCm tree out of
+# the official image into it.
+#
+# ROCm source (Amendment B): the apt path (repo.amd.com) is dead — every
+# key URL returns 403 from our hosts (verified 2026-12-03 on smaragd,
+# with/without browser UA, curl and wget). The replacement source is
+# AMD's official image, pinned BY DIGEST below:
+#   rocm/dev-ubuntu-22.04:10.2.0-full
+#     sha256:e8f69e2c9ad3fa495b7594cf7eb2d6cd075e1580a6375cff3ebf3f0cd4477ae2
+# Ubuntu 22.04 = glibc 2.35, so the ABI gate (<= 2.36) is satisfiable
+# without changing the sandbox base (bookworm glibc 2.36 — the sandbox
+# image's dist). NOTE: "rocm/rocm-runtime" (the name in the original
+# discussion) does not exist on Docker Hub; the 10.2 image is the
+# full-SDK `dev-ubuntu-22.04` variant, and only the measured runtime
+# closure is shipped (see below).
+#
+# What gets copied and why (Amendment B §"Scope"): the upstream
+# /opt/rocm/core-10.2 is 22.6 GB raw, dominated by the math stack
+# (hipblaslt 2.49 GB, llvm 2.97 GB, rocblas 833 MB, MIOpen 485 MB,
+# share/miopen 2.29 GB, hipsparselt 592 MB, host-math 102 MB, plus
+# samples/docs/cmake and the full include tree). Shipping that would
+# ship an SDK the case-1 probe cannot justify. The final image therefore
+# ships ONLY the measured runtime closure (every file the three entry
+# points open, derived from the actual readelf -d NEEDED/RPATH + ldd
+# closure on the pinned image), while the BUILD stage copies the full
+# tree so hipcc can link:
+#   - bin/{rocminfo,amd-smi,rocm-smi} (bin entries are symlinks into
+#     libexec — preserved by COPY --from)
+#   - lib/{libamdhip64.so*,libhsa-runtime64.so*,librocprofiler-register.so*,
+#     libamd_comgr.so* (169 MB, NEEDED by libamdhip64),librocm_kpack.so*,
+#     libhiprtc.so*}
+#   - lib/rocm_sysdeps/lib/* (whole dir, 61 MB/83 libs: the librocm_sysdeps_*
+#     set the HSA + rocminfo + COMGR binaries name)
+#   - lib/libamd_smi.so{,.27,.27.2.0} (5.54 MB; the python smi CLIs in
+#     libexec load it — smi CLIs are python3 scripts needing the base
+#     image's python3, already present)
+#   - libexec/{amdsmi_cli,rocm_smi} (the python CLIs behind amd-smi/
+#     rocm-smi; no other libexec dirs ship)
+#   - lib/llvm/lib/ as an EMPTY directory (libamdhip64's RPATH names
+#     $ORIGIN/llvm/lib — a missing plugin dir is a tolerated resolution
+#     miss; the 2.97 GB of compiler internals are build-stage-only)
+# Explicitly NEVER copied into the final image: the math stack
+# (MIOpen/hipblas/rocblas/rccl/OpenCL/hipsparselt/host-math/python*),
+# include/, share/{miopen,doc,samples,cmake}, lib/llvm/bin/*
+# (amdclang et al.) and the amdgcn bitcode. hipcc/amdclang are
+# build-stage-only tools. Sizing from the pinned image (all measured):
+# runtime set ≈ ~250 MB raw (169 MB COMGR + 61 MB sysdeps + ~20 MB core
+# libs + 39 MB libexec/tools); the whole-tree fear (~22 GB) is rejected
+# by the narrowed list, which the ABI/ldd gate below self-validates: a
+# missed runtime file surfaces as a `not found` or a smoke failure, never
+# as silent truncation.
+#
+# ABI hard gate (Amendment B): the build FAILS if any copied .so (and
+# rocminfo/hipcc) requires GLIBC > 2.36 or GLIBCXX above bookworm's
+# libstdc++ (gcc 12/13 = GLIBCXX_3.4.30/31), or if ldd on rocminfo/
+# libamdhip64/gpu-probe inside the final image shows any "not found".
+# Missing system libs are installed from BOOKWORM apt (libnuma1, libelf1,
+# libdrm-amdgpu1, libzstd1, liblzma5, libbz2-1.0) — never copied from
+# the Ubuntu image. GLIBC and GLIBCXX are checked separately (they were
+# once merged into one list, which always failed on any C++ lib — see
+# the Mashūra amendment round).
+
+ARG BASE_IMAGE
+
+# ---- Upstream: AMD's official ROCm 10.2.0 (10.2.0-full), Ubuntu 22.04.
+FROM rocm/dev-ubuntu-22.04@sha256:e8f69e2c9ad3fa495b7594cf7eb2d6cd075e1580a6375cff3ebf3f0cd4477ae2 AS rocm
+
+# ---- Build stage: the FULL tree, so hipcc can link. Nothing ships.
+FROM ${BASE_IMAGE} AS rocm-builder
+COPY --from=rocm /opt/rocm/core-10.2 /opt/rocm/core-10.2
+COPY scripts/gpu-probe/gpu-probe.hip /tmp/gpu-probe.hip
+# hipcc is not on PATH (ROCm core layout) — call it by its full path.
+# --offload-arch is mandatory: without it the build silently emits the
+# compiler's default arch (gfx906 in the pinned 10.2.0 image), never gfx1100.
+RUN /opt/rocm/core-10.2/bin/hipcc -O2 --offload-arch=gfx1100 -o /tmp/gpu-probe /tmp/gpu-probe.hip \
+    && rm /tmp/gpu-probe.hip \
+    && strings /tmp/gpu-probe | grep -q gfx1100 \
+    || { echo "gpu-probe does not contain gfx1100 code objects (is hipcc missing --offload-arch=gfx1100?)"; exit 1; }
+
+# ---- Runtime stage: the sandbox toolchain + runtime closure + probe.
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+
+# The measured runtime closure (Amendment B §"Scope"). Every file is
+# copied EXPLICITLY — there is no whole-directory COPY of /opt/rocm, so
+# the runtime set is an enumerated list the ABI/ldd gate can validate:
+# - bin: only rocminfo + the two smi entries (smi entries are symlinks
+#   into libexec; the COPY preserves them, verified by the ABI gate's
+#   smi-symlink assertion). The other 68 bin entries (MIOpen,
+#   amdclang, hipcc, rccl probes, …) NEVER ship.
+# - lib: exactly the 6 libs whose NEEDED the entry points name (verified
+#   by readelf -d on the pinned image: libamdhip64 -> librocprofiler-
+#   register/libamd_comgr/libhsa-runtime64/librocm_kpack; libhsa-
+#   runtime64 -> rocm_sysdeps/{elf,drm,drm_amdgpu,numa} + librocprofiler-
+#   register; libamd_comgr -> rocm_sysdeps/{z,zstd}; librocprofiler-
+#   register -> librocm_sysdeps_zstd; libamd_smi -> sysdeps
+#   {nl_genl_3,mnl,nl_3}) + the whole rocm_sysdeps/lib dir (61 MB,
+#   83 libs — the sysdeps set those binaries name) + libamd_smi.so* +
+#   an empty llvm/lib dir for the RPATH. NOTHING else in lib/ ships.
+# - libexec: only the two python CLI dirs (amdsmi_cli, rocm_smi); the
+#   other libexec dirs (hipify, miopen, rdc, rocprofiler-*) never ship.
+COPY --from=rocm /opt/rocm/core-10.2/bin/rocminfo /opt/rocm/core-10.2/bin/rocminfo
+# amd-smi / rocm-smi are symlinks into libexec (bin/amd-smi ->
+# ../libexec/amdsmi_cli/amdsmi_cli.py, bin/rocm-smi ->
+# ../libexec/rocm_smi/rocm_smi.py). A plain COPY follows them and lands
+# a regular file, so they are created explicitly here and their
+# targets are asserted by the ABI gate. (The libexec dirs themselves
+# are copied below, so the targets exist by the time the gate runs.)
+COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py
+COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py
+RUN ln -s ../libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/bin/amd-smi \
+    && ln -s ../libexec/rocm_smi/rocm_smi.py /opt/rocm/core-10.2/bin/rocm-smi \
+    && chmod +x /opt/rocm/core-10.2/libexec/amdsmi_cli/amdsmi_cli.py /opt/rocm/core-10.2/libexec/rocm_smi/rocm_smi.py
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so /opt/rocm/core-10.2/lib/libamdhip64.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7 /opt/rocm/core-10.2/lib/libamdhip64.so.7
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libamdhip64.so.7.17.26434-0000000
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so /opt/rocm/core-10.2/lib/libhsa-runtime64.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1 /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1.21.0 /opt/rocm/core-10.2/lib/libhsa-runtime64.so.1.21.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so /opt/rocm/core-10.2/lib/librocprofiler-register.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so.0 /opt/rocm/core-10.2/lib/librocprofiler-register.so.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocprofiler-register.so.0.6.0 /opt/rocm/core-10.2/lib/librocprofiler-register.so.0.6.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so /opt/rocm/core-10.2/lib/libamd_comgr.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so.3 /opt/rocm/core-10.2/lib/libamd_comgr.so.3
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_comgr.so.3.5.0 /opt/rocm/core-10.2/lib/libamd_comgr.so.3.5.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so /opt/rocm/core-10.2/lib/librocm_kpack.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so.0 /opt/rocm/core-10.2/lib/librocm_kpack.so.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/librocm_kpack.so.0.1.0 /opt/rocm/core-10.2/lib/librocm_kpack.so.0.1.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so /opt/rocm/core-10.2/lib/libhiprtc.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so.7 /opt/rocm/core-10.2/lib/libhiprtc.so.7
+COPY --from=rocm /opt/rocm/core-10.2/lib/libhiprtc.so.7.17.26434-0000000 /opt/rocm/core-10.2/lib/libhiprtc.so.7.17.26434-0000000
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so /opt/rocm/core-10.2/lib/libamd_smi.so
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so.27 /opt/rocm/core-10.2/lib/libamd_smi.so.27
+COPY --from=rocm /opt/rocm/core-10.2/lib/libamd_smi.so.27.2.0 /opt/rocm/core-10.2/lib/libamd_smi.so.27.2.0
+COPY --from=rocm /opt/rocm/core-10.2/lib/rocm_sysdeps /opt/rocm/core-10.2/lib/rocm_sysdeps
+RUN mkdir -p /opt/rocm/core-10.2/lib/llvm/lib && chown root:root /opt/rocm/core-10.2/lib/llvm
+COPY --from=rocm /opt/rocm/core-10.2/libexec/amdsmi_cli /opt/rocm/core-10.2/libexec/amdsmi_cli
+COPY --from=rocm /opt/rocm/core-10.2/libexec/rocm_smi /opt/rocm/core-10.2/libexec/rocm_smi
+
+# Bookworm system libs the ROCm runtime needs. Installed from Debian
+# apt, never copied from the Ubuntu image. (All six verified to exist
+# in bookworm: libnuma1, libelf1, libdrm-amdgpu1, libzstd1, liblzma5,
+# libbz2-1.0.)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+           libnuma1 \
+           libelf1 \
+           libdrm-amdgpu1 \
+           libzstd1 \
+           liblzma5 \
+           libbz2-1.0 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# The compiled probe only — no SDK, no headers, no download ever.
+COPY --from=rocm-builder /tmp/gpu-probe /usr/local/bin/gpu-probe
+
+# --- ABI hard gate ---
+# GLIBC and GLIBCXX are checked SEPARATELY (see the Mashūra amendment
+# round: merging them into one sorted list always fails on any C++ lib,
+# and never checks GLIBCXX). objdump absence is fail-closed (set -eu +
+# pipefail in sh -e? -- use an explicit command -v check first).
+RUN set -eu; \
+    command -v objdump >/dev/null || { echo "ABI gate: objdump missing" >&2; exit 1; }; \
+    echo "== scanning copied binaries for GLIBC / GLIBCXX requirements =="; \
+    for f in $(find /opt/rocm/core-10.2/lib /opt/rocm/core-10.2/libexec \
+                 -type f -name '*.so*') \
+             /opt/rocm/core-10.2/bin/rocminfo; do \
+      objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sed 's/^/GLIBC=/'; \
+      objdump -T "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sed 's/^/GLIBCXX=/'; \
+    done | sort -uV | tee /tmp/abi_scan.txt; \
+    echo "== max GLIBC / GLIBCXX =="; \
+    if [ ! -s /tmp/abi_scan.txt ]; then echo "ABI VIOLATION: scan produced no results" >&2; exit 1; fi; \
+    max_glibc=$(grep '^GLIBC=' /tmp/abi_scan.txt | sed 's/^GLIBC=//' | sort -uV | tail -1 || true); \
+    max_glibcxx=$(grep '^GLIBCXX=' /tmp/abi_scan.txt | sed 's/^GLIBCXX=//' | sort -uV | tail -1 || true); \
+    echo "max GLIBC required: ${max_glibc:-none} (bookworm: 2.36)"; \
+    echo "max GLIBCXX required: ${max_glibcxx:-none} (bookworm: 3.4.30)"; \
+    if [ -n "$max_glibc" ]; then \
+      bad=$(echo "$max_glibc" | awk -F. '$1>2 || ($1==2 && $2>36) {print}'); \
+      if [ -n "$bad" ]; then echo "ABI VIOLATION: GLIBC $bad > 2.36" >&2; exit 1; fi; \
+    fi; \
+    if [ -n "$max_glibcxx" ]; then \
+      badcxx=$(echo "$max_glibcxx" | awk -F. '$1>3 || ($1==3 && ($2>4 || ($2==4 && $3>30))) {print}'); \
+      if [ -n "$badcxx" ]; then echo "ABI VIOLATION: GLIBCXX $badcxx > 3.4.30" >&2; exit 1; fi; \
+    fi; \
+    echo "== ldd closure (must have no 'not found') =="; \
+    for f in /opt/rocm/core-10.2/bin/rocminfo \
+             /opt/rocm/core-10.2/lib/libamdhip64.so.7 \
+             /usr/local/bin/gpu-probe; do \
+      out=$(ldd "$f" 2>&1); echo "$out"; \
+      if echo "$out" | grep -q 'not found'; then \
+        echo "LDD VIOLATION: unresolved dependency in $f" >&2; exit 1; \
+      fi; \
+    done; \
+    echo "== smi symlinks =="; \
+    test "$(readlink /opt/rocm/core-10.2/bin/amd-smi)" = "../libexec/amdsmi_cli/amdsmi_cli.py" || { echo "amd-smi symlink target wrong" >&2; exit 1; }; \
+    test "$(readlink /opt/rocm/core-10.2/bin/rocm-smi)" = "../libexec/rocm_smi/rocm_smi.py" || { echo "rocm-smi symlink target wrong" >&2; exit 1; }; \
+    test -x /opt/rocm/core-10.2/bin/amd-smi && test -x /opt/rocm/core-10.2/bin/rocm-smi || { echo "smi CLIs not executable" >&2; exit 1; }; \
+    echo "ABI gate passed" \
+    && rm -f /tmp/abi_scan.txt
+
+# Sanity: tools must be present and invocable. rocminfo outside a GPU
+# session reports "no devices" and exits nonzero BY DESIGN — a nonzero
+# exit here is the expected no-GPU signal, not a failure; the assertion
+# is only that the binary (and its dynamic loader) runs. The ldd gate
+# above already carries the linkage guarantee.
+RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
+    && test -x /usr/local/bin/gpu-probe \
+    && { /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1 || true; }

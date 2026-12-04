@@ -16,6 +16,7 @@ concurrency:
 
 env:
   SANDBOX_REPO: ghcr.io/treeol/wakil-sandbox
+  SANDBOX_ROCM_REPO: ghcr.io/treeol/wakil-sandbox-rocm
 
 jobs:
   # 0. Guard: the release runs only when the tagged commit is on master AND
@@ -155,9 +156,131 @@ jobs:
           printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::bad digest '$DIGEST'"; exit 1; }
           cosign sign --yes "${SANDBOX_REPO}@${DIGEST}"
 
+  # 1b. Build, push and sign the ROCm sandbox-image variant (v0.8.21 F4),
+  #     then export its rootfs tarball (the exact bytes
+  #     `hisn rootfs import --from-tar` consumes at runtime). The tarball's
+  #     sha256 is the runtime pin compiled into the binary; the ghcr OCI
+  #     digest is build-time provenance recorded in the CHANGELOG.
+  #     amd64 only (AMD's repo is amd64-only) — Dockerfile.rocm uses
+  #     the amd64-pinned ROCm Docker image, so an accidental arm64 build
+  #     is not possible (platforms: linux/amd64 only).
+  sandbox-image-rocm:
+    needs: sandbox-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read # checkout
+      packages: write # push to ghcr.io
+      id-token: write # cosign keyless OIDC
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      tarball_sha256: ${{ steps.tarball.outputs.sha256 }}
+    steps:
+      - name: validate tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-prerelease]"
+            exit 1
+          fi
+
+      - name: require digest-pinned base image
+        env:
+          DIGEST: ${{ needs.sandbox-image.outputs.digest }}
+        run: |
+          printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::sandbox image digest missing/invalid: '$DIGEST'"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.SANDBOX_ROCM_REPO }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/treeol/wakil
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.rocm
+          platforms: linux/amd64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=${{ env.SANDBOX_REPO }}@${{ needs.sandbox-image.outputs.digest }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: sign image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::bad digest '$DIGEST'"; exit 1; }
+          cosign sign --yes "${SANDBOX_ROCM_REPO}@${DIGEST}"
+
+      # The release asset: buildx output to load the image locally, then
+      # `docker export` → the plaintext filesystem tar hisn imports.
+      - name: load image locally for tar export
+        run: |
+          docker buildx build --load --file ./Dockerfile.rocm \
+            --build-arg "BASE_IMAGE=${SANDBOX_REPO}@${{ needs.sandbox-image.outputs.digest }}" \
+            --platform linux/amd64 --tag wakil-sandbox-rocm:ci .
+
+      - name: export rootfs tarball
+        id: tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          name="wakil-sandbox-rocm-${TAG}-linux-amd64.tar.gz"
+          cid=$(docker create wakil-sandbox-rocm:ci)
+          docker export "$cid" | gzip -n -9 > "$name"
+          docker rm "$cid"
+          sha=$(sha256sum "$name" | awk '{print $1}')
+          printf '%s' "$sha" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::bad tarball sha256 '$sha'"; exit 1; }
+          echo "tarball $name sha256=$sha"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          tar -tzf "$name" > /tmp/rocm-tar-list.txt \
+            || { echo "::error::failed to list tarball"; exit 1; }
+          grep -Eq 'opt/rocm/core-10\.2/bin/(rocminfo|amd-smi)' /tmp/rocm-tar-list.txt \
+            || { echo "::error::tarball missing the ROCm binaries"; exit 1; }
+          grep -Eq 'usr/local/bin/gpu-probe' /tmp/rocm-tar-list.txt \
+            || { echo "::error::tarball missing gpu-probe"; exit 1; }
+          rm -f /tmp/rocm-tar-list.txt
+
+      - name: upload tarball artifact
+        uses: actions/upload-artifact@b4b2555791f42bb555f0cc0c4f731c7c8685cb32 # v4.4.3
+        with:
+          name: rocm-tarball
+          path: wakil-sandbox-rocm-${{ github.ref_name }}-linux-amd64.tar.gz
+          retention-days: 1
+
   # 2. Build + sign + publish the release, injecting the image digest.
   release:
-    needs: sandbox-image
+    needs: [sandbox-image, sandbox-image-rocm]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -181,8 +304,10 @@ jobs:
       - name: require digest-pinned sandbox image
         env:
           DIGEST: ${{ needs.sandbox-image.outputs.digest }}
+          ROCM_SHA256: ${{ needs.sandbox-image-rocm.outputs.tarball_sha256 }}
         run: |
           printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$' || { echo "::error::sandbox image digest missing/invalid: '$DIGEST'"; exit 1; }
+          printf '%s' "$ROCM_SHA256" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::ROCm rootfs tarball sha256 missing/invalid: '$ROCM_SHA256'"; exit 1; }
 
       # Release notes come from the CHANGELOG section for the tag's version.
       # When the script finds no section, goreleaser falls back to its
@@ -203,6 +328,28 @@ jobs:
             echo "notes_arg=" >> "$GITHUB_OUTPUT"
           fi
 
+      # Download the tarball artifact from the rocm job — the exact bytes
+      # the rocm job exported and pinned. This proves the [C2-B8] ordering:
+      # if the bytes differ from what the rocm job pinned, the release fails
+      # BEFORE goreleaser. (A re-export from docker pull on a different
+      # runner would NOT be byte-identical — docker create generates
+      # .dockerenv, /etc/hosts etc. with per-container mtimes.)
+      - name: download and verify ROCm tarball
+        uses: actions/download-artifact@d3f55187fc9064e8fb0e9b6f37805c9ea3f554f7 # v4.1.7
+        with:
+          name: rocm-tarball
+      - name: verify ROCm tarball sha256
+        env:
+          TAG: ${{ github.ref_name }}
+          ROCM_SHA256: ${{ needs.sandbox-image-rocm.outputs.tarball_sha256 }}
+        run: |
+          set -euo pipefail
+          name="wakil-sandbox-rocm-${TAG}-linux-amd64.tar.gz"
+          actual=$(sha256sum "$name" | awk '{print $1}')
+          [ "$actual" = "$ROCM_SHA256" ] \
+            || { echo "::error::ROCm tarball sha256 $actual != rocm job output $ROCM_SHA256"; exit 1; }
+          echo "ROCm tarball $name verified: sha256=$actual"
+
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
@@ -211,6 +358,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SANDBOX_IMAGE: ghcr.io/treeol/wakil-sandbox@${{ needs.sandbox-image.outputs.digest }}
+          SANDBOX_IMAGE_ROCM: ${{ needs.sandbox-image-rocm.outputs.tarball_sha256 }}
 
       - name: attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -223,9 +371,11 @@ jobs:
             dist/checksums.txt
 
   # 3. Install the published packages and check the binary reports its tag and
-  #    the same sandbox digest the image job produced.
+  #    the same sandbox digest the image job produced, plus the ROCm rootfs
+  #    digest on amd64 (arm64 asserts the main digest alone — ROCm is
+  #    amd64-only and the binary refuses image:"rocm" there).
   smoke:
-    needs: [sandbox-image, release]
+    needs: [sandbox-image, sandbox-image-rocm, release]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -234,6 +384,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ github.ref_name }}
       DIGEST: ${{ needs.sandbox-image.outputs.digest }}
+      ROCM_SHA256: ${{ needs.sandbox-image-rocm.outputs.tarball_sha256 }}
     steps:
       - name: download packages from the release
         run: |
@@ -250,17 +401,24 @@ jobs:
           grep -qF "$TAG" <<<"$out" || { echo "::error::tag $TAG not in 'wakil version'"; exit 1; }
           grep -q "ghcr.io/treeol/wakil-sandbox@${DIGEST}" <<<"$out" || { echo "::error::pinned sandbox digest ${DIGEST} not in 'wakil version'"; exit 1; }
           grep -q 'sha256:' <<<"$out"
+          # The released tarball asset must match the digest compiled into
+          # the binary — the download the runtime will do is verified here.
+          mkdir asset && cd asset && gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'wakil-sandbox-rocm-*.tar.gz'
+          actual=$(sha256sum wakil-sandbox-rocm-*.tar.gz | awk '{print $1}')
+          [ "$actual" = "$ROCM_SHA256" ] || { echo "::error::release ROCm tarball sha256 $actual != rocm job output $ROCM_SHA256"; exit 1; }
+          grep -q "sha256:${ROCM_SHA256}" <<<"$out" || { echo "::error::ROCm digest not in 'wakil version'"; exit 1; }
 
       - name: fedora — rpm -i
         run: |
           # The rpm is unsigned (integrity comes from the cosign-signed
           # checksums.txt); rpm 6 on current Fedora rejects unsigned packages by
           # default, so skip the signature check (digests are still verified).
-          docker run --rm -e TAG -e DIGEST -v "$PWD/pkg:/pkg:ro" fedora:latest bash -euxc '
+          docker run --rm -e TAG -e DIGEST -e ROCM_SHA256 -v "$PWD/pkg:/pkg:ro" fedora:latest bash -euxc '
             rpm -i --nosignature /pkg/*_linux_amd64.rpm
             out=$(wakil version)
             echo "$out"
             grep -qF "$TAG" <<<"$out"
             grep -q "ghcr.io/treeol/wakil-sandbox@${DIGEST}" <<<"$out"
             grep -q "sha256:" <<<"$out"
+            grep -q "sha256:${ROCM_SHA256}" <<<"$out"
           '

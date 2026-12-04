@@ -26,6 +26,8 @@
 #                                           sha256 verified both sides)
 #   /home/valon/wakil/cache/{gomod,gobuild}  GOMODCACHE/GOCACHE, shared
 #   /home/valon/wakil/runs/<run-id>/       checkout + hisn-runtime + state
+#   /home/valon/wakil/tmp/wakwa-<id>/      per-run TMPDIR (0.8.21; NOT /tmp:
+#                                          /tmp is a quota'd tmpfs)
 # No /tmp workdirs, no ~/.config, no ~/.cache, no ~/.local Go installs
 # (the Go toolchain the harness needs is the user's already-installed
 # ~/.local/go — that is pre-existing, not created here).
@@ -103,22 +105,28 @@ RUN_ENV="XDG_RUNTIME_DIR=$RUN_HISN_RUNTIME XDG_STATE_HOME=$RUN_STATE"
 # the 108 limit. /tmp/wakwa-<8> (18 bytes) leaves it at 109, so the id is
 # capped at 6 chars. The measured-evidence base is /tmp itself (94 bytes):
 # on the testbed, under TMPDIR=/tmp the test sees 93–94-byte sockets and
-# PASSES (evidence, §10.1.4). /tmp/wakwa-<id> is a private, disposable
-# per-run dir (Go t.TempDir subdirs only, removed by a local trap with a
-# pattern guard below, and by the fallback path when the id would be too
-# long). It holds no hisn state (XDG_* envs keep hisn away) and is exempt
-# from the /home/valon/wakil containment rule for this one disposable dir.
-# Everything else Wakil creates stays under /home/valon/wakil/.
+# PASSES (evidence, §10.1.4).
+#
+# 0.8.21: the per-run dir lives at $WAKIL_HOME/tmp/wakwa-<6> instead of
+# /tmp/wakwa-<6>. /tmp on the testbed is a quota'd tmpfs exhausted by
+# other projects' trees (6.3/6.5 GB usrquota), which broke the G3 race
+# gate with "disk quota exceeded" on tempfile writes. $WAKIL_HOME/tmp
+# keeps the exact wakwa-<6> shape (cleanup guard, id scheme, uniqueness)
+# with a 26-byte base — safe now because since 0.8.15 the default kvr
+# socket is <runtime>/wakil-kvr/<16hex>.sock and TMPDIR shape no longer
+# reaches it (kvr_test.go:127 proves a long TMPDIR does not affect the
+# socket path); the remaining socket probe (control.sock) is under
+# XDG_RUNTIME_DIR, not TMPDIR. Harness location change only: same tests,
+# same flags, same timeouts.
 #
 # Uniqueness: TID is the last 6 chars of the dash-stripped run id (the
 # PID part), so it is per-run, not the YYYYMM prefix the earlier version
 # produced. The pattern guard in cleanup_run_tmp refuses any path not
-# matching /tmp/wakwa-<6-alnum> and refuses /tmp itself.
+# matching $WAKIL_HOME/tmp/wakwa-<6-alnum> (and the old /tmp/wakwa-*
+# shape is no longer created at all).
 TID="$(printf '%s' "$RUN_ID" | tr -d '-' | tail -c 6)"
-RUN_TMPDIR="/tmp/wakwa-$TID"
+RUN_TMPDIR="$WAKIL_HOME/tmp/wakwa-$TID"
 RUN_TMPDIR_PER_RUN="$WAKIL_HOME/t/$TID"
-# Fallback actually used in the measured evidence: plain /tmp (4 bytes).
-RUN_TMPDIR_FALLBACK="/tmp"
 
 red() { echo "remote_test: $*" >&2; }
 die() { red "error: $*"; exit 1; }
@@ -407,33 +415,39 @@ resolve_go() {
 }
 
 ensure_layout() {
-  # TMPDIR base (Block 3; §10.1.4 evidence): /tmp/wakwa-<6-char id>
-  # (16 bytes) is the default private base — the longest kvr socket
-  # under it is 107 bytes (fits under the 108 limit by 1). The
-  # fallback /tmp is used when the probe disagrees (e.g. a longer id).
-  # The per-run dir is created here and removed by the local cleanup
-  # trap. There is NO remote-side trap: an ssh command that exits
-  # immediately cannot leave a trap for later SSH sessions, and the
-  # disclosed ssh-drop protection does not exist. If the local ssh
-  # drops mid-test, the foreign TMPDIR orphans until the next run's
-  # prune_stale_t; that is disclosed, not hidden.
-  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
+  # TMPDIR base (0.8.21): $WAKIL_HOME/tmp/wakwa-<6-char id> — the per-run
+  # private base on the root filesystem (the /tmp tmpfs carries a per-user
+  # quota exhausted by other projects' trees; see the header note). The
+  # per-run dir is created here and removed by the local cleanup trap.
+  # There is NO remote-side trap: an ssh command that exits immediately
+  # cannot leave a trap for later SSH sessions, and the disclosed ssh-drop
+  # protection does not exist. If the local ssh drops mid-test, the foreign
+  # TMPDIR orphans until the next run's prune_stale_t; that is disclosed,
+  # not hidden.
+  $SSH "mkdir -p $WAKIL_HOME $WAKIL_GIT_REPO $WAKIL_BIN_DIR $WAKIL_CACHE_GOMOD $WAKIL_CACHE_GOBUILD $WAKIL_RUNS_DIR $WAKIL_HOME/tmp $RUN_TMPDIR_PER_RUN $RUN_TMPDIR && chmod 700 $WAKIL_HOME $WAKIL_HOME/tmp $RUN_TMPDIR_PER_RUN $RUN_TMPDIR 2>/dev/null || true"
 }
 
 cleanup_run_tmp() {
   # Remove this run's per-run TMPDIR — BUT ONLY if it matches the
-  # private pattern. NEVER remove /tmp itself or any path outside
-  # /tmp/wakwa-<6-alnum>. The remote trap set in ensure_layout covers
-  # the case where the local trap does not run (ssh dropped locally);
-  # this guard is the same check on the local side.
+  # private pattern. NEVER remove anything outside
+  # $WAKIL_HOME/tmp/wakwa-<6-alnum>. The remote trap set in ensure_layout
+  # covers the case where the local trap does not run (ssh dropped
+  # locally); this guard is the same check on the local side.
   case "$RUN_TMPDIR" in
-    /tmp/wakwa-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9])
+    "$WAKIL_HOME"/tmp/wakwa-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9])
       $SSH "chmod -R u+w $RUN_TMPDIR 2>/dev/null; rm -rf $RUN_TMPDIR" || true
       ;;
     *)
-      red "cleanup_run_tmp: refusing to remove non-private TMPDIR $RUN_TMPDIR (pattern mismatch or /tmp; a TMPDIR/wakwa dir created earlier may orphan — disclosed)"
+      red "cleanup_run_tmp: refusing to remove non-private TMPDIR $RUN_TMPDIR (pattern mismatch; a TMPDIR/wakwa dir created earlier may orphan — disclosed)"
       ;;
   esac
+}
+
+prune_stale_tmp() {
+  # Prune stale $WAKIL_HOME/tmp/wakwa-* dirs whose run dir
+  # (runs/<full-run-id>) no longer exists — same trailing-id rule as
+  # prune_stale_t. Never touches anything outside $WAKIL_HOME/tmp/wakwa-*.
+  $SSH "for d in $WAKIL_HOME/tmp/wakwa-*; do [ -e \"\$d\" ] || continue; id=\$(basename \"\$d\" | sed 's/^wakwa-//'); live=0; for r in $WAKIL_RUNS_DIR/*/; do [ -e \"\$r\" ] || continue; rid=\$(basename \"\$r\"); case \"\$rid\" in *\"\$id\") live=1; break;; esac; done; if [ \"\$live\" -ne 1 ]; then chmod -R u+w \"\$d\" 2>/dev/null; rm -rf \"\$d\"; echo \"pruned stale tmp: \$d\"; fi; done"
 }
 
 prune_stale_t() {
@@ -470,31 +484,33 @@ cache_trim() {
 }
 
 quota_gate() {
-  # Stop with a clear message below 3 GB free on /home/valon/wakil
+  # Stop with a clear message below 10 GB free on /home/valon/wakil
   # AND on /tmp (they are different filesystems on the testbed: root
   # 98G and a tmpfs with a per-user quota). Both checks use df's
   # filesystem availability; a per-user /tmp quota is not measured
   # by df — that gap is disclosed in §11 (open point), and the gate
   # is the filesystem-availability evidence available.
   #
-  # The /tmp sub-check is a 512 MB safety floor, not the 3 GB gate:
-  # /tmp is shared with other testbed users and the harness only
-  # needs its per-run /tmp/wakwa-<id> (a few MB). The 3 GB gate
-  # stays on /home/valon/wakil (the run tree, caches and checkouts).
+  # The /tmp sub-check is a 512 MB safety floor, not the 10 GB gate:
+  # /tmp is shared with other testbed users (and carries a per-user
+  # quota). Since 0.8.21 the harness's per-run temp dir lives under
+  # $WAKIL_HOME/tmp, so /tmp is no longer where the tests write; the
+  # floor only guards the host condition. The 10 GB gate stays on
+  # /home/valon/wakil (the run tree, caches and checkouts).
   # The gate is NOT lowered: WAKIL_QUOTA_MIN_BYTES (explicit manual
   # override, reported) exists for the operator only; gate runs never
   # set it. Instead cache_trim above trims the harness's own build
   # cache when it exceeds 4 GB, and reports the freed bytes. If the
   # floor still fails after trimming, stop and report.
   cache_trim
-  limit="${WAKIL_QUOTA_MIN_BYTES:-3221225472}"
+  limit="${WAKIL_QUOTA_MIN_BYTES:-10737418240}"
   if [ -n "${WAKIL_QUOTA_MIN_BYTES:-}" ]; then
     red "quota: WAKIL_QUOTA_MIN_BYTES override set to $limit (explicit manual use, reported — not a gate default)"
   fi
   avail="$($SSH "df --output=avail -B1 $WAKIL_HOME | tail -1" 2>/dev/null || true)"
   case "$avail" in ''|*[!0-9]*) die "quota check: could not read free space on $WAKIL_HOME" ;; esac
   if [ "$avail" -lt "$limit" ]; then
-    die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 3 GB gate); free space and re-run"
+    die "quota: only ${avail} bytes free on $WAKIL_HOME (below the 10 GB gate); free space and re-run"
   fi
   tmp_limit=536870912
   avail_tmp="$($SSH "df --output=avail -B1 /tmp | tail -1" 2>/dev/null || true)"
@@ -515,6 +531,7 @@ prune_runs() {
     red "pruned old run dir: $path"
   done
   prune_stale_t
+  prune_stale_tmp
 }
 
 remote_env() {
@@ -530,13 +547,12 @@ remote_env() {
   printf 'GOCACHE=%s GOMODCACHE=%s GOTOOLCHAIN=auto CGO_ENABLED=1 ' "$WAKIL_CACHE_GOBUILD" "$WAKIL_CACHE_GOMOD"
   printf '%s ' "$RUN_ENV"
   printf 'WAKIL_HISN_BIN=%s ' "$WAKIL_BIN"
-  # TMPDIR: /tmp/wakwa-<6-char> per-run dir (Block 1) + the shared
-  # GOMODCACHE/GOCACHE. t.TempDir()-allocated unix-socket tests
+  # TMPDIR: $WAKIL_HOME/tmp/wakwa-<6-char> per-run dir (0.8.21) + the
+  # shared GOMODCACHE/GOCACHE. t.TempDir()-allocated unix-socket tests
   # (kvr_test.go) bind under the runtime dir since 0.8.15 (kvr socket
   # headroom under <runtime>/wakil-kvr/), so TMPDIR shape is no longer
-  # the socket-length bottleneck; the 6-char id keeps <TMPDIR>/<test>/
-  # <sub>/ws/.wakil/kvr-*.sock under 108 for the legacy project-declared
-  # socket path (src/session.rs:401).
+  # the socket-length bottleneck: the 26-byte base only ever made the
+  # OLD <TMPDIR>/<test>/<sub>/ws/.wakil/kvr-*.sock layout exceed 108.
   printf 'WAKIL_HISN_REQUIRE=1 TMPDIR=%s ' "$RUN_TMPDIR"
   # WAKIL_BROWSER_LIVE is NOT set here: remote_env feeds hisn-it and
   # host-verify as well as go-test, so an ambient opt-in would start a

@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Upgrading from 0.8.20, in short (details below):
+
+- **GPU usable for real: pinned ROCm sandbox image.** `hisn.gpu` in
+  `.wakil/sandbox.json` gains `"image": "rocm"` — a NAME only (never a
+  reference or digest; anything else is refused at parse). It resolves,
+  host-side only, to a hisn rootfs store entry whose tarball sha256 is
+  compiled into this binary; the first GPU start after approval downloads
+  the pinned tarball from the release, verifies the digest, and imports
+  it. **Re-approve GPU after upgrade**: the image is part of the
+  canonical GPU approval form (`vendor|image|nodes…`), so an existing
+  approval for the imageless config (or for a different image) fails
+  closed. Dev builds (no compiled-in digest) refuse `image: "rocm"`;
+  arm64 refuses it (ROcm is amd64-only). The ROCm image is ROCm 10.2.0
+  (gfx1100 supported), minimal runtime only — no math stack, no SDK —
+  plus the `gpu-probe` HIP binary.
+- **An approved GPU no longer needs `risk_ack: "kernel-surface"`.** The
+  effective GPU approval covers the kernel-surface risk of the GPU
+  capability; every other risk still demands its own ack, and a GPU
+  capability without an approved GPU is refused outright.
+- **`XDG_CONFIG_HOME` is respected for the config file.** Order:
+  `WAKIL_CONFIG` → `$XDG_CONFIG_HOME/wakil/config.json` →
+  `~/.config/wakil/config.json`. When a config exists at the old path but
+  XDG_CONFIG_HOME points elsewhere, Wakil keeps using the old file and
+  tells you once (it never moves your config silently).
+
+### Added
+
+- **ROCm sandbox-image variant.** `Dockerfile.rocm` builds
+  `ghcr.io/treeol/wakil-sandbox-rocm` on top of the digest-pinned sandbox
+  image: ROCm runtime copied from the digest-pinned
+  `rocm/dev-ubuntu-22.04:10.2.0-full` image (source: AMD's official Docker
+  Hub image, pinned by digest, fetched 2026-12-03) and `gpu-probe`
+  (HIP vector-add, compiled at build time from `scripts/gpu-probe/`). The
+  release workflow exports the rootfs tarball
+  (`wakil-sandbox-rocm-<tag>-linux-amd64.tar.gz`), publishes it as a
+  release asset, and compiles its sha256 into the binary as the single
+  runtime pin (`wakil version` prints it on amd64). `docs/gpu.md` has
+  the working setup and the "How to use the GPU in Wakil" section.
+- **`gpu.image` in the GPU canonical form + validation.** Name-only
+  values (`""`, `"rocm"`); Parse rejects image combined with
+  `hisn.rootfs`/`hisn.profile` before the trust prompt; the trust Summary
+  names the image.
+
+### Fixed
+
+- **F1 double gate.** `checkAck` waives the `kernel-surface` ack for the
+  `gpu:rocm` capability when the effective surface carries an approved
+  GPU (bidirectional: a `gpu:rocm` capability without one is a hard
+  refusal no ack satisfies); the multi-risk recomputation covers the
+  remaining capabilities (`[limits]`, `host-exec`, …). `verifyRisk`
+  post-start parity and trust/bootstrap GPU-only behavior are covered by
+  tests through `Open()`/`plan()` with a real GPU surface.
+- **F3 `XDG_CONFIG_HOME`.** `defaultConfigPath` order fixed, with the
+  one-time moved-config notice and never-silently-switch-away semantics
+  (`resolveXDGConfigPath`).
+
+No configuration key was added or removed. `MinHisnVersion` stays 0.6.7.
+
 ## [0.8.20] - (unreleased yet)
 
 Upgrading from 0.8.19, in short (details below):
