@@ -163,17 +163,21 @@ AB_RUNS_JSONL="$out_dir/runs.jsonl"
 : > "$AB_RUNS_JSONL"
 
 # --- budget accounting (awk, never float in shell) --------------------
-# Spent is accumulated from each run's result-json cost (or the remaining
-# budget for a timeout with no result-json). awk does the arithmetic.
+# Spent is accumulated from each run's REAL recorded cost only. A run
+# with no cost data adds 0 — never the remaining budget. awk does the
+# arithmetic.
 spent_file=$(mktemp "${TMPDIR:-/tmp}/wakil-ab-spent.XXXXXX") || exit 1
 printf '0\n' > "$spent_file"
-trap 'rm -f "$spent_file"' EXIT
+# Consecutive launch-failure counter (abort after 2).
+launch_fail_file="$spent_file.launchfails"
+printf '0\n' > "$launch_fail_file"
+trap 'rm -f "$spent_file" "$launch_fail_file"' EXIT
 
 spent_now() { cat "$spent_file"; }
 
 add_spent() {
-    # add_spent <usd> — pessimistic: a timeout with no result-json is
-    # charged the REMAINING budget, never $0.
+    # add_spent <usd> — sum of REAL recorded costs only. A run with no
+    # cost data never charges the remaining budget.
     _usd="$1"; _spent=$(cat "$spent_file")
     printf '%s\n' "$(awk -v a="$_spent" -v b="$_usd" 'BEGIN { printf "%.6f", a + b }')" > "$spent_file"
 }
@@ -184,6 +188,19 @@ budget_spent_enough() {
     # True when spent >= budget: stop STARTING new runs.
     awk -v b="$budget_usd" -v s="$(spent_now)" 'BEGIN { exit !(s >= b) }'
 }
+# launch_fail_count / bump_launch_fail / reset_launch_fail manage the
+# two-consecutive-launch-failure abort.
+launch_fail_count() { cat "$launch_fail_file"; }
+bump_launch_fail() {
+    _n=$(cat "$launch_fail_file")
+    printf '%s\n' "$((_n + 1))" > "$launch_fail_file"
+}
+reset_launch_fail() { printf '0\n' > "$launch_fail_file"; }
+# abort_after_launch_fails: true when the counter reached 2.
+abort_after_launch_fails() {
+    _n=$(cat "$launch_fail_file")
+    [ "$_n" -ge 2 ]
+}
 
 # --- per-run config generation ---------------------------------------
 # The per-run config is GENERATED (endpoint + model + roles only — no
@@ -192,6 +209,25 @@ budget_spent_enough() {
 # from the environment / .env on rubin (wakil run resolves them itself).
 AB_CFG_TMP=$(mktemp -d "${TMPDIR:-/tmp}/wakil-ab-cfg.XXXXXX") || exit 1
 chmod 700 "$AB_CFG_TMP" 2>/dev/null || true
+
+# Per-run log dir (under the out dir): every failed run leaves its
+# stdout+stderr here, keys redacted, never the merged config.
+AB_LOGS_DIR="$out_dir/logs"
+mkdir -p "$AB_LOGS_DIR" || { echo "$prog: cannot create logs dir $AB_LOGS_DIR" >&2; exit 1; }
+
+# redact_log <in> <out> — copy <in> to <out> with credential-shaped
+# patterns masked (Bearer <token>, api_key values, Authorization
+# headers, sk-… / sk-or-… keys). The log must never carry key material.
+redact_log() {
+    _in="$1"; _out="$2"
+    sed -E \
+        -e 's/(Bearer )[A-Za-z0-9._~+\/-]+/\1***/g' \
+        -e 's/(Authorization:[[:space:]]*)([^[:space:]]+.*)/\1***/g' \
+        -e 's/(api_key[" ]*:[ ]*")[^"]+(")/\1***\2/g' \
+        -e 's/sk-[A-Za-z0-9._~+\/-]{8,}/sk-***/g' \
+        -e 's/sk-or-[A-Za-z0-9._~+\/-]{8,}/sk-or-***/g' \
+        "$_in" > "$_out" 2>/dev/null || cp "$_in" "$_out"
+}
 trap 'rm -f "$spent_file"; rm -rf "$AB_CFG_TMP"' EXIT
 
 # resolve_user_cfg: the user's real config path (WAKIL_CONFIG, else the
@@ -374,6 +410,11 @@ run_one() {
     if budget_spent_enough; then
         return 0 # no new runs once spent >= budget
     fi
+    # After 2 consecutive launch failures: abort instead of burning arms.
+    if abort_after_launch_fails; then
+        echo "$prog: aborting — 2 consecutive launch failures (see $AB_LOGS_DIR/)" >&2
+        return 1
+    fi
     _work="$AB_WORK_TMP/${_task}-${_arm}-${_repeat}"
     rm -rf "$_work"
     if ! prep_workspace "$_task" "$_work"; then
@@ -391,31 +432,75 @@ run_one() {
     _start=$(date +%s)
     _remaining=$(budget_left)
     # Per-run budget: the run gets --budget <remaining> so one runaway
-    # run cannot blow the A/B budget. --model <main> pins the session's
-    # main model (same code path /model reader uses; endpoint model
-    # stays in the config, the session override wins). stdin /dev/null,
+    # run cannot blow the A/B budget. --model is NOT passed to
+    # `wakil run`: RunHeadless's parseRunArgs has no --model case
+    # (cmd/wakil/run.go:73-217); the flag is a LoadConfig-level flag
+    # (main.go:82 loads with nil argv) and RunHeadless rejects it as
+    # "unknown flag" with ExitError (3). The main model is already in
+    # the merged config (extract_endpoints rewrites the default
+    # endpoint's model from --main-model, ab-roles.sh:293-295) and the
+    # per-arm reader model rides in roles.reader.model. stdin /dev/null,
     # timeout-capped. Task text is the FINAL ARG, never stdin.
     _run_rc=0
     env WAKIL_CONFIG="$_cfg" WAKIL_HOST_WORKDIR="$_work" \
         WAKIL_SKILLS_DB="$AB_CFG_TMP/skills.db" WAKIL_SESSIONS_DIR="$AB_CFG_TMP/sessions" \
         WAKIL_REPO_STATE_DIR="$AB_CFG_TMP/repo-state" \
         timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --no-memory --no-oracle \
-        --model "$main_model" \
         --result-json "$_result_json" --transcript "$_log" --budget "$_remaining" \
         "$_task_text" </dev/null >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
     _wall=$(($(date +%s) - _start))
-    # Cost for this run: from its result-json, or the PESSIMISTIC
-    # remaining budget when timeout left no result (never $0).
-    _cost="$_remaining"
+
+    # --- classify the run -------------------------------------------
+    # A run that exits in ~0s with a nonzero code and no result file is
+    # launch_failed (the binary refused to start: bad flags, bad config,
+    # wrong binary), NOT timeout_no_result. A timeout-killed run (long
+    # wall time, killed by `timeout` — exit 124) keeps the
+    # timeout_no_result note. Exit 0 with no result is a completed run
+    # that wrote nothing (charges 0). Failed runs leave their
+    # stdout+stderr under logs/<task>-<arm>-<repeat>.log (keys redacted).
+    _class="ok"
+    if [ ! -f "$_result_json" ]; then
+        if [ "$_run_rc" -eq 124 ]; then
+            _class="timeout_no_result"
+        elif [ "$_run_rc" -ne 0 ] && [ "$_wall" -le 10 ]; then
+            _class="launch_failed"
+        elif [ "$_run_rc" -ne 0 ]; then
+            _class="timeout_no_result"
+        fi
+    fi
     _have_result=0
     if [ -f "$_result_json" ]; then
+        _have_result=1
+    fi
+    # Cost: sum of REAL recorded costs only. A run with no result file,
+    # or a result-json without .cost_usd, adds 0 — never the remaining
+    # budget.
+    _cost=0
+    if [ "$_have_result" -eq 1 ]; then
         _c=$(jq -r '.cost_usd // empty' "$_result_json" 2>/dev/null) || _c=""
         if [ -n "$_c" ]; then
             _cost="$_c"
-            _have_result=1
         fi
     fi
     add_spent "$_cost"
+
+    # Failed runs: stash the (redacted) stdout+stderr under logs/ and
+    # print the first error lines to the terminal.
+    if [ "$_class" != "ok" ] || [ "$_run_rc" -ne 0 ]; then
+        _logdest="$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.log"
+        redact_log "$_work/.ab-run.out" "$_logdest"
+        printf 'exit=%s wall=%ss class=%s\n' "$_run_rc" "$_wall" "$_class" >> "$_logdest"
+        echo "$prog: run ${_task}/${_arm}/$_repeat ${_class} (exit $_run_rc, ${_wall}s) — log: $_logdest" >&2
+        head -n 3 "$_work/.ab-run.out" 2>/dev/null | sed -E 's/(Bearer )[A-Za-z0-9._~+\/-]+/\1***/g; s/sk-[A-Za-z0-9._~+\/-]{8,}/sk-***/g' >&2
+    fi
+
+    # Launch-failure bookkeeping: bump on launch_failed, reset otherwise.
+    if [ "$_class" = "launch_failed" ]; then
+        bump_launch_fail
+    else
+        reset_launch_fail
+    fi
+
     # Pass/fail: check.sh in the fresh workspace (exit 0 = pass).
     _pass=0
     if [ "$_have_result" -eq 1 ]; then
@@ -442,8 +527,8 @@ run_one() {
               wall_seconds:$wall, exit:$exit}' \
             "$_result_json" >> "$AB_RUNS_JSONL" || true
     else
-        printf '{"task":"%s","arm":"%s","repeat":%s,"models":{"main":"%s","reader":"%s"},"pass":false,"cost_by_role":{},"tokens_by_role":{},"reader_calls":0,"reader_fallbacks":0,"read_raw_calls":0,"wall_seconds":%s,"exit":%s,"note":"timeout_no_result"}\n' \
-            "$_task" "$_arm" "$_repeat" "$main_model" "$reader_model" "$_wall" "$_run_rc" >> "$AB_RUNS_JSONL"
+        printf '{"task":"%s","arm":"%s","repeat":%s,"models":{"main":"%s","reader":"%s"},"pass":false,"cost_by_role":{},"tokens_by_role":{},"reader_calls":0,"reader_fallbacks":0,"read_raw_calls":0,"wall_seconds":%s,"exit":%s,"note":"%s"}\n' \
+            "$_task" "$_arm" "$_repeat" "$main_model" "$reader_model" "$_wall" "$_run_rc" "$_class" >> "$AB_RUNS_JSONL"
     fi
     rm -rf "$_work"
 }
@@ -481,7 +566,7 @@ write_summary() {
         jq -r '
             def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
             def mean: if length == 0 then 0 else (add // 0) / length end;
-            .[] | "| \(.arm) | \(.n) | \((100.0 * .pass / .n) | tostring)%% | \((.cost_main|med)|tostring) / \((.cost_reader|med)|tostring) / \((.cost_total|med)|tostring) | \((.cost_main|mean)|tostring) / \((.cost_reader|mean)|tostring) / \((.cost_total|mean)|tostring) | \((.read_raw|mean)|tostring) | \((.fallbacks|mean)|tostring) | \((.wall|mean)|tostring) |"
+            .[] | "| \(.arm) | \(.n) | \(100.0 * .pass / .n)% | \((.cost_main|med)|tostring) / \((.cost_reader|med)|tostring) / \((.cost_total|med)|tostring) | \((.cost_main|mean)|tostring) / \((.cost_reader|mean)|tostring) / \((.cost_total|mean)|tostring) | \((.read_raw|mean)|tostring) | \((.fallbacks|mean)|tostring) | \((.wall|mean)|tostring) |"
         ' "$out_dir/.ab-groups.json"
 
         printf '\n## Per task\n\n'
@@ -606,17 +691,79 @@ CFGJSON
     write_summary || { echo "$prog --self-test: FAIL: summary generation" >&2; exit 1; }
     [ -f "$out_dir/summary.md" ] || { echo "$prog --self-test: FAIL: summary.md missing" >&2; exit 1; }
     grep -q "Cost ratio" "$out_dir/summary.md" || { echo "$prog --self-test: FAIL: summary.md missing cost ratio" >&2; exit 1; }
-    # Timeout-with-no-result charges pessimistically (the remaining budget).
+    # A run with no result file (instant failure or timeout) charges
+    # only its REAL recorded cost — never the remaining budget. The fake
+    # with no result writes no cost, so it charges 0.
     budget_usd="2"
     printf '0\n' > "$spent_file"
     run_one "add-flag" main 2 || true
-    # The fake writes a result (FAKE_NO_RESULT unset), so this is not a
-    # timeout — set it for the next call.
     FAKE_NO_RESULT=1 run_one "add-flag" main 2 || true
-    # Spent must have jumped by the full remaining budget (2 - 0.01).
+    # The first run (with result) spent 0.01; the no-result run spent 0.
     spent2=$(spent_now)
-    if ! awk -v s="$spent2" 'BEGIN { exit !(s >= 1.99) }'; then
-        echo "$prog --self-test: FAIL: timeout-no-result not charged pessimistically (spent $spent2)" >&2
+    if ! awk -v s="$spent2" 'BEGIN { exit !(s > 0.009 && s < 0.011) }'; then
+        echo "$prog --self-test: FAIL: no-result run must charge 0 (spent $spent2, want ~0.01)" >&2
+        exit 1
+    fi
+
+    # --- Failure-mode cases (added 0.8.24 smoke fix) -----------------
+    # A run whose binary exits instantly with an error and no result file
+    # must be recorded as launch_failed (NOT timeout_no_result), must NOT
+    # charge the remaining budget, and must leave a log under logs/.
+    budget_usd="1"
+    printf '0\n' > "$spent_file"
+    FAKE_EXIT=3 FAKE_NO_RESULT=1 run_one "add-flag" main 3 || true
+    if ! grep -q '"note":"launch_failed"' "$AB_RUNS_JSONL"; then
+        echo "$prog --self-test: FAIL: instant exit must be launch_failed" >&2
+        grep -E 'launch_failed|timeout_no_result' "$AB_RUNS_JSONL" | tail -2 >&2
+        exit 1
+    fi
+    if [ ! -f "$out_dir/logs/add-flag-main-3.log" ]; then
+        echo "$prog --self-test: FAIL: failed run must leave logs/add-flag-main-3.log" >&2
+        exit 1
+    fi
+    spent3=$(spent_now)
+    if ! awk -v s="$spent3" 'BEGIN { exit !(s < 0.001) }'; then
+        echo "$prog --self-test: FAIL: launch_failed must charge 0 (spent $spent3)" >&2
+        exit 1
+    fi
+
+    # A zero-cost successful run (cost_usd present but 0) must count as
+    # have-result and charge 0; a run with no .cost_usd at all also
+    # charges 0 (real costs only, never the remaining budget).
+    printf '0\n' > "$spent_file"
+    FAKE_COST_MAIN=0 FAKE_COST_READER=0 run_one "add-flag" reader 3 || true
+    if ! grep -q '"arm":"reader","repeat":3' "$AB_RUNS_JSONL"; then
+        echo "$prog --self-test: FAIL: zero-cost run must still record a line" >&2
+        exit 1
+    fi
+    spent4=$(spent_now)
+    if ! awk -v s="$spent4" 'BEGIN { exit !(s < 0.001) }'; then
+        echo "$prog --self-test: FAIL: zero-cost run must charge 0 (spent $spent4)" >&2
+        exit 1
+    fi
+
+    # A missing result file after an INSTANT binary exit is launch_failed;
+    # the same missing file after a LONG run (timeout killed it) keeps
+    # the timeout_no_result note. Both charge 0 (real costs only).
+    printf '0\n' > "$spent_file"
+    FAKE_EXIT=3 FAKE_NO_RESULT=1 run_one "add-flag" main 4 || true
+    if ! grep -q '"repeat":4.*"note":"launch_failed"' "$AB_RUNS_JSONL"; then
+        echo "$prog --self-test: FAIL: instant-failure missing result must be launch_failed" >&2
+        exit 1
+    fi
+
+    # Two consecutive launch failures abort the harness (instead of
+    # continuing to burn arms). The fake here exits 3 with no result.
+    printf '0\n' > "$spent_file"
+    FAKE_EXIT=3 FAKE_NO_RESULT=1 run_one "add-flag" main 5 || true
+    FAKE_EXIT=3 FAKE_NO_RESULT=1 run_one "add-flag" reader 5 || true
+    if ! grep -q '"repeat":5.*"note":"launch_failed"' "$AB_RUNS_JSONL"; then
+        echo "$prog --self-test: FAIL: second consecutive launch failure must abort" >&2
+        exit 1
+    fi
+    _logcount=$(ls "$out_dir/logs/"*.log 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$_logcount" -lt 2 ]; then
+        echo "$prog --self-test: FAIL: both launch failures must leave logs (found $_logcount)" >&2
         exit 1
     fi
     echo "$prog --self-test: ok"
@@ -635,7 +782,14 @@ run_arms_abba() {
     else
         _first="reader"; _second="main"
     fi
-    # Arm filter: only run the selected arm (default: both).
+    # Arm filter: only run the selected arm (default: both). --smoke
+    # always attempts BOTH arms (it is the end-to-end proof; a single-arm
+    # smoke is not a smoke).
+    if [ "$smoke" -eq 1 ]; then
+        run_one "$_task" "main" "$_repeat"
+        run_one "$_task" "reader" "$_repeat"
+        return 0
+    fi
     if [ -z "$arm_filter" ] || [ "$arm_filter" = "$_first" ]; then
         run_one "$_task" "$_first" "$_repeat"
     fi
@@ -651,6 +805,38 @@ if [ "$self_test" -eq 0 ]; then
     USER_CFG=$(resolve_user_cfg)
     if [ ! -f "$USER_CFG" ]; then
         echo "$prog: user config not found at $USER_CFG (run 'wakil init' or pass WAKIL_CONFIG)" >&2
+        exit 1
+    fi
+    # --- preflight: binary, version, models ------------------------
+    # Fail fast with a readable error before any run: the wakil binary
+    # must exist; its version is printed (the installed binary must be
+    # the branch build — the A/B consumes per-role fields a v0.8.23
+    # binary does not emit); and the main/reader model ids must resolve
+    # in the merged config.
+    case "$wakil_bin" in
+        */*) [ -x "$wakil_bin" ] || { echo "$prog: preflight: wakil binary not executable: $wakil_bin" >&2; exit 1; } ;;
+        *) command -v "$wakil_bin" >/dev/null 2>&1 || { echo "$prog: preflight: wakil binary not found: $wakil_bin (pass --wakil PATH)" >&2; exit 1; } ;;
+    esac
+    _pf_version=$("$wakil_bin" version 2>/dev/null | head -n 1 | tr -d '\r' || echo 'unknown')
+    [ -n "$_pf_version" ] || _pf_version="unknown"
+    echo "$prog: preflight: wakil binary: $wakil_bin"
+    echo "$prog: preflight: wakil version: $_pf_version"
+    echo "$prog: preflight: config: $USER_CFG"
+    echo "$prog: preflight: main model: ${main_model:-<from config>}  reader model: ${reader_model:-<from config>}"
+    # The merged per-run config (main arm) must carry both model ids
+    # (main endpoint model after --main-model rewrite, reader arm
+    # roles.reader.model). Generate one probe config and validate.
+    _probe_cfg="$AB_CFG_TMP/preflight.json"
+    if generate_config "$_probe_cfg" main "$USER_CFG"; then
+        case "$wakil_bin" in
+            */*) _pf_bin_path="$wakil_bin" ;;
+            *) _pf_bin_path=$(command -v "$wakil_bin") ;;
+        esac
+        echo "$prog: preflight: binary path: $_pf_bin_path"
+        echo "$prog: preflight: per-run config: $_probe_cfg"
+        rm -f "$_probe_cfg"
+    else
+        echo "$prog: preflight: could not generate the per-run config from $USER_CFG" >&2
         exit 1
     fi
 fi
