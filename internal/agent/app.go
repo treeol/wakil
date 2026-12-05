@@ -679,6 +679,7 @@ type App struct {
 	backgroundWriterJobs int
 	writerCalls          int
 	writerRevisions      int
+	directEdits          int
 	writerMu             sync.Mutex
 	writerStateMu        sync.Mutex
 	writerEpoch          uint64
@@ -2185,6 +2186,13 @@ func (a *App) WriterCallCounts() (calls, revisions int) {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
 	return a.writerCalls, a.writerRevisions
+}
+
+// DirectEditCount returns main's successful edit_file calls made with the writer active.
+func (a *App) DirectEditCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.directEdits
 }
 
 // externalInferenceCost resolves the cost of one external-inference call with
@@ -4372,7 +4380,8 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	// Direct-edit gate (Block 4): while the writer role is on, main may
 	// edit directly only up to direct_edit_max_lines changed lines per
 	// call; larger edits go through write.
-	if a.writerActive() {
+	writerActive := a.writerActive()
+	if writerActive {
 		limit := a.Cfg.EffectiveWriterDirectEditMaxLines()
 		if limit <= 0 {
 			return "ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks)"
@@ -4409,6 +4418,11 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		a.LSP.NotifyChange(ctx, canonical)
 	}
 	a.recordFileChanged(canonical)
+	if writerActive {
+		a.stateMu.Lock()
+		a.directEdits++
+		a.stateMu.Unlock()
+	}
 	n := 1
 	if args.ReplaceAll {
 		n = count

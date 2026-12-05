@@ -71,9 +71,23 @@ func TestDirectEdit_SmallEditDiffServeAndLargeRejection(t *testing.T) {
 
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "fix hello then tweak", false, HeadlessOptions{Auto: true}, &out)
+	resultPath := filepath.Join(t.TempDir(), "result.json")
+	code := RunHeadlessApp(context.Background(), app, "fix hello then tweak", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	raw, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metrics struct {
+		DirectEdits int `json:"direct_edits"`
+	}
+	if err := json.Unmarshal(raw, &metrics); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.DirectEdits != 1 {
+		t.Errorf("direct_edits = %d, want 1 successful main edit (rejected edit excluded)", metrics.DirectEdits)
 	}
 	if len(mainReqs) < 5 {
 		t.Fatalf("mainReqs=%d, want >= 5", len(mainReqs))

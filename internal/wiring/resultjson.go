@@ -72,6 +72,7 @@ type ResultJSON struct {
 	WriterCalls          *int `json:"writer_calls,omitempty"`
 	BackgroundWriterJobs *int `json:"background_writer_jobs,omitempty"`
 	WriterRevisions      *int `json:"writer_revisions,omitempty"`
+	DirectEdits          int  `json:"direct_edits,omitempty"`
 	// ReaderToolsResolved is the condensation allowlist the binary
 	// actually used (the resolved default when roles.reader.tools is
 	// unset) — never the raw config value, so "null" never reads as "no
@@ -235,6 +236,7 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 			if rc := app.ReadRawCallCount(); rc > 0 {
 				res.ReadRawCalls = &rc
 			}
+			res.DirectEdits = app.DirectEditCount()
 			if n := app.BackgroundWriterJobs(); n > 0 {
 				res.BackgroundWriterJobs = &n
 			}

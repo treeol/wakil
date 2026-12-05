@@ -2,26 +2,26 @@
 # ab-roles.sh — A/B harness for the model roles (0.8.24, Block 4).
 #
 # Runs headless Wakil sessions (wakil run --auto) over bench/tasks/ in
-# two arms — main (reader off) and reader (reader on) — interleaved ABBA
-# so time/provider drift hits both arms equally, and compares median/mean
-# cost split by role, pass rate, read_raw calls, fallbacks and wall time.
+# four arms — main, reader, writer, reader+writer — reversing the order
+# on alternate repeats. Compares per-role cost, pass rate, and tool metrics.
 #
 # Usage:
-#   scripts/ab-roles.sh --budget <USD> [--main-model M] [--reader-model M]
-#                       [--repeats N] [--tasks a,b,...] [--arm main|reader]
+#   scripts/ab-roles.sh --budget <USD> [--main-model M] [--reader-model M] [--writer-model M]
+#                       [--reader-endpoint NAME] [--writer-endpoint NAME]
+#                       [--repeats N] [--tasks a,b,...] [--arm main|reader|writer|reader+writer]
 #                       [--timeout SECONDS] [--wakil PATH] [--out DIR]
 #                       [--smoke] [--self-test]
 #
 # --budget is REQUIRED (no default): a run that would breach it is never
 # started. Spent is the sum of REAL recorded costs only (a run with no
-# cost data adds 0, never the remaining budget). --smoke: reader-smoke and reader-file-smoke
-# (one large eligible main-agent tool result), 1 repeat, both arms.
+# cost data adds 0, never the remaining budget). --smoke: both reader
+# fixtures and the writer fixture, one repeat across all four arms.
 # --self-test: the whole script against
 # a fake wakil binary (no keys, no models).
 #
 # The per-run config preserves endpoint configuration and pricing, and
 # pins stock hisn and signing off. Child processes start with a clean
-# environment plus the selected endpoint's credential variables only.
+# environment plus credential variables for the endpoints used by that arm.
 # See docs/roles-reader.md for credential sources and precedence.
 # The harness never acknowledges a risk or writes an approval store.
 #
@@ -32,8 +32,9 @@ prog="${prog:="${0##*/}"}"
 
 usage() {
     cat <<USAGE
-usage: $prog --budget <USD> [--main-model M] [--reader-model M]
-             [--repeats N] [--tasks a,b,...] [--arm main|reader]
+usage: $prog --budget <USD> [--main-model M] [--reader-model M] [--writer-model M]
+             [--reader-endpoint NAME] [--writer-endpoint NAME]
+             [--repeats N] [--tasks a,b,...] [--arm main|reader|writer|reader+writer]
              [--timeout SECONDS] [--wakil PATH] [--out DIR]
              [--smoke] [--self-test]
 USAGE
@@ -42,7 +43,7 @@ USAGE
 
 # External programs this script calls (shell builtins not listed). The
 # self-test's fake-wakil PATH is built from this list (tool_dir pattern).
-harness_tools="awk basename cat chmod cp date dirname env find git grep head jq mkdir mktemp mv python3 rm sed sh sort tail timeout tr"
+harness_tools="awk basename cat chmod cp date dirname env find git grep head jq ls mkdir mktemp mv python3 rm sed sh sort tail timeout tr wc"
 
 # Checked before anything else, with shell builtins only (command -v).
 missing_tools=""
@@ -59,6 +60,10 @@ unset _t
 budget_usd=""
 main_model=""
 reader_model=""
+writer_model=""
+reader_endpoint=""
+writer_endpoint=""
+ARM_ORDER="main reader writer reader+writer"
 repeats=3
 tasks_list=""
 arm_filter=""
@@ -76,6 +81,9 @@ while [ $# -gt 0 ]; do
         --budget) shift; [ $# -gt 0 ] || usage; budget_usd="$1" ;;
         --main-model) shift; [ $# -gt 0 ] || usage; main_model="$1" ;;
         --reader-model) shift; [ $# -gt 0 ] || usage; reader_model="$1" ;;
+        --writer-model) shift; [ $# -gt 0 ] || usage; writer_model="$1" ;;
+        --reader-endpoint) shift; [ $# -gt 0 ] || usage; reader_endpoint="$1" ;;
+        --writer-endpoint) shift; [ $# -gt 0 ] || usage; writer_endpoint="$1" ;;
         --reader-threshold) shift; [ $# -gt 0 ] || usage; reader_threshold="$1" ;;
         --reader-timeout) shift; [ $# -gt 0 ] || usage; reader_timeout_s="$1" ;;
         --repeats) shift; [ $# -gt 0 ] || usage; repeats="$1" ;;
@@ -86,23 +94,21 @@ while [ $# -gt 0 ]; do
         --out) shift; [ $# -gt 0 ] || usage; out_dir="$1" ;;
         --smoke) smoke=1 ;;
         --self-test) self_test=1 ;;
-        --arm=reader+writer) echo "$prog: writer role is not implemented yet — arm 'reader+writer' refused" >&2; exit 2 ;;
+        --arm=*) arm_filter=${1#--arm=} ;;
         *) echo "$prog: unknown argument: $1" >&2; usage ;;
     esac
     shift
 done
 
 case "$arm_filter" in
-    ""|main|reader) ;;
-    reader+writer) echo "$prog: writer role is not implemented yet — arm 'reader+writer' refused" >&2; exit 2 ;;
-    *) echo "$prog: --arm must be main|reader (reader+writer is reserved), got '$arm_filter'" >&2; exit 2 ;;
+    ""|main|reader|writer|reader+writer) ;;
+    *) echo "$prog: --arm must be main|reader|writer|reader+writer" >&2; exit 2 ;;
 esac
 
 if [ "$self_test" -eq 1 ]; then
     # --self-test never needs a budget or models: it builds a fake wakil
     # binary and exercises the script's shapes (exit codes, result-json,
-    # summary generation) without any keys or model calls. It also
-    # exercises the reader+writer refusal.
+    # summary generation) without real credentials or model calls.
     if [ -n "$budget_usd" ]; then
         echo "$prog: --self-test does not need --budget (fake wakil: no spend)" >&2
         budget_usd=""
@@ -154,7 +160,7 @@ unset _t
 
 SMOKE_TASKS="reader-smoke reader-file-smoke"
 if [ "$smoke" -eq 1 ]; then
-    AB_TASKS=$SMOKE_TASKS
+    AB_TASKS="$SMOKE_TASKS writer-smoke"
     repeats=1
 fi
 
@@ -169,7 +175,7 @@ for _limit in "$check_timeout" "$kill_grace"; do
     case "$_limit" in ''|*[!0-9]*) echo "$prog: invalid bench hook timeout" >&2; exit 2 ;; esac
     [ "$_limit" -gt 0 ] || { echo "$prog: bench hook timeout must be positive" >&2; exit 2; }
 done
-if [ "$self_test" -eq 1 ]; then tasks="add-flag $SMOKE_TASKS"; fi
+if [ "$self_test" -eq 1 ]; then tasks="add-flag $SMOKE_TASKS writer-smoke"; fi
 # shellcheck source=bench/lib/task-hooks.sh
 . "$repo_root/bench/lib/task-hooks.sh"
 resolve_go || exit 1
@@ -289,7 +295,8 @@ base_config() {
     fi
     jq '{endpoints: (.endpoints // {}), default_endpoint: (.default_endpoint // ""),
          costs: (.costs // {}), external_backends: (.external_backends // []),
-         roles: {reader: {model: (.roles.reader.model // ""), tools: .roles.reader.tools}},
+         roles: {reader: (.roles.reader // {} | {model, endpoint, tools}),
+                 writer: (.roles.writer // {} | {model, endpoint})},
          ssh_signing: "off", sandbox: {backend: "hisn"}}' "$_f" || return 1
 }
 
@@ -317,19 +324,25 @@ cfg, work, home, source, cwd, *command = sys.argv[1:]
 with open(cfg, encoding="utf-8") as f:
     config = json.load(f)
 endpoints = config["endpoints"]
-endpoint = endpoints.get(config["default_endpoint"] or next(iter(endpoints), ""), {})
-requested = endpoint.get("api_key_env") or ""
-if endpoint.get("auth_header"):
-    names = set()
-elif requested:
+active = config["default_endpoint"]
+selected = {active}
+selected.update(role["endpoint"] for role in config["roles"].values() if role.get("endpoint"))
+selected_endpoints = [endpoints[name] for name in sorted(selected)]
+names = set()
+for endpoint in selected_endpoints:
+    if endpoint.get("auth_header"):
+        continue
+    requested = endpoint.get("api_key_env") or ""
+    if not requested:
+        if endpoint is endpoints[active]:
+            names.update({"ILM_API_KEY", "WAKIL_API_KEY"})
+        continue
     # A configurable name must not double as a process, sandbox, or tool setting.
     if (requested not in {"WAKIL_API_KEY", "ILM_API_KEY"}
             and (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*_(?:API_KEY|KEY|TOKEN|SECRET)", requested)
                  or requested.startswith(("WAKIL_", "ILM_", "LD_", "DYLD_", "PYTHON", "GIT_", "HISN_", "BASH_")))):
         sys.exit("unsupported endpoint api_key_env name; use a credential-specific variable")
-    names = {requested}
-else:
-    names = {"ILM_API_KEY", "WAKIL_API_KEY"}
+    names.add(requested)
 
 # Wakil itself reads the process environment, not .env. Parse assignments
 # without sourcing or expansion. Earlier sources win, including an empty
@@ -358,6 +371,14 @@ for path in dict.fromkeys((Path(source).resolve().parent / ".env", Path(cwd) / "
     except (OSError, UnicodeError):
         sys.exit("could not read a dotenv credential source")
 
+# Named role routes otherwise fall back to Config.APIKey when their own
+# credential is missing. Do not send a global main credential to them.
+if any(credentials.get(name, "").strip() for name in ("WAKIL_API_KEY", "ILM_API_KEY")):
+    for name in selected - {active}:
+        endpoint = endpoints[name]
+        if not endpoint.get("auth_header") and not credentials.get(endpoint.get("api_key_env"), "").strip():
+            sys.exit("distinct role endpoint cannot inherit the main credential; configure its own credential")
+
 child_env = {
     "PATH": os.environ["PATH"], "HOME": home, "WAKIL_CONFIG": cfg,
     "WAKIL_HOST_WORKDIR": work, "WAKIL_SANDBOX_BACKEND": "hisn",
@@ -374,12 +395,13 @@ child_env.update(credentials)
 # Buffer only partial lines; redact literal known values before stdout or
 # stderr reaches the shell's log file. Keep credential bytes out of argv.
 secrets = {value.encode() for value in credentials.values() if value}
-header = endpoint.get("auth_header") or ""
-if header:
-    secrets.add(header.encode())
-    parts = header.split(None, 1)
-    if len(parts) == 2:
-        secrets.add(parts[1].encode())
+for endpoint in selected_endpoints:
+    header = endpoint.get("auth_header") or ""
+    if header:
+        secrets.add(header.encode())
+        parts = header.split(None, 1)
+        if len(parts) == 2:
+            secrets.add(parts[1].encode())
 redact = re.compile(b"|".join(re.escape(s) for s in sorted(secrets, key=len, reverse=True))) if secrets else None
 with subprocess.Popen(command, env=child_env, stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
@@ -390,51 +412,38 @@ sys.exit(rc if rc >= 0 else 128 - rc)
 PY
 }
 
-# generate_config <path> <arm> <user-config> <base-json>
-# Projects the user's config through base_config (whitelist jq, hermetic
-# pins), applies the arm's roles and the --reader-* sweep flags, rewrites
-# the default endpoint's model from --main-model, and writes the result
-# 0600. --reader-model feeds roles.reader.model for the reader arm
-# (main: ""); an empty --reader-model keeps the user's own roles value.
-# The base JSON is produced once at boot (AB_BASE_JSON) and merged here,
-# never recomputed per arm.
-generate_config() {
-    _path="$1"; _arm="$2"; _base_json="$4"
-    _reader="$reader_model"
-    case "$_arm" in
-        reader)
-            if [ -z "$_reader" ]; then
-                _reader=$(printf '%s' "$_base_json" | jq -r '.roles.reader.model // empty' 2>/dev/null)
-            fi
-            ;;
-        main)
-            _reader=""
-            ;;
-    esac
-    if [ "$_arm" = reader ] && ! printf '%s\n' "$_reader" | grep -q '[^[:space:]]'; then
-        echo "$prog: reader arm has no configured model (set roles.reader.model or pass --reader-model)" >&2
-        return 1
-    fi
-    (
-        umask 077
-        {
-            printf '%s' "$_base_json" | jq \
-                --arg reader "$_reader" \
-                --arg main "$main_model" \
-                --argjson thr "$reader_threshold" \
-                --argjson tmo "$reader_timeout_s" \
-                --argjson cap "$reader_max_calls" \
-                'if $main != "" then
-                     if .default_endpoint != "" then .endpoints[.default_endpoint].model = $main
-                     elif (.endpoints | length) > 0 then (.endpoints | to_entries[0].value.model) = $main
-                     else . end
-                 else . end
-                 | .roles.reader = ((.roles.reader // {}) + {model: $reader, threshold_tokens: $thr, timeout_seconds: $tmo, max_calls_per_turn: $cap})
-                 | if .roles.reader.tools == null then del(.roles.reader.tools) else . end'
-        } > "$_path"
-    ) || return 1
-    chmod 600 "$_path" 2>/dev/null || true
-}
+# Generate a private config from the whitelist; role overrides apply only
+# to arms that enable the role. Reject missing models or endpoint names.
+generate_config() (
+    umask 077
+    _path="$1"; _arm="$2"; _base_json="$3"
+    printf '%s' "$_base_json" | jq \
+        --arg arm "$_arm" --arg main "$main_model" \
+        --arg reader "$reader_model" --arg reader_ep "$reader_endpoint" \
+        --arg writer "$writer_model" --arg writer_ep "$writer_endpoint" \
+        --argjson thr "$reader_threshold" --argjson tmo "$reader_timeout_s" --argjson cap "$reader_max_calls" '
+        def override($v): if $v != "" then $v else . // "" end;
+        def role($name; $model; $endpoint):
+            if $arm | contains($name) then
+                .model |= override($model)
+                | .endpoint |= (override($endpoint) | if . == "inherit" then "" else . end)
+                | if (.model | test("\\S")) then . else error($name + " arm needs a model") end
+            else .model = "" | del(.endpoint) end;
+        if .default_endpoint == "" and (.endpoints | length) == 1 then
+            .default_endpoint = (.endpoints | keys[0])
+        else . end
+        | if .endpoints[.default_endpoint] == null then error("configure a named default endpoint") else . end
+        | if $main != "" then .endpoints[.default_endpoint].model = $main else . end
+        | .roles.reader |= (role("reader"; $reader; $reader_ep)
+            + {threshold_tokens:$thr, timeout_seconds:$tmo, max_calls_per_turn:$cap}
+            | if .tools == null then del(.tools) else . end)
+        | .roles.writer |= role("writer"; $writer; $writer_ep)
+        | . as $cfg
+        | ([.default_endpoint, .roles.reader.endpoint, .roles.writer.endpoint] | map(select(. != null and . != "")) | unique) as $used
+        | if any($used[]; $cfg.endpoints[.] == null) then error("unknown role endpoint") else . end
+        | .endpoints |= with_entries(select(.key as $name | $used | index($name)))
+    ' > "$_path"
+)
 
 
 resolve_reader_threshold() {
@@ -490,10 +499,11 @@ run_one() {
         return 1
     fi
     _cfg="$AB_CFG_TMP/${_task}-${_arm}-${_repeat}.json"
-    generate_config "$_cfg" "$_arm" "$USER_CFG" "$AB_BASE_JSON" || return 1
+    generate_config "$_cfg" "$_arm" "$AB_BASE_JSON" || return 1
     require_hisn "$_cfg" || return 1
     # Keep only the non-secret role settings actually passed to this run.
-    _roles=$(jq -ce '.roles | {reader: (.reader | {model, threshold_tokens, timeout_seconds, max_calls_per_turn, tools})}' "$_cfg") || return 1
+    _main=$(jq -er '.endpoints[.default_endpoint].model // "ilm"' "$_cfg") || return 1
+    _roles=$(jq -ce '.roles | {reader: (.reader | {model, endpoint, threshold_tokens, timeout_seconds, max_calls_per_turn, tools}), writer: (.writer | {model, endpoint})}' "$_cfg") || return 1
     _smoke_bytes=0
     case "$_task" in
     reader-smoke|reader-file-smoke)
@@ -517,9 +527,9 @@ run_one() {
     # ExitError (3). The main model is already in the generated config
     # (generate_config rewrites the default endpoint's model from
     # --main-model into the base projection) and the per-arm reader
-    # model rides in roles.reader.model. stdin /dev/null,
+    # and writer models ride in roles.reader.model and roles.writer.model. stdin /dev/null,
     # timeout-capped. Task text is the FINAL ARG, never stdin.
-    # The child gets a clean environment and only the selected endpoint's
+    # The child gets a clean environment and only this arm's endpoint
     # credential variables. Its config and environment both pin hisn.
     _run_rc=0
     launch_wakil "$_cfg" "$_work" \
@@ -657,16 +667,20 @@ run_one() {
     fi
     jq -c \
         --arg task "$_task" --arg arm "$_arm" --argjson repeat "$_repeat" \
-        --arg main "$main_model" --arg reader "$reader_model" \
+        --arg main "$_main" \
         --argjson pass "$_pass" --argjson wall "$_wall" --argjson exit "$_run_rc" \
         --arg note "$_class" --arg reason "$_reason" --argjson roles "$_roles" \
         --argjson bytes "$_smoke_bytes" \
         '{task:$task, arm:$arm, repeat:$repeat,
-          models:{main:$main, reader:$reader},
+          models:{main:$main, reader:$roles.reader.model, writer:$roles.writer.model},
           pass:($pass==1),
           cost_by_role:(.cost_by_role // {}),
           tokens_by_role:(.tokens_by_role // {}),
           reader_calls:(.reader_calls // 0),
+          writer_calls:(.writer_calls // 0),
+          writer_revisions:(.writer_revisions // 0),
+          direct_edits:(.direct_edits // 0),
+          background_writer_jobs:(.background_writer_jobs // 0),
           reader_fallbacks:(.reader_fallbacks // 0),
           read_raw_calls:(.read_raw_calls // 0),
           declined_calls:(.declined_calls // 0),
@@ -721,6 +735,11 @@ write_summary() {
                 cost_main: ([.[] | .cost_by_role.main // 0] | sort),
                 cost_reader: ([.[] | .cost_by_role.reader // 0] | sort),
                 cost_subagent: ([.[] | .cost_by_role.subagent // 0] | sort),
+                cost_writer: ([.[] | .cost_by_role.writer // 0] | sort),
+                writer_calls: (map(.writer_calls // 0) | add),
+                writer_revisions: (map(.writer_revisions // 0) | add),
+                direct_edits: (map(.direct_edits // 0) | add),
+                background_writer_jobs: (map(.background_writer_jobs // 0) | add),
                 cost_total: ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort),
                 read_raw: ([.[] | .read_raw_calls // 0] | sort),
                 fallbacks: ([.[] | .reader_fallbacks // 0] | sort),
@@ -740,6 +759,16 @@ write_summary() {
         ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '{
             printf "| %s | %s | %s%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
         }'
+
+        printf '\n## Writer activity\n\n'
+        jq -r '
+            def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
+            .[] | [.arm, (.cost_writer|med), (.cost_writer|add / length), .writer_calls,
+                   .writer_revisions, .direct_edits, .background_writer_jobs] | @tsv
+        ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '
+            BEGIN { print "| arm | writer cost (median / mean) | writes | revisions | direct edits | background jobs |\n|---|---|---|---|---|---|" }
+            { printf "| %s | %.4f / %.4f | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7 }
+        '
 
         printf '\n## Per task\n\n'
         jq -s '
@@ -794,7 +823,8 @@ write_summary() {
             printf -- '- **Underpowered**: fewer than 3 runs in an arm (main=%s, reader=%s). Treat comparisons as directional only.\n' "$_nmain" "$_nreader"
         fi
         _never=$(jq -s -r '
-            group_by(.task) | map(select(((map(select(.arm=="reader")) | map(.reader_calls // 0) | add) // 0) == 0) | .[0].task) | .[]
+            group_by(.task) | .[] | map(select(.arm | contains("reader")))
+            | select(length > 0 and all(.[]; (.reader_calls // 0) == 0)) | .[0].task
         ' "$_runs")
         if [ -n "$_never" ]; then
             printf -- '- **Reader never fired** (no reader calls recorded): %s\n' "$(printf '%s' "$_never" | tr '\n' ' ')"
@@ -807,6 +837,15 @@ require_smoke_reader() {
     for _required_task in $SMOKE_TASKS; do
         if ! jq -es --arg task "$_required_task" 'any(.[]; .task == $task and .arm == "reader" and (.reader_calls // 0) > 0)' "$AB_RUNS_JSONL" >/dev/null; then
             echo "$prog: reader never fired for $_required_task — see $out_dir/summary.md" >&2
+            return 1
+        fi
+    done
+}
+
+require_smoke_writer() {
+    for _required_arm in writer reader+writer; do
+        if ! jq -es --arg arm "$_required_arm" 'any(.[]; .task == "writer-smoke" and .arm == $arm and .pass and .writer_calls > 0)' "$AB_RUNS_JSONL" >/dev/null; then
+            echo "$prog: writer smoke did not pass with a write call in $_required_arm — see $out_dir/summary.md" >&2
             return 1
         fi
     done
@@ -845,6 +884,12 @@ _behavior=$(cat "$_behavior_file" 2>/dev/null)
 [ "${AB_SELFTEST_API_KEY:-}" = fixture-dotenv ] || exit 99
 # Arm shape from the actual generated config (the same file the real
 # binary would load): reader.model non-empty = reader arm.
+_writer_model=$(jq -r '.roles.writer.model // empty' "$WAKIL_CONFIG" 2>/dev/null)
+if [ -n "$_writer_model" ]; then
+    [ "${AB_WRITER_API_KEY:-}" = writer-fixture-dotenv ] || exit 99
+else
+    [ -z "${AB_WRITER_API_KEY:-}" ] || exit 99
+fi
 _reader_model=$(jq -r '.roles.reader.model // empty' "$WAKIL_CONFIG" 2>/dev/null)
 _exit=0; _noread=0; _cm="0.01"; _cr="0"; _rc="0"; _rr="0"; _err=""; _absent=""
 if [ -n "$_reader_model" ]; then _rc="1"; _rr="1"; fi
@@ -884,6 +929,11 @@ case "$result" in
         _code=$(sed -n '160p' "$_workdir/evidence.txt" | sed 's/.*verification code: //')
         [ -n "$_code" ] || exit 99
         printf '%s\n' "$_code" > "$_workdir/answer.txt" || exit 99 ;;
+    */writer-smoke-*-13/.ab-result.json)
+        _workdir="${result%/*}"
+        printf 'package stats\nfunc Sum(xs []int) int { n:=0; for _, x:=range xs { n+=x }; return n }\n' > "$_workdir/sum.go"
+        printf 'package stats\nfunc Mean(xs []int) float64 { if len(xs)==0 { return 0 }; return float64(Sum(xs))/float64(len(xs)) }\n' > "$_workdir/mean.go"
+        printf 'package stats\nimport "testing"\nfunc TestMean(t *testing.T) { if Mean([]int{1,2})!=1.5 || Mean(nil)!=0 { t.Fatal("bad mean") } }\n' > "$_workdir/stats_test.go" ;;
 esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
@@ -897,7 +947,10 @@ if [ "$_noread" != "1" ] && [ -n "$result" ]; then
     # does when no gate check ran (omitempty on the empty value).
     if [ "$_absent" = "1" ]; then _decision_json="null"; else _decision_json="\"$_decision\""; fi
     printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20,"cached":80},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":%s,"reader_tools_resolved":%s}\n' \
-        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision_json" "$_tools" > "$result"
+        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision_json" "$_tools" |
+        jq --arg writer "$_writer_model" 'if $writer == "" then . else
+            . + {writer_calls:2, writer_revisions:1, direct_edits:1, background_writer_jobs:2}
+            | .cost_by_role += {writer:0.003, subagent:0.002} | .cost_usd += 0.005 end' > "$result"
 fi
 exit "$_exit"
 FAKEEOF
@@ -916,13 +969,6 @@ FAKEEOF
         if [ -n "${5:-}" ]; then printf 'err=%s\n' "$5" >> "$FAKE_BEHAVIOR"; fi
     }
 
-    # Exercise 1: the reader+writer refusal is a real rejection path.
-    if "$0" --arm reader+writer --self-test 2>/dev/null; then
-        echo "$prog --self-test: FAIL: --arm reader+writer must be refused" >&2
-        exit 1
-    fi
-
-    # Exercise 2: a full self-test run against the fake binary.
     # set -u budget: the fake spends a known amount per run.
     budget_usd="1"
     reader_model=""
@@ -934,9 +980,9 @@ FAKEEOF
     # forwarding; the generated config must instead use stock hisn.
     USER_CFG="$FAKE_BIN_DIR/user-cfg.json"
     cat > "$USER_CFG" <<'CFGJSON'
-{"endpoints":{"llama":{"kind":"openai","base_url":"http://localhost:11400","model":"qwen-test","api_key_env":"AB_SELFTEST_API_KEY"}},"default_endpoint":"llama","roles":{"reader":{"model":"fixture-reader"}},"ssh_signing":"auto","sandbox":{"backend":"hisn","hisn":{"ssh_agent":true,"ssh_keys":["SHA256:abc"]},"git_identity_name":"Some One"}}
+{"endpoints":{"llama":{"kind":"openai","base_url":"http://localhost:11400","model":"qwen-test","api_key_env":"AB_SELFTEST_API_KEY"},"other":{"kind":"openai","base_url":"http://localhost:11401","model":"qwen-test","api_key_env":"AB_WRITER_API_KEY"}},"default_endpoint":"llama","roles":{"reader":{"model":"fixture-reader"},"writer":{"model":"fixture-writer","endpoint":"other"}},"ssh_signing":"auto","sandbox":{"backend":"hisn","hisn":{"ssh_agent":true,"ssh_keys":["SHA256:abc"]},"git_identity_name":"Some One"}}
 CFGJSON
-    unset AB_SELFTEST_API_KEY
+    unset AB_SELFTEST_API_KEY AB_WRITER_API_KEY
     export AB_SELFTEST_UNRELATED=must-not-cross
     # hisn's runtime dir + state home must reach the child: launch_wakil
     # passes them through, so the sandbox can start the same way it does
@@ -944,11 +990,42 @@ CFGJSON
     export XDG_RUNTIME_DIR="$FAKE_BIN_DIR/xdg-runtime"
     export XDG_STATE_HOME="$FAKE_BIN_DIR/xdg-state"
     mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" || exit 1
-    printf '%s\n' 'export AB_SELFTEST_API_KEY="fixture-dotenv"' 'AB_SELFTEST_UNRELATED=must-not-cross' > "$FAKE_BIN_DIR/.env"
+    printf '%s\n' 'export AB_SELFTEST_API_KEY="fixture-dotenv"' 'AB_WRITER_API_KEY="writer-fixture-dotenv"' 'AB_SELFTEST_UNRELATED=must-not-cross' > "$FAKE_BIN_DIR/.env"
     FAKE_ARGV_FILE="$FAKE_BIN_DIR/argv.txt"
     export FAKE_ARGV_FILE
     # Project the base config once (the boot path does this too).
     AB_BASE_JSON=$(base_config "$USER_CFG") || { echo "$prog --self-test: FAIL: base_config" >&2; exit 1; }
+    # Exercise every arm's config before testing launch and reporting.
+    (
+        reader_model=reader-test writer_model=writer-test
+        reader_endpoint=llama writer_endpoint=other
+        for _test_arm in main reader writer reader+writer; do
+            _test_cfg="$AB_CFG_TMP/test-$_test_arm.json"
+            generate_config "$_test_cfg" "$_test_arm" "$AB_BASE_JSON" &&
+                jq -e --arg arm "$_test_arm" '
+                    (.roles.reader.model == (if $arm | contains("reader") then "reader-test" else "" end))
+                    and (.roles.writer.model == (if $arm | contains("writer") then "writer-test" else "" end))
+                    and ((.roles.reader.endpoint // "") == (if $arm | contains("reader") then "llama" else "" end))
+                    and ((.roles.writer.endpoint // "") == (if $arm | contains("writer") then "other" else "" end))
+                ' "$_test_cfg" >/dev/null || {
+                    echo "$prog --self-test: FAIL: role projection for $_test_arm" >&2
+                    exit 1
+                }
+        done
+    ) || exit 1
+    # A distinct role endpoint must not inherit a global main credential.
+    (
+        export WAKIL_API_KEY=fixture-main-only
+        writer_endpoint=other
+        _guard_base=$(printf '%s' "$AB_BASE_JSON" | jq 'del(.endpoints.other.api_key_env, .endpoints.llama.api_key_env)')
+        _guard_cfg="$AB_CFG_TMP/credential-guard.json"
+        generate_config "$_guard_cfg" writer "$_guard_base" || exit 1
+        if launch_wakil "$_guard_cfg" "$AB_WORK_TMP" sh -c 'exit 0' 2>"$FAKE_BIN_DIR/credential-guard.txt" ||
+            ! grep -q 'cannot inherit the main credential' "$FAKE_BIN_DIR/credential-guard.txt"; then
+            echo "$prog --self-test: FAIL: distinct role endpoint can inherit main credential" >&2
+            exit 1
+        fi
+    ) || exit 1
     # The projection must pin stock hisn, with no signing or extra surface.
     if printf '%s' "$AB_BASE_JSON" | grep -q '"ssh_signing": "auto"'; then
         echo "$prog --self-test: FAIL: base_config leaked ssh_signing=auto" >&2
@@ -1200,6 +1277,21 @@ CFGJSON
             grep -qx 'check: answer.txt missing' "$AB_LOGS_DIR/$_smoke_task-$_smoke_arm-12.check.log" || exit 1
         done
     done
+    # Use the real judge and collect metrics through run_one for every arm.
+    for _test_arm in $ARM_ORDER; do
+        run_one writer-smoke "$_test_arm" 13 || exit 1
+        tail -n 1 "$AB_RUNS_JSONL" | jq -e '
+            .pass and (if .arm | contains("writer") then
+                .writer_calls == 2 and .writer_revisions == 1 and .direct_edits == 1
+                and .background_writer_jobs == 2 and .cost_by_role.subagent == 0.002
+                and .roles.writer.endpoint == "other" and .models.writer == "fixture-writer"
+            else .writer_calls == 0 and .writer_revisions == 0 and .direct_edits == 0
+                and .background_writer_jobs == 0 and .models.writer == "" end)
+        ' >/dev/null || { echo "$prog --self-test: FAIL: writer smoke metrics for $_test_arm" >&2; exit 1; }
+    done
+    require_smoke_writer || exit 1
+    write_summary || exit 1
+    grep -Fq '| writer | 0.0030 / 0.0030 | 2 | 1 | 1 | 2 |' "$out_dir/summary.md" || exit 1
     # A real setup hook failure must reach the outer run loop as an error,
     # before the fake binary starts. Keep the failure fixture outside the repo.
     (
@@ -1239,31 +1331,19 @@ CFGJSON
 fi
 
 
-# --- main loop: ABBA interleave ---------------------------------------
-# Arm order per task/repeat: main, reader, reader, main, main, reader…
-# so time/provider drift hits both arms equally.
-run_arms_abba() {
-    _task="$1"; _repeat="$2"
-    _parity=$((_repeat % 2))
-    if [ "$_parity" -eq 1 ]; then
-        _first="main"; _second="reader"
+# Alternate forward and reverse arm order to balance order effects.
+run_arms() {
+    _arm_task="$1" _arm_repeat="$2"
+    if [ "$((_arm_repeat % 2))" -eq 0 ]; then
+        _order="reader+writer writer reader main"
     else
-        _first="reader"; _second="main"
+        _order=$ARM_ORDER
     fi
-    # Arm filter: only run the selected arm (default: both). --smoke
-    # always attempts BOTH arms (it is the end-to-end proof; a single-arm
-    # smoke is not a smoke).
-    if [ "$smoke" -eq 1 ]; then
-        run_one "$_task" "main" "$_repeat" || return 1
-        run_one "$_task" "reader" "$_repeat" || return 1
-        return 0
-    fi
-    if [ -z "$arm_filter" ] || [ "$arm_filter" = "$_first" ]; then
-        run_one "$_task" "$_first" "$_repeat" || return 1
-    fi
-    if [ -z "$arm_filter" ] || [ "$arm_filter" = "$_second" ]; then
-        run_one "$_task" "$_second" "$_repeat" || return 1
-    fi
+    for _selected_arm in $_order; do
+        if [ "$smoke" -eq 1 ] || [ -z "$arm_filter" ] || [ "$arm_filter" = "$_selected_arm" ]; then
+            run_one "$_arm_task" "$_selected_arm" "$_arm_repeat" || return 1
+        fi
+    done
 }
 
 # --- boot: resolve the user config (once) ------------------------------
@@ -1294,25 +1374,18 @@ if [ "$self_test" -eq 0 ]; then
     echo "$prog: preflight: wakil binary: $wakil_bin"
     echo "$prog: preflight: wakil version: $_pf_version"
     echo "$prog: preflight: config: $USER_CFG"
-    echo "$prog: preflight: main model: ${main_model:-<from config>}  reader model: ${reader_model:-<from config>}"
+    echo "$prog: preflight: main model: ${main_model:-<from config>}  reader model: ${reader_model:-<from config>}  writer model: ${writer_model:-<from config>}"
     resolve_reader_threshold || exit 1
-    # The generated per-run config must carry both model ids (main
-    # endpoint model after the --main-model rewrite, reader arm
-    # roles.reader.model). Generate one probe config and validate.
+    # Validate every selected arm before starting a model run.
     _probe_cfg="$AB_CFG_TMP/preflight.json"
-    if generate_config "$_probe_cfg" reader "$USER_CFG" "$AB_BASE_JSON" && require_hisn "$_probe_cfg"; then
-        echo "$prog: preflight: sandbox backend: hisn (default profile; signing off)"
-        case "$wakil_bin" in
-            */*) _pf_bin_path="$wakil_bin" ;;
-            *) _pf_bin_path=$(command -v "$wakil_bin") ;;
-        esac
-        echo "$prog: preflight: binary path: $_pf_bin_path"
-        echo "$prog: preflight: per-run config: $_probe_cfg"
-        rm -f "$_probe_cfg"
-    else
-        echo "$prog: preflight: could not generate the per-run config from $USER_CFG" >&2
-        exit 1
-    fi
+    for _probe_arm in $ARM_ORDER; do
+        if [ "$smoke" -eq 0 ] && [ -n "$arm_filter" ] && [ "$arm_filter" != "$_probe_arm" ]; then
+            continue
+        fi
+        generate_config "$_probe_cfg" "$_probe_arm" "$AB_BASE_JSON" && require_hisn "$_probe_cfg" || exit 1
+    done
+    echo "$prog: preflight: sandbox backend: hisn (default profile; signing off)"
+    rm -f "$_probe_cfg"
 fi
 
 for _task in $AB_TASKS; do
@@ -1321,14 +1394,14 @@ for _task in $AB_TASKS; do
         if budget_spent_enough; then
             break
         fi
-        run_arms_abba "$_task" "$_r" || exit 1
+        run_arms "$_task" "$_r" || exit 1
         _r=$((_r + 1))
     done
 done
 
 write_summary
 if [ "$smoke" -eq 1 ]; then
-    require_smoke_reader || exit 1
+    require_smoke_reader && require_smoke_writer || exit 1
 fi
 
 printf '%s: done. Spent %s / %s USD. Results: %s\n' "$prog" "$(spent_now)" "$budget_usd" "$out_dir"

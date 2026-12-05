@@ -207,8 +207,20 @@ func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out strings.Builder
-	if code := RunHeadlessApp(ctx, app, "test concurrent write failure", false, HeadlessOptions{Auto: true}, &out); code != ExitOK {
+	resultPath := filepath.Join(t.TempDir(), "result.json")
+	if code := RunHeadlessApp(ctx, app, "test concurrent write failure", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out); code != ExitOK {
 		t.Fatalf("headless exit %d:\n%s", code, out.String())
+	}
+	raw, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result ResultJSON
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.BackgroundWriterJobs == nil || *result.BackgroundWriterJobs != 2 {
+		t.Errorf("background_writer_jobs missing or != 2 in %s", raw)
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "accepted.txt" {
 		t.Fatalf("main tree after both writers: %v, %v; want only accepted.txt", entries, err)
