@@ -18,6 +18,7 @@ go_root=""
 go_modcache=""
 go_cache=""
 go_path=""
+# shellcheck disable=SC2034
 st_go_private=""
 
 # Driver-owned settings read by these hooks (set by scripts/bench.sh and
