@@ -151,6 +151,11 @@ stock hisn profile, with signing off and without the user's sandbox overrides.
 The harness never asks for or records sandbox approval. If hisn refuses an
 unacknowledged risk, the harness stops and reports the refusal.
 
+Both benchmark drivers use the same fixture setup, pinned Go environment, and
+check runner. A setup failure stops the harness before model launch; a check
+that cannot run is a harness error, not a failed model answer. `--self-test`
+runs the real smoke fixture setup and check with a fake Wakil binary.
+
 The active endpoint's `auth_header`, if set, stays in the private per-run
 config. Otherwise the harness passes its `api_key_env` variable (or the legacy
 `WAKIL_API_KEY` / `ILM_API_KEY` pair if no variable is named). It looks first in

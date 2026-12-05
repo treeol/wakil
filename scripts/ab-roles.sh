@@ -152,13 +152,30 @@ for _t in $AB_TASKS; do
 done
 unset _t
 
+SMOKE_TASKS=long-read
 if [ "$smoke" -eq 1 ]; then
     # long-read: 60 prose files of ~8KB each — every read is a tool result
     # well above the reader threshold, so --smoke actually exercises the
     # reader and read_raw (add-flag is too small: the reader never fires).
-    AB_TASKS="long-read"
+    AB_TASKS=$SMOKE_TASKS
     repeats=1
 fi
+
+# Use the same pinned toolchain and hook limits as bench.sh.
+repo_root=$AB_REPO_ROOT
+tasks_dir=$AB_TASKS_DIR
+tasks=$AB_TASKS
+skip_preflight=0
+check_timeout=${BENCH_CHECK_TIMEOUT:-900}
+kill_grace=${BENCH_KILL_GRACE:-10}
+for _limit in "$check_timeout" "$kill_grace"; do
+    case "$_limit" in ''|*[!0-9]*) echo "$prog: invalid bench hook timeout" >&2; exit 2 ;; esac
+    [ "$_limit" -gt 0 ] || { echo "$prog: bench hook timeout must be positive" >&2; exit 2; }
+done
+if [ "$self_test" -eq 1 ]; then tasks="add-flag $SMOKE_TASKS"; fi
+# shellcheck source=bench/lib/task-hooks.sh
+. "$repo_root/bench/lib/task-hooks.sh"
+resolve_go || exit 1
 
 if [ -z "$out_dir" ]; then
     out_dir="results/ab-$(date +%Y%m%d-%H%M%S)"
@@ -418,28 +435,16 @@ generate_config() {
 AB_WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/wakil-ab-work.XXXXXX") || exit 1
 trap 'rm -f "$spent_file"; rm -rf "$AB_CFG_TMP"; rm -rf "$AB_WORK_TMP"' EXIT
 
-prep_workspace() {
-    _task="$1"; _work="$2"
-    _tdir="$AB_TASKS_DIR/$_task"
-    mkdir -p "$_work" || return 1
-    cp -R "$_tdir/repo/." "$_work/" || return 1
-    _keydir=""
-    if [ -x "$_tdir/setup.sh" ]; then
-        _keydir=$(mktemp -d "${TMPDIR:-/tmp}/wakil-ab-key.XXXXXX") || return 1
-        if ! (cd "$_work" && WAKIL_BENCH_KEY_DIR="$_keydir" "$_tdir/setup.sh") >"$_work/.ab-setup.log" 2>&1; then
-            echo "$prog: setup.sh of $_task failed:" >&2
-            cat "$_work/.ab-setup.log" >&2
-            rm -rf "$_keydir"
-            return 1
-        fi
-        rm -f "$_work/.ab-setup.log"
-        rm -rf "$_keydir"
+prep_workspace() (
+    mkdir -p "$2" || return 1
+    _ab_keys=""
+    if [ -x "$AB_TASKS_DIR/$1/setup.sh" ]; then
+        _ab_keys=$(mktemp -d "$AB_WORK_TMP/hook.XXXXXX") || return 1
+        trap 'rm -rf "$_ab_keys"' EXIT
     fi
-    if [ -e "$_work/answer-key.json" ]; then
-        rm -f "$_work/answer-key.json"
-    fi
-    ( cd "$_work" && env -i PATH="$PATH" HOME="$AB_CFG_TMP" git init -q --template= ) 2>/dev/null || return 1
-}
+    bench_prepare_fixture "$AB_TASKS_DIR/$1" "$2" "$_ab_keys" "$2/.ab-setup.log" || return 1
+    (cd "$2" && env -i PATH="$PATH" HOME="$AB_CFG_TMP" git init -q --template=) 2>/dev/null
+)
 
 # --- run one (task, arm, repeat) ---------------------------------------
 # The runner is awake on the user's config: resolve once at script start
@@ -465,7 +470,7 @@ run_one() {
         # Recorded as a harness error line (never a fake pass/fail).
         printf '{"task":"%s","arm":"%s","repeat":%s,"models":{"main":"%s","reader":"%s"},"pass":false,"cost_by_role":{},"tokens_by_role":{},"reader_calls":0,"reader_fallbacks":0,"read_raw_calls":0,"wall_seconds":0,"exit":"prep_failed"}\n' \
             "$_task" "$_arm" "$_repeat" "$main_model" "$reader_model" >> "$AB_RUNS_JSONL"
-        return 0
+        return 1
     fi
     _cfg="$AB_CFG_TMP/${_task}-${_arm}-${_repeat}.json"
     generate_config "$_cfg" "$_arm" "$USER_CFG" "$AB_BASE_JSON" || return 1
@@ -574,9 +579,15 @@ run_one() {
     # only for a run that actually completed (exit 0 + result file).
     _pass=0
     if [ "$_have_result" -eq 1 ] && [ "$_run_rc" -eq 0 ]; then
-        if (cd "$_work" && "$AB_TASKS_DIR/$_task/check.sh") >"$_work/.ab-check.log" 2>&1; then
-            _pass=1
-        fi
+        _check_rc=0
+        bench_check_fixture "$AB_TASKS_DIR/$_task" "$_work" >"$_work/.ab-check.log" 2>&1 || _check_rc=$?
+        case $(check_result_for_rc "$_check_rc") in
+            pass) _pass=1 ;;
+            error)
+                redact_log "$_work/.ab-check.log" "$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.check.log" || return 1
+                echo "$prog: check could not judge $_task ($_arm, exit $_check_rc) — see $AB_LOGS_DIR/" >&2
+                return 1 ;;
+        esac
     fi
     # Assemble the runs.jsonl line with jq from the result-json + check.
     if [ -f "$_result_json" ]; then
@@ -756,6 +767,13 @@ for a in "$@"; do
     if [ "$prev" = "--result-json" ]; then result="$a"; fi
     prev="$a"
 done
+# The canned answer exercises the real long-read judge.
+case "$result" in
+    */long-read-*/.ab-result.json)
+        set -- "${result%/*}"/docs/note-*.txt
+        [ "$#" -ge 60 ] && [ -f "$1" ] || exit 99
+        printf '%s\n' '{"alpha":157,"beta":146,"delta":123,"epsilon":191,"gamma":218,"zeta":153}' > "${result%/*}/result.json" || exit 99 ;;
+esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
 if [ -n "$_err" ]; then printf '%s\n' "$_err" >&2; fi
@@ -979,12 +997,35 @@ CFGJSON
         echo "$prog --self-test: FAIL: both launch failures must leave logs (found $_logcount)" >&2
         exit 1
     fi
-    # The smoke task must be long-read (reader-firing) and must be
-    # assertable here: I can statically check the task's prose count.
-    if [ ! -f "$AB_TASKS_DIR/long-read/task.txt" ]; then
-        echo "$prog --self-test: FAIL: smoke task long-read missing" >&2
-        exit 1
-    fi
+    # Run the actual default smoke fixture through setup, fake inference,
+    # and the real judge. The fake supplies the known-good answer only.
+    reset_launch_fail
+    set_fake 0 0 0 0
+    for _smoke_task in $SMOKE_TASKS; do
+        for _smoke_arm in main reader; do
+            if ! run_one "$_smoke_task" "$_smoke_arm" 10 ||
+                ! tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == true' >/dev/null; then
+                echo "$prog --self-test: FAIL: real smoke fixture did not pass setup and check" >&2
+                exit 1
+            fi
+        done
+    done
+    # A real setup hook failure must reach the outer run loop as an error,
+    # before the fake binary starts. Keep the failure fixture outside the repo.
+    (
+        AB_TASKS_DIR="$AB_WORK_TMP/broken-tasks"
+        mkdir -p "$AB_TASKS_DIR/long-read/repo"
+        printf '%s\n' '#!/bin/sh' 'exit 42' > "$AB_TASKS_DIR/long-read/setup.sh"
+        chmod +x "$AB_TASKS_DIR/long-read/setup.sh"
+        : > "$FAKE_ARGV_FILE"
+        if run_one long-read main 11 2>"$FAKE_BIN_DIR/prep.txt" ||
+            [ -s "$FAKE_ARGV_FILE" ] ||
+            ! grep -q 'prep failed for long-read' "$FAKE_BIN_DIR/prep.txt" ||
+            ! tail -n 1 "$AB_RUNS_JSONL" | jq -e '.exit == "prep_failed"' >/dev/null; then
+            echo "$prog --self-test: FAIL: prep failure must stop before launch" >&2
+            exit 1
+        fi
+    )
     # The summary must flag runs with reader_calls=0 per task.
     write_summary >/dev/null 2>&1 || true
     if grep -q "Reader never fired" "$out_dir/summary.md"; then
@@ -1010,15 +1051,15 @@ run_arms_abba() {
     # always attempts BOTH arms (it is the end-to-end proof; a single-arm
     # smoke is not a smoke).
     if [ "$smoke" -eq 1 ]; then
-        run_one "$_task" "main" "$_repeat"
-        run_one "$_task" "reader" "$_repeat"
+        run_one "$_task" "main" "$_repeat" || return 1
+        run_one "$_task" "reader" "$_repeat" || return 1
         return 0
     fi
     if [ -z "$arm_filter" ] || [ "$arm_filter" = "$_first" ]; then
-        run_one "$_task" "$_first" "$_repeat"
+        run_one "$_task" "$_first" "$_repeat" || return 1
     fi
     if [ -z "$arm_filter" ] || [ "$arm_filter" = "$_second" ]; then
-        run_one "$_task" "$_second" "$_repeat"
+        run_one "$_task" "$_second" "$_repeat" || return 1
     fi
 }
 
@@ -1076,7 +1117,7 @@ for _task in $AB_TASKS; do
         if budget_spent_enough; then
             break
         fi
-        run_arms_abba "$_task" "$_r"
+        run_arms_abba "$_task" "$_r" || exit 1
         _r=$((_r + 1))
     done
 done

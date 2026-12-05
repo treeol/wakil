@@ -236,148 +236,8 @@ total_tasks=$#
 task_idx=0
 
 # ---- Go toolchain for the checks -------------------------------------------
-# The Go tasks' checks (and long-read's setup.sh) must not depend on what the
-# host's own Go happens to be: the host's Go can be older than a task's go.mod
-# (then "GOTOOLCHAIN=local" can never build it), and a check must never
-# download anything. So the toolchain is resolved once, here, in the repo root
-# with the caller's environment (the same way a developer's "go version" in
-# the repo resolves it: the already cached toolchain the repo's go.mod
-# selects), and every check runs with GOTOOLCHAIN set to that exact version
-# and GOPROXY=off (bench/lib/gocheck.sh, gocheck_env).
-#
-# go_toolchain is empty when no selected task needs Go. The cache locations
-# are resolved with the same environment because the checks run with
-# GOENV=off, which hides "go env -w" settings.
-go_toolchain=""
-go_root=""
-go_modcache=""
-go_cache=""
-go_path=""
-st_go_private=""
-
-# go_required_version: the highest "go" directive of the selected tasks' go.mod
-# files (task repos and the long-read generator), e.g. 1.26.
-go_required_version() {
-    for _gr_t in $tasks; do
-        for _gr_f in "$tasks_dir/$_gr_t/repo/go.mod" "$tasks_dir/$_gr_t/gen/go.mod"; do
-            [ -f "$_gr_f" ] && awk '$1 == "go" { print $2; exit }' "$_gr_f"
-        done
-    done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
-}
-
-# go_found_version: the Go the harness found: the resolved toolchain, else the
-# installed Go ("local", no switching), else "none".
-go_found_version() {
-    if [ -n "$go_toolchain" ] && [ "$go_toolchain" != local ]; then
-        echo "$go_toolchain"
-    elif command -v go >/dev/null 2>&1; then
-        _gf=$(cd "$repo_root" && GOFLAGS='' GOTOOLCHAIN=local GOPROXY=off go env GOVERSION 2>/dev/null | head -n 1)
-        echo "${_gf:-unknown}"
-    else
-        echo "no go in PATH"
-    fi
-}
-
-# go_fail_line <detail>: the one line printed when the Go checks cannot run.
-# It names the Go the tasks need and the Go that was found, then go's own
-# words (the cause can be something else than the version, e.g. GOSUMDB=off or
-# an uncached toolchain, and go says so).
-go_fail_line() {
-    echo "$prog: the Go checks cannot run: the tasks need go >= $(go_required_version), found $(go_found_version) — $1" >&2
-}
-
-# go_skip_note <why>: under --no-preflight a failed resolve falls back to the
-# "go" on PATH. That is a test-only mode, but the cause must not stay hidden.
-go_skip_note() {
-    echo "$prog: warning: --no-preflight: no Go toolchain was resolved ($1); the checks use the go on PATH" >&2
-}
-
-# resolve_go: fill go_toolchain, go_root and the cache locations, or print one
-# line and return 1. go_root is where the resolved toolchain lives on disk
-# ("go env GOROOT" of the caller's environment): every Go command of a check,
-# of a task setup and of the preflight runs that toolchain's own bin/go, so none
-# of them looks "go" up again by name or through HOME. --no-preflight (test
-# only, read here and in preflight_go) lets a failed resolve fall back to
-# "local" so the self-test can drive a check through a broken go.
-resolve_go() {
-    go_root=""
-    _rg_need=0
-    for _rg_t in $tasks; do
-        [ -f "$tasks_dir/$_rg_t/repo/go.mod" ] && _rg_need=1
-    done
-    [ "$_rg_need" -eq 1 ] || return 0
-    if ! command -v go >/dev/null 2>&1; then
-        [ "$skip_preflight" -ne 1 ] || { go_skip_note "go is not installed"; go_toolchain=local; return 0; }
-        go_fail_line "go is not installed (see bench/README.md)"
-        return 1
-    fi
-    _rg_err=$(mktemp "${TMPDIR:-/tmp}/bench-resolve.XXXXXX") || return 1
-    # GOPROXY=off: resolving must not download either. GOFLAGS= : the caller's
-    # flags (-mod=..., -modfile=...) must not steer which toolchain is found.
-    if ! _rg_v=$(cd "$repo_root" && GOFLAGS='' GOPROXY=off go env GOVERSION 2>"$_rg_err"); then
-        _rg_msg=$(head -n 1 "$_rg_err")
-        rm -f "$_rg_err"
-        [ "$skip_preflight" -ne 1 ] || { go_skip_note "$_rg_msg"; go_toolchain=local; return 0; }
-        go_fail_line "$_rg_msg"
-        return 1
-    fi
-    rm -f "$_rg_err"
-    # "go1.26.11" (possibly followed by an experiment list); a development
-    # build cannot be pinned by name, so it stays on "local" (no go_root).
-    _rg_v=${_rg_v%% *}
-    case "$_rg_v" in
-        go[0-9]*) go_toolchain="$_rg_v" ;;
-        *) go_toolchain="local" ;;
-    esac
-    if [ "$go_toolchain" != local ]; then
-        # The toolchain's own go, run without GOROOT and without switching,
-        # must report the version that was just resolved: a caller-exported
-        # GOROOT, a wrapper or a shim would otherwise pair this version label
-        # with another tree.
-        _rg_root=$(cd "$repo_root" && GOFLAGS='' GOPROXY=off go env GOROOT 2>/dev/null) || _rg_root=""
-        _rg_rv=""
-        if [ -n "$_rg_root" ] && [ -x "$_rg_root/bin/go" ]; then
-            _rg_rv=$(cd "$repo_root" && env -u GOROOT GOFLAGS= GOENV=off GOPROXY=off GOTOOLCHAIN=local "$_rg_root/bin/go" env GOVERSION 2>/dev/null | head -n 1) || _rg_rv=""
-        fi
-        _rg_rv=${_rg_rv%% *}
-        if [ "$_rg_rv" != "$go_toolchain" ]; then
-            _rg_msg="the toolchain root '${_rg_root:-unknown}' does not hold a go that reports $go_toolchain (it reports '${_rg_rv:-nothing}')"
-            [ "$skip_preflight" -ne 1 ] || { go_skip_note "$_rg_msg"; go_toolchain=local; return 0; }
-            go_fail_line "$_rg_msg"
-            return 1
-        fi
-        go_root="$_rg_root"
-    fi
-    go_modcache=$(cd "$repo_root" && GOFLAGS='' GOPROXY=off go env GOMODCACHE 2>/dev/null) || go_modcache=""
-    go_cache=$(cd "$repo_root" && GOFLAGS='' GOPROXY=off go env GOCACHE 2>/dev/null) || go_cache=""
-    go_path=$(cd "$repo_root" && GOFLAGS='' GOPROXY=off go env GOPATH 2>/dev/null) || go_path=""
-}
-
-# with_go_env <command>...: run a check or setup hook with the resolved Go
-# settings in its environment (and nowhere else: the agent never sees them),
-# under timeout (check_timeout, kill_grace; status 124/137 on a hit). Runs in a
-# subshell.
-with_go_env() {
-    (
-        unset BENCH_PREFLIGHT BENCH_GOTOOLCHAIN BENCH_GOROOT BENCH_GOMODCACHE BENCH_GOCACHE BENCH_GOPATH BENCH_GO_TEST_TIMEOUT
-        # "go test" gets its own -timeout, below the outer bound, so a hanging
-        # test binary ends as a test failure (decided by gocheck_blame) and
-        # not as a timed-out check (an error that stops the bench).
-        _wg_t=$((check_timeout * 2 / 3))
-        [ "$_wg_t" -ge 1 ] || _wg_t=1
-        BENCH_GO_TEST_TIMEOUT="$_wg_t"; export BENCH_GO_TEST_TIMEOUT
-        # The binary time limit of add-flag follows the harness's kill grace.
-        BENCH_KILL_GRACE="$kill_grace"; export BENCH_KILL_GRACE
-        if [ -n "$go_toolchain" ]; then
-            BENCH_GOTOOLCHAIN="$go_toolchain"; export BENCH_GOTOOLCHAIN
-            [ -z "$go_root" ] || { BENCH_GOROOT="$go_root"; export BENCH_GOROOT; }
-            [ -z "$go_modcache" ] || { BENCH_GOMODCACHE="$go_modcache"; export BENCH_GOMODCACHE; }
-            [ -z "$go_cache" ] || { BENCH_GOCACHE="$go_cache"; export BENCH_GOCACHE; }
-            [ -z "$go_path" ] || { BENCH_GOPATH="$go_path"; export BENCH_GOPATH; }
-        fi
-        timeout -k "$kill_grace" "$check_timeout" "$@"
-    )
-}
+# shellcheck source=bench/lib/task-hooks.sh
+. "$bench_dir/lib/task-hooks.sh"
 
 # preflight_go: before any run (and so before any model request) prove that
 # the Go the checks use can run the Go tasks: setup.sh and every Go check are
@@ -418,18 +278,6 @@ preflight_go() {
             return 1
         fi
     done
-}
-
-# check_result_for_rc <status>: the result class of a check's exit status:
-# 0 pass, 1 fail (the check ran and judged the agent's work), anything else
-# error (the check could not judge: bench/lib/gocheck.sh uses 99; 124/137 a
-# timeout; 126/127 a missing interpreter; ...).
-check_result_for_rc() {
-    case "$1" in
-        0) echo pass ;;
-        1) echo fail ;;
-        *) echo error ;;
-    esac
 }
 
 # na <value>: the CSV cell for a value a binary did not report.
@@ -752,36 +600,12 @@ prep_workdir() {
     # must not be scored as a model failure). The hook's own location is the
     # task dir (outside the work folder); it addresses the work copy as its
     # working directory.
-    cp -R "$tdir/repo/." "$workdir/" || { echo "$prog: prep_workdir: cannot copy $tdir/repo into $workdir" >&2; return 1; }
-    # Per-run key dir outside the task workspace: setup.sh hands the
-    # generator a key path here (never in $tdir), the bench removes it
-    # after scoring (cleanup_keydirs). Per-run so concurrent bench
-    # invocations do not share it; mktemp's 0700 default makes it
-    # readable only by the bench user.
     keydir=""
     if [ -x "$tdir/setup.sh" ]; then
-        keydir=$(mktemp -d "${TMPDIR:-/tmp}/wakil-bench-key.XXXXXX" 2>/dev/null) || { echo "$prog: prep_workdir: cannot create per-run key dir" >&2; return 1; }
-        # The key dir is removed after scoring (cleanup_keydirs in
-        # run_one, which is called on every run_one_locked return path)
-        # and on bench-shell exit by the composed handlers in main
-        # (bench_cfg_cleanup / st_on_exit call cleanup_keydirs first).
+        keydir=$(mktemp -d "${TMPDIR:-/tmp}/wakil-bench-key.XXXXXX") || return 1
         bench_keydirs="${bench_keydirs:-} $keydir"
-        if ! ( cd "$workdir" && WAKIL_BENCH_KEY_DIR="$keydir" with_go_env "$tdir/setup.sh" ) >"$workdir/.bench-setup.log" 2>&1 9>&-; then
-            echo "$prog: prep_workdir: setup.sh of $task failed — aborting:" >&2
-            cat "$workdir/.bench-setup.log" >&2
-            return 1
-        fi
-        rm -f "$workdir/.bench-setup.log"
     fi
-    # A setup hook that runs a generator may have left an answer key in
-    # the work folder (v2's gen writes answer-key.json next to the docs
-    # output — the task dir generator keeps its key OUT of the workdir,
-    # so this is the backstop for the same path mistake; plan §12.9 B5).
-    # Removed before the git commit so it can never sit in history, and
-    # leak_check below fails the prep if it reappears.
-    if [ -e "$workdir/answer-key.json" ]; then
-        rm -f "$workdir/answer-key.json"
-    fi
+    bench_prepare_fixture "$tdir" "$workdir" "$keydir" "$workdir/.bench-setup.log" || return 1
     (
         cd "$workdir"
         git init -q
@@ -1326,7 +1150,7 @@ run_one_locked() {
         # the binary reported. check.sh lives in the task dir (never in the
         # work folder) and runs in the work folder.
         set +e
-        { printf '\n--- check.sh (%s) ---\n' "$task"; ( cd "$workdir" && with_go_env "$tdir/check.sh" ) 2>&1; } >>"$log_file" 2>&1 9>&-
+        { printf '\n--- check.sh (%s) ---\n' "$task"; bench_check_fixture "$tdir" "$workdir" 2>&1; } >>"$log_file" 2>&1 9>&-
         chk_rc=$?
         set -e
         result=$(check_result_for_rc "$chk_rc")
