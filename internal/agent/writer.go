@@ -1168,7 +1168,7 @@ func backupSandboxFile(ctx context.Context, a *App, src, label string) (string, 
 	out, err := a.Exec.RunShell(ctx, cmd)
 	if err != nil {
 		_, _ = a.Exec.RunShell(context.Background(), "rm -f "+shellQuote(dst))
-		return "", false, fmt.Errorf("backup %s: %v (%s)", label, err, strings.TrimSpace(out))
+		return "", false, fmt.Errorf("backup %s: %w (%s)", label, err, strings.TrimSpace(out))
 	}
 	switch strings.TrimSpace(out) {
 	case "__COPIED__":
@@ -1182,15 +1182,16 @@ func backupSandboxFile(ctx context.Context, a *App, src, label string) (string, 
 }
 
 // restoreSandboxFileFromBackup restores dst from backupPath only if dst is
-// missing or differs from backupPath (`cmp -s`), avoiding unnecessary writes.
+// missing or differs from backupPath (using cmp if installed, else unconditional
+// cp -p), avoiding unnecessary writes while remaining portable on minimal images.
 func restoreSandboxFileFromBackup(ctx context.Context, a *App, dst, backupPath string) error {
 	dir := filepath.Dir(dst)
-	cmd := fmt.Sprintf("if [ ! -f %s ] || ! cmp -s %s %s; then mkdir -p %s && cp -p %s %s; fi",
+	cmd := fmt.Sprintf("if [ ! -f %s ] || ! (command -v cmp >/dev/null 2>&1 && cmp -s %s %s); then mkdir -p %s && cp -p %s %s; fi",
 		shellQuote(dst), shellQuote(backupPath), shellQuote(dst),
 		shellQuote(dir), shellQuote(backupPath), shellQuote(dst))
 	out, err := a.Exec.RunShell(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("restore %s: %v (%s)", dst, err, strings.TrimSpace(out))
+		return fmt.Errorf("restore %s: %w (%s)", dst, err, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -1205,7 +1206,7 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 	gitDirOut, err := a.Exec.RunShell(ctx, fmt.Sprintf("%sgit -C %s %s rev-parse --absolute-git-dir",
 		gitBaseEnv(), shellQuote(repoRoot), gitBaseArgs()))
 	if err != nil {
-		return nil, fmt.Errorf("git rev-parse --absolute-git-dir: %v (%s)", err, strings.TrimSpace(gitDirOut))
+		return nil, fmt.Errorf("git rev-parse --absolute-git-dir: %w (%s)", err, strings.TrimSpace(gitDirOut))
 	}
 	gitDir := strings.TrimSpace(gitDirOut)
 

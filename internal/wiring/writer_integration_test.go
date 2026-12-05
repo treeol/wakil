@@ -1058,7 +1058,7 @@ func TestWriterIntegration_LargeGitIndexAndSubdirFallback(t *testing.T) {
 		if out, err := exec.Command("git", "-C", dir, "add", "-A").CombinedOutput(); err != nil {
 			t.Fatalf("git add: %v (%s)", err, out)
 		}
-		if out, err := exec.Command("git", "-C", dir, "commit", "-q", "-m", "many files").CombinedOutput(); err != nil {
+		if out, err := exec.Command("git", "-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "many files").CombinedOutput(); err != nil {
 			t.Fatalf("git commit: %v (%s)", err, out)
 		}
 		// Add a pre-existing staged change that MUST survive rollback.
