@@ -14,6 +14,63 @@ next patch version with a CHANGELOG entry.
 Baseline: master at eca5735 (0.8.23 merge). Current HEAD docs/name-only-binding
 4b7d7dc (docs-only, unmerged). New branch: feat/0.8.24-roles-reader off master.
 
+## Continuation 2026-12-05 (Block 0 — verified audit)
+
+Every line below was read from the working tree or the log files in this
+session. Earlier session reports were treated as unverified [inferred —
+confirm] and re-derived.
+
+### 0a. Branch state (raw)
+
+- `git rev-parse HEAD` → `f1bb74d16a085812ea9e04c670a97c4afcee0514` (signed, `Good "git" signature for mamudi92@gmail.com with ED25519 key SHA256:vRPZ9c6h6kWWBNvklyE0ldp3W7JMBt4OdLmospXBRII`).
+- `git ls-remote origin feat/0.8.24-roles-reader` → `f1bb74d16a085812ea9e04c670a97c4afcee0514` — local HEAD == remote. No push pending.
+- Untracked (left alone): `results/`, `assets/wakil-braille-big.jpg`, `scripts/tmp-gpu-*.sh`, `scripts/tmp-gpu-stub.py`, `./wakil` (instructed set).
+- Branch history (signed, newest first): `f1bb74d1 feat: widen reader eligibility to large file reads`, `fa963249 fix: exercise reader routing in A/B smoke and retain judge evidence`, `78ab50f9 fix: share benchmark task setup and checks`, `7cb212a5 fix: keep roles benchmarks in the hisn sandbox`, `63f88c5c fix: ab-roles hermetic config, launch_failed classification, long-read smoke task`, `95258c71 fix: ab-roles smoke failures — launch_failed classification, real-cost-only budget, preflight, redacted logs`, `bce97308 fix: C3 review — thread ok through CapOrStub, persisted-off, ResultJSON raw bytes, ab-roles config merge`, `7a1d1b04 docs: CHANGELOG — 0.8.24 heading`, `4d82ae7f feat: scripts/ab-roles.sh A/B harness for reader vs main`, `59648d4b docs: roles-reader guide`, `f414377a feat: reader role — condense large tool results with read_raw`, `faf3b50a feat: model roles + per-role cost tracking (reader off by default)`.
+
+### 0b. Reader semantics (verified in code)
+
+- **What main receives after an eligible result:** digest + ref ONLY. `capToolCallResult` (internal/agent/app.go:2630-2632): `if a.readerEligibleCall(tc, res) { if text, ok := a.tryReader(...); ok { return text } }`. `tryReader` (internal/agent/reader.go:342-350) returns `digest + "\n[full content at: <spillPath>]"` (with a read_file/search_files variant adding "use read_raw" guidance). The raw text is spilled to the toolcache; it reaches main ONLY via `read_raw` (internal/agent/read_raw.go:83, `OwnToolCachePath` confinement). **Code matches the Block 1 requirement already.**
+- Eligibility (reader.go:60-87 `readerEligibleCall` + :134-178 `readerEligible`): reader on (`EffectiveReaderModel() != ""`, app.go:1966-1985 reads `Cfg.Roles.Reader.Model` unless `ReaderDisabled`), per-turn cap, budget not exhausted, tool allowlist (config.go:206-229 — `nil` tools ⇒ `run_shell|read_file|search_files` default list), result `ok`, no failure shape (reader.go:97-127), ≤128 KiB, > threshold tokens (reader.go:174), not sensitive/scrubbed (reader.go:55-56, 62, 66-68).
+- Never-condense (verified): Mashūra/subagent/check_pending/wait/collapse/load_module exempt at app.go:2603-2605; `read_file_full`/`load_skill` spill-verbatim at app.go:2620-2622; `ok=false` results never condensed (app.go:2582-2586, reader.go:161-163); failure-shaped text blocked (reader.go:115-124).
+- Reader failure ⇒ today's `CapToolResult` (app.go:2637), never blocks the turn (reader.go:261-267, timeout `readerTimeout`/config).
+- Golden: `internal/agent/roles_golden_test.go:61-116` pins byte-identical request body with reader unset; read_raw schema advertised only when reader enabled or a spill exists (read_raw.go:55-62).
+
+### 0c. Live-smoke evidence — root causes (from `results/ab-20261205-014637/` alone)
+
+- **`reader-file-smoke` failure is NOT "user denied run_shell".** Both `.log` files say: `· read_file evidence.txt → ✗ resolving path "/tmp/wakil-ab-work.w1NyOS/reader-file-smoke-…"` then the model aborted itself: `{"message":"turn aborted: confinement_breaker","outcome":"backend_failure",…}` and `exit=4 wall=4s class=run_failed`. setup.sh writes `evidence.txt` into the task fixture dir; the run's work folder is `/tmp/wakil-ab-work.w1NyOS/<task>-<arm>-<repeat>` — the file the task expects at relative path `evidence.txt` is not reachable from the run's cwd inside hisn. This is a **task-setup/workdir mismatch**, not an approval denial: `--auto` was passed and the denial string `user denied "run_shell"` appears NOWHERE in these logs [verified by read].
+- **`reader-smoke` failure:** exit 0, reached the check, `check: answer.txt missing`. No `.log` was stashed (harness stashes only failed runs, ab-roles.sh:583-594), so the terminal output is not in the artifact dir. runs.jsonl: `reader-smoke/main: in=18011 out=155 $0.0466`, `reader-smoke/reader: in=36336 out=335 $0.0507`, both `smoke_payload_bytes: 105759`, both `reader_calls: 0`, `reader_fallbacks: 0`. The reader arm's main input (36,336) is *higher* than the main arm's (18,011) — same payload, so the reader arm received the raw payload (or a larger capped form) while the main arm got the smaller capped form; in neither arm did the reader condense anything (`reader_calls: 0` AND `reader_fallbacks: 0` ⇒ `readerEligibleCall` false in the live run, `tryReader` never entered). [inferred — confirm by Block 1 headless repro: `tools: null` defaults include run_shell (config.go:220-221), reader threshold 8000 < 26k-token payload, model set — so on paper it was eligible. Candidate blockers to test: `checkBudgetExhausted` (budget was `$1`, spend `$0.05` — no), `traceScrubber.Scrub != identity` on the filler text, `readerSensitiveContent` match, or the headless path not wiring `Cfg.Roles` into the App.]
+- **Budget/cost:** per-run `--budget <remaining>` (ab-roles.sh:506,521) ⇒ ~$1 per run; runs spent $0.046–0.051 (real model spend for one small turn on gpt-6.2-sol). NO run hit a budget exit (exits 0 and 4 only; `budget_exhausted:false` in both file-smoke logs). The "budget exit while far below cap" claim in the brief does NOT match this artifact. Classification gap (verified): the harness has NO `budget_stopped` class — ab-roles.sh:553-563 classifies nonzero exit as `launch_failed` vs `run_failed` only; a budget-killed run would land as `run_failed` and its `$` spend would not be flagged. Block 2 fix = add the class + fail_reason surfacing.
+- **`roles.reader.tools: null` in runs.jsonl is the harness's own render of the generated config** (roles.reader is the config block; runs.jsonl `roles.reader.tools` null = the harness did not emit a tools list, i.e. default list applies). It does NOT mean the reader was off — the reader arm's `roles.reader.model` = `meta/muse-ember` is set in runs.jsonl:2.
+
+### 0d. Proven today / not proven
+
+Proven by tests on disk (counts via `grep -c "^func Test"`): agent/reader_test.go 20, roles_model_test.go 8, roles_golden_test.go 2 (byte-identical unset), roles_subagent_test.go 1, config/roles_test.go 9, proxy/cost_roles_test.go 2, tui/roles_status_test.go 3. Reader semantics above are covered at the App level (CapOrStub → digest/ref vs raw, fallback, breaker, read_raw windows). What is **NOT proven**: the real headless `wakil run` path end-to-end (config → App.Roles → reader fires → result-json roles) — `internal/wiring/roles_integration_test.go` does **not exist** (the brief's Block 1 test target is to be created). The harness self-test is fake-binary only, and it passed while all live runs failed — exactly the gap Block 3 closes.
+
+### Open risks carried into implementation
+
+1. Live-run `reader_calls: 0` with `reader_fallbacks: 0` and higher reader-arm input tokens (36,336 vs 18,011) — unexplained eligibility failure; Block 1's headless repro must find the blocker (suspects: scrubber/sensitive match on filler, headless Roles wiring, `checkBudgetExhausted` misfire). Do not guess — reproduce.
+2. `reader-smoke` model never wrote answer.txt despite seeing the payload (it may have been capped mid-record-160) — Block 2: task must be completable with allowed actions only (no assumption about which turn ends early; logs for exit-0 runs are not stashed, consider stashing `.ab-run.out` always).
+3. `reader-file-smoke` setup/workdir mismatch (evidence.txt not in the run cwd) — Block 2 task fix.
+4. No `budget_stopped` classification in the harness — Block 2 adds it; a budget-killed run currently reads as `run_failed`.
+5. reader-arm input tokens HIGHER than main arm (36k vs 18k) — budget/tokens direction is wrong somewhere; Block 1 asserts reader-on main input < reader-off for the same scripted run, so this regression will be caught mechanically.
+6. Per-run budget `--budget <remaining>` means one run can consume the whole budget — intended (ab-roles.sh:507-508), but combined with risk 4 a budget death is silent. Not changing arithmetic, only classification.
+
+### Mashūra round 2 fold-in (2026-12-05, 3-member panel, open question "what is wrong, missing or risky here?")
+
+All three members converged on the same blocking set. Folded in below as binding amendments to Blocks 1–3; everything else is carried as open points.
+
+**BLOCKING (folded):**
+
+1. **Token-ratio inference downgraded.** 36,336/18,011 ≈ 2.02 is equally consistent with one extra cached turn in the reader arm as with "reader arm got raw" — the audit's conclusion is [inferred — confirm], not proven. Do not attribute the 2× ratio to code path. Risk 5 above is re-scoped: the automatable invariant is the scripted-run comparison (reader-on input < reader-off for the same script), not the live 2× number.
+2. **`reader_calls=0 && fallbacks=0` under-instrumented.** Confirmed chain App→result-json→harness: `internal/wiring/resultjson.go:168` emits `reader_calls` from `app.ReaderCallCount()` (incremented at reader.go:282 inside `tryReader`); harness requires `reader_calls > 0` for the reader arm (ab-roles.sh:754). So 0/0 there means eligibility truly failed **or** no qualifying result ever reached the cap path (model may have paged/head/grep-ed instead of emitting the 105,759-byte payload — unverifiable because exit-0 runs stash no `.ab-run.out`). Also untested: stale `./wakil` binary (untracked in repo root), config not loaded in the child, `ReaderDisabled` persisted state leaking through the hermetic config, result slightly over the 128 KiB cap once wrapped (payload 105,759 = 81% of cap). **Amendment: Block 1 feeds the ACTUAL `reader-smoke` payload AND the ACTUAL harness-generated config through the real headless path; Block 2 first step stashes `.ab-run.out` (redacted) for every run, not just failed ones.**
+3. **Block 1 acceptance criteria tightened.** Required: `reader_calls ≥ 1` AND `reader_fallbacks == 0` AND digest contains the answer-bearing record (correctness, not just shrinkage) AND raw bytes absent from main's next request AND non-zero per-role cost AND read_raw returns the exact record-160 lines. Token reduction is asserted only on fixtures scripted for it (a single-turn capped run may not shrink — the reader's value is avoiding follow-up re-reads), not as a blanket invariant.
+4. **`budget_stopped` marker exists.** Headless records `budget_exhausted` in the result record (internal/wiring/headless.go:542). Harness keys on it for the new class. Confirmed by reading headless.go — the panel asked the audit to find one; it exists.
+5. **Block 2 is un-bundled.** 2a = headless/eligibility only; 2b = task-setup + log-stashing + budget class only. 2a must turn the Block 1 repro red→green before 2b starts.
+6. **R0-vs-code drift marked superseded.** Anything in §§R0/§§1–7 that contradicts §0b (threshold 2000 vs 8000, read_file allowlist, marker placement, app.go line refs) is stale prose; code at HEAD is the source of truth. A source-of-truth table (tool → eligible? → threshold → cap) is added to 0b before Block 1. Non-blocking drift noted for the doc pass.
+
+**Open points (not folded, recorded):** live re-run costs ~$0.05 and would name the blocker directly, but NO model calls from this session (cost control — live runs are the user's); smoke payload at 81% of the 128 KiB cap is boundary-fragile — the generator's byte budget gets a regression test; unconditional log retention needs a redaction/size rule before shipping; per-run `--budget <remaining>` can starve later runs — leave arithmetic, classification only.
+
+---
 ## R0. Mashūra round 1 — BLOCKING findings folded in (2026-12-04)
 
 Panel (3 members) converged on the same blocking set; all are fixed below.
