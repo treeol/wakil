@@ -758,6 +758,24 @@ write_summary() {
             END { print "```" }
         '
 
+        # Per-role cached vs uncached input tokens (money truth: cached
+        # input is priced below fresh; the reader's saving shows here).
+        printf '\n## Tokens by role (in / cached / uncached)\n\n'
+        jq -s '
+            group_by(.arm) | map({
+                arm: .[0].arm,
+                main_in: ([.[] | .tokens_by_role.main.in // 0] | add // 0),
+                main_cached: ([.[] | .tokens_by_role.main.cached // 0] | add // 0),
+                reader_in: ([.[] | .tokens_by_role.reader.in // 0] | add // 0),
+                reader_cached: ([.[] | .tokens_by_role.reader.cached // 0] | add // 0)
+            })' "$_runs" | jq -r '
+            .[] | [.arm, .main_in, .main_cached, (.main_in - .main_cached), .reader_in, .reader_cached, (.reader_in - .reader_cached)] | @tsv
+        ' | LC_ALL=C awk -F '\t' '
+            BEGIN { print "```text\narm | main in | main cached | main uncached | reader in | reader cached | reader uncached" }
+            { printf "%s | %s | %s | %s | %s | %s | %s\n", $1,$2,$3,$4,$5,$6,$7 }
+            END { print "```" }
+        '
+
         # Cost ratio reader/main and pass-rate difference.
         _main=$(jq -s -r 'map(select(.arm=="main")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
         _reader=$(jq -s -r 'map(select(.arm=="reader")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
@@ -878,7 +896,7 @@ if [ "$_noread" != "1" ] && [ -n "$result" ]; then
     # decision_absent=1 omits reader_last_decision, as a real binary
     # does when no gate check ran (omitempty on the empty value).
     if [ "$_absent" = "1" ]; then _decision_json="null"; else _decision_json="\"$_decision\""; fi
-    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":%s,"reader_tools_resolved":%s}\n' \
+    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20,"cached":80},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":%s,"reader_tools_resolved":%s}\n' \
         "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision_json" "$_tools" > "$result"
 fi
 exit "$_exit"
@@ -988,6 +1006,7 @@ CFGJSON
     write_summary || { echo "$prog --self-test: FAIL: summary generation" >&2; exit 1; }
     [ -f "$out_dir/summary.md" ] || { echo "$prog --self-test: FAIL: summary.md missing" >&2; exit 1; }
     grep -q "Cost ratio" "$out_dir/summary.md" || { echo "$prog --self-test: FAIL: summary.md missing cost ratio" >&2; exit 1; }
+    grep -q "Tokens by role (in / cached / uncached)" "$out_dir/summary.md" || { echo "$prog --self-test: FAIL: summary.md missing per-role token section" >&2; exit 1; }
     # A run with no result file charges only its REAL recorded cost —
     # never the remaining budget. The fake with no result writes no
     # cost, so it charges 0. Exit 0 without a result file is no_result

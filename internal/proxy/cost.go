@@ -81,15 +81,17 @@ type costEntry struct {
 	// records from several categories (e.g. main and subagent inference share
 	// the inference source), so the split must be kept per record, not per key.
 	CatUSD map[string]float64
-	// CatInTok/CatOutTok are the per-category token counts, mirroring
-	// CatUSD. CostTracker splits USD by category today; tokens_by_role
-	// (per-role token attribution for headless runs) needs the same
-	// per-record split for tokens.
-	CatInTok   map[string]int64
-	CatOutTok  map[string]int64
-	Category   string
-	Priced     bool   // false → render "—" rather than a fake "$0.00"
-	Confidence string // ConfExact | ConfModeled | ConfApprox (weakest seen wins)
+	// CatInTok/CatOutTok/CatCachedTok are the per-category token counts,
+	// mirroring CatUSD. CostTracker splits USD by category today;
+	// tokens_by_role (per-role token attribution for headless runs) needs
+	// the same per-record split for tokens — and the A/B harness reads
+	// the cached share per role to show the reader's real money saving.
+	CatInTok     map[string]int64
+	CatOutTok    map[string]int64
+	CatCachedTok map[string]int64
+	Category     string
+	Priced       bool   // false → render "—" rather than a fake "$0.00"
+	Confidence   string // ConfExact | ConfModeled | ConfApprox (weakest seen wins)
 	// UnpricedCalls counts calls with neither a provider-reported cost nor a
 	// price entry. They add tokens and a call, but no dollars: an unpriced call
 	// must never read as a free one.
@@ -180,8 +182,12 @@ func (t *CostTracker) RecordCategorized(source, category string, inTok, outTok i
 	if e.CatOutTok == nil {
 		e.CatOutTok = map[string]int64{}
 	}
+	if e.CatCachedTok == nil {
+		e.CatCachedTok = map[string]int64{}
+	}
 	e.CatInTok[category] += inTok
 	e.CatOutTok[category] += outTok
+	e.CatCachedTok[category] += d.CachedTok
 	e.Confidence = WeakerConfidence(e.Confidence, confidence)
 }
 
@@ -226,7 +232,7 @@ func (t *CostTracker) RecordRow(r CostRow, categoryOverride string) {
 		e.Priced = true
 	}
 	mergeCatUSD(e, r.CatUSD, cat, r.CostUSD)
-	mergeCatTok(e, r.CatInTok, r.CatOutTok, cat, r.InputTok, r.OutputTok)
+	mergeCatTok(e, r.CatInTok, r.CatOutTok, r.CatCachedTok, cat, r.InputTok, r.OutputTok, r.CachedTok)
 	e.Confidence = WeakerConfidence(e.Confidence, r.Confidence)
 	if e.Confidence == "" && r.Confidence != "" {
 		e.Confidence = r.Confidence
@@ -248,12 +254,14 @@ type CostRow struct {
 	EstimatedUSD   float64
 	// CatUSD is priced USD per category for this source (see costEntry.CatUSD).
 	CatUSD map[string]float64
-	// CatInTok/CatOutTok are per-category token counts for this source
-	// (see costEntry.CatInTok); nil when the row predates token split.
-	CatInTok   map[string]int64
-	CatOutTok  map[string]int64
-	Priced     bool
-	Confidence string
+	// CatInTok/CatOutTok/CatCachedTok are per-category token counts for
+	// this source (see costEntry.CatInTok); nil when the row predates
+	// token split.
+	CatInTok     map[string]int64
+	CatOutTok    map[string]int64
+	CatCachedTok map[string]int64
+	Priced       bool
+	Confidence   string
 	// UnpricedCalls is the number of calls in this row that had no cost.
 	UnpricedCalls int
 }
@@ -282,16 +290,20 @@ func mergeCatUSD(e *costEntry, src map[string]float64, fallbackCat string, usd f
 // mergeCatTok adds the per-category token counts on e. A row restored or
 // folded without per-category token maps is attributed wholly to
 // fallbackCat (same rule as mergeCatUSD).
-func mergeCatTok(e *costEntry, inSrc, outSrc map[string]int64, fallbackCat string, inTok, outTok int64) {
+func mergeCatTok(e *costEntry, inSrc, outSrc, cachedSrc map[string]int64, fallbackCat string, inTok, outTok, cachedTok int64) {
 	if e.CatInTok == nil {
 		e.CatInTok = map[string]int64{}
 	}
 	if e.CatOutTok == nil {
 		e.CatOutTok = map[string]int64{}
 	}
-	if len(inSrc) == 0 && len(outSrc) == 0 {
+	if e.CatCachedTok == nil {
+		e.CatCachedTok = map[string]int64{}
+	}
+	if len(inSrc) == 0 && len(outSrc) == 0 && len(cachedSrc) == 0 {
 		e.CatInTok[fallbackCat] += inTok
 		e.CatOutTok[fallbackCat] += outTok
+		e.CatCachedTok[fallbackCat] += cachedTok
 		return
 	}
 	for c, v := range inSrc {
@@ -299,6 +311,9 @@ func mergeCatTok(e *costEntry, inSrc, outSrc map[string]int64, fallbackCat strin
 	}
 	for c, v := range outSrc {
 		e.CatOutTok[c] += v
+	}
+	for c, v := range cachedSrc {
+		e.CatCachedTok[c] += v
 	}
 }
 
@@ -324,7 +339,7 @@ func rowFromEntry(name string, e *costEntry) CostRow {
 			cats[c] = v
 		}
 	}
-	var catIn, catOut map[string]int64
+	var catIn, catOut, catCached map[string]int64
 	if len(e.CatInTok) > 0 {
 		catIn = make(map[string]int64, len(e.CatInTok))
 		for c, v := range e.CatInTok {
@@ -337,7 +352,13 @@ func rowFromEntry(name string, e *costEntry) CostRow {
 			catOut[c] = v
 		}
 	}
-	return CostRow{Source: name, Category: cat, Calls: e.Calls, InputTok: e.InputTok, OutputTok: e.OutputTok, CachedTok: e.CachedTok, CacheWriteTok: e.CacheWriteTok, CostUSD: e.CostUSD, ProviderUSD: prov, ProviderPriced: e.ProviderPriced || (e.Confidence == ConfExact && e.Priced), EstimatedUSD: est, CatUSD: cats, CatInTok: catIn, CatOutTok: catOut, Priced: e.Priced, Confidence: e.Confidence, UnpricedCalls: e.UnpricedCalls}
+	if len(e.CatCachedTok) > 0 {
+		catCached = make(map[string]int64, len(e.CatCachedTok))
+		for c, v := range e.CatCachedTok {
+			catCached[c] = v
+		}
+	}
+	return CostRow{Source: name, Category: cat, Calls: e.Calls, InputTok: e.InputTok, OutputTok: e.OutputTok, CachedTok: e.CachedTok, CacheWriteTok: e.CacheWriteTok, CostUSD: e.CostUSD, ProviderUSD: prov, ProviderPriced: e.ProviderPriced || (e.Confidence == ConfExact && e.Priced), EstimatedUSD: est, CatUSD: cats, CatInTok: catIn, CatOutTok: catOut, CatCachedTok: catCached, Priced: e.Priced, Confidence: e.Confidence, UnpricedCalls: e.UnpricedCalls}
 }
 
 // CategoryTotals aggregates priced USD by category and provider vs estimated.

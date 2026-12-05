@@ -58,8 +58,9 @@ type ResultJSON struct {
 	// arms. Omitted when no role spend was recorded.
 	CostByRole   map[string]float64 `json:"cost_by_role,omitempty"`
 	TokensByRole map[string]struct {
-		In  int64 `json:"in"`
-		Out int64 `json:"out"`
+		In     int64 `json:"in"`
+		Out    int64 `json:"out"`
+		Cached int64 `json:"cached,omitempty"`
 	} `json:"tokens_by_role,omitempty"`
 	ReaderCalls     *int `json:"reader_calls,omitempty"`
 	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
@@ -152,8 +153,9 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 				var inTok, outTok, cachedTok int64
 				roleCost := map[string]float64{}
 				roleTok := map[string]struct {
-					In  int64 `json:"in"`
-					Out int64 `json:"out"`
+					In     int64 `json:"in"`
+					Out    int64 `json:"out"`
+					Cached int64 `json:"cached,omitempty"`
 				}{}
 				for _, r := range rows {
 					inTok += r.InputTok
@@ -173,6 +175,11 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 					for c, v := range r.CatOutTok {
 						t := roleTok[c]
 						t.Out += v
+						roleTok[c] = t
+					}
+					for c, v := range r.CatCachedTok {
+						t := roleTok[c]
+						t.Cached += v
 						roleTok[c] = t
 					}
 				}
