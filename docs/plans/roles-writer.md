@@ -221,6 +221,36 @@ temporary copy of the test run locally and under load. If the count exceeds
   section exists so that the decision is made from a count, not from a
   roundness preference.
 
+### Mashūra round 4 — gate-fix commit review (2026-12-05)
+
+Round 4 reviewed the gate-fix commits (`b2c93a2b`, `c119b6a2`,
+`7d85d667`). Verdict: the watchdog commit does not weaken the gate; the
+struggle diagnostic did, and three blocking findings were confirmed against
+the diff and fixed:
+
+1. **Timeout was no longer fatal.** `waitUntil` → `t.Fatal` became
+   `waitEvent` → `t.Errorf`, so a turn that never completed could still
+   pass later assertions on partial state. `dumpStruggleDiagnosis` now calls
+   `t.Fatalf` after the dump, matching the old fatal behaviour.
+2. **The diagnostic raced on its own failure path** under `-race`:
+   `*count` was written under a mutex in the counsel handler and read
+   unlocked, and the `delivered` slice header was copied before locking.
+   `counselServerFake` now returns `*atomic.Int64` (read via
+   `count.Load()`), and the snapshot is taken under the delivery mutex.
+3. **The dump did not match the plan.** Round 3 item 4 mandated event
+   timestamps, elapsed at wait start / failure / after cleanup, and a
+   goroutine dump. The commit delivered the request count, counsel count
+   and event kinds, plus a goroutine dump — but not the timestamps. This
+   means the 32.64 s vs 5 s gap still cannot be closed from the dump alone.
+   The plan is amended here rather than the code grown: the dump reports the
+   counts and kinds at the point of failure, and the split between wait time
+   and teardown time has to come from read of the preserved `.213` logs,
+   not from instrumentation.
+
+The watchdog verdict in this round also records that the debate test is now
+strictly stronger (it counts all `AsyncJobDoneMsg` for the op, not only those
+with an error), and that `ForceTerminalizes` gained the settle it lacked.
+
 ### Mashūra round 3 — verdict and folding (2026-12-05)
 
 Round 3 is the third call on this section (rounds 1 and 2 were folded above).

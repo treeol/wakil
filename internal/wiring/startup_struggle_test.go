@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,16 +24,11 @@ import (
 // counselServerFake returns a fake Mashūra transport that answers every
 // panel call with a cited reply (never VOID) and counts how many times it
 // was hit.
-func counselServerFake(t *testing.T) (*int, func()) {
+func counselServerFake(t *testing.T) (*atomic.Int64, func()) {
 	t.Helper()
-	var mu sync.Mutex
-	count := new(int)
-	var calls int
+	count := new(atomic.Int64)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		calls++
-		*count = calls
-		mu.Unlock()
+		count.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		// The panel dispatch reads the usage object for cost accounting;
 		// the reply text must end with a LAST SECTION READ citation.
@@ -191,16 +188,25 @@ func (cs *struggleCountingServer) URL() string { return cs.srv.URL }
 // request replaying the first response), how many panel calls fired, and the
 // delivered event kinds in order. It is a permanent on-timeout diagnostic,
 // not a temporary local probe.
-func dumpStruggleDiagnosis(t *testing.T, where string, srv *struggleCountingServer, count *int, delivered []event.Event, mu2 *sync.Mutex) {
+//
+// It is FATAL: the timeout must stop the test here, exactly as waitUntil's
+// t.Fatal did, so a turn that never completed cannot later pass the test's
+// assertions on partial state. The snapshot is taken under the delivery
+// mutex passed as a pointer — the call sites must not touch the slice or the
+// Builder outside it, because the pump is still live at this point.
+func dumpStruggleDiagnosis(t *testing.T, where string, srv *struggleCountingServer, count *atomic.Int64, delivered []event.Event, mu2 *sync.Mutex) {
 	t.Helper()
 	mu2.Lock()
 	kinds := make([]string, 0, len(delivered))
 	for _, ev := range delivered {
 		kinds = append(kinds, ev.Kind.String())
 	}
+	countN := len(delivered)
 	mu2.Unlock()
-	t.Errorf("%s: KindTurnCompleted not delivered within deadline; model requests=%d, counsel calls=%d, delivered events (%d)=%v",
-		where, srv.Count(), *count, len(delivered), kinds)
+	counsel := count.Load()
+	// One goroutine dump suffices to show where the turn is stuck.
+	t.Fatalf("%s: KindTurnCompleted not delivered within deadline; model requests=%d, counsel calls=%d, delivered events (%d)=%v\nGoroutines:\n%s",
+		where, srv.Count(), counsel, countN, kinds, debug.Stack())
 }
 
 // TestStrugglePathThroughRealStartup drives the real startup path
@@ -300,7 +306,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		}) {
 			dumpStruggleDiagnosis(t, "runHighCapture", srv, count, delivered, &mu2)
 		}
-		return out.String(), *count, delivered, []*agent.App{app}
+		return out.String(), int(count.Load()), delivered, []*agent.App{app}
 	}
 
 	// Group B rule 4 through the real startup path: four identical writes
@@ -461,7 +467,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		}) {
 			dumpStruggleDiagnosis(t, "runLevel/"+level, srv, count, delivered, &mu2)
 		}
-		return out.String(), *count
+		return out.String(), int(count.Load())
 	}
 
 	for _, level := range []string{"off", "low", "medium", "high"} {
