@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
 )
@@ -195,6 +196,10 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 		rec("no_model")
 		return false
 	}
+	if !a.roleConsentOK("reader") {
+		rec("endpoint_no_consent")
+		return false
+	}
 	if callsThisTurn >= a.Cfg.EffectiveReaderMaxCallsPerTurn() {
 		rec("per_turn_cap")
 		return false
@@ -251,8 +256,63 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 //
 // The view snapshots live Client fields under stateMu.RLock, so this is
 // safe to call on the turn goroutine.
+// roleBackendForView picks the backend header value for a role call: explicit
+// role backend wins; a named role endpoint uses its own default (""); inherit
+// keeps the session backend for non-openai kinds.
+func (a *App) roleBackendForView(view subagentEndpointView, roleBackend, roleEndpoint string) string {
+	if roleBackend != "" {
+		return roleBackend
+	}
+	if roleEndpoint != "" {
+		return ""
+	}
+	if view.kind != config.EndpointKindOpenAI {
+		return a.SelectedBackendLocked()
+	}
+	return ""
+}
+
+// roleConsentOK reports whether a role call may proceed under the
+// external-backend egress consent gate. A role with no explicit backend
+// (inherit, or a named endpoint without a backend = proxy default) needs
+// no consent check. A non-external backend needs none either. An external
+// backend needs prior consent or a fresh grant via ensureSubagentConsent;
+// a reader decline is latched so it is not re-prompted.
+func (a *App) roleConsentOK(role string) bool {
+	var b string
+	if role == "writer" {
+		b = a.EffectiveWriterBackend()
+	} else {
+		b = a.EffectiveReaderBackend()
+	}
+	if b == "" {
+		return true
+	}
+	if !IsExternalBackend(a.BackendList, a.Cfg, b) {
+		return true
+	}
+	if a.hasBackendConsent(b) {
+		return true
+	}
+	if role == "reader" {
+		a.stateMu.RLock()
+		declined := a.readerConsentDeclined
+		a.stateMu.RUnlock()
+		if declined {
+			return false
+		}
+	}
+	ok := a.ensureSubagentConsent(b)
+	if !ok && role == "reader" {
+		a.stateMu.Lock()
+		a.readerConsentDeclined = true
+		a.stateMu.Unlock()
+	}
+	return ok
+}
+
 func (a *App) readerBuildClient(readerModel string) *proxy.Client {
-	view, _ := a.resolveSubagentEndpointView("")
+	view, _ := a.resolveSubagentEndpointView(a.EffectiveReaderEndpoint())
 	// applyModelOverride already set view.model/view.configuredModel to
 	// the reader model via the resolver's internal override application
 	// ONLY if we passed it — we didn't. The resolver applied
@@ -263,10 +323,7 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 	// Backend: the session's SelectedBackend ("" = proxy default). Sent
 	// only for ilm-proxy endpoints — the same rule the subagent path
 	// follows (resolveSubagentBackendForEndpoint).
-	backend := ""
-	if view.kind != "openai" {
-		backend = a.SelectedBackendLocked()
-	}
+	backend := a.roleBackendForView(view, a.EffectiveReaderBackend(), a.EffectiveReaderEndpoint())
 	maxTok := readerMaxDigestChars/4 + 256
 	return &proxy.Client{
 		BaseURL:           view.baseURL,

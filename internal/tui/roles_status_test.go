@@ -63,3 +63,18 @@ func TestStatusSegmentsWriterHiddenWhenOff(t *testing.T) {
 		t.Errorf("writer segment must be absent when off; got: %s", joined)
 	}
 }
+
+func TestStatusSegmentsReaderEndpointShown(t *testing.T) {
+	segs := statusSegTexts(statusLineInput{
+		state: stateIdle, hadTurn: true, model: "main-model",
+		readermodel: "cheap", readerendpoint: "local",
+		writermodel: "wmodel", writerendpoint: "cloud",
+	})
+	joined := strings.Join(segs, " | ")
+	if !strings.Contains(joined, "reader:local:cheap") {
+		t.Errorf("want reader:local:cheap; got: %s", joined)
+	}
+	if !strings.Contains(joined, "writer:cloud:wmodel") {
+		t.Errorf("want writer:cloud:wmodel; got: %s", joined)
+	}
+}

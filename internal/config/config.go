@@ -253,6 +253,8 @@ func (r RoleConfig) EffectiveReaderTools() []string {
 type RoleConfig struct {
 	Tools           []string `json:"tools,omitzero"`
 	Model           string   `json:"model,omitempty"`
+	Endpoint        string   `json:"endpoint,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
 	ThresholdTokens int      `json:"threshold_tokens,omitempty"`
 	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
 	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
@@ -263,6 +265,8 @@ type RoleConfig struct {
 // TimeoutSeconds (default 300) bounds one writer model round.
 type WriterRoleConfig struct {
 	Model     string `json:"model,omitempty"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	Backend   string `json:"backend,omitempty"`
 	MaxRounds int    `json:"max_rounds,omitempty"`
 	// MaxSteps (default 120) caps writer agent steps per round.
 	MaxSteps       int `json:"max_steps,omitempty"`
@@ -4005,6 +4009,16 @@ func validateRolesConfig(cfg *Config) error {
 		}
 		*cfg.Roles.Writer = w
 	}
+	if r.Endpoint != "" && r.Endpoint != "inherit" {
+		if _, ok := cfg.Endpoints[r.Endpoint]; !ok {
+			return fmt.Errorf("roles.reader.endpoint %q not found in endpoints block", r.Endpoint)
+		}
+	}
+	if cfg.Roles.Writer != nil && cfg.Roles.Writer.Endpoint != "" && cfg.Roles.Writer.Endpoint != "inherit" {
+		if _, ok := cfg.Endpoints[cfg.Roles.Writer.Endpoint]; !ok {
+			return fmt.Errorf("roles.writer.endpoint %q not found in endpoints block", cfg.Roles.Writer.Endpoint)
+		}
+	}
 	return nil
 }
 
@@ -4032,6 +4046,28 @@ func (c Config) EffectiveWriterMaxSteps() int {
 		return DefaultWriterMaxSteps
 	}
 	return c.Roles.Writer.MaxSteps
+}
+
+// EffectiveReaderEndpoint returns the reader's named endpoint, or "" if unset.
+func (c Config) EffectiveReaderEndpoint() string { return c.Roles.Reader.Endpoint }
+
+// EffectiveReaderBackend returns the reader's backend, or "" if unset.
+func (c Config) EffectiveReaderBackend() string { return c.Roles.Reader.Backend }
+
+// EffectiveWriterEndpoint returns the writer's named endpoint, or "" if unset/nil writer.
+func (c Config) EffectiveWriterEndpoint() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Endpoint
+}
+
+// EffectiveWriterBackend returns the writer's backend, or "" if unset/nil writer.
+func (c Config) EffectiveWriterBackend() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Backend
 }
 
 // EffectiveWriterTimeout returns the writer's per-round timeout, applying the

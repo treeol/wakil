@@ -247,3 +247,58 @@ func TestRolesConfig_WriterMaxSteps(t *testing.T) {
 		t.Errorf("DefaultConfig EffectiveWriterMaxSteps()=%d want 120", got)
 	}
 }
+
+func TestRolesConfig_RoleEndpointBackend(t *testing.T) {
+	raw := `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"},"cloud":{"kind":"openai","base_url":"http://127.0.0.1:8","model":"m"}},"roles":{"reader":{"model":"r","endpoint":"local","backend":"ollama"},"writer":{"model":"w","endpoint":"cloud","backend":"openrouter"}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveReaderEndpoint(); got != "local" {
+		t.Errorf("EffectiveReaderEndpoint()=%q want %q", got, "local")
+	}
+	if got := cfg.EffectiveReaderBackend(); got != "ollama" {
+		t.Errorf("EffectiveReaderBackend()=%q want %q", got, "ollama")
+	}
+	if got := cfg.EffectiveWriterEndpoint(); got != "cloud" {
+		t.Errorf("EffectiveWriterEndpoint()=%q want %q", got, "cloud")
+	}
+	if got := cfg.EffectiveWriterBackend(); got != "openrouter" {
+		t.Errorf("EffectiveWriterBackend()=%q want %q", got, "openrouter")
+	}
+	d := DefaultConfig()
+	if got := d.EffectiveReaderEndpoint(); got != "" {
+		t.Errorf("default EffectiveReaderEndpoint()=%q want %q", got, "")
+	}
+	if got := d.EffectiveReaderBackend(); got != "" {
+		t.Errorf("default EffectiveReaderBackend()=%q want %q", got, "")
+	}
+	if got := d.EffectiveWriterEndpoint(); got != "" {
+		t.Errorf("default EffectiveWriterEndpoint()=%q want %q", got, "")
+	}
+	if got := d.EffectiveWriterBackend(); got != "" {
+		t.Errorf("default EffectiveWriterBackend()=%q want %q", got, "")
+	}
+}
+
+func TestRolesConfig_UnknownRoleEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"writer", `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"}},"roles":{"writer":{"model":"w","endpoint":"nope"}}}`},
+		{"reader", `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"}},"roles":{"reader":{"model":"r","endpoint":"nope"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateRolesConfig(&cfg); err == nil {
+				t.Fatalf("endpoint %q must be rejected", "nope")
+			} else if !strings.Contains(err.Error(), "nope") {
+				t.Errorf("error %v must mention %q", err, "nope")
+			}
+		})
+	}
+}

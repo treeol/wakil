@@ -629,6 +629,22 @@ type App struct {
 	// non-empty it wins over Cfg.Roles.Reader.Model. Empty = config value.
 	ReaderModelOverride string
 
+	// ReaderEndpointOverride / ReaderBackendOverride are the session-scoped
+	// reader endpoint/backend overrides (Block 2 wiring). When non-empty
+	// each wins over the corresponding roles.reader config value.
+	ReaderEndpointOverride string
+	ReaderBackendOverride  string
+
+	// WriterEndpointOverride / WriterBackendOverride mirror the reader
+	// overrides for the writer role.
+	WriterEndpointOverride string
+	WriterBackendOverride  string
+
+	// readerConsentDeclined latches a declined external-backend consent
+	// prompt for the reader so it is not re-prompted every call. Guarded
+	// by stateMu; cleared by SetReaderEndpointOverride.
+	readerConsentDeclined bool
+
 	// ReaderDisabled is the session-scoped reader kill switch set by
 	// /model reader off. It wins over both the override and the config
 	// until /model reader <model> re-enables. Persisted in RepoState.
@@ -1842,7 +1858,7 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 	// would otherwise fall to the legacy local-compute aggregate. Detect the
 	// endpoint host and treat it as the external "openrouter" backend so it
 	// prices as external inference (real provider tokens × real provider rate).
-	directOR := usedBackend == "" && isOpenRouterHost(a.Cfg.ActiveEndpoint().BaseURL)
+	directOR := usedBackend == "" && isOpenRouterHost(client.BaseURL)
 	if directOR {
 		usedBackend = "openrouter"
 		isExternal = true
@@ -2084,6 +2100,74 @@ func (a *App) SetWriterModelOverride(name string) {
 func (a *App) SetWriterDisabled(off bool) {
 	a.stateMu.Lock()
 	a.WriterDisabled = off
+	a.stateMu.Unlock()
+}
+
+// EffectiveReaderEndpoint returns the reader's endpoint: the session
+// override if set, else roles.reader.endpoint from config, else "" (inherit).
+func (a *App) EffectiveReaderEndpoint() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.ReaderEndpointOverride != "" {
+		return a.ReaderEndpointOverride
+	}
+	return a.Cfg.EffectiveReaderEndpoint()
+}
+
+// EffectiveReaderBackend returns the reader's backend: the session override
+// if set, else roles.reader.backend from config, else "".
+func (a *App) EffectiveReaderBackend() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.ReaderBackendOverride != "" {
+		return a.ReaderBackendOverride
+	}
+	return a.Cfg.EffectiveReaderBackend()
+}
+
+// EffectiveWriterEndpoint returns the writer's endpoint: the session
+// override if set, else roles.writer.endpoint from config, else "" (inherit).
+func (a *App) EffectiveWriterEndpoint() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.WriterEndpointOverride != "" {
+		return a.WriterEndpointOverride
+	}
+	return a.Cfg.EffectiveWriterEndpoint()
+}
+
+// EffectiveWriterBackend returns the writer's backend: the session override
+// if set, else roles.writer.backend from config, else "".
+func (a *App) EffectiveWriterBackend() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.WriterBackendOverride != "" {
+		return a.WriterBackendOverride
+	}
+	return a.Cfg.EffectiveWriterBackend()
+}
+
+// SetReaderEndpointOverride sets the session reader endpoint/backend
+// overrides and resets the breaker latch, failure streak, and any latched
+// consent decline (a fresh endpoint starts clean). It does not clear
+// ReaderDisabled.
+func (a *App) SetReaderEndpointOverride(endpoint, backend string) {
+	a.stateMu.Lock()
+	a.ReaderEndpointOverride = endpoint
+	a.ReaderBackendOverride = backend
+	a.readerLatched = false
+	a.readerFallbackStreak = 0
+	a.readerConsentDeclined = false
+	a.stateMu.Unlock()
+}
+
+// SetWriterEndpointOverride sets the session writer endpoint/backend
+// overrides and clears the writer disabled flag.
+func (a *App) SetWriterEndpointOverride(endpoint, backend string) {
+	a.stateMu.Lock()
+	a.WriterEndpointOverride = endpoint
+	a.WriterBackendOverride = backend
+	a.WriterDisabled = false
 	a.stateMu.Unlock()
 }
 

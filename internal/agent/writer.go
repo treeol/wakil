@@ -302,13 +302,19 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	startEpoch := a.currentWriterEpoch()
 
 	// External-backend egress consent check (same gate as subagents).
-	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy {
+	// Inherited endpoint: gate on the session backend. Named writer
+	// endpoint: gate on its explicit backend (below); a named endpoint
+	// without a backend is the proxy default and needs no consent.
+	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy && a.EffectiveWriterEndpoint() == "" {
 		a.stateMu.RLock()
 		selectedBackend := a.SelectedBackend
 		a.stateMu.RUnlock()
 		if !a.ensureSubagentConsent(selectedBackend) {
 			return "ERROR: writer call declined (external backend consent not granted)"
 		}
+	}
+	if wb := a.EffectiveWriterBackend(); wb != "" && !a.roleConsentOK("writer") {
+		return "ERROR: writer call declined (external backend consent not granted)"
 	}
 
 	maxRounds := a.Cfg.EffectiveWriterMaxRounds()
@@ -607,7 +613,7 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 
 	// Resolve active endpoint view (inherit parent live endpoint) and apply
 	// writerModel as a local override on that view.
-	view, _ := a.resolveSubagentEndpointView("")
+	view, _ := a.resolveSubagentEndpointView(a.EffectiveWriterEndpoint())
 	view.applyModelOverride(writerModel)
 
 	a.stateMu.RLock()
@@ -617,7 +623,11 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 	a.stateMu.RUnlock()
 
 	backend := ""
-	if view.kind != config.EndpointKindOpenAI {
+	if wb := a.EffectiveWriterBackend(); wb != "" {
+		backend = wb
+	} else if a.EffectiveWriterEndpoint() != "" {
+		backend = ""
+	} else if view.kind != config.EndpointKindOpenAI {
 		backend = selectedBackend
 	}
 	configuredModel := ""

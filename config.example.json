@@ -72,11 +72,15 @@
   "roles": {
     "reader": {
       "model": "",
+      "endpoint": "",
+      "backend": "",
       "threshold_tokens": 0,
       "tools": ["run_shell", "read_file", "search_files"]
     },
     "writer": {
       "model": "",
+      "endpoint": "",
+      "backend": "",
       "max_rounds": 0,
       "max_steps": 120,
       "timeout_seconds": 0

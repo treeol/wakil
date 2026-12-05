@@ -706,10 +706,18 @@ func statusSegments(in statusLineInput) []string {
 		segs = append(segs, dim2("sub:"+in.submodel))
 	}
 	if in.readermodel != "" && in.readermodel != in.model {
-		segs = append(segs, dim2("reader:"+in.readermodel))
+		seg := "reader:" + in.readermodel
+		if in.readerendpoint != "" {
+			seg = "reader:" + in.readerendpoint + ":" + in.readermodel
+		}
+		segs = append(segs, dim2(seg))
 	}
 	if in.writermodel != "" {
-		segs = append(segs, dim2("writer:"+in.writermodel))
+		seg := "writer:" + in.writermodel
+		if in.writerendpoint != "" {
+			seg = "writer:" + in.writerendpoint + ":" + in.writermodel
+		}
+		segs = append(segs, dim2(seg))
 	}
 	if in.workflowLabel != "" {
 		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Render("plan "+in.workflowLabel))
@@ -858,6 +866,8 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		submodel:                info.SubagentModel,
 		readermodel:             info.ReaderModel,
 		writermodel:             info.WriterModel,
+		readerendpoint:          info.ReaderEndpoint,
+		writerendpoint:          info.WriterEndpoint,
 		modelPending:            m.deferredPending,
 		arm:                     m.armNotice(),
 		queueLen:                len(m.queuedPrompts),
@@ -1055,6 +1065,10 @@ type statusLineInput struct {
 	// readermodel is the effective reader-role model (0.8.24). Empty = the
 	// reader is off; nil renders no segment (same as submodel).
 	readermodel string
+	// readerendpoint / writerendpoint are the effective role endpoint
+	// names ("" = main endpoint); segments render "<role>:<endpoint>:<model>".
+	readerendpoint string
+	writerendpoint string
 	// writermodel is the effective writer-role model. Empty = writer off.
 	writermodel  string
 	modelPending bool

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -56,8 +57,11 @@ type ResultJSON struct {
 	// Per-role attribution (0.8.24, Block 2): cost and tokens split by the
 	// model role that spent them, so an A/B run can compare main vs reader
 	// arms. Omitted when no role spend was recorded.
-	CostByRole   map[string]float64 `json:"cost_by_role,omitempty"`
-	TokensByRole map[string]struct {
+	CostByRole map[string]float64 `json:"cost_by_role,omitempty"`
+	// UnpricedByRole lists roles whose calls had no configured price
+	// (tokens recorded, $0 cost). Omitted when every role was priced.
+	UnpricedByRole []string `json:"unpriced_by_role,omitempty"`
+	TokensByRole   map[string]struct {
 		In     int64 `json:"in"`
 		Out    int64 `json:"out"`
 		Cached int64 `json:"cached,omitempty"`
@@ -159,6 +163,7 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 					Out    int64 `json:"out"`
 					Cached int64 `json:"cached,omitempty"`
 				}{}
+				unpricedRoles := map[string]bool{}
 				for _, r := range rows {
 					inTok += r.InputTok
 					outTok += r.OutputTok
@@ -196,6 +201,26 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 				}
 				if len(roleTok) > 0 {
 					res.TokensByRole = roleTok
+				}
+				// A role is unpriced when it recorded tokens but no
+				// priced cost on a row that saw unpriced calls (rows
+				// merge sources across roles, so row.Priced alone
+				// cannot decide this).
+				for _, r := range rows {
+					if r.UnpricedCalls == 0 {
+						continue
+					}
+					for c := range r.CatInTok {
+						if _, priced := roleCost[c]; !priced {
+							unpricedRoles[c] = true
+						}
+					}
+				}
+				for c := range unpricedRoles {
+					res.UnpricedByRole = append(res.UnpricedByRole, c)
+				}
+				if len(res.UnpricedByRole) > 1 {
+					sort.Strings(res.UnpricedByRole)
 				}
 			}
 			// Reader counters (session-scoped; zero when the reader never
