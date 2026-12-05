@@ -75,9 +75,11 @@ while IFS= read -r _rel; do
         gocheck_error "cmp/diff unavailable on this host; cannot verify minimal-fix locally"
     fi
     _count_lines() {
-        # Byte-exact unchanged check for Go source files (.go — never "single-line":
-        # these are multi-line). cmp first; else size + od dump (od/wc are
-        # coreutils, always present). $(...) would strip trailing newlines.
+        # Byte-exact unchanged check for Go source files (.go — multi-line).
+        # cmp and diff are in harness_tools so they are always available,
+        # but the wc+od fallback keeps the check correct on any minimal
+        # PATH (e.g. right after tool_dir removes them for other cases).
+        # $(...) would strip trailing newlines — never compare this way.
         if command -v cmp >/dev/null 2>&1; then
             cmp -s "$1" "$2"
             return $?

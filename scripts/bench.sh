@@ -22,9 +22,9 @@ prog="${prog:="${0##*/}"}"
 # the task checks; shell builtins are not listed). The self-test builds its
 # "tool missing" PATHs from this list and nothing else (tool_dir), so a case
 # never depends on which directory the host keeps a tool in.
-harness_tools="awk basename cat cp date dirname env find flock git grep head jq mkdir mktemp mv rm sed sha256sum sleep sort tail tar timeout tr"
+harness_tools="awk basename cat cmp cp date diff dirname env find flock git grep head jq mkdir mktemp mv rm sed sha256sum sleep sort tail tar timeout tr"
 # Programs only the self-test (and bench/lib/toolchain_cases.sh) call on top.
-selftest_tools="chmod cut id ln touch wc sh"
+selftest_tools="chmod cut id ln touch wc od sh"
 
 # Checked before anything else runs, with shell builtins only (command -v): a
 # missing tool gives this one line, never a shell error from the first call.
