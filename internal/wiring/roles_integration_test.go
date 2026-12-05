@@ -181,6 +181,20 @@ func TestRolesIntegration_ReaderEndToEnd(t *testing.T) {
 	if on.ReaderCalls == nil || *on.ReaderCalls != 1 {
 		t.Errorf("reader arm: reader_calls = %v, want 1", on.ReaderCalls)
 	}
+	if on.ReaderLastDecision == nil || *on.ReaderLastDecision != "fired" {
+		got := "nil"
+		if on.ReaderLastDecision != nil {
+			got = *on.ReaderLastDecision
+		}
+		t.Errorf("reader arm: reader_last_decision = %q, want fired", got)
+	}
+	if off.ReaderLastDecision == nil || *off.ReaderLastDecision != "no_model" {
+		got := "nil"
+		if off.ReaderLastDecision != nil {
+			got = *off.ReaderLastDecision
+		}
+		t.Errorf("main arm: reader_last_decision = %q, want no_model", got)
+	}
 	if off.ReaderCalls != nil {
 		t.Errorf("main arm: reader_calls = %v, want absent/0", *off.ReaderCalls)
 	}

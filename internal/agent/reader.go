@@ -57,33 +57,73 @@ var readerSensitiveContent = regexp.MustCompile(`(?im)-----BEGIN [^-\n]*PRIVATE 
 
 // readerEligibleCall keeps toolcache recovery exact and avoids forwarding
 // common credential paths to the reader as either arguments or results.
+// Every rejection records its reason (observability only).
 func (a *App) readerEligibleCall(tc proxy.ToolCall, result toolResult) bool {
-	if !a.readerEligible(tc.Function.Name, result) ||
-		readerSensitiveContent.MatchString(result.text) || traceScrubber.Scrub(result.text) != result.text {
+	if !a.readerEligible(tc.Function.Name, result) {
+		return false // reason already recorded by readerEligible
+	}
+	if readerSensitiveContent.MatchString(result.text) {
+		a.recordReaderDecision("result_sensitive")
+		return false
+	}
+	if traceScrubber.Scrub(result.text) != result.text {
+		a.recordReaderDecision("result_scrubbed")
 		return false
 	}
 	argsText := tc.Function.Arguments
-	if traceScrubber.Scrub(argsText) != argsText || readerSensitiveContent.MatchString(argsText) ||
-		strings.Contains(filepath.ToSlash(argsText), filepath.ToSlash(wtools.ToolCacheRoot())) ||
+	if traceScrubber.Scrub(argsText) != argsText {
+		a.recordReaderDecision("args_scrubbed")
+		return false
+	}
+	if readerSensitiveContent.MatchString(argsText) {
+		a.recordReaderDecision("args_sensitive")
+		return false
+	}
+	if strings.Contains(filepath.ToSlash(argsText), filepath.ToSlash(wtools.ToolCacheRoot())) ||
 		strings.Contains(filepath.ToSlash(argsText), "toolcache/") {
+		a.recordReaderDecision("args_toolcache")
 		return false
 	}
 	if argsText == "" { // Synthetic, text-only cap callers have no read provenance.
-		return tc.Function.Name != "read_file"
+		ok := tc.Function.Name != "read_file"
+		if !ok {
+			a.recordReaderDecision("args_empty")
+		} else {
+			a.recordReaderDecision("fired")
+		}
+		return ok
 	}
 	var args struct {
-		Path string `json:"path"`
+		Path    string `json:"path"`
 		Command string `json:"command"`
 	}
 	if json.Unmarshal([]byte(argsText), &args) != nil {
+		a.recordReaderDecision("args_unparsable")
 		return false
 	}
 	if tc.Function.Name == "read_file" && args.Path == "" {
+		a.recordReaderDecision("read_file_no_path")
 		return false
 	}
-	return !wtools.IsToolCacheHostPath(args.Path) && !readerSensitivePath.MatchString(args.Path) &&
-		!readerSensitivePath.MatchString(args.Command) && !readerSensitiveContent.MatchString(args.Command) &&
-		!strings.Contains(args.Command, "toolcache/") && !strings.Contains(args.Command, wtools.ToolCacheRoot())
+	switch {
+	case wtools.IsToolCacheHostPath(args.Path):
+		a.recordReaderDecision("path_toolcache")
+		return false
+	case readerSensitivePath.MatchString(args.Path):
+		a.recordReaderDecision("path_sensitive")
+		return false
+	case readerSensitivePath.MatchString(args.Command):
+		a.recordReaderDecision("command_sensitive")
+		return false
+	case readerSensitiveContent.MatchString(args.Command):
+		a.recordReaderDecision("command_sensitive")
+		return false
+	case strings.Contains(args.Command, "toolcache/") || strings.Contains(args.Command, wtools.ToolCacheRoot()):
+		a.recordReaderDecision("command_toolcache")
+		return false
+	}
+	a.recordReaderDecision("fired")
+	return true
 }
 
 // readerFailureShape reports whether a successful result carries a
@@ -132,9 +172,20 @@ func readerFailureShape(text string) bool {
 // CapToolResult branch only; results under threshold still go through
 // today's cap/stub behavior.
 func (a *App) readerEligible(toolName string, result toolResult) bool {
+	// Relevance: only an over-threshold result can fire the reader, so
+	// only those update the recorded decision — a small result's routine
+	// "tool_not_enabled"/"under_threshold" would otherwise drown the
+	// signal for the big result that actually mattered.
+	big := proxy.ApproxTokens(len(result.text)) > int64(a.Cfg.EffectiveReaderThreshold())
+	rec := func(d string) {
+		if big {
+			a.recordReaderDecision(d)
+		}
+	}
 	if a.IsSubagent {
 		// Subagent children never run the reader (their cfg comes from
 		// DefaultConfig — Roles is not copied; pinned by test).
+		rec("subagent")
 		return false
 	}
 	a.stateMu.RLock()
@@ -143,25 +194,32 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 	callsThisTurn := a.readerCallsThisTurn
 	a.stateMu.RUnlock()
 	if disabled || latched {
+		rec("disabled")
 		return false
 	}
 	if a.EffectiveReaderModel() == "" {
+		rec("no_model")
 		return false
 	}
 	if callsThisTurn >= a.Cfg.EffectiveReaderMaxCallsPerTurn() {
+		rec("per_turn_cap")
 		return false
 	}
 	if a.checkBudgetExhausted() {
 		// Budget would stub this result anyway — no wasted reader spend.
+		rec("budget")
 		return false
 	}
 	if !a.Cfg.Roles.Reader.ReaderToolEnabled(toolName) {
+		rec("tool_not_enabled")
 		return false
 	}
 	if !result.ok {
+		rec("not_ok")
 		return false
 	}
 	if readerFailureShape(result.text) {
+		rec("failure_shape")
 		return false
 	}
 	if len(result.text) <= readerMaxInputChars {
@@ -169,11 +227,14 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 	} else {
 		// >128K chars: the reader would fail for context reasons; fall
 		// back before spending anything.
+		rec("oversize")
 		return false
 	}
-	if proxy.ApproxTokens(len(result.text)) <= int64(a.Cfg.EffectiveReaderThreshold()) {
+	if !big {
+		rec("under_threshold")
 		return false
 	}
+	rec("eligible") // final arg gates run in readerEligibleCall
 	return true
 }
 
@@ -292,7 +353,7 @@ func (a *App) tryReader(ctx context.Context, tc proxy.ToolCall, result toolResul
 
 	// JSON quoting prevents tool data from closing a prompt delimiter.
 	payload, _ := json.Marshal(struct {
-		Tool string `json:"tool"`
+		Tool   string `json:"tool"`
 		Result string `json:"result"`
 	}{toolName, raw})
 	userMsg := string(payload)

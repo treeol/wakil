@@ -64,6 +64,11 @@ type ResultJSON struct {
 	ReaderCalls     *int `json:"reader_calls,omitempty"`
 	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
 	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
+	// ReaderLastDecision is the eligibility-gate outcome of the last gate
+	// check ("fired" or the rejection reason; see App.ReaderLastDecision).
+	// Omitted when no check ran — the A/B harness surfaces it so a silent
+	// reader_calls:0 names the gate that refused.
+	ReaderLastDecision *string `json:"reader_last_decision,omitempty"`
 	// ReaderRawBytes/ReaderDigestBytes: cumulative raw/digest byte
 	// counts of condensed results (0 when the reader never fired).
 	ReaderRawBytes    *int64 `json:"reader_raw_bytes,omitempty"`
@@ -173,6 +178,9 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 			}
 			if rc := app.ReadRawCallCount(); rc > 0 {
 				res.ReadRawCalls = &rc
+			}
+			if d := app.ReaderLastDecision(); d != "" {
+				res.ReaderLastDecision = &d
 			}
 			if rb, db := app.ReaderBytes(); rb > 0 || db > 0 {
 				res.ReaderRawBytes = &rb

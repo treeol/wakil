@@ -2409,6 +2409,23 @@ func (a *App) ReadRawCallCount() int {
 	return a.readRawCalls
 }
 
+// ReaderLastDecision returns the eligibility-gate outcome of the last
+// gate check ("fired" or the rejection reason). Empty when no check ran.
+// Observability only: the A/B harness surfaces it so a silent
+// reader_calls:0 names the gate that refused.
+func (a *App) ReaderLastDecision() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerDecision
+}
+
+// recordReaderDecision stores the last gate outcome (observability only).
+func (a *App) recordReaderDecision(d string) {
+	a.stateMu.Lock()
+	a.readerDecision = d
+	a.stateMu.Unlock()
+}
+
 // SetDeclinedCallCount sets the declined-call counter. Test helper for
 // wiring-package tests that cannot access the unexported field directly.
 func (a *App) SetDeclinedCallCount(n int) {

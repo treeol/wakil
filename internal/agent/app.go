@@ -643,6 +643,14 @@ type App struct {
 	readerDigestBytes    int64
 	readRawCalls         int
 	readerCallsThisTurn  int
+	// readerDecision records the gate outcome of the last eligibility
+	// check ("fired" or the rejection reason: "subagent", "disabled",
+	// "no_model", "per_turn_cap", "budget", "tool_not_enabled",
+	// "not_ok", "failure_shape", "oversize", "under_threshold",
+	// "args_empty", "args_scrubbed", "args_sensitive"). Empty = no check
+	// ran this session. Observability only (0.8.24 continuation): the A/B
+	// harness surfaces it so a silent reader_calls:0 names its gate.
+	readerDecision string
 
 	// ReasoningEffort is the session-scoped OpenRouter reasoning effort level,
 	// set by /thinking <effort>. Empty = not set (the model's default behavior
