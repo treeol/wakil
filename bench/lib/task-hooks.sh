@@ -20,6 +20,16 @@ go_cache=""
 go_path=""
 st_go_private=""
 
+# Driver-owned settings read by these hooks (set by scripts/bench.sh and
+# scripts/ab-roles.sh before sourcing): declaring them here silences SC2154
+# when shellcheck runs this library standalone and makes the contract explicit.
+# shellcheck disable=SC2154
+check_timeout="${check_timeout:-900}"
+# shellcheck disable=SC2154
+kill_grace="${kill_grace:-10}"
+# shellcheck disable=SC2154
+skip_preflight="${skip_preflight:-0}"
+
 # go_required_version: the highest "go" directive of the selected tasks' go.mod
 # files (task repos and the long-read generator), e.g. 1.26.
 go_required_version() {
