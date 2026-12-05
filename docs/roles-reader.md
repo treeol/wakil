@@ -143,7 +143,10 @@ The tail lists every non-zero category in fixed order and sums to the
 total. When the reader has never been on, the summary is the single-line
 form (unchanged). Headless runs (`wakil run --result-json`) carry
 `cost_by_role`, `tokens_by_role`, `reader_calls`, `reader_fallbacks`,
-and `read_raw_calls` (omitempty).
+`read_raw_calls`, `reader_last_decision` (the eligibility gate's last
+outcome — `fired` or the rejection reason, omitted when no check ran),
+and `budget_usd`/`budget_exhausted` (omitempty, present when `--budget`
+is set) — all omitempty.
 
 ## Writer role (reserved)
 
