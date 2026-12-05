@@ -7,26 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Writer role (`roles.writer.*`).** Off by default (byte-identical behavior when unset). Configure `roles.writer.model`, `roles.writer.max_rounds` (default `3`), and `roles.writer.timeout_seconds` (default `300`), or toggle per session with `/model writer <model>` / `/model writer off`. Plain `/model` lists `main`, `reader`, and `writer`, and the status bar shows `writer:<model>` when active.
-- **`write(spec, files, checks)` and `revise(notes)`.** When the writer role is active, main's direct file-writing tools (`write_file`, `edit_file`, `write_binary_file`, `delete_file`, `move_file`, `apply_skill_template`) and edit-tier subagents are disabled and replaced by `write` and `revise`. The writer runs synchronously in the same sandbox/workspace with restricted tools (read/write/edit/shell only — no `write`/`revise`, Mashūra, subagents, or memory tools), returns raw unified diffs, check exit codes + output tails, explicit out-of-list file notices, and a short note (never condensed by the reader), and rolls back the workspace cleanly on backend error, timeout, or empty result.
-- **Writer cost attribution and TUI activity.** Writer model calls are recorded under role `"writer"` in the session cost summary, TUI info panel, and headless `--result-json` (`cost_by_role.writer`, `tokens_by_role.writer`, `writer_calls`, `writer_revisions`). TUI shows live writer tool/file/check activity in a writer tab. Docs: `docs/roles-writer.md`.
-
 ## [0.8.24] - 2026-12-05
 
 Model roles: per-role model bindings for cost optimization. This release
 ships two off-by-default, experimental roles — the **reader** (condense
 large tool results before they reach the main model) and the **writer**
-(main orchestrates, writer writes). Both are **off by default**; with the
-roles unset, Wakil is byte-identical to 0.8.23 (golden-tested). Enable
-them per session with `/model reader <model>` and `/model writer <model>`
-(or via `roles.reader.model` / `roles.writer.model` in config); plain
-`/model` lists `main`, `reader`, and `writer`. Known limits: the writer
-inherits main's endpoint/backend (no per-role endpoint), main has no
-direct file-writing tools while the writer is on, and subagents bypass the
-reader.
+(main orchestrates, writer writes). Both are **off by default and
+experimental**; with the roles unset, Wakil is byte-identical to 0.8.23
+(golden-tested). Enable them per session with `/model reader <model>` and
+`/model writer <model>` (or via `roles.reader.model` / `roles.writer.model`
+in config); plain `/model` lists `main`, `reader`, and `writer`. Known
+limits: the writer and reader use main's endpoint/backend (no per-role
+endpoint); with the writer on, main has no direct edit tool; subagents
+bypass the reader; and the main model is not told which roles are active.
 
-- **`roles.reader.model` (off by default).** When set (or via session
+- **Writer role (`roles.writer.*`).** Off by default (byte-identical behavior when unset). Configure `roles.writer.model`, `roles.writer.max_rounds` (default `3`), and `roles.writer.timeout_seconds` (default `300`), or toggle per session with `/model writer <model>` / `/model writer off`. Plain `/model` lists `main`, `reader`, and `writer`, and the status bar shows `writer:<model>` when active.
+- **`write(spec, files, checks)` and `revise(notes)`.** When the writer role is active, main's direct file-writing tools (`write_file`, `edit_file`, `write_binary_file`, `delete_file`, `move_file`, `apply_skill_template`) and edit-tier subagents are disabled and replaced by `write` and `revise`. The writer runs synchronously in the same sandbox/workspace with restricted tools (read/write/edit/shell only — no `write`/`revise`, Mashūra, subagents, or memory tools), returns raw unified diffs, check exit codes + output tails, explicit out-of-list file notices, and a short note (never condensed by the reader), and rolls back the workspace cleanly on backend error, timeout, or empty result.
+- **Writer cost attribution and TUI activity.** Writer model calls are recorded under role `"writer"` in the session cost summary, TUI info panel, and headless `--result-json` (`cost_by_role.writer`, `tokens_by_role.writer`, `writer_calls`, `writer_revisions`). TUI shows live writer tool/file/check activity in a writer tab. Docs: `docs/roles-writer.md`.
+
+- **`roles.reader.model` (off by default, experimental).** When set (or via session
   `/model reader <model>`), large tool results above
   `roles.reader.threshold_tokens` (default 8,000 estimated tokens) are condensed by a cheaper model —
   the reader — before they reach the main model. The reader runs on the
@@ -53,14 +52,21 @@ reader.
   the session cost display gains a per-role tail that sums to the total;
   headless runs carry `cost_by_role`, `tokens_by_role`, `reader_calls`,
   `reader_fallbacks` and `read_raw_calls`.
-- **`roles.writer` reserved.** Setting it (even `{}`) is a config-load
-  error ("not implemented yet"); `/model` lists `writer: not available`.
 - **`scripts/ab-roles.sh`.** A/B harness: headless `wakil run --auto`
   over `bench/tasks/` in interleaved main/reader arms with a required
   `--budget` (per-run `--budget`, stop starting runs at the cap;
   missing costs are not charged). Smoke covers shell and file reads. Emits `runs.jsonl` + `summary.md` (median/mean cost
   split by role, pass rate, cost ratio, underpowered and
   never-fired flags). See `docs/roles-reader.md`.
+- **Detached shell.** `run_shell` / `run_background` done-path returns the
+  full output, not the 8KB preview.
+- **Gate/test fixes.** The watchdog tests now poll the event sink with a
+  bounded 2s deadline then settle-and-recount, instead of an unsynchronised
+  snapshot after `WaitForAsyncCompletion` (`publishAsyncOp` publishes to the
+  registry — slot release + inbox + wake — before sending the UI event, so
+  the old assertion raced). The struggle startup test counts model requests
+  and dumps model/counsel counts plus delivered event kinds on timeout
+  (still fatal); no deadline change, no behaviour change to `sseServer`.
 
 ## [0.8.23] - 2026-12-04
 
