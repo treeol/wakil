@@ -15,9 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.8.24] - 2026-12-05
 
 Model roles: per-role model bindings for cost optimization. This release
-is roles + per-role cost tracking + the reader role (+ an A/B harness);
-the writer role is a later release (the config shape is reserved and
-rejected until it ships).
+ships two off-by-default, experimental roles — the **reader** (condense
+large tool results before they reach the main model) and the **writer**
+(main orchestrates, writer writes). Both are **off by default**; with the
+roles unset, Wakil is byte-identical to 0.8.23 (golden-tested). Enable
+them per session with `/model reader <model>` and `/model writer <model>`
+(or via `roles.reader.model` / `roles.writer.model` in config); plain
+`/model` lists `main`, `reader`, and `writer`. Known limits: the writer
+inherits main's endpoint/backend (no per-role endpoint), main has no
+direct file-writing tools while the writer is on, and subagents bypass the
+reader.
 
 - **`roles.reader.model` (off by default).** When set (or via session
   `/model reader <model>`), large tool results above
