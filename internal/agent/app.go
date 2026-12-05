@@ -2776,7 +2776,7 @@ func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res tool
 	// check_pending serves async results — most often full mashūra
 	// answers — so it shares the mashūra exemption; capping it would defeat the
 	// "retrieve the full result on demand" contract.
-	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
+	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "read_with_reader" || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
 		return result
 	}
 	if a.Cfg.TurnToolBudget > 0 && turnToolBytesSoFar >= a.Cfg.TurnToolBudget {
@@ -3880,6 +3880,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleReadFile(ctx, tc))
 	case "read_raw":
 		return stringToToolResult(a.handleReadRaw(tc))
+	case "read_with_reader":
+		return stringToToolResult(a.handleReadWithReader(ctx, tc))
 	case "write":
 		return stringToToolResult(a.handleWrite(ctx, tc))
 	case "revise":

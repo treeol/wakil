@@ -66,7 +66,7 @@ func rolesRun(t *testing.T, readerOn bool, payload string) (ResultJSON, [][]byte
 	var readerReqs [][]byte
 	mux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		isReader := strings.Contains(string(body), "test-reader-model")
+		isReader := strings.Contains(string(body), `"model":"test-reader-model"`) || strings.Contains(string(body), `"model": "test-reader-model"`)
 		if isReader {
 			readerReqs = append(readerReqs, body)
 		} else {

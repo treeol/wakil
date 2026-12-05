@@ -406,6 +406,37 @@ func (a *App) resetStyleGuides() {
 	a.styleActive.Store(styleSnapshot{catalog: a.styleState.catalog})
 }
 
+// rolesActiveHint builds the single transient system block that tells
+// main which model roles are active, with model (and endpoint when a
+// role endpoint is set). It replaces the writer-only hint: when only
+// the writer is on, the writer paragraph keeps its previous wording.
+// Returns "" when no role is on, so roles-off requests stay
+// byte-identical (golden).
+func (a *App) rolesActiveHint() string {
+	reader := a.EffectiveReaderModel()
+	writerOn := a.writerActive()
+	if reader == "" && !writerOn {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Roles active for this session:")
+	if reader != "" {
+		disp := reader
+		if ep := a.EffectiveReaderEndpoint(); ep != "" {
+			disp = ep + ":" + reader
+		}
+		fmt.Fprintf(&b, "\n- reader (%s): condenses large tool results into digests with line pointers. Use read_with_reader(targets, question) to have the reader read files or one read-only command for you and answer a question; use read_raw on a digest's spill reference for exact text.", disp)
+	}
+	if writerOn {
+		disp := a.EffectiveWriterModel()
+		if ep := a.EffectiveWriterEndpoint(); ep != "" {
+			disp = ep + ":" + disp
+		}
+		fmt.Fprintf(&b, "\n- writer (%s): %s", disp, writerActiveHint)
+	}
+	return b.String()
+}
+
 // requestMessages adds the transient guide immediately after Conv[0], before
 // the optional core extension. It never changes Conv or collapse records. The
 // returned slice owns its backing array whenever a guide is active.
@@ -413,8 +444,9 @@ func (a *App) requestMessages() []proxy.Message {
 	projection := a.withPruneReminder(a.contextProjection())
 	text := a.styleSelection().Text()
 	hasStyle := text != ""
-	hasWriter := a.writerActive()
-	if !hasStyle && !hasWriter {
+	rolesHint := a.rolesActiveHint()
+	hasRoles := rolesHint != ""
+	if !hasStyle && !hasRoles {
 		return projection
 	}
 	insertAt := 0
@@ -425,7 +457,7 @@ func (a *App) requestMessages() []proxy.Message {
 	if hasStyle {
 		extra++
 	}
-	if hasWriter {
+	if hasRoles {
 		extra++
 	}
 	out := make([]proxy.Message, 0, len(projection)+extra)
@@ -434,8 +466,8 @@ func (a *App) requestMessages() []proxy.Message {
 		content := text
 		out = append(out, proxy.Message{Role: "system", Content: &content})
 	}
-	if hasWriter {
-		hint := writerActiveHint
+	if hasRoles {
+		hint := rolesHint
 		out = append(out, proxy.Message{Role: "system", Content: &hint})
 	}
 	out = append(out, projection[insertAt:]...)
