@@ -85,6 +85,7 @@
       "backend": "",
       "max_rounds": 0,
       "max_steps": 120,
+      "max_parallel": 3,
       "direct_edit_max_lines": 20,
       "timeout_seconds": 0
     }

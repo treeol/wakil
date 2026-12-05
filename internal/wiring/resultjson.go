@@ -66,11 +66,12 @@ type ResultJSON struct {
 		Out    int64 `json:"out"`
 		Cached int64 `json:"cached,omitempty"`
 	} `json:"tokens_by_role,omitempty"`
-	ReaderCalls     *int `json:"reader_calls,omitempty"`
-	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
-	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
-	WriterCalls     *int `json:"writer_calls,omitempty"`
-	WriterRevisions *int `json:"writer_revisions,omitempty"`
+	ReaderCalls          *int `json:"reader_calls,omitempty"`
+	ReaderFallbacks      *int `json:"reader_fallbacks,omitempty"`
+	ReadRawCalls         *int `json:"read_raw_calls,omitempty"`
+	WriterCalls          *int `json:"writer_calls,omitempty"`
+	BackgroundWriterJobs *int `json:"background_writer_jobs,omitempty"`
+	WriterRevisions      *int `json:"writer_revisions,omitempty"`
 	// ReaderToolsResolved is the condensation allowlist the binary
 	// actually used (the resolved default when roles.reader.tools is
 	// unset) — never the raw config value, so "null" never reads as "no
@@ -233,6 +234,9 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 			}
 			if rc := app.ReadRawCallCount(); rc > 0 {
 				res.ReadRawCalls = &rc
+			}
+			if n := app.BackgroundWriterJobs(); n > 0 {
+				res.BackgroundWriterJobs = &n
 			}
 			if wc, wr := app.WriterCallCounts(); wc > 0 || wr > 0 {
 				if wc > 0 {

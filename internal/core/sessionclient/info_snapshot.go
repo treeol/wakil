@@ -45,6 +45,7 @@ type InfoSnapshot struct {
 	// "reader:<endpoint>:<model>" when set.
 	ReaderEndpoint string
 	WriterEndpoint string
+	RunningWriters []string // Active job IDs and their reserved files.
 
 	// Prompt / config bits the panel displays.
 	PromptNote  string   // agent prompt note (file the system prompt came from)

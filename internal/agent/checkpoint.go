@@ -464,6 +464,12 @@ func (r *rewindResult) Summary() string {
 //
 // Returns a structured result with per-path outcomes.
 func (a *App) rewind(n int) rewindResult {
+	s := &a.parallelWriters
+	s.mutation.Lock()
+	defer s.mutation.Unlock()
+	if a.hasParallelWriters() {
+		return rewindResult{Errors: []string{"cannot rewind while background writer files are reserved or awaiting recovery"}}
+	}
 	a.cpMu.Lock()
 	// Refuse rewind while a turn is active — file restores and Conv truncation
 	// would race the turn's tool writes and Conv appends.

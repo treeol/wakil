@@ -15,6 +15,7 @@ import (
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/exec"
+	"github.com/treeol/wakil/internal/sandbox/hisn"
 )
 
 // TestParallelWriterHisnRollback uses a real executor and a loopback-only
@@ -127,6 +128,26 @@ func TestParallelWriterHisnRollback(t *testing.T) {
 	}
 }
 
+func TestParallelWriterHisnPolicy(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "must-not-execute")
+	for _, tc := range []struct {
+		name    string
+		surface hisn.Surface
+		want    string
+	}{
+		{name: "named profile", surface: hisn.Surface{Profile: "test-profile"}, want: "named profile"},
+		{name: "mask", surface: hisn.Surface{Mask: []string{"/srv/masked"}}, want: "masked paths"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := hisn.Options{Binary: bin, Surface: tc.surface}
+			open := privateHisnWorkspaceForParent(opts, func() string { return "open" })
+			if _, err := open(context.Background(), t.TempDir(), agent.NewChatID()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want fail-closed %s refusal, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 // TestParallelWriterHisnPrivateWorkspace proves that each executor starts
 // a separate hisn session and that shell writes cannot cross the mount boundary.
 func TestParallelWriterHisnPrivateWorkspace(t *testing.T) {
@@ -143,7 +164,7 @@ func TestParallelWriterHisnPrivateWorkspace(t *testing.T) {
 		if err := os.Mkdir(workspace, 0700); err != nil {
 			t.Fatal(err)
 		}
-		e, err := privateHisnWorkspace(bin, "host", false)(ctx, workspace, agent.NewChatID())
+		e, err := privateHisnWorkspaceForParent(hisn.Options{Binary: bin}, func() string { return "host" })(ctx, workspace, agent.NewChatID())
 		if err != nil {
 			t.Fatal(err)
 		}

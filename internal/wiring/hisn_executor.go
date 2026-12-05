@@ -160,7 +160,7 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	h := cfg.Sandbox.Hisn
 	be := exec.NewBackendExecutor(b, exec.BackendOptions{
 		Label:              "hisn",
-		PrivateWorkspace:   privateHisnWorkspace(opts.Binary, opts.Network, allowedSignersPath != ""),
+		PrivateWorkspace:   privateHisnWorkspaceForParent(opts, b.NetworkMode),
 		GrantableRW:        h.GrantableRW,
 		SigningEnforced:    signingKey != "",
 		SigningKey:         signingKey,
@@ -188,18 +188,27 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	return be, nil
 }
 
-// privateHisnWorkspace creates a fresh sandbox with no inherited mounts,
-// services or credentials. Do not downgrade a signing-enforced session.
-func privateHisnWorkspace(binary, network string, signingEnforced bool) func(context.Context, string, string) (exec.Executor, error) {
+// privateHisnWorkspaceForParent creates a fresh sandbox with no inherited
+// mounts, services or credentials. Refuse restrictions we cannot preserve.
+func privateHisnWorkspaceForParent(opts hisn.Options, networkMode func() string) func(context.Context, string, string) (exec.Executor, error) {
 	return func(ctx context.Context, workspace, id string) (exec.Executor, error) {
-		if signingEnforced {
+		switch {
+		case opts.SigningKey != "":
 			return nil, fmt.Errorf("background writer sandbox cannot preserve signing enforcement")
+		case opts.Surface.Profile != "":
+			return nil, fmt.Errorf("background writer sandbox cannot preserve a named profile")
+		case len(opts.Surface.Mask) != 0:
+			// A workspace-relative mask would also need to keep masked bytes
+			// out of the host-side checkout copy, not just the child mount.
+			return nil, fmt.Errorf("background writer sandbox cannot preserve masked paths")
 		}
 		state := filepath.Join(filepath.Dir(workspace), "sandbox-state")
 		b, err := hisn.Open(ctx, hisn.Options{
-			Binary: binary, Network: network, HostCwd: workspace,
+			Binary: opts.Binary, MinVersion: opts.MinVersion, Network: networkMode(), HostCwd: workspace,
 			StateDir: state, HomeRoot: filepath.Join(filepath.Dir(workspace), "sandbox-home"),
 			Home: hisn.HomeTmpfs, SkipReconcile: true,
+			Rootfs: opts.Rootfs, TmpSizeMB: opts.TmpSizeMB, ShmSizeMB: opts.ShmSizeMB,
+			Surface: hisn.Surface{Rootfs: opts.Surface.Rootfs, Limits: opts.Surface.Limits},
 		})
 		if err != nil {
 			return nil, err

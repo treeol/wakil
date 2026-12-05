@@ -105,7 +105,10 @@ type App struct {
 	// saveMu → stateMu → convMu. Only acquired in SaveSession (no deadlock).
 	saveMu  sync.Mutex
 	Confirm Confirmer
-	Out     io.Writer // assistant text + status sink
+	// ConfirmBackgroundWriter is a noninteractive decision function supplied
+	// by the session adapter. It must not prompt or consult Confirm.
+	ConfirmBackgroundWriter Confirmer
+	Out                     io.Writer // assistant text + status sink
 
 	// saveFailedWarned deduplicates SaveSession's failure warning: persistence
 	// is best-effort (a write failure must never interrupt a turn), but a
@@ -673,13 +676,15 @@ type App struct {
 	// activeWriter pointer + writerEpoch counter so UI commands (/model writer
 	// off, /new, /resume) never block waiting for a long round and an in-flight
 	// round cannot resurrect a cleared session.
-	writerCalls     int
-	writerRevisions int
-	writerMu        sync.Mutex
-	writerStateMu   sync.Mutex
-	writerEpoch     uint64
-	activeWriter    *writerRun
-	writerTabSetter func(string)
+	backgroundWriterJobs int
+	writerCalls          int
+	writerRevisions      int
+	writerMu             sync.Mutex
+	writerStateMu        sync.Mutex
+	writerEpoch          uint64
+	activeWriter         *writerRun
+	writerTabSetter      func(string)
+	parallelWriters      parallelWriterState
 
 	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
 	// surfaced in headless ResultJSON. readerFallbackStreak drives the
@@ -3849,6 +3854,15 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	}
 	tc = tc2
 	name := tc.Function.Name
+
+	if paths, mutation := writerManagedMutation(name, tc.Function.Arguments); mutation {
+		s := &a.parallelWriters
+		s.mutation.Lock()
+		defer s.mutation.Unlock()
+		if msg := a.writerMutationConflict(ctx, paths); msg != "" {
+			return errResult(msg)
+		}
+	}
 
 	// Hard dispatch allowlist (e.g. writer child): reject any tool not
 	// explicitly allowed even if the model hallucinates its name.

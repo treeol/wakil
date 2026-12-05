@@ -719,6 +719,9 @@ func statusSegments(in statusLineInput) []string {
 		}
 		segs = append(segs, dim2(seg))
 	}
+	for _, label := range in.runningWriters {
+		segs = append(segs, dim2("writer "+label))
+	}
 	if in.workflowLabel != "" {
 		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Render("plan "+in.workflowLabel))
 	}
@@ -868,6 +871,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		writermodel:             info.WriterModel,
 		readerendpoint:          info.ReaderEndpoint,
 		writerendpoint:          info.WriterEndpoint,
+		runningWriters:          info.RunningWriters,
 		modelPending:            m.deferredPending,
 		arm:                     m.armNotice(),
 		queueLen:                len(m.queuedPrompts),
@@ -1070,8 +1074,9 @@ type statusLineInput struct {
 	readerendpoint string
 	writerendpoint string
 	// writermodel is the effective writer-role model. Empty = writer off.
-	writermodel  string
-	modelPending bool
+	writermodel    string
+	runningWriters []string
+	modelPending   bool
 	// arm is the rendered double-press confirmation notice (quit/cancel), "" when
 	// no arm is active. Rendered from arm state (not m.flash, which clears on key).
 	arm string

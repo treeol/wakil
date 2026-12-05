@@ -84,6 +84,43 @@ When enabled, the TUI status bar displays `writer:<model>`.
    showing tool calls, files touched, and check results as they happen, and
    folds the run's cost under the `writer` role.
 
+## Background writes
+
+Use `write(spec, files, checks, background: true)` to queue work on a
+supported hisn executor. It returns an `op-N` ID; collect the result with
+`wait_for_completion` or `check_pending(id)`. `roles.writer.max_parallel`
+defaults to 3. The TUI shows the job ID and its reserved files. `write`
+without the flag and `revise(notes)` still use the synchronous path.
+
+List each regular file (or new file under an existing directory) explicitly.
+Directories, symlink targets, hard-linked files, overlapping reservations, and
+main edits of held files are refused. Declare paths with their exact spelling
+and printable ASCII characters. Only listed files can be applied. The
+writer and its checks use separate sandboxes on private byte copies with no
+shared Git metadata or inherited sandbox grants. Ignored regular files are
+also copied within a limit of 40,000 entries and 128 MiB; symlinks and special
+files are not reproduced. Unlisted effects are discarded and reported. There
+is no shared-sandbox fallback. Some configurations cannot be preserved (for
+example signing enforcement, custom profiles, or masks); those jobs fail
+closed.
+
+Checks require normal shell authorization before the job is started, and run
+one job at a time on a fresh candidate. A background writer cannot prompt for
+tool approval: actions that need an interactive confirmation are refused.
+Failed checks, failed jobs, and cancelled jobs before apply do not publish
+changes. A stale checked candidate is refused. Shell processes and editors
+outside the managed mutation lock must not write to the same paths during apply.
+An interrupted apply may leave `.wakil-writer-stage-*` with a recovery manifest
+and before-images; new jobs refuse to run until the user has inspected the
+journal. Never restore a before-image over a path that no longer matches the
+journal's recorded state.
+
+Use `revise(notes, job_id: "op-N")` after a successful background job. It
+reserves the same files, requires them to match the last accepted state, and
+returns a new job ID. A failed revision leaves the previously accepted state
+in place. `background_writer_jobs` in headless result JSON counts admitted
+background jobs, including revisions and failures.
+
 ## Round cap
 
 Each `write` call starts a fresh run with a cap of `roles.writer.max_rounds`

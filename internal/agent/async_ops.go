@@ -1550,6 +1550,7 @@ func (a *App) StopAllAsyncOps() {
 		ops = append(ops, o)
 	}
 	a.asyncMu.Unlock()
+	a.stopParallelWriters()
 	if len(ops) == 0 {
 		return
 	}

@@ -317,6 +317,7 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 		WriterModel:     app.EffectiveWriterModel(),
 		ReaderEndpoint:  app.EffectiveReaderEndpoint(),
 		WriterEndpoint:  app.EffectiveWriterEndpoint(),
+		RunningWriters:  app.RunningWriterLabels(),
 		PromptNote:      app.AgentPromptNote(),
 		Image:           app.Cfg.Image,
 		SearXngURL:      app.Cfg.SearXngURL,

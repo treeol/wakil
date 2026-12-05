@@ -60,6 +60,7 @@ const (
 // writer role is on. Unset writer → never added (golden byte-identical).
 const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly. " +
 	"Use write(spec, files, checks) to request file changes and revise(notes) to request follow-up fixes on the active writer run. " +
+	"On supported independent sandboxes, use background:true with disjoint listed paths for parallel jobs, collect via wait_for_completion/check_pending, and revise a completed job by job_id. " +
 	"Do not write or overwrite workspace files via run_shell."
 
 const writerSystemPrompt = `You are the writer role for Wakil.
@@ -113,9 +114,10 @@ func writerToolDefs() []proxy.Tool {
 			Name: "write",
 			Description: "Delegate file creation and edits to the writer model. " +
 				"Starts a fresh writer run in the same sandbox and workspace, runs any checks, " +
-				"and returns the raw unified diff, check exit codes + output tails, files changed outside the listed set, and the writer's note.",
+				"and returns the raw unified diff, check results, and writer note. With background:true, requires an independent sandbox and returns a job ID instead.",
 			Parameters: wtools.SchemaObj(map[string]interface{}{
-				"spec": wtools.StrProp("Detailed specification of what to produce/change and all constraints."),
+				"spec":       wtools.StrProp("Detailed specification of what to produce/change and all constraints."),
+				"background": map[string]interface{}{"type": "boolean", "description": "Queue an isolated job and reserve the listed files until it completes."},
 				"files": map[string]interface{}{
 					"type":        "array",
 					"items":       map[string]interface{}{"type": "string"},
@@ -134,7 +136,8 @@ func writerToolDefs() []proxy.Tool {
 				"Subject to the configured max_rounds cap (1 write + max_rounds-1 revisions). " +
 				"Returns the updated cumulative diff, check results, and writer note.",
 			Parameters: wtools.SchemaObj(map[string]interface{}{
-				"notes": wtools.StrProp("Specific changes, fixes, or failing check details for the writer to address."),
+				"notes":  wtools.StrProp("Specific changes, fixes, or failing check details for the writer to address."),
+				"job_id": wtools.StrProp("Optional ID of one successful background writer job to revise."),
 			}, "notes"),
 		}},
 	}
@@ -239,6 +242,7 @@ func cleanupSnapshot(a *App, snap *workspaceSnapshot) {
 // in-flight handleWrite/handleRevise cannot resurrect a cleared session when
 // it finishes. Non-blocking with respect to writerMu (safe from UI commands).
 func (a *App) resetWriterRun() {
+	a.stopParallelWriters()
 	a.writerStateMu.Lock()
 	old := a.activeWriter
 	a.activeWriter = nil
@@ -287,9 +291,10 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: writer role is off — use direct edit tools or enable it with /model writer <model>"
 	}
 	var args struct {
-		Spec   string   `json:"spec"`
-		Files  []string `json:"files"`
-		Checks []string `json:"checks"`
+		Spec       string   `json:"spec"`
+		Files      []string `json:"files"`
+		Checks     []string `json:"checks"`
+		Background bool     `json:"background"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 		return fmt.Sprintf("ERROR: could not parse write arguments: %v", err)
@@ -301,11 +306,18 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: no workspace executor available"
 	}
 
+	if args.Background {
+		return a.startParallelWriter(ctx, writerModel, args.Spec, args.Files, args.Checks, "")
+	}
+
 	// Clean and deduplicate listed files.
 	listed := normalizeRelPaths(args.Files)
 
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
+	if a.hasParallelWriters() {
+		return "ERROR: a background writer holds workspace files; wait for its completion before starting a synchronous writer"
+	}
 
 	// Clear any prior active run immediately so a failed new write() never
 	// leaves an earlier run silently revisable; capture epoch after reset so
@@ -447,6 +459,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	var args struct {
 		Notes string `json:"notes"`
+		JobID string `json:"job_id"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 		return fmt.Sprintf("ERROR: could not parse revise arguments: %v", err)
@@ -454,9 +467,15 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	if strings.TrimSpace(args.Notes) == "" {
 		return "ERROR: notes is required"
 	}
+	if args.JobID != "" {
+		return a.startParallelWriter(ctx, writerModel, args.Notes, nil, nil, args.JobID)
+	}
 
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
+	if a.hasParallelWriters() {
+		return "ERROR: a background writer holds workspace files; wait for its completion before starting a synchronous writer"
+	}
 
 	run, _ := a.getActiveWriter()
 	if run == nil || run.child == nil {
@@ -608,6 +627,10 @@ func rollbackChildConv(child *App, prevConv []proxy.Message) {
 // cost category, strict AllowedTools, resolved writer context limit, and repo
 // AGENTS.md + style guides.
 func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string) *App {
+	return a.buildWriterChildWithExecutor(ctx, writerModel, listedFiles, runID, a.Exec, a.writerConfirmer())
+}
+
+func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel string, listedFiles []string, runID string, executor exec.Executor, confirm Confirmer) *App {
 	cfg := config.DefaultConfig()
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
@@ -676,35 +699,28 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 
 	// Resolve the writer model's own context limit when it differs from main's
 	// model (cached via subagentLimitsCache so repeated rounds don't re-probe).
-	a.ensureSubagentLimitsCache()
-	sameModel := view.model == a.EffectiveModel()
-	writerCtxLimit := a.resolveChildCtxLimit(ctx, view, backend, sameModel)
-
-	cwd := a.Exec.Cwd()
-	childTools := wtools.WriterTools(cwd)
-
-	// Build writer prompt: writer instructions + repo AGENTS.md (if any).
-	sysPrompt := writerSystemPrompt
-	if agentsMD := loadAgentsMD(a.Exec.WorkspaceRoot(), a.Exec.WorkspaceRoot()); agentsMD != "" {
-		sysPrompt += "\n\n" + agentsMD
+	var writerCtxLimit ContextLimit
+	if executor != nil {
+		a.ensureSubagentLimitsCache()
+		sameModel := view.model == a.EffectiveModel()
+		writerCtxLimit = a.resolveChildCtxLimit(ctx, view, backend, sameModel)
+	} else if view.model == a.EffectiveModel() {
+		writerCtxLimit = a.ContextLimit()
 	}
-
-	writerConfirmer := a.writerConfirmer()
 
 	child := &App{
 		Cfg:                cfg,
 		Client:             client,
-		Exec:               a.Exec,
-		Tools:              childTools,
+		Exec:               nil,
 		AllowedTools:       writerAllowedToolNames,
-		Confirm:            writerConfirmer,
+		Confirm:            confirm,
 		Out:                subagentProgressOut(a, runID),
 		Session:            nil,
 		ToolCache:          map[string]*toolDedupEntry{},
 		IsSubagent:         true,
 		CostCategory:       proxy.CostCatWriter,
 		AgentPrefix:        runID,
-		AgentPrompt:        sysPrompt,
+		AgentPrompt:        writerSystemPrompt,
 		RetryDelay:         a.RetryDelay,
 		BackendList:        a.BackendList,
 		consentedBackends:  a.snapshotBackendConsent(),
@@ -762,8 +778,18 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 		activeTabID = id
 		activeTabMu.Unlock()
 	}
-
+	if executor != nil {
+		attachWriterExecutor(child, executor)
+	}
 	return child
+}
+
+func attachWriterExecutor(child *App, executor exec.Executor) {
+	child.Exec = executor
+	child.Tools = wtools.WriterTools(executor.Cwd())
+	if agentsMD := loadAgentsMD(executor.WorkspaceRoot(), executor.WorkspaceRoot()); agentsMD != "" {
+		child.AgentPrompt += "\n\n" + agentsMD
+	}
 }
 
 // writerConfirmer delegates EVERY confirmation to the parent's confirmer
@@ -1076,31 +1102,7 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 			}
 		}
 
-		cctx, cancel := context.WithTimeout(checksCtx, writerCheckTimeout)
-		// Wrap the command so we always recover the real exit code cleanly
-		// across direct, docker, and hisn executors. Write the sentinel at the
-		// very end of output (RunShell keeps the tail when capping, so the
-		// trailing sentinel is preserved; if it is ever missing, we fail closed
-		// instead of reporting PASS).
-		sentinel := "__WAKIL_WRITER_EXIT_" + shortRandomHex(4) + "__"
-		userCmd := exec.UserCommand(cctx, a.Exec, cmd)
-		wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", userCmd, sentinel)
-		out, err := a.Exec.RunShell(cctx, wrapped)
-		timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
-		cancel()
-
-		exitCode, cleanOut := parseCheckExitCode(out, sentinel, err)
-		if timedOut {
-			exitCode = 124
-		}
-		tail := writerTailBytes(cleanOut, writerCheckTailBytes)
-		res := writerCheckResult{
-			Command:  cmd,
-			ExitCode: exitCode,
-			Passed:   !timedOut && exitCode == 0,
-			TimedOut: timedOut,
-			Tail:     tail,
-		}
+		res := executeWriterCheck(checksCtx, a.Exec, cmd, true)
 		results = append(results, res)
 
 		status := "PASS"
@@ -1113,6 +1115,36 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 		})
 	}
 	return results
+}
+
+func executeWriterCheck(ctx context.Context, executor exec.Executor, cmd string, capTail bool) writerCheckResult {
+	cctx, cancel := context.WithTimeout(ctx, writerCheckTimeout)
+	// Wrap the command so we always recover the real exit code cleanly
+	// across direct, docker, and hisn executors. Write the sentinel at the
+	// very end of output (RunShell keeps the tail when capping, so the
+	// trailing sentinel is preserved; if it is ever missing, we fail closed
+	// instead of reporting PASS).
+	sentinel := "__WAKIL_WRITER_EXIT_" + shortRandomHex(4) + "__"
+	userCmd := exec.UserCommand(cctx, executor, cmd)
+	wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", userCmd, sentinel)
+	out, err := executor.RunShell(cctx, wrapped)
+	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
+	cancel()
+
+	exitCode, cleanOut := parseCheckExitCode(out, sentinel, err)
+	if timedOut {
+		exitCode = 124
+	}
+	if capTail {
+		cleanOut = writerTailBytes(cleanOut, writerCheckTailBytes)
+	}
+	return writerCheckResult{
+		Command:  cmd,
+		ExitCode: exitCode,
+		Passed:   !timedOut && exitCode == 0,
+		TimedOut: timedOut,
+		Tail:     cleanOut,
+	}
 }
 
 // parseCheckExitCode extracts the exit status from the trailing sentinel.

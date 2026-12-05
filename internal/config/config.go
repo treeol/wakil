@@ -277,6 +277,8 @@ type WriterRoleConfig struct {
 	MaxRounds int    `json:"max_rounds,omitempty"`
 	// MaxSteps (default 120) caps writer agent steps per round.
 	MaxSteps int `json:"max_steps,omitempty"`
+	// MaxParallel (default 3) caps concurrent background writer jobs.
+	MaxParallel int `json:"max_parallel,omitempty"`
 	// DirectEditMaxLines bounds main's direct edit_file edits while the
 	// writer is on: nil = default 20, 0 = no direct edits, >0 = per-call
 	// changed-line limit. Larger edits and new files go through write.
@@ -4018,6 +4020,9 @@ func validateRolesConfig(cfg *Config) error {
 		if w.MaxSteps < 0 {
 			return fmt.Errorf("roles.writer.max_steps must be >= 0 (got %d)", w.MaxSteps)
 		}
+		if w.MaxParallel < 0 {
+			return fmt.Errorf("roles.writer.max_parallel must be >= 0 (got %d)", w.MaxParallel)
+		}
 		if w.DirectEditMaxLines != nil && *w.DirectEditMaxLines < 0 {
 			return fmt.Errorf("roles.writer.direct_edit_max_lines must be >= 0 (got %d)", *w.DirectEditMaxLines)
 		}
@@ -4054,6 +4059,14 @@ func (c Config) EffectiveWriterMaxRounds() int {
 		return DefaultWriterMaxRounds
 	}
 	return c.Roles.Writer.MaxRounds
+}
+
+// EffectiveWriterMaxParallel returns the background job cap (3 when unset).
+func (c Config) EffectiveWriterMaxParallel() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxParallel <= 0 {
+		return 3
+	}
+	return c.Roles.Writer.MaxParallel
 }
 
 // EffectiveWriterMaxSteps returns the writer's step cap, applying the
