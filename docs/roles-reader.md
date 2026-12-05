@@ -156,6 +156,15 @@ check runner. A setup failure stops the harness before model launch; a check
 that cannot run is a harness error, not a failed model answer. `--self-test`
 runs the real smoke fixture setup and check with a fake Wakil binary.
 
+`--smoke` uses `reader-smoke`: the main agent is asked to return one roughly
+103 KiB fixture through `run_shell`, then use `read_raw` if a digest is returned.
+The harness checks the payload size against the generated threshold before
+launch and fails with `reader never fired` if no reader arm recorded a call.
+`runs.jsonl` includes the per-run `roles` settings (not the endpoint config)
+and a short `fail_reason` for unsuccessful runs. The judge's output is retained
+in `logs/<task>-<arm>-<repeat>.check.log`. The summary shows subagent cost
+separately and displays USD costs to four decimal places.
+
 The active endpoint's `auth_header`, if set, stays in the private per-run
 config. Otherwise the harness passes its `api_key_env` variable (or the legacy
 `WAKIL_API_KEY` / `ILM_API_KEY` pair if no variable is named). It looks first in

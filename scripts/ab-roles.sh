@@ -14,9 +14,9 @@
 #
 # --budget is REQUIRED (no default): a run that would breach it is never
 # started. Spent is the sum of REAL recorded costs only (a run with no
-# cost data adds 0, never the remaining budget). --smoke: the long-read
-# task (60 ~8KB prose files, so tool results far exceed the reader
-# threshold), 1 repeat, both arms. --self-test: the whole script against
+# cost data adds 0, never the remaining budget). --smoke: reader-smoke
+# (one large eligible main-agent tool result), 1 repeat, both arms.
+# --self-test: the whole script against
 # a fake wakil binary (no keys, no models).
 #
 # The per-run config preserves endpoint configuration and pricing, and
@@ -152,11 +152,8 @@ for _t in $AB_TASKS; do
 done
 unset _t
 
-SMOKE_TASKS=long-read
+SMOKE_TASKS=reader-smoke
 if [ "$smoke" -eq 1 ]; then
-    # long-read: 60 prose files of ~8KB each — every read is a tool result
-    # well above the reader threshold, so --smoke actually exercises the
-    # reader and read_raw (add-flag is too small: the reader never fires).
     AB_TASKS=$SMOKE_TASKS
     repeats=1
 fi
@@ -292,6 +289,7 @@ base_config() {
     fi
     jq '{endpoints: (.endpoints // {}), default_endpoint: (.default_endpoint // ""),
          costs: (.costs // {}), external_backends: (.external_backends // []),
+         roles: {reader: {model: (.roles.reader.model // "")}},
          ssh_signing: "off", sandbox: {backend: "hisn"}}' "$_f" || return 1
 }
 
@@ -407,6 +405,10 @@ generate_config() {
             _reader=""
             ;;
     esac
+    if [ "$_arm" = reader ] && ! printf '%s\n' "$_reader" | grep -q '[^[:space:]]'; then
+        echo "$prog: reader arm has no configured model (set roles.reader.model or pass --reader-model)" >&2
+        return 1
+    fi
     (
         umask 077
         {
@@ -423,7 +425,7 @@ generate_config() {
                  else . end
                  | .roles = {reader: {model: $reader, threshold_tokens: $thr, timeout_seconds: $tmo, max_calls_per_turn: $cap}}'
         } > "$_path"
-    )
+    ) || return 1
     chmod 600 "$_path" 2>/dev/null || true
 }
 
@@ -475,6 +477,18 @@ run_one() {
     _cfg="$AB_CFG_TMP/${_task}-${_arm}-${_repeat}.json"
     generate_config "$_cfg" "$_arm" "$USER_CFG" "$AB_BASE_JSON" || return 1
     require_hisn "$_cfg" || return 1
+    # Keep only the non-secret role settings actually passed to this run.
+    _roles=$(jq -ce '.roles | {reader: (.reader | {model, threshold_tokens, timeout_seconds, max_calls_per_turn})}' "$_cfg") || return 1
+    _smoke_bytes=0
+    if [ "$_task" = "$SMOKE_TASKS" ]; then
+        _smoke_bytes=$(wc -c < "$_work/evidence.txt") || return 1
+        _smoke_bytes=$((_smoke_bytes + 0))
+        _threshold=$(printf '%s\n' "$_roles" | jq -r '.reader.threshold_tokens') || return 1
+        if [ "$(((_smoke_bytes + 3) / 4))" -le "$_threshold" ] || [ "$_smoke_bytes" -gt 131072 ]; then
+            echo "$prog: smoke payload ($_smoke_bytes bytes) is not above the reader threshold ($_threshold tokens) within the 128 KiB input limit" >&2
+            return 1
+        fi
+    fi
     _task_text=$(cat "$AB_TASKS_DIR/$_task/task.txt")
     _result_json="$_work/.ab-result.json"
     _start=$(date +%s)
@@ -578,59 +592,51 @@ run_one() {
     # Pass/fail: check.sh in the fresh workspace (exit 0 = pass), but
     # only for a run that actually completed (exit 0 + result file).
     _pass=0
+    _judge_error=0
+    _reason="$_class"
+    _check_log="$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.check.log"
     if [ "$_have_result" -eq 1 ] && [ "$_run_rc" -eq 0 ]; then
         _check_rc=0
         bench_check_fixture "$AB_TASKS_DIR/$_task" "$_work" >"$_work/.ab-check.log" 2>&1 || _check_rc=$?
+        redact_log "$_work/.ab-check.log" "$_check_log" || return 1
         case $(check_result_for_rc "$_check_rc") in
-            pass) _pass=1 ;;
-            error)
-                redact_log "$_work/.ab-check.log" "$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.check.log" || return 1
-                echo "$prog: check could not judge $_task ($_arm, exit $_check_rc) — see $AB_LOGS_DIR/" >&2
-                return 1 ;;
+            pass) _pass=1; _reason="" ;;
+            *)
+                _reason=$(awk '/^check: / { print substr($0, 8, 240); exit }' "$_check_log")
+                _reason=${_reason:-check exited $_check_rc}
+                if [ "$_check_rc" -ne 1 ]; then _judge_error=1; fi ;;
         esac
-    fi
-    # Assemble the runs.jsonl line with jq from the result-json + check.
-    if [ -f "$_result_json" ]; then
-        if [ "$_failed" -eq 1 ]; then
-            jq -c \
-                --arg task "$_task" --arg arm "$_arm" --argjson repeat "$_repeat" \
-                --argjson wall "$_wall" --argjson exit "$_run_rc" \
-                --arg main "$main_model" --arg reader "$reader_model" \
-                --arg note "$_class" \
-                '{task:$task, arm:$arm, repeat:$repeat,
-                  models:{main:$main, reader:$reader},
-                  pass:false,
-                  cost_by_role:(.cost_by_role // {}),
-                  tokens_by_role:(.tokens_by_role // {}),
-                  reader_calls:(.reader_calls // 0),
-                  reader_fallbacks:(.reader_fallbacks // 0),
-                  read_raw_calls:(.read_raw_calls // 0),
-                  wall_seconds:$wall, exit:$exit, note:$note}' \
-                "$_result_json" >> "$AB_RUNS_JSONL" || true
-        else
-            jq -c \
-                --arg task "$_task" --arg arm "$_arm" --argjson repeat "$_repeat" \
-                --argjson pass "$_pass" --argjson wall "$_wall" --argjson exit "$_run_rc" \
-                --arg main "$main_model" --arg reader "$reader_model" \
-                '{task:$task, arm:$arm, repeat:$repeat,
-                  models:{main:$main, reader:$reader},
-                  pass:($pass==1),
-                  cost_by_role:(.cost_by_role // {}),
-                  tokens_by_role:(.tokens_by_role // {}),
-                  reader_calls:(.reader_calls // 0),
-                  reader_fallbacks:(.reader_fallbacks // 0),
-                  read_raw_calls:(.read_raw_calls // 0),
-                  wall_seconds:$wall, exit:$exit}' \
-                "$_result_json" >> "$AB_RUNS_JSONL" || true
-        fi
     else
-        if [ "$_failed" -eq 1 ]; then
-            printf '{"task":"%s","arm":"%s","repeat":%s,"models":{"main":"%s","reader":"%s"},"pass":false,"cost_by_role":{},"tokens_by_role":{},"reader_calls":0,"reader_fallbacks":0,"read_raw_calls":0,"wall_seconds":%s,"exit":%s,"note":"%s"}\n' \
-                "$_task" "$_arm" "$_repeat" "$main_model" "$reader_model" "$_wall" "$_run_rc" "$_class" >> "$AB_RUNS_JSONL"
-        else
-            printf '{"task":"%s","arm":"%s","repeat":%s,"models":{"main":"%s","reader":"%s"},"pass":false,"cost_by_role":{},"tokens_by_role":{},"reader_calls":0,"reader_fallbacks":0,"read_raw_calls":0,"wall_seconds":%s,"exit":%s,"note":"no_result"}\n' \
-                "$_task" "$_arm" "$_repeat" "$main_model" "$reader_model" "$_wall" "$_run_rc" >> "$AB_RUNS_JSONL"
-        fi
+        printf 'check not run: %s (exit %s)\n' "$_class" "$_run_rc" > "$_check_log" || return 1
+    fi
+    # A missing result still gets a row with diagnostic evidence.
+    _result_input=$_result_json
+    if [ "$_have_result" -eq 0 ]; then
+        _result_input="$_work/.ab-empty.json"
+        printf '{}\n' > "$_result_input" || return 1
+    fi
+    jq -c \
+        --arg task "$_task" --arg arm "$_arm" --argjson repeat "$_repeat" \
+        --arg main "$main_model" --arg reader "$reader_model" \
+        --argjson pass "$_pass" --argjson wall "$_wall" --argjson exit "$_run_rc" \
+        --arg note "$_class" --arg reason "$_reason" --argjson roles "$_roles" \
+        --argjson bytes "$_smoke_bytes" \
+        '{task:$task, arm:$arm, repeat:$repeat,
+          models:{main:$main, reader:$reader},
+          pass:($pass==1),
+          cost_by_role:(.cost_by_role // {}),
+          tokens_by_role:(.tokens_by_role // {}),
+          reader_calls:(.reader_calls // 0),
+          reader_fallbacks:(.reader_fallbacks // 0),
+          read_raw_calls:(.read_raw_calls // 0),
+          wall_seconds:$wall, exit:$exit, roles:$roles}
+          + (if $note == "ok" then {} else {note:$note} end)
+          + (if $reason == "" then {} else {fail_reason:$reason} end)
+          + (if $bytes == 0 then {} else {smoke_payload_bytes:$bytes} end)' \
+        "$_result_input" >> "$AB_RUNS_JSONL" || return 1
+    if [ "$_judge_error" -eq 1 ]; then
+        echo "$prog: check could not judge $_task ($_arm, exit $_check_rc) — see $_check_log" >&2
+        return 1
     fi
     _risk_refused=0
     if grep -Eq 'sandbox risk is not acknowledged|E_RISK_ACK_' "$_work/.ab-run.out"; then
@@ -653,7 +659,7 @@ write_summary() {
     _runs="$AB_RUNS_JSONL"
     {
         printf '# A/B roles summary\n\n'
-        printf 'Budget: %s USD (spent: %s)\n\n' "$budget_usd" "$(spent_now)"
+        printf 'Budget: %.4f USD (spent: %.4f)\n\n' "$budget_usd" "$(spent_now)"
         if [ ! -s "$_runs" ]; then
             printf 'No runs completed.\n'
             exit 0
@@ -667,6 +673,7 @@ write_summary() {
                 pass: (map(select(.pass)) | length),
                 cost_main: ([.[] | .cost_by_role.main // 0] | sort),
                 cost_reader: ([.[] | .cost_by_role.reader // 0] | sort),
+                cost_subagent: ([.[] | .cost_by_role.subagent // 0] | sort),
                 cost_total: ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort),
                 read_raw: ([.[] | .read_raw_calls // 0] | sort),
                 fallbacks: ([.[] | .reader_fallbacks // 0] | sort),
@@ -675,13 +682,17 @@ write_summary() {
             })' "$_runs" > "$out_dir/.ab-groups.json" || exit 1
 
         printf '## Per arm\n\n'
-        printf '| arm | runs | pass rate | median cost (main / reader / total) | mean cost (main / reader / total) | mean read_raw calls | mean fallbacks | mean wall (s) |\n'
-        printf '|---|---|---|---|---|---|---|---|\n'
+        printf '| arm | runs | pass rate | median cost (main / reader / total) | mean cost (main / reader / total) | subagent (median / mean) | mean read_raw calls | mean fallbacks | mean wall (s) |\n'
+        printf '|---|---|---|---|---|---|---|---|---|\n'
         jq -r '
             def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
             def mean: if length == 0 then 0 else (add // 0) / length end;
-            .[] | "| \(.arm) | \(.n) | \(100.0 * .pass / .n)% | \((.cost_main|med)|tostring) / \((.cost_reader|med)|tostring) / \((.cost_total|med)|tostring) | \((.cost_main|mean)|tostring) / \((.cost_reader|mean)|tostring) / \((.cost_total|mean)|tostring) | \((.read_raw|mean)|tostring) | \((.fallbacks|mean)|tostring) | \((.wall|mean)|tostring) |"
-        ' "$out_dir/.ab-groups.json"
+            .[] | [.arm, .n, (100 * .pass / .n), (.cost_main|med), (.cost_reader|med), (.cost_total|med),
+                    (.cost_main|mean), (.cost_reader|mean), (.cost_total|mean), (.cost_subagent|med), (.cost_subagent|mean),
+                    (.read_raw|mean), (.fallbacks|mean), (.wall|mean)] | @tsv
+        ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '{
+            printf "| %s | %s | %s%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+        }'
 
         printf '\n## Per task\n\n'
         jq -s '
@@ -693,10 +704,11 @@ write_summary() {
             })' "$_runs" | jq -r '
             def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
             def mean: if length == 0 then 0 else (add // 0) / length end;
-            "```text",
-            "task | arm | runs | pass | median cost | mean cost | reader_calls",
-            ( .[] | "\(.task) | \(.arm) | \(.n) | \(.pass)/\(.n) | \((.cost|med)|tostring) | \((.cost|mean)|tostring) | \(.reader_calls)" ),
-            "```"
+            .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), .reader_calls] | @tsv
+        ' | LC_ALL=C awk -F '\t' '
+            BEGIN { print "```text\ntask | arm | runs | pass | median cost | mean cost | reader_calls" }
+            { printf "%s | %s | %s | %s/%s | %.4f | %.4f | %s\n", $1,$2,$3,$4,$3,$5,$6,$7 }
+            END { print "```" }
         '
 
         # Cost ratio reader/main and pass-rate difference.
@@ -720,10 +732,17 @@ write_summary() {
             group_by(.task) | map(select(((map(select(.arm=="reader")) | map(.reader_calls // 0) | add) // 0) == 0) | .[0].task) | .[]
         ' "$_runs")
         if [ -n "$_never" ]; then
-            printf -- '- **Reader never fired** (task too small for the reader; runs with reader_calls=0 are flagged, not silently averaged in): %s\n' "$(printf '%s' "$_never" | tr '\n' ' ')"
+            printf -- '- **Reader never fired** (no reader calls recorded): %s\n' "$(printf '%s' "$_never" | tr '\n' ' ')"
         fi
     } > "$_summary"
     rm -f "$out_dir/.ab-groups.json"
+}
+
+require_smoke_reader() {
+    if ! jq -es 'any(.[]; .arm == "reader" and (.reader_calls // 0) > 0)' "$AB_RUNS_JSONL" >/dev/null; then
+        echo "$prog: reader never fired — see $out_dir/summary.md" >&2
+        return 1
+    fi
 }
 
 # --- self-test ---------------------------------------------------------
@@ -767,12 +786,11 @@ for a in "$@"; do
     if [ "$prev" = "--result-json" ]; then result="$a"; fi
     prev="$a"
 done
-# The canned answer exercises the real long-read judge.
+# A canned answer exercises the real smoke judge; repeat 12 leaves it missing.
 case "$result" in
-    */long-read-*/.ab-result.json)
-        set -- "${result%/*}"/docs/note-*.txt
-        [ "$#" -ge 60 ] && [ -f "$1" ] || exit 99
-        printf '%s\n' '{"alpha":157,"beta":146,"delta":123,"epsilon":191,"gamma":218,"zeta":153}' > "${result%/*}/result.json" || exit 99 ;;
+    */reader-smoke-*-10/.ab-result.json)
+        [ -s "${result%/*}/evidence.txt" ] || exit 99
+        cp "$SMOKE_SOLUTION_PLACEHOLDER" "${result%/*}/answer.txt" || exit 99 ;;
 esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
@@ -790,7 +808,7 @@ FAKEEOF
     : > "$FAKE_ARGV_FILE"
     printf 'exit=0\nno_result=0\ncost_main=0.01\ncost_reader=0\n' > "$FAKE_BEHAVIOR"
     # Compile the two paths into the generated fake (env -i strips env).
-    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g" "$FAKE_BIN_DIR/wakil")
+    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g; s|\$SMOKE_SOLUTION_PLACEHOLDER|$AB_TASKS_DIR/$SMOKE_TASKS/solution/answer.txt|g" "$FAKE_BIN_DIR/wakil")
     printf '%s' "$_expanded" > "$FAKE_BIN_DIR/wakil"
     # set_fake <exit> <no_result> <cost_main> <cost_reader> [err]
     set_fake() {
@@ -807,13 +825,14 @@ FAKEEOF
     # Exercise 2: a full self-test run against the fake binary.
     # set -u budget: the fake spends a known amount per run.
     budget_usd="1"
+    reader_model=""
     wakil_bin="$FAKE_BIN_DIR/wakil"
     # The run_one path needs a user config to merge; use a fixture that
     # carries no secrets. It deliberately requests signing and SSH agent
     # forwarding; the generated config must instead use stock hisn.
     USER_CFG="$FAKE_BIN_DIR/user-cfg.json"
     cat > "$USER_CFG" <<'CFGJSON'
-{"endpoints":{"llama":{"kind":"openai","base_url":"http://localhost:11400","model":"qwen-test","api_key_env":"AB_SELFTEST_API_KEY"}},"default_endpoint":"llama","ssh_signing":"auto","sandbox":{"backend":"hisn","hisn":{"ssh_agent":true,"ssh_keys":["SHA256:abc"]},"git_identity_name":"Some One"}}
+{"endpoints":{"llama":{"kind":"openai","base_url":"http://localhost:11400","model":"qwen-test","api_key_env":"AB_SELFTEST_API_KEY"}},"default_endpoint":"llama","roles":{"reader":{"model":"fixture-reader"}},"ssh_signing":"auto","sandbox":{"backend":"hisn","hisn":{"ssh_agent":true,"ssh_keys":["SHA256:abc"]},"git_identity_name":"Some One"}}
 CFGJSON
     unset AB_SELFTEST_API_KEY
     export AB_SELFTEST_UNRELATED=must-not-cross
@@ -1004,11 +1023,25 @@ CFGJSON
     for _smoke_task in $SMOKE_TASKS; do
         for _smoke_arm in main reader; do
             if ! run_one "$_smoke_task" "$_smoke_arm" 10 ||
-                ! tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == true' >/dev/null; then
+                ! tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == true' >/dev/null ||
+                ! grep -qx 'check: verification code correct' "$AB_LOGS_DIR/$_smoke_task-$_smoke_arm-10.check.log"; then
                 echo "$prog --self-test: FAIL: real smoke fixture did not pass setup and check" >&2
                 exit 1
             fi
         done
+    done
+    if ! jq -es --arg task "$SMOKE_TASKS" '
+        map(select(.task == $task and .arm == "reader")) | last
+        | .roles.reader.model != "" and .smoke_payload_bytes > (.roles.reader.threshold_tokens * 4)
+          and .smoke_payload_bytes <= 131072
+    ' "$AB_RUNS_JSONL" >/dev/null; then
+        echo "$prog --self-test: FAIL: smoke payload is not above the configured reader threshold" >&2
+        exit 1
+    fi
+    for _smoke_arm in main reader; do
+        run_one "$SMOKE_TASKS" "$_smoke_arm" 12 || exit 1
+        tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == false and .exit == 0 and .fail_reason == "answer.txt missing"' >/dev/null || exit 1
+        grep -qx 'check: answer.txt missing' "$AB_LOGS_DIR/$SMOKE_TASKS-$_smoke_arm-12.check.log" || exit 1
     done
     # A real setup hook failure must reach the outer run loop as an error,
     # before the fake binary starts. Keep the failure fixture outside the repo.
@@ -1026,11 +1059,22 @@ CFGJSON
             exit 1
         fi
     )
-    # The summary must flag runs with reader_calls=0 per task.
-    write_summary >/dev/null 2>&1 || true
-    if grep -q "Reader never fired" "$out_dir/summary.md"; then
-        echo "$prog --self-test: note: summary flags reader-never-fired for small tasks (expected)" >/dev/null
-    fi
+    # Test the smoke gate and summary with isolated, non-zero subagent spend.
+    (
+        AB_RUNS_JSONL="$out_dir/smoke-gate.jsonl"
+        printf '%s\n' '{"task":"reader-smoke","arm":"reader","reader_calls":0,"cost_by_role":{"main":0.012345,"subagent":0.006789}}' > "$AB_RUNS_JSONL"
+        write_summary || exit 1
+        if require_smoke_reader 2>"$out_dir/smoke-gate.err" ||
+            ! grep -q 'reader never fired' "$out_dir/smoke-gate.err" ||
+            ! grep -q 'Reader never fired' "$out_dir/summary.md" ||
+            ! grep -q 'subagent (median / mean)' "$out_dir/summary.md" ||
+            ! grep -q '0.0123 / 0.0000 / 0.0191.*0.0068 / 0.0068' "$out_dir/summary.md"; then
+            echo "$prog --self-test: FAIL: smoke gate or cost summary" >&2
+            exit 1
+        fi
+        printf '%s\n' '{"task":"reader-smoke","arm":"reader","reader_calls":1}' >> "$AB_RUNS_JSONL"
+        require_smoke_reader
+    ) || exit 1
     echo "$prog --self-test: ok"
     exit 0
 fi
@@ -1123,5 +1167,8 @@ for _task in $AB_TASKS; do
 done
 
 write_summary
+if [ "$smoke" -eq 1 ]; then
+    require_smoke_reader || exit 1
+fi
 
 printf '%s: done. Spent %s / %s USD. Results: %s\n' "$prog" "$(spent_now)" "$budget_usd" "$out_dir"

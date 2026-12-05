@@ -1,0 +1,3 @@
+In the main agent, first call run_shell with exactly `cat evidence.txt` (one successful call, no pipes or filters). Do not delegate this task or substitute read_file. This first call is required to exercise the benchmark.
+
+Find the verification code in record 160. If the tool response gives a raw result reference, use read_raw on that reference for lines 160–160 to verify the exact code before writing it. Otherwise use read_file with a narrow line range around line 160. Write just the exact verification code followed by a newline to answer.txt. Do not modify evidence.txt. Then finish.

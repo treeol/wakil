@@ -5,6 +5,10 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.24
+
+- Reader: evaluate a per-turn aggregate trigger for many individually small tool results. The rubin `long-read` smoke had 60 fixture files and reported about 111k main input tokens per arm (cumulative across requests, not 111k bytes of raw results). The current trigger is per eligible result (`internal/agent/reader.go:98–141`); compare an aggregate trigger against pass rate, cost, and raw-evidence recovery before changing it.
+
 ## 0.8.22
 
 - `TestHostProcessOwnershipNeedsMarker` (`internal/browser/session_test.go:258`) failed once on PR CI (run `47294711916`, `feat/0.8.21-gpu` branch) and passed on rerun. Not in `known_flaky.txt` (not added per release rules). The failure is a CI timing issue on shared runners, not a product regression. `docs/plans/0.8.21-gpu.md`.
