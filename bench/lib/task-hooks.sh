@@ -29,6 +29,14 @@ check_timeout="${check_timeout:-900}"
 kill_grace="${kill_grace:-10}"
 # shellcheck disable=SC2154
 skip_preflight="${skip_preflight:-0}"
+# shellcheck disable=SC2154
+tasks="${tasks:-}"
+# shellcheck disable=SC2154
+tasks_dir="${tasks_dir:-}"
+# shellcheck disable=SC2154
+repo_root="${repo_root:-}"
+# shellcheck disable=SC2154
+prog="${prog:-}"
 
 # go_required_version: the highest "go" directive of the selected tasks' go.mod
 # files (task repos and the long-read generator), e.g. 1.26.
