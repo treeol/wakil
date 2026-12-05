@@ -141,3 +141,10 @@ Quick check: go test ./internal/agent/ ./internal/wiring/ -run 'Golden' -count=1
 - Golden byte-identical: every new hint/tool gated on role-on.
 
 Footer: verification per block = quick checks listed; final gate per procedure step 7.
+
+## Continuation
+
+- **Committed at intake:** `feat/roles-followups` at `778c31ac24fc52c94f01699a4a4fad289fa054a2`, without a configured upstream. The signed local history contains the original plan and Blocks 0–4 through `bc4fdc2d`, Block 5 at `874f5a01`, writer-off tests at `e5f10456`, and the 5b design amendment at `778c31ac`. Source inspection confirmed the writer step cap, per-role endpoints, merged role hint and `read_with_reader`, small direct edits, and the reader turn threshold/subagent wiring.
+- **Protected in Block A:** `e2ae73c3399cecdd2c54198020fe09b43667455a` is the signed local WIP commit for the three modified executor files and the new hisn test file. No tracked changes remained immediately after that commit; unrelated untracked files were left alone. No push was performed.
+- **Proven here:** `go test ./internal/exec ./internal/wiring -count=1` returned `ok` for both packages. The two roles-off goldens and all four headless writer-off cases passed in a targeted run. That does not reproduce or close the reported live `/model writer off` bug. Both hisn tests skipped locally for lack of the explicit lab environment; prior .213 pass/fail claims and the cleanup change are not re-proven by these local checks.
+- **Left for 5b:** the private executor capability has no agent caller yet. Prove isolation and cleanup with the pinned hisn on .213; finish bounded checkout copying, admission/capacity and ownership, concurrent private execution, serialized checks, stale detection and journaled application, cancellation and revisions, raw results and cost folding, status and docs. Run the headless acceptance cases and turn the .213 rollback repro green. Blocks 6–8 and the final gates follow.
