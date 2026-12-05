@@ -9,8 +9,9 @@ package agent
 // and workspace with restricted tools (read/write/edit/shell only — no
 // write/revise, Mashura, subagents, memory, staging, skills, MCP, or LSP).
 // Before every round (write or revise), the harness captures a pre-round
-// workspace snapshot (git temp-index tree when inside a git repo, or a
-// non-git file backup). On backend error, timeout, or empty result, the
+// workspace snapshot (git temp-index tree + real .git/index + HEAD backup when
+// inside a git repo, or a bounded executor-backed file snapshot in non-git
+// workspaces). On backend error, timeout, exhaustion, or empty result, the
 // harness restores the exact pre-round snapshot using a detached background
 // context so cancellation never leaves half-written files.
 
@@ -18,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,6 +32,7 @@ import (
 	"time"
 
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
 )
@@ -45,8 +48,14 @@ const (
 	writerCheckTailBytes = 8 * 1024
 	// writerRollbackTimeout bounds detached snapshot restore on failure.
 	writerRollbackTimeout = 30 * time.Second
-	// writerMaxDiffBytes caps the raw unified diff returned to main.
-	writerMaxDiffBytes = 128 * 1024
+	// writerMaxDiffBytes caps the inline raw unified diff returned to main;
+	// diffs exceeding this are spilled to the toolcache with a full-content
+	// pointer so main never loses diff bytes silently.
+	writerMaxDiffBytes = 256 * 1024
+	// Non-git snapshot bounds (executor-backed): prevent OOM or walking huge
+	// trees when no git repo exists.
+	writerFSMaxFiles = 2000
+	writerFSMaxBytes = 32 * 1024 * 1024
 )
 
 // writerActiveHint is appended as a transient system message ONLY when the
@@ -149,6 +158,7 @@ func withWriterTools(tools []proxy.Tool) []proxy.Tool {
 // writerRun holds the live multi-round state for one write() + revise() chain.
 type writerRun struct {
 	id          string
+	model       string
 	child       *App
 	spec        string
 	listedFiles []string
@@ -168,27 +178,52 @@ type writerCheckResult struct {
 	ExitCode int
 	Passed   bool
 	TimedOut bool
+	Declined bool
 	Tail     string
 }
 
 // workspaceSnapshot captures workspace state before a writer round so we can:
 //  1. compute exact cumulative unified diffs + changed-file lists, and
-//  2. roll back completely on backend error, timeout, or empty result.
+//  2. roll back completely on backend error, timeout, exhaustion, or empty result.
 type workspaceSnapshot struct {
 	isGit    bool
 	repoRoot string
+	gitDir   string
 	treeOID  string // git write-tree OID from a temp index (never touches real index/HEAD)
-	// Non-git fallback: full byte map of files under workspace root (excluding .git).
+	// Exact backup of .git/index and .git/HEAD (plus resolved branch ref if
+	// symbolic) so a writer that ran git add/commit/reset via run_shell is also
+	// undone on rollback.
+	hadIndex   bool
+	indexBytes []byte
+	headRaw    []byte
+	headSymRef string // e.g. "refs/heads/main" if HEAD is symbolic
+	headRefHad bool
+	headRefRaw []byte
+	// Non-git fallback: bounded executor-backed file map.
 	rootDir string
 	files   map[string][]byte
-	modes   map[string]os.FileMode
 }
 
-// writerSessionReset clears any active writer run (called on /new, /resume, /model writer off).
+// resetWriterRun clears any active writer run (called on /new, /resume,
+// /model writer off, /model writer <new>). Non-blocking with respect to an
+// in-flight writer round: only activeWriterMu protects the pointer; the long
+// round itself is serialized by writerExecMu (never held by UI commands).
 func (a *App) resetWriterRun() {
-	a.writerMu.Lock()
+	a.writerStateMu.Lock()
 	a.activeWriter = nil
-	a.writerMu.Unlock()
+	a.writerStateMu.Unlock()
+}
+
+func (a *App) getActiveWriter() *writerRun {
+	a.writerStateMu.Lock()
+	defer a.writerStateMu.Unlock()
+	return a.activeWriter
+}
+
+func (a *App) setActiveWriter(run *writerRun) {
+	a.writerStateMu.Lock()
+	a.activeWriter = run
+	a.writerStateMu.Unlock()
 }
 
 // writerActive reports whether the writer role is currently enabled on this
@@ -227,6 +262,20 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
 
+	// Clear any prior active run immediately so a failed new write() never
+	// leaves an earlier run silently revisable.
+	a.setActiveWriter(nil)
+
+	// External-backend egress consent check (same gate as subagents).
+	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy {
+		a.stateMu.RLock()
+		selectedBackend := a.SelectedBackend
+		a.stateMu.RUnlock()
+		if !a.ensureSubagentConsent(selectedBackend) {
+			return "ERROR: writer call declined (external backend consent not granted)"
+		}
+	}
+
 	maxRounds := a.Cfg.EffectiveWriterMaxRounds()
 	timeout := a.Cfg.EffectiveWriterTimeout()
 
@@ -237,7 +286,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	runID := "writer-" + shortRandomHex(4)
-	child := a.buildWriterChild(writerModel, listed, runID)
+	child := a.buildWriterChild(ctx, writerModel, listed, runID)
 
 	// Announce writer activity to TUI (uses the existing subagent tab pipeline).
 	a.emitWriterStart(runID, "write: "+Truncate(strings.TrimSpace(args.Spec), 60), writerModel, child.Tools)
@@ -259,12 +308,25 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: writer failed (%v); working tree restored to pre-call state", roundErr)
 	}
 
-	// Run requested checks against the updated workspace.
-	checks := a.runWriterChecks(ctx, args.Checks, runID)
+	// Compute diff first so we can apply the true empty-result rule: empty note
+	// with real file changes is valid; empty note AND empty diff is an empty
+	// result (failure → rollback).
 	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	if diffErr == nil && strings.TrimSpace(diff) == "" && strings.TrimSpace(note) == "" {
+		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
+		errMsg := "writer returned an empty result"
+		a.emitWriterDone(runID, writerCost, nil, errMsg)
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer failed (%s); WARNING: workspace rollback also failed (%v)", errMsg, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer failed (%s); working tree restored to pre-call state", errMsg)
+	}
 	if diffErr != nil {
 		diff = fmt.Sprintf("(diff unavailable: %v)", diffErr)
 	}
+
+	// Run requested checks against the updated workspace (gated through a.Confirm).
+	checks := a.runWriterChecks(ctx, args.Checks, runID)
 	outside := filesOutsideListed(changed, listed)
 
 	// Record counters.
@@ -274,6 +336,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 
 	run := &writerRun{
 		id:          runID,
+		model:       writerModel,
 		child:       child,
 		spec:        args.Spec,
 		listedFiles: listed,
@@ -287,12 +350,12 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		lastChanged: changed,
 		lastNote:    note,
 	}
-	a.activeWriter = run
+	a.setActiveWriter(run)
 
 	a.emitWriterActivitySummary(runID, changed, checks)
 	a.emitWriterDone(runID, writerCost, changed, "")
 
-	return formatWriterReturn(run, false)
+	return a.formatWriterReturn(run, false)
 }
 
 // handleRevise sends revision notes to the active writer run, continuing its
@@ -318,14 +381,14 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
 
-	run := a.activeWriter
+	run := a.getActiveWriter()
 	if run == nil || run.child == nil {
 		return "ERROR: no active write run to revise — call write(spec, files, checks) first"
 	}
 
 	// Round cap check: 1 write + max_rounds-1 revisions.
 	if run.round >= run.maxRounds {
-		return formatWriterReturn(run, true)
+		return a.formatWriterReturn(run, true)
 	}
 
 	// Pre-round snapshot so a failed/timed-out revise restores the state from
@@ -335,9 +398,11 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: failed to snapshot workspace before revise: %v", err)
 	}
 
-	// Snapshot child conversation length so a failed revise also rewinds child context.
+	// Deep-clone child conversation before the revise round so compaction
+	// cannot defeat rollback; on failure we restore the cloned slice and clear
+	// ToolCache.
 	run.child.convMu.RLock()
-	prevConvLen := len(run.child.Conv)
+	prevConv := cloneConvMessages(run.child.Conv)
 	run.child.convMu.RUnlock()
 
 	// Fresh cost tracker on child for this round so we fold only the delta (no double counting).
@@ -347,6 +412,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	if run.child.Client.Kind == config.EndpointKindOpenAI {
 		run.child.Client.ConfiguredModel = writerModel
 	}
+	run.model = writerModel
 
 	revTabID := fmt.Sprintf("%s-r%d", run.id, run.round+1)
 	a.emitWriterStart(revTabID, fmt.Sprintf("revise (%d/%d): %s", run.round+1, run.maxRounds, Truncate(strings.TrimSpace(args.Notes), 50)), writerModel, run.child.Tools)
@@ -360,12 +426,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if roundErr != nil {
-		// Rewind child conversation to pre-round length.
-		run.child.convMu.Lock()
-		if len(run.child.Conv) > prevConvLen {
-			run.child.Conv = run.child.Conv[:prevConvLen]
-		}
-		run.child.convMu.Unlock()
+		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
 		a.emitWriterDone(revTabID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
@@ -374,11 +435,25 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: writer revise failed (%v); working tree restored to pre-call state", roundErr)
 	}
 
-	checks := a.runWriterChecks(ctx, run.checks, revTabID)
+	// Check empty result relative to preRoundSnap (did this revise produce
+	// either a note or a workspace change?).
+	roundDiff, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
+	if roundDiffErr == nil && strings.TrimSpace(roundDiff) == "" && strings.TrimSpace(note) == "" {
+		rollbackChildConv(run.child, prevConv)
+		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
+		errMsg := "writer returned an empty result"
+		a.emitWriterDone(revTabID, writerCost, nil, errMsg)
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer revise failed (%s); WARNING: workspace rollback also failed (%v)", errMsg, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer revise failed (%s); working tree restored to pre-call state", errMsg)
+	}
+
 	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
 	if diffErr != nil {
 		diff = fmt.Sprintf("(diff unavailable: %v)", diffErr)
 	}
+	checks := a.runWriterChecks(ctx, run.checks, revTabID)
 	outside := filesOutsideListed(changed, run.listedFiles)
 
 	run.round++
@@ -395,13 +470,43 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	a.emitWriterActivitySummary(revTabID, changed, checks)
 	a.emitWriterDone(revTabID, writerCost, changed, "")
 
-	return formatWriterReturn(run, false)
+	return a.formatWriterReturn(run, false)
+}
+
+func cloneConvMessages(src []proxy.Message) []proxy.Message {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]proxy.Message, len(src))
+	for i, m := range src {
+		cp := m
+		if m.Content != nil {
+			s := *m.Content
+			cp.Content = &s
+		}
+		if len(m.ToolCalls) > 0 {
+			cp.ToolCalls = append([]proxy.ToolCall(nil), m.ToolCalls...)
+		}
+		if len(m.Images) > 0 {
+			cp.Images = append([]proxy.ImagePart(nil), m.Images...)
+		}
+		dst[i] = cp
+	}
+	return dst
+}
+
+func rollbackChildConv(child *App, prevConv []proxy.Message) {
+	child.convMu.Lock()
+	child.Conv = prevConv
+	child.convMu.Unlock()
+	child.ToolCache = map[string]*toolDedupEntry{}
 }
 
 // buildWriterChild constructs a fresh bounded App for a writer run sharing the
 // parent's sandbox/executor and active endpoint, with the writer model, writer
-// cost category, strict AllowedTools, and repo AGENTS.md + style guides.
-func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID string) *App {
+// cost category, strict AllowedTools, resolved writer context limit, and repo
+// AGENTS.md + style guides.
+func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string) *App {
 	cfg := config.DefaultConfig()
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
@@ -417,7 +522,57 @@ func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID s
 	// Writer never inherits reader or writer roles.
 	cfg.Roles = config.RolesConfig{}
 
-	client := a.writerBuildClient(writerModel, runID)
+	// Resolve active endpoint view (inherit parent live endpoint) and apply
+	// writerModel as a local override on that view.
+	view, _ := a.resolveSubagentEndpointView("")
+	view.applyModelOverride(writerModel)
+
+	a.stateMu.RLock()
+	selectedBackend := a.SelectedBackend
+	parentReasoningEffort := a.ReasoningEffort
+	parentReasoningMaxTokens := a.ReasoningMaxTokens
+	a.stateMu.RUnlock()
+
+	backend := ""
+	if view.kind != config.EndpointKindOpenAI {
+		backend = selectedBackend
+	}
+	configuredModel := ""
+	if view.kind == config.EndpointKindOpenAI {
+		configuredModel = view.model
+	}
+
+	client := &proxy.Client{
+		BaseURL:           view.baseURL,
+		Model:             view.model,
+		Cwd:               a.Client.Cwd,
+		Kind:              view.kind,
+		ConfiguredModel:   configuredModel,
+		Temperature:       view.temperature,
+		TopP:              view.topP,
+		MaxTokens:         view.maxTokens,
+		CachePrompt:       view.cachePrompt,
+		ToolChoice:        view.toolChoice,
+		CacheControl:      view.cacheControl,
+		AppTitle:          view.appTitle,
+		ChatID:            a.chatID() + "-" + runID,
+		AuthHeader:        view.authHeader,
+		NoMemoryWrite:     true,
+		HTTP:              a.Client.HTTP,
+		Backend:           backend,
+		MaxRequestBytes:   a.Client.MaxRequestBytes,
+		StreamIdleTimeout: a.Client.StreamIdleTimeout,
+		ZDR:               a.EffectiveZDR(),
+		Region:            a.EffectiveRegion(),
+		TrustedLocalHosts: a.Cfg.TrustedLocalHosts,
+	}
+
+	// Resolve the writer model's own context limit when it differs from main's
+	// model (cached via subagentLimitsCache so repeated rounds don't re-probe).
+	a.ensureSubagentLimitsCache()
+	sameModel := view.model == a.EffectiveModel()
+	writerCtxLimit := a.resolveChildCtxLimit(ctx, view, backend, sameModel)
+
 	cwd := a.Exec.Cwd()
 	childTools := wtools.WriterTools(cwd)
 
@@ -427,16 +582,7 @@ func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID s
 		sysPrompt += "\n\n" + agentsMD
 	}
 
-	// Confirmer: inherit parent's confirmation semantics for file writes and
-	// shell commands. When AutoApprove is on (--auto or /auto), edits and
-	// non-destructive shell auto-approve via parent confirmer; destructive
-	// shell still passes through a.Confirm (never loosening any gate).
 	writerConfirmer := a.writerConfirmer()
-
-	a.stateMu.RLock()
-	parentReasoningEffort := a.ReasoningEffort
-	parentReasoningMaxTokens := a.ReasoningMaxTokens
-	a.stateMu.RUnlock()
 
 	child := &App{
 		Cfg:                cfg,
@@ -455,7 +601,7 @@ func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID s
 		RetryDelay:         a.RetryDelay,
 		BackendList:        a.BackendList,
 		consentedBackends:  a.snapshotBackendConsent(),
-		CtxLimit:           a.ContextLimit(),
+		CtxLimit:           writerCtxLimit,
 		ReasoningEffort:    parentReasoningEffort,
 		ReasoningMaxTokens: parentReasoningMaxTokens,
 		costState: costState{
@@ -488,8 +634,6 @@ func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID s
 	child.publishStyleSelection()
 
 	// Forward live tool activity from the writer child to the TUI tab.
-	// Note: child.eventChatID is updated before each round so revise rounds
-	// stream to their own tab ID.
 	var activeTabMu sync.Mutex
 	activeTabID := runID
 	child.EventSink = func(msg any) {
@@ -515,58 +659,6 @@ func (a *App) buildWriterChild(writerModel string, listedFiles []string, runID s
 	return child
 }
 
-// writerBuildClient builds a fresh proxy.Client targeting the parent's active
-// endpoint using writerModel (independent of /submodel and /subagent).
-func (a *App) writerBuildClient(writerModel, runID string) *proxy.Client {
-	a.stateMu.RLock()
-	baseURL := a.Client.BaseURL
-	kind := a.Client.Kind
-	temp := a.Client.Temperature
-	topP := a.Client.TopP
-	maxTok := a.Client.MaxTokens
-	cachePrompt := a.Client.CachePrompt
-	toolChoice := a.Client.ToolChoice
-	cacheControl := a.Client.CacheControl
-	appTitle := a.Client.AppTitle
-	authHeader := a.Client.AuthHeader
-	httpClient := a.Client.HTTP
-	maxReqBytes := a.Client.MaxRequestBytes
-	idleTimeout := a.Client.StreamIdleTimeout
-	selectedBackend := a.SelectedBackend
-	a.stateMu.RUnlock()
-
-	configuredModel := ""
-	backend := ""
-	if kind == config.EndpointKindOpenAI {
-		configuredModel = writerModel
-	} else {
-		backend = selectedBackend
-	}
-	return &proxy.Client{
-		BaseURL:           baseURL,
-		Model:             writerModel,
-		Kind:              kind,
-		ConfiguredModel:   configuredModel,
-		Temperature:       temp,
-		TopP:              topP,
-		MaxTokens:         maxTok,
-		CachePrompt:       cachePrompt,
-		ToolChoice:        toolChoice,
-		CacheControl:      cacheControl,
-		AppTitle:          appTitle,
-		ChatID:            a.chatID() + "-" + runID,
-		AuthHeader:        authHeader,
-		NoMemoryWrite:     true,
-		HTTP:              httpClient,
-		Backend:           backend,
-		MaxRequestBytes:   maxReqBytes,
-		StreamIdleTimeout: idleTimeout,
-		ZDR:               a.EffectiveZDR(),
-		Region:            a.EffectiveRegion(),
-		TrustedLocalHosts: a.Cfg.TrustedLocalHosts,
-	}
-}
-
 // writerConfirmer delegates confirmation to the parent's confirmer so session
 // approval rules (/auto, --auto, destructive shell prompts) are never loosened.
 func (a *App) writerConfirmer() Confirmer {
@@ -582,16 +674,23 @@ func (a *App) writerConfirmer() Confirmer {
 }
 
 // runWriterRound drives one writer turn under timeout and validates that the
-// writer produced a non-empty response or observable file edits without error.
+// writer completed cleanly (TurnFinal, not exhausted, no error/timeout).
+// Note: empty-result detection is evaluated by the caller AFTER diffing, so a
+// writer that made valid edits with an empty closing note succeeds while an
+// empty note + empty diff rolls back.
 func (a *App) runWriterRound(ctx context.Context, child *App, prompt string, timeout time.Duration, runID string) (string, error) {
 	roundCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Also point child.Out and child's EventSink tab ID at the current round's tab.
+	// Point child.Out and child's EventSink tab ID at the current round's tab.
 	child.Out = subagentProgressOut(a, runID)
 	if child.writerTabSetter != nil {
 		child.writerTabSetter(runID)
 	}
+
+	// Clear exhaustion markers from any prior round before starting.
+	child.exhausted = false
+	child.stopReason = ""
 
 	out, err := child.SendOutcome(roundCtx, prompt)
 	if err != nil {
@@ -600,11 +699,20 @@ func (a *App) runWriterRound(ctx context.Context, child *App, prompt string, tim
 		}
 		return "", err
 	}
-	note := strings.TrimSpace(out.Text)
-	if note == "" {
-		return "", errors.New("writer returned an empty result")
+	if errors.Is(roundCtx.Err(), context.DeadlineExceeded) {
+		return "", fmt.Errorf("writer timed out after %s", timeout)
 	}
-	return note, nil
+	if child.exhausted || out.Kind != TurnFinal {
+		cause := string(out.Cause)
+		if cause == "" && child.stopReason != "" {
+			cause = child.stopReason
+		}
+		if cause == "" {
+			cause = out.Kind.String()
+		}
+		return "", fmt.Errorf("writer stopped abnormally (%s)", cause)
+	}
+	return strings.TrimSpace(out.Text), nil
 }
 
 // foldWriterCost merges the child's CostTracker rows into the parent tracker
@@ -648,11 +756,12 @@ func (a *App) emitWriterActivitySummary(chatID string, changed []string, checks 
 	}
 	for _, c := range checks {
 		status := "PASS"
-		if !c.Passed {
+		if c.Declined {
+			status = "DECLINED"
+		} else if c.TimedOut {
+			status = "TIMEOUT"
+		} else if !c.Passed {
 			status = fmt.Sprintf("FAIL (exit %d)", c.ExitCode)
-			if c.TimedOut {
-				status = "TIMEOUT"
-			}
 		}
 		fmt.Fprintf(&b, "· check [%s]: %s\n", status, c.Command)
 	}
@@ -690,8 +799,9 @@ func buildWriterInitialPrompt(spec string, files, checks []string) string {
 }
 
 // runWriterChecks runs each requested check command in the workspace via the
-// parent's executor (so sandbox confinement and environment match) and returns
-// exact exit codes + raw output tails.
+// parent's executor after gating EVERY command through a.Confirm("run_shell", ...)
+// (respecting /auto, --auto, AllowReads, destructive-shell prompts, and
+// signing-enforcement guards — never bypassing approval).
 func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string) []writerCheckResult {
 	if len(checks) == 0 {
 		return nil
@@ -702,11 +812,46 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 		if cmd == "" {
 			continue
 		}
+		// Signing-enforcement guard (same as handleRunShell).
+		if msg := a.signingBypassMsg(cmd); msg != "" {
+			res := writerCheckResult{
+				Command:  cmd,
+				ExitCode: 1,
+				Passed:   false,
+				Declined: true,
+				Tail:     "ERROR: " + msg,
+			}
+			results = append(results, res)
+			a.SendEvent(SubagentChunkMsg{ChatID: runID, Text: fmt.Sprintf("· check DECLINED (signing): %s\n", cmd)})
+			continue
+		}
+		// Approval / destructive-shell gate (same contract as handleRunShell).
+		readAction := IsReadOnlyShell(cmd)
+		detail := fmt.Sprintf("$ %s\n  (%s — writer check)", cmd, a.Exec.Describe())
+		if !(readAction && a.Consent().AllowReads) {
+			if a.Confirm == nil || !a.Confirm("run_shell", "Run writer check?", detail, readAction) {
+				res := writerCheckResult{
+					Command:  cmd,
+					ExitCode: 126,
+					Passed:   false,
+					Declined: true,
+					Tail:     "[declined by user]",
+				}
+				results = append(results, res)
+				a.SendEvent(SubagentChunkMsg{ChatID: runID, Text: fmt.Sprintf("· check DECLINED: %s\n", cmd)})
+				continue
+			}
+		}
+
 		cctx, cancel := context.WithTimeout(ctx, writerCheckTimeout)
 		// Wrap the command so we always recover the real exit code cleanly
-		// across direct, docker, and hisn executors.
+		// across direct, docker, and hisn executors. Write the sentinel at the
+		// very end of output (RunShell keeps the tail when capping, so the
+		// trailing sentinel is preserved; if it is ever missing, we fail closed
+		// instead of reporting PASS).
 		sentinel := "__WAKIL_WRITER_EXIT_" + shortRandomHex(4) + "__"
-		wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", cmd, sentinel)
+		userCmd := exec.UserCommand(cctx, a.Exec, cmd)
+		wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", userCmd, sentinel)
 		out, err := a.Exec.RunShell(cctx, wrapped)
 		timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
 		cancel()
@@ -737,24 +882,28 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 	return results
 }
 
+// parseCheckExitCode extracts the exit status from the trailing sentinel.
+// FAIL CLOSED: if the sentinel is absent or unparseable, return non-zero (1)
+// even when runErr == nil so a truncated or displaced sentinel can never be
+// reported as a false PASS.
 func parseCheckExitCode(out, sentinel string, runErr error) (int, string) {
 	idx := strings.LastIndex(out, sentinel)
 	if idx < 0 {
-		if runErr != nil {
-			if out == "" {
-				return 1, runErr.Error()
-			}
-			return 1, out
+		if out == "" && runErr != nil {
+			return 1, runErr.Error()
 		}
-		return 0, out
+		msg := out
+		if msg != "" && !strings.HasSuffix(msg, "\n") {
+			msg += "\n"
+		}
+		msg += "[exit code unknown: completion sentinel missing]"
+		return 1, msg
 	}
 	body := strings.TrimRight(out[:idx], "\r\n")
 	codeStr := strings.TrimSpace(out[idx+len(sentinel):])
 	code := 0
 	if _, err := fmt.Sscanf(codeStr, "%d", &code); err != nil {
-		if runErr != nil {
-			code = 1
-		}
+		return 1, body + "\n[exit code unparseable]"
 	}
 	return code, body
 }
@@ -771,12 +920,35 @@ func writerTailBytes(s string, maxBytes int) string {
 	return "[...truncated head...]\n" + s[cut:]
 }
 
-func formatWriterReturn(run *writerRun, capReached bool) string {
+// markdownFenceFor returns a backtick fence strictly longer than any run of
+// backticks in s (at least 3 backticks) so adversarial or markdown diffs never
+// break out of their code block.
+func markdownFenceFor(s string) string {
+	maxRun := 0
+	cur := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	n := 3
+	if maxRun >= n {
+		n = maxRun + 1
+	}
+	return strings.Repeat("`", n)
+}
+
+func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 	var b strings.Builder
 	if capReached {
-		fmt.Fprintf(&b, "round cap reached (%d/%d rounds used). Report the current state to the user or start a new write() with a better spec.\n\n", run.round, run.maxRounds)
+		fmt.Fprintf(&b, "round cap reached (%d/%d rounds used, model: %s). Report the current state to the user or start a new write() with a better spec.\n\n", run.round, run.maxRounds, run.model)
 	} else {
-		fmt.Fprintf(&b, "writer round %d/%d complete\n\n", run.round, run.maxRounds)
+		fmt.Fprintf(&b, "writer round %d/%d complete (model: %s)\n\n", run.round, run.maxRounds, run.model)
 	}
 
 	b.WriteString("## Writer note\n")
@@ -785,6 +957,16 @@ func formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString("\n\n")
 	} else {
 		b.WriteString("(none)\n\n")
+	}
+
+	b.WriteString("## Files changed\n")
+	if len(run.lastChanged) == 0 {
+		b.WriteString("(none)\n\n")
+	} else {
+		for _, f := range run.lastChanged {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+		b.WriteString("\n")
 	}
 
 	if len(run.lastOutside) > 0 {
@@ -801,19 +983,22 @@ func formatWriterReturn(run *writerRun, capReached bool) string {
 	} else {
 		for _, c := range run.lastChecks {
 			status := "PASS"
-			if c.TimedOut {
+			if c.Declined {
+				status = "DECLINED"
+			} else if c.TimedOut {
 				status = "FAIL (timed out)"
 			} else if !c.Passed {
 				status = "FAIL"
 			}
 			fmt.Fprintf(&b, "### %s (exit %d — %s)\n", c.Command, c.ExitCode, status)
 			if strings.TrimSpace(c.Tail) != "" {
-				b.WriteString("```\n")
+				fence := markdownFenceFor(c.Tail)
+				b.WriteString(fence + "\n")
 				b.WriteString(c.Tail)
 				if !strings.HasSuffix(c.Tail, "\n") {
 					b.WriteString("\n")
 				}
-				b.WriteString("```\n")
+				b.WriteString(fence + "\n")
 			}
 		}
 		b.WriteString("\n")
@@ -824,15 +1009,26 @@ func formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString("(no changes)\n")
 	} else {
 		diff := run.lastDiff
+		spillNote := ""
 		if len(diff) > writerMaxDiffBytes {
-			diff = diff[:writerMaxDiffBytes] + "\n... (diff truncated at 128 KiB)\n"
+			spillPath := wtools.SpillToCache(a.chatID(), "writer-diff", diff)
+			diff = diff[:writerMaxDiffBytes]
+			if spillPath != "" {
+				spillNote = fmt.Sprintf("\n[diff truncated at %d KiB — full diff at: %s]\n", writerMaxDiffBytes/1024, spillPath)
+			} else {
+				spillNote = fmt.Sprintf("\n[diff truncated at %d KiB]\n", writerMaxDiffBytes/1024)
+			}
 		}
-		b.WriteString("```diff\n")
+		fence := markdownFenceFor(diff)
+		b.WriteString(fence + "diff\n")
 		b.WriteString(diff)
 		if !strings.HasSuffix(diff, "\n") {
 			b.WriteString("\n")
 		}
-		b.WriteString("```\n")
+		b.WriteString(fence + "\n")
+		if spillNote != "" {
+			b.WriteString(spillNote)
+		}
 	}
 	return b.String()
 }
@@ -851,14 +1047,23 @@ func captureWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, 
 	if isWorkspaceGitRepo(ctx, a) {
 		return captureGitTreeSnapshot(ctx, a)
 	}
-	return captureFSWorkspaceSnapshot(a.Exec.WorkspaceRoot())
+	return captureFSWorkspaceSnapshot(ctx, a)
 }
 
 // captureGitTreeSnapshot stages the current working tree (tracked + untracked
-// non-ignored files) into a temporary git index file and writes a tree OID.
-// Never mutates the repo's real index, working tree, or HEAD.
+// non-ignored files) into a temporary git index file and writes a tree OID,
+// AND backs up the real .git/index and HEAD (plus symbolic branch ref) so
+// rollback undoes both working-tree and git-index/HEAD mutations without ever
+// touching the real index during capture.
 func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
 	repoRoot := a.Exec.WorkspaceRoot()
+	gitDirOut, err := a.Exec.RunShell(ctx, fmt.Sprintf("%sgit -C %s %s rev-parse --absolute-git-dir",
+		gitBaseEnv(), shellQuote(repoRoot), gitBaseArgs()))
+	if err != nil {
+		return nil, fmt.Errorf("git rev-parse --absolute-git-dir: %v (%s)", err, strings.TrimSpace(gitDirOut))
+	}
+	gitDir := strings.TrimSpace(gitDirOut)
+
 	tmpIdx, cleanup, err := makeTempIndexPath(ctx, a)
 	if err != nil {
 		return nil, err
@@ -880,11 +1085,35 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 	if len(treeOID) < 7 {
 		return nil, fmt.Errorf("git write-tree returned invalid OID %q", out)
 	}
-	return &workspaceSnapshot{
+
+	snap := &workspaceSnapshot{
 		isGit:    true,
 		repoRoot: repoRoot,
+		gitDir:   gitDir,
 		treeOID:  treeOID,
-	}, nil
+	}
+
+	// Backup real .git/index and .git/HEAD (and symbolic ref target if any)
+	// via the executor so docker/hisn/direct all work identically.
+	if b, ok, err := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, "index")); err == nil && ok {
+		snap.hadIndex = true
+		snap.indexBytes = b
+	}
+	if b, ok, err := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, "HEAD")); err == nil && ok {
+		snap.headRaw = b
+		headStr := strings.TrimSpace(string(b))
+		if strings.HasPrefix(headStr, "ref: ") {
+			refName := strings.TrimSpace(strings.TrimPrefix(headStr, "ref: "))
+			if refName != "" && !strings.Contains(refName, "..") {
+				snap.headSymRef = refName
+				if rb, rok, rerr := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, filepath.FromSlash(refName))); rerr == nil && rok {
+					snap.headRefHad = true
+					snap.headRefRaw = rb
+				}
+			}
+		}
+	}
+	return snap, nil
 }
 
 // diffWorkspaceFromSnapshot returns (unifiedDiff, changedRelPaths, err) between
@@ -896,7 +1125,7 @@ func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnaps
 	if snap.isGit {
 		return diffGitFromTree(ctx, a, snap)
 	}
-	return diffFSFromSnapshot(snap)
+	return diffFSFromSnapshot(ctx, a, snap)
 }
 
 func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
@@ -915,32 +1144,72 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		return "", nil, fmt.Errorf("git add -A (diff): %v (%s)", err, strings.TrimSpace(out))
 	}
 
-	// Changed file names.
-	namesCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s diff --cached --name-only %s",
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
-	)
-	namesOut, err := a.Exec.RunShell(ctx, namesCmd)
+	// Changed file names using -z (base64-encoded so NUL bytes survive
+	// RunShell cleanly regardless of executor quoting/trimming).
+	changed, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "")
 	if err != nil {
-		return "", nil, fmt.Errorf("git diff --name-only: %v (%s)", err, strings.TrimSpace(namesOut))
-	}
-	var changed []string
-	for _, line := range strings.Split(strings.TrimSpace(namesOut), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			changed = append(changed, filepath.ToSlash(filepath.Clean(line)))
-		}
+		return "", nil, fmt.Errorf("git diff --name-only -z: %w", err)
 	}
 	sort.Strings(changed)
 
-	// Unified diff.
-	diffCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s diff --cached %s",
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
+	// Unified diff with --no-ext-diff --no-textconv --no-renames written to a
+	// temp file inside the sandbox and read back via executor so ShellOutputCap
+	// cannot silently drop bytes on large diffs.
+	diffTmp := tmpIdx + ".diff"
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = a.Exec.RunShell(cctx, "rm -f "+shellQuote(diffTmp))
+	}()
+	diffCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s diff --cached --no-ext-diff --no-textconv --no-renames %s > %s",
+		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID), shellQuote(diffTmp),
 	)
-	diffOut, err := a.Exec.RunShell(ctx, diffCmd)
-	if err != nil {
-		return "", changed, fmt.Errorf("git diff: %v (%s)", err, strings.TrimSpace(diffOut))
+	if out, err := a.Exec.RunShell(ctx, diffCmd); err != nil {
+		return "", changed, fmt.Errorf("git diff: %v (%s)", err, strings.TrimSpace(out))
 	}
-	return diffOut, changed, nil
+	// Read up to 4 MiB of the diff (well above the 256 KiB inline cap so the
+	// toolcache spill gets the full diff for realistic edits without unbounded
+	// memory allocation).
+	const maxReadDiff = 4 * 1024 * 1024
+	diffBytes, ok, rerr := readSandboxFileBase64Bounded(ctx, a, diffTmp, maxReadDiff)
+	if rerr != nil || !ok {
+		return "", changed, fmt.Errorf("read diff file: %v", rerr)
+	}
+	return string(diffBytes), changed, nil
+}
+
+// gitDiffNamesZ runs `git diff --cached --no-renames --name-only -z` (with an
+// optional --diff-filter) and base64-decodes the NUL-delimited path list so
+// filenames with spaces, quotes, newlines, or non-ASCII bytes are handled
+// losslessly.
+func gitDiffNamesZ(ctx context.Context, a *App, tmpIdx, repoRoot, treeOID, diffFilter string) ([]string, error) {
+	filterArg := ""
+	if diffFilter != "" {
+		filterArg = " --diff-filter=" + diffFilter
+	}
+	cmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s -c core.quotePath=false diff --cached --no-renames%s --name-only -z %s | base64 | tr -d '\\r\\n'",
+		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(repoRoot), gitBaseArgs(), filterArg, shellQuote(treeOID),
+	)
+	b64Out, err := a.Exec.RunShell(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(b64Out))
+	}
+	b64Out = strings.TrimSpace(b64Out)
+	if b64Out == "" {
+		return nil, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64Out)
+	if err != nil {
+		return nil, fmt.Errorf("decode name-only -z: %w", err)
+	}
+	var paths []string
+	for _, entry := range bytes.Split(raw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		paths = append(paths, filepath.ToSlash(filepath.Clean(string(entry))))
+	}
+	return paths, nil
 }
 
 // restoreWorkspaceSnapshotDetached restores the working tree to snap using a
@@ -955,12 +1224,13 @@ func restoreWorkspaceSnapshotDetached(a *App, snap *workspaceSnapshot) error {
 	if snap.isGit {
 		return restoreGitTreeSnapshot(ctx, a, snap)
 	}
-	return restoreFSWorkspaceSnapshot(snap)
+	return restoreFSWorkspaceSnapshot(ctx, a, snap)
 }
 
 // restoreGitTreeSnapshot restores ONLY files that differ between snap.treeOID
-// and the current working tree, without disturbing the user's real git index,
-// HEAD, or .gitignore'd files.
+// and the current working tree, removes newly created files and empty parent
+// directories, and restores the backed-up .git/index and HEAD/ref so real
+// staged state is preserved even if the writer ran git add/commit/reset.
 func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
 	tmpIdx, cleanup, err := makeTempIndexPath(ctx, a)
 	if err != nil {
@@ -968,7 +1238,7 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 	}
 	defer cleanup()
 
-	// 1. Stage current working tree into temp index to find added/modified/deleted files vs snap.
+	// 1. Stage current working tree into temp index to compute exact delta vs snap.
 	stageCmd := fmt.Sprintf("rm -f %s && %sGIT_INDEX_FILE=%s git -C %s %s add -A",
 		shellQuote(tmpIdx),
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
@@ -977,33 +1247,99 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 		return fmt.Errorf("rollback stage: %v (%s)", err, strings.TrimSpace(out))
 	}
 
-	// 2. Find newly added files (status A: present now, absent in snap.treeOID) and remove them.
-	addedCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s diff --cached --diff-filter=A --name-only %s",
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
-	)
-	addedOut, err := a.Exec.RunShell(ctx, addedCmd)
+	// 2. Find newly added files (--no-renames --diff-filter=A -z) and remove them,
+	// pruning any newly created empty directories left behind.
+	added, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "A")
 	if err != nil {
-		return fmt.Errorf("rollback list added: %v (%s)", err, strings.TrimSpace(addedOut))
+		return fmt.Errorf("rollback list added: %w", err)
 	}
-	for _, rel := range strings.Split(strings.TrimSpace(addedOut), "\n") {
-		rel = strings.TrimSpace(rel)
-		if rel == "" {
-			continue
-		}
-		rmCmd := fmt.Sprintf("rm -rf %s", shellQuote(filepath.Join(snap.repoRoot, rel)))
+	parentDirs := map[string]bool{}
+	for _, rel := range added {
+		full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
+		rmCmd := fmt.Sprintf("rm -rf %s", shellQuote(full))
 		if out, err := a.Exec.RunShell(ctx, rmCmd); err != nil {
 			return fmt.Errorf("rollback remove %s: %v (%s)", rel, err, strings.TrimSpace(out))
 		}
+		for d := filepath.Dir(rel); d != "." && d != "/" && d != ""; d = filepath.Dir(d) {
+			parentDirs[d] = true
+		}
+	}
+	// Try rmdir deepest-first on parents of removed files (no-op if non-empty).
+	if len(parentDirs) > 0 {
+		dirs := make([]string, 0, len(parentDirs))
+		for d := range parentDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+		var rmdirParts []string
+		for _, d := range dirs {
+			rmdirParts = append(rmdirParts, fmt.Sprintf("rmdir %s 2>/dev/null || true", shellQuote(filepath.Join(snap.repoRoot, filepath.FromSlash(d)))))
+		}
+		_, _ = a.Exec.RunShell(ctx, strings.Join(rmdirParts, "; "))
 	}
 
-	// 3. Read snap.treeOID into the temp index and checkout all files from it
-	// into the working tree (leaves the real .git/index untouched!).
-	restoreCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s read-tree %s && %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -a -f",
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
-	)
-	if out, err := a.Exec.RunShell(ctx, restoreCmd); err != nil {
-		return fmt.Errorf("rollback checkout-index: %v (%s)", err, strings.TrimSpace(out))
+	// 3. Find modified/deleted/type-changed paths (--no-renames --diff-filter=MDT -z)
+	// and checkout ONLY those paths from snap.treeOID via the temp index (avoids
+	// rewriting mtimes repo-wide and keeps rollback fast on large repos).
+	restorePaths, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "MDT")
+	if err != nil {
+		return fmt.Errorf("rollback list modified/deleted: %w", err)
+	}
+	if len(restorePaths) > 0 {
+		// Read snap.treeOID into temp index first.
+		readTreeCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s read-tree %s",
+			gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
+		)
+		if out, err := a.Exec.RunShell(ctx, readTreeCmd); err != nil {
+			return fmt.Errorf("rollback read-tree: %v (%s)", err, strings.TrimSpace(out))
+		}
+		// Remove any directory that replaced a tracked file (type change) before checkout-index.
+		for _, rel := range restorePaths {
+			full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
+			_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi",
+				shellQuote(full), shellQuote(full), shellQuote(full)))
+		}
+		// Checkout changed paths in batches via --stdin -z using base64 payload.
+		var nulBuf bytes.Buffer
+		for _, rel := range restorePaths {
+			nulBuf.WriteString(rel)
+			nulBuf.WriteByte(0)
+		}
+		b64 := base64.StdEncoding.EncodeToString(nulBuf.Bytes())
+		coCmd := fmt.Sprintf("printf '%%s' %s | base64 -d | %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -f -z --stdin",
+			shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
+		)
+		if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
+			return fmt.Errorf("rollback checkout-index: %v (%s)", err, strings.TrimSpace(out))
+		}
+	}
+
+	// 4. Restore the real .git/index and HEAD (+ symbolic ref target) so any
+	// git add/commit/reset run by the writer is also reverted.
+	if snap.gitDir != "" {
+		idxPath := filepath.Join(snap.gitDir, "index")
+		if snap.hadIndex {
+			if err := writeSandboxFileBase64(ctx, a, idxPath, snap.indexBytes); err != nil {
+				return fmt.Errorf("rollback restore .git/index: %w", err)
+			}
+		} else {
+			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(idxPath))
+		}
+		if len(snap.headRaw) > 0 {
+			if err := writeSandboxFileBase64(ctx, a, filepath.Join(snap.gitDir, "HEAD"), snap.headRaw); err != nil {
+				return fmt.Errorf("rollback restore HEAD: %w", err)
+			}
+		}
+		if snap.headSymRef != "" {
+			refPath := filepath.Join(snap.gitDir, filepath.FromSlash(snap.headSymRef))
+			if snap.headRefHad {
+				if err := writeSandboxFileBase64(ctx, a, refPath, snap.headRefRaw); err != nil {
+					return fmt.Errorf("rollback restore %s: %w", snap.headSymRef, err)
+				}
+			} else {
+				_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(refPath))
+			}
+		}
 	}
 	return nil
 }
@@ -1022,80 +1358,150 @@ func makeTempIndexPath(ctx context.Context, a *App) (string, func(), error) {
 	return p, func() { _ = os.Remove(p) }, nil
 }
 
-// --- Non-git filesystem snapshot fallback ---
-
-func captureFSWorkspaceSnapshot(root string) (*workspaceSnapshot, error) {
-	files := map[string][]byte{}
-	modes := map[string]os.FileMode{}
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		files[rel] = data
-		modes[rel] = info.Mode().Perm()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &workspaceSnapshot{isGit: false, rootDir: root, files: files, modes: modes}, nil
+// readSandboxFileBase64 reads a file inside the executor's filesystem as raw
+// bytes (works identically for direct, docker, and hisn executors).
+func readSandboxFileBase64(ctx context.Context, a *App, path string) ([]byte, bool, error) {
+	return readSandboxFileBase64Bounded(ctx, a, path, 0)
 }
 
-func restoreFSWorkspaceSnapshot(snap *workspaceSnapshot) error {
-	// Remove files created since snapshot.
-	cur, err := captureFSWorkspaceSnapshot(snap.rootDir)
+func readSandboxFileBase64Bounded(ctx context.Context, a *App, path string, maxBytes int64) ([]byte, bool, error) {
+	var cmd string
+	if maxBytes > 0 {
+		cmd = fmt.Sprintf("if [ -f %s ]; then head -c %d %s | base64 | tr -d '\\r\\n'; else printf '__MISSING__'; fi",
+			shellQuote(path), maxBytes, shellQuote(path))
+	} else {
+		cmd = fmt.Sprintf("if [ -f %s ]; then base64 %s | tr -d '\\r\\n'; else printf '__MISSING__'; fi",
+			shellQuote(path), shellQuote(path))
+	}
+	out, err := a.Exec.RunShell(ctx, cmd)
+	if err != nil {
+		return nil, false, err
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "__MISSING__" {
+		return nil, false, nil
+	}
+	if trimmed == "" {
+		return []byte{}, true, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, false, err
+	}
+	return raw, true, nil
+}
+
+func writeSandboxFileBase64(ctx context.Context, a *App, path string, data []byte) error {
+	b64 := base64.StdEncoding.EncodeToString(data)
+	dir := filepath.Dir(path)
+	cmd := fmt.Sprintf("mkdir -p %s && printf '%%s' %s | base64 -d > %s",
+		shellQuote(dir), shellQuote(b64), shellQuote(path))
+	out, err := a.Exec.RunShell(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// --- Non-git filesystem snapshot fallback (executor-backed & bounded) ---
+
+// captureFSWorkspaceSnapshot enumerates regular files inside the executor's
+// workspace (skipping .git, node_modules, vendor, and symlinks) and snapshots
+// them through a.Exec, bounded to writerFSMaxFiles files / writerFSMaxBytes
+// total bytes. Works uniformly in direct, docker, and hisn sandboxes without
+// touching the host filesystem directly.
+func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
+	root := a.Exec.WorkspaceRoot()
+	// Enumerate regular files inside the workspace via find -print0 (pruning
+	// .git, node_modules, vendor, and skipping symlinks), base64-encoded so
+	// NUL separators survive RunShell intact.
+	findCmd := fmt.Sprintf(
+		"cd %s && find . \\( -name .git -o -name node_modules -o -name vendor \\) -prune -o -type f -print0 | base64 | tr -d '\\r\\n'",
+		shellQuote(root),
+	)
+	b64Out, err := a.Exec.RunShell(ctx, findCmd)
+	if err != nil {
+		return nil, fmt.Errorf("non-git snapshot find: %v (%s)", err, strings.TrimSpace(b64Out))
+	}
+	var relPaths []string
+	if trimmed := strings.TrimSpace(b64Out); trimmed != "" {
+		raw, err := base64.StdEncoding.DecodeString(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("non-git snapshot decode find: %w", err)
+		}
+		for _, entry := range bytes.Split(raw, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			rel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(string(entry))), "./")
+			if rel == "" || rel == "." {
+				continue
+			}
+			relPaths = append(relPaths, rel)
+		}
+	}
+	if len(relPaths) > writerFSMaxFiles {
+		return nil, fmt.Errorf("non-git workspace exceeds snapshot file limit (%d > %d files); initialize git for writer snapshot/rollback", len(relPaths), writerFSMaxFiles)
+	}
+	sort.Strings(relPaths)
+
+	files := make(map[string][]byte, len(relPaths))
+	var totalBytes int64
+	for _, rel := range relPaths {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		sz, err := a.Exec.StatFile(ctx, rel)
+		if err == nil {
+			if totalBytes+sz > writerFSMaxBytes {
+				return nil, fmt.Errorf("non-git workspace exceeds snapshot byte limit (> %d MiB); initialize git for writer snapshot/rollback", writerFSMaxBytes/(1024*1024))
+			}
+		}
+		data, ok, err := readSandboxFileBase64(ctx, a, full)
+		if err != nil {
+			return nil, fmt.Errorf("non-git snapshot read %s: %w", rel, err)
+		}
+		if !ok {
+			continue
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > writerFSMaxBytes {
+			return nil, fmt.Errorf("non-git workspace exceeds snapshot byte limit (> %d MiB); initialize git for writer snapshot/rollback", writerFSMaxBytes/(1024*1024))
+		}
+		files[rel] = data
+	}
+	return &workspaceSnapshot{isGit: false, rootDir: root, files: files}, nil
+}
+
+func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
+	cur, err := captureFSWorkspaceSnapshot(ctx, a)
 	if err != nil {
 		return err
 	}
+	// Remove files created since snapshot (via executor).
+	var removeErrs []string
 	for rel := range cur.files {
 		if _, existed := snap.files[rel]; !existed {
-			_ = os.Remove(filepath.Join(snap.rootDir, filepath.FromSlash(rel)))
+			if err := a.Exec.DeletePath(ctx, rel); err != nil {
+				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", rel, err))
+			}
 		}
 	}
-	// Restore modified or deleted files.
+	if len(removeErrs) > 0 {
+		return fmt.Errorf("rollback remove created files: %s", strings.Join(removeErrs, "; "))
+	}
+	// Restore modified or deleted files (via executor).
 	for rel, orig := range snap.files {
-		full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
-		if bytes.Equal(cur.files[rel], orig) {
+		if curB, ok := cur.files[rel]; ok && bytes.Equal(curB, orig) {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		mode := snap.modes[rel]
-		if mode == 0 {
-			mode = 0o644
-		}
-		if err := os.WriteFile(full, orig, mode); err != nil {
-			return err
+		if _, err := a.Exec.WriteFileBytes(ctx, rel, orig); err != nil {
+			return fmt.Errorf("rollback restore %s: %w", rel, err)
 		}
 	}
 	return nil
 }
 
-func diffFSFromSnapshot(snap *workspaceSnapshot) (string, []string, error) {
-	cur, err := captureFSWorkspaceSnapshot(snap.rootDir)
+func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+	cur, err := captureFSWorkspaceSnapshot(ctx, a)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1121,23 +1527,86 @@ func diffFSFromSnapshot(snap *workspaceSnapshot) (string, []string, error) {
 			continue
 		}
 		changed = append(changed, rel)
-		fmt.Fprintf(&diffBuf, "--- a/%s\n+++ b/%s\n", rel, rel)
-		if hadOld {
-			for _, line := range strings.Split(strings.TrimSuffix(string(oldB), "\n"), "\n") {
-				if len(oldB) > 0 {
-					fmt.Fprintf(&diffBuf, "-%s\n", line)
-				}
-			}
-		}
-		if hadNew {
-			for _, line := range strings.Split(strings.TrimSuffix(string(newB), "\n"), "\n") {
-				if len(newB) > 0 {
-					fmt.Fprintf(&diffBuf, "+%s\n", line)
-				}
-			}
-		}
+		diffBuf.WriteString(unifiedDiffBytes(rel, oldB, hadOld, newB, hadNew))
 	}
 	return diffBuf.String(), changed, nil
+}
+
+// unifiedDiffBytes produces a standard unified diff (with @@ hunk headers) for
+// two byte slices in non-git workspaces.
+func unifiedDiffBytes(rel string, oldB []byte, hadOld bool, newB []byte, hadNew bool) string {
+	var b strings.Builder
+	oldHeader := "/dev/null"
+	newHeader := "/dev/null"
+	if hadOld {
+		oldHeader = "a/" + rel
+	}
+	if hadNew {
+		newHeader = "b/" + rel
+	}
+	fmt.Fprintf(&b, "--- %s\n+++ %s\n", oldHeader, newHeader)
+	oldLines := splitDiffLines(oldB, hadOld)
+	newLines := splitDiffLines(newB, hadNew)
+	// Strip common prefix and suffix to emit a minimal unified hunk.
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	const ctxLines = 3
+	hunkOldStart := prefix - ctxLines
+	if hunkOldStart < 0 {
+		hunkOldStart = 0
+	}
+	hunkNewStart := prefix - ctxLines
+	if hunkNewStart < 0 {
+		hunkNewStart = 0
+	}
+	hunkOldEnd := oldEnd + ctxLines
+	if hunkOldEnd > len(oldLines) {
+		hunkOldEnd = len(oldLines)
+	}
+	hunkNewEnd := newEnd + ctxLines
+	if hunkNewEnd > len(newLines) {
+		hunkNewEnd = len(newLines)
+	}
+	oldCount := hunkOldEnd - hunkOldStart
+	newCount := hunkNewEnd - hunkNewStart
+	oldStart1 := hunkOldStart + 1
+	if oldCount == 0 {
+		oldStart1 = hunkOldStart
+	}
+	newStart1 := hunkNewStart + 1
+	if newCount == 0 {
+		newStart1 = hunkNewStart
+	}
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", oldStart1, oldCount, newStart1, newCount)
+	for i := hunkOldStart; i < prefix; i++ {
+		fmt.Fprintf(&b, " %s\n", oldLines[i])
+	}
+	for i := prefix; i < oldEnd; i++ {
+		fmt.Fprintf(&b, "-%s\n", oldLines[i])
+	}
+	for i := prefix; i < newEnd; i++ {
+		fmt.Fprintf(&b, "+%s\n", newLines[i])
+	}
+	for i := oldEnd; i < hunkOldEnd; i++ {
+		fmt.Fprintf(&b, " %s\n", oldLines[i])
+	}
+	return b.String()
+}
+
+func splitDiffLines(data []byte, present bool) []string {
+	if !present || len(data) == 0 {
+		return nil
+	}
+	s := strings.TrimSuffix(string(data), "\n")
+	return strings.Split(s, "\n")
 }
 
 // --- Path helpers ---

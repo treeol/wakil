@@ -649,9 +649,13 @@ type App struct {
 	AllowedTools map[string]bool
 
 	// Writer role counters (guarded by stateMu) and active write-run state.
+	// writerMu serializes write/revise execution; writerStateMu guards the
+	// activeWriter pointer only so UI commands (/model writer off) never block
+	// waiting for a long writer round.
 	writerCalls     int
 	writerRevisions int
 	writerMu        sync.Mutex
+	writerStateMu   sync.Mutex
 	activeWriter    *writerRun
 	writerTabSetter func(string)
 

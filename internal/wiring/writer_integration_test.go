@@ -157,6 +157,10 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 	writerStep := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
 		_ = json.Unmarshal(body, &req)
@@ -192,8 +196,8 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 			mainStep++
 			switch mainStep {
 			case 1:
-				// Main calls write() with a check that fails on "broken value".
-				args := `{"spec":"update hello.txt to say fixed value","files":["hello.txt"],"checks":["grep -q 'fixed value' hello.txt || (echo 'RAW_CHECK_FAILURE_MARKER_42'; exit 1)"]}`
+				// Main calls write() with a check that prints RAW_CHECK_FAILURE_MARKER_42 on mismatch.
+				args := `{"spec":"update hello.txt to say fixed value","files":["hello.txt"],"checks":["python3 -c \"import sys; s=open('hello.txt').read(); sys.exit(0) if 'fixed value' in s else (print('RAW_CHECK_FAILURE_MARKER_42'), sys.exit(1))\""]}`
 				sseWriteFrames(w, toolCallFrames("m1", "write", args), 1000, 100, 200, 0.05)
 			case 2:
 				// Main sees the raw check failure and calls revise().
@@ -316,6 +320,10 @@ func TestWriterIntegration_RoundCap(t *testing.T) {
 	mainStep := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
 		_ = json.Unmarshal(body, &req)
@@ -403,11 +411,21 @@ func TestWriterIntegration_BackendErrorAndTimeoutRollback(t *testing.T) {
 			mainStep := 0
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/chat/completions" {
+					http.NotFound(w, r)
+					return
+				}
 				body, _ := io.ReadAll(r.Body)
 				var req capturedReq
 				_ = json.Unmarshal(body, &req)
 				mu.Lock()
 				if req.Model == "writer-model" {
+					if tc.mode == "empty" {
+						mu.Unlock()
+						// Empty text + zero workspace changes → empty result → rollback/error.
+						sseWriteFrames(w, []string{contentChunk("   ")}, 100, 5, 0, 0.01)
+						return
+					}
 					writerStep++
 					step := writerStep
 					mu.Unlock()
@@ -424,10 +442,6 @@ func TestWriterIntegration_BackendErrorAndTimeoutRollback(t *testing.T) {
 							case <-time.After(3 * time.Second):
 							case <-r.Context().Done():
 							}
-							return
-						}
-						if tc.mode == "empty" {
-							sseWriteFrames(w, []string{contentChunk("   ")}, 100, 5, 0, 0.01)
 							return
 						}
 						http.Error(w, "writer backend exploded", http.StatusInternalServerError)
@@ -496,6 +510,10 @@ func TestWriterIntegration_ExcludedToolsBlocked(t *testing.T) {
 	mainStep := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
 		_ = json.Unmarshal(body, &req)
@@ -568,6 +586,10 @@ func TestWriterIntegration_OffRestoresMainWriteTools(t *testing.T) {
 	step := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
 		_ = json.Unmarshal(body, &req)
@@ -654,6 +676,10 @@ func TestWriterIntegration_NonGitRollbackAndDiff(t *testing.T) {
 	mainStep := 0
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
 		_ = json.Unmarshal(body, &req)
@@ -706,5 +732,307 @@ func TestWriterIntegration_NonGitRollbackAndDiff(t *testing.T) {
 	got, _ := os.ReadFile(filepath.Join(dir, "doc.txt"))
 	if string(got) != "good\n" {
 		t.Errorf("doc.txt = %q, want good\\n", string(got))
+	}
+}
+
+// TestWriterIntegration_FailedRevisePreservesRound1AndRestoresStagedIndex
+// verifies:
+//   - a pre-existing staged change in .git/index survives rollback even if the
+//     writer runs `git add` during a failed round
+//   - a failed revise() rolls back round 2's mutations and child conversation
+//     while preserving round 1's valid changes
+//   - a failed new write() clears activeWriter so a following revise() refuses
+//     instead of operating on a stale prior run
+func TestWriterIntegration_FailedRevisePreservesRound1AndRestoresStagedIndex(t *testing.T) {
+	dir := initTempGitRepo(t)
+	// Create a staged file in the real .git/index before any writer runs.
+	if err := os.WriteFile(filepath.Join(dir, "staged.txt"), []byte("staged content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "add", "staged.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add staged.txt: %v (%s)", err, out)
+	}
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				// Round 1 of write #1: valid edit.
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"round1 ok\n"}`), 100, 20, 0, 0.01)
+			case 2:
+				sseWriteFrames(w, []string{contentChunk("Round 1 done.")}, 100, 20, 0, 0.01)
+			case 3:
+				// Revise round 2: corrupt hello.txt and mutate real .git/index via git add, then fail!
+				sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"hello.txt","content":"BAD ROUND 2\n"}`), 100, 20, 0, 0.01)
+			case 4:
+				sseWriteFrames(w, toolCallFrames("w3", "run_shell", `{"command":"git add hello.txt"}`), 100, 20, 0, 0.01)
+			case 5:
+				http.Error(w, "revise boom", http.StatusInternalServerError)
+			default:
+				// New write #2 fails immediately so activeWriter must be cleared.
+				http.Error(w, "write2 boom", http.StatusInternalServerError)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"write 1","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+		case 2:
+			sseWriteFrames(w, toolCallFrames("m2", "revise", `{"notes":"try round 2"}`), 100, 20, 0, 0.01)
+		case 3:
+			// Now start a new write #2 that will fail.
+			sseWriteFrames(w, toolCallFrames("m3", "write", `{"spec":"write 2","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+		case 4:
+			// Calling revise() after failed write #2 must refuse (no stale run).
+			sseWriteFrames(w, toolCallFrames("m4", "revise", `{"notes":"should fail"}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "test revise rollback", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 5 {
+		t.Fatalf("expected >= 5 main reqs, got %d", len(mainReqs))
+	}
+	// After failed revise, hello.txt must retain round 1's valid content.
+	gotHello, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotHello) != "round1 ok\n" {
+		t.Errorf("hello.txt = %q, want round1 ok\\n (failed revise must preserve round 1)", string(gotHello))
+	}
+	// Staged index must contain staged.txt and NOT hello.txt (restored .git/index).
+	stagedOut, err := exec.Command("git", "-C", dir, "diff", "--cached", "--name-only").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git diff --cached: %v (%s)", err, stagedOut)
+	}
+	staged := strings.TrimSpace(string(stagedOut))
+	if staged != "staged.txt" {
+		t.Errorf("staged files after rollback = %q, want %q", staged, "staged.txt")
+	}
+	// Calling revise() after failed write #2 must return "no active write run".
+	revAfterFailedWrite := lastToolResultText(mainReqs[4])
+	if !strings.Contains(revAfterFailedWrite, "no active write run") {
+		t.Errorf("revise after failed write() should error with no active write run, got:\n%s", revAfterFailedWrite)
+	}
+}
+
+// TestWriterIntegration_DestructiveCheckGated proves check commands passed to
+// write(checks=[...]) go through a.Confirm("run_shell", ...) and cannot bypass
+// the destructive-shell gate when --allow-destructive is not set.
+func TestWriterIntegration_DestructiveCheckGated(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			if writerStep == 1 {
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"updated\n"}`), 100, 20, 0, 0.01)
+			} else {
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		if mainStep == 1 {
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"edit","files":["hello.txt"],"checks":["rm -rf hello.txt"]}`), 100, 20, 0, 0.01)
+		} else {
+			sseWriteFrames(w, []string{contentChunk("check declined")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	// Auto: true, AllowDestructive: false -> destructive check MUST be declined, NOT executed.
+	_ = RunHeadlessApp(context.Background(), app, "edit with destructive check", false, HeadlessOptions{Auto: true}, &out)
+
+	// hello.txt must still exist with "updated\n" (rm -rf was blocked!).
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatalf("hello.txt was deleted — destructive check bypassed gate!: %v", err)
+	}
+	if string(got) != "updated\n" {
+		t.Errorf("hello.txt = %q, want updated\\n", string(got))
+	}
+	if len(mainReqs) >= 2 && !strings.Contains(lastToolResultText(mainReqs[1]), "DECLINED") {
+		t.Errorf("expected DECLINED in check result, got:\n%s", lastToolResultText(mainReqs[1]))
+	}
+}
+
+// TestWriterIntegration_UnbornHeadGitRepo proves snapshot, diff, and rollback
+// all work cleanly in a git repository with no commits yet (unborn HEAD).
+func TestWriterIntegration_UnbornHeadGitRepo(t *testing.T) {
+	dir := t.TempDir()
+	if out, err := exec.Command("git", "-C", dir, "init").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "seed.txt"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"seed.txt","content":"broken\n"}`), 100, 20, 0, 0.01)
+			case 2:
+				http.Error(w, "fail", http.StatusInternalServerError)
+			case 3:
+				sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"seed.txt","content":"ok\n"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Updated seed.txt.")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"attempt 1","files":["seed.txt"]}`), 100, 20, 0, 0.01)
+		case 2:
+			sseWriteFrames(w, toolCallFrames("m2", "write", `{"spec":"attempt 2","files":["seed.txt"]}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "edit seed", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 3 {
+		t.Fatalf("mainReqs=%d, want >= 3", len(mainReqs))
+	}
+	if !strings.Contains(lastToolResultText(mainReqs[1]), "working tree restored") {
+		t.Errorf("attempt 1 should report rollback:\n%s", lastToolResultText(mainReqs[1]))
+	}
+	if !strings.Contains(lastToolResultText(mainReqs[2]), "+ok") {
+		t.Errorf("attempt 2 should return diff with +ok:\n%s", lastToolResultText(mainReqs[2]))
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "seed.txt"))
+	if string(got) != "ok\n" {
+		t.Errorf("seed.txt = %q, want ok\\n", string(got))
+	}
+}
+
+// TestWriterIntegration_ExhaustedWriterRollsBack verifies that when a writer
+// hits its iteration limit (non-TurnFinal / exhausted) even if it emits text
+// on the forced-final step, the partial edits are rolled back.
+func TestWriterIntegration_ExhaustedWriterRollsBack(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerCalls := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerCalls++
+			if writerCalls == 1 {
+				// First step modifies hello.txt.
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"PARTIAL\n"}`), 100, 20, 0, 0.01)
+				return
+			}
+			// Keep emitting tool calls until the harness forces finish (iter == 40),
+			// then return partial text on the forced-final prompt.
+			if writerCalls <= 40 {
+				sseWriteFrames(w, toolCallFrames(fmt.Sprintf("w%d", writerCalls), "read_file", `{"path":"hello.txt"}`), 50, 10, 0, 0.001)
+				return
+			}
+			sseWriteFrames(w, []string{contentChunk("Hit iteration cap with partial edit.")}, 50, 10, 0, 0.001)
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		if mainStep == 1 {
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"loop forever","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+		} else {
+			sseWriteFrames(w, []string{contentChunk("reported exhaustion")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "loop test", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs=%d, want >= 2", len(mainReqs))
+	}
+	ret := lastToolResultText(mainReqs[1])
+	if !strings.Contains(ret, "working tree restored") {
+		t.Errorf("exhausted writer must roll back; got:\n%s", ret)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if string(got) != "hello world\n" {
+		t.Errorf("hello.txt = %q, want hello world\\n (rolled back)", string(got))
 	}
 }

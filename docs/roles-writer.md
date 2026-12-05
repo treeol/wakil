@@ -67,14 +67,16 @@ When enabled, the TUI status bar displays `writer:<model>`.
    the spec, the listed files, repository `AGENTS.md`, and active language style
    guides — never main's conversation transcript.
 3. **Raw return to main.** After the writer finishes, Wakil runs each command in
-   `checks` and computes the cumulative unified diff from before round 1. The
-   return to main includes:
+   `checks` (gated through the same `run_shell` confirmation and destructive-
+   command rules as main) and computes the cumulative unified diff from before
+   round 1. The return to main includes:
    - the writer's short note (what it changed and anything it could not do),
-   - any files changed outside the listed `files` (explicitly listed so main
-     always sees out-of-list edits),
+   - the list of files changed, plus any files changed outside the listed `files`
+     (explicitly listed so main always sees out-of-list edits),
    - every check command with its exit code, pass/fail status, and raw output
      tail, and
-   - the raw unified diff.
+   - the raw unified diff (inline up to 256 KiB; larger diffs spill to the
+     toolcache with a full-diff pointer).
 
    Diffs and check output always reach main raw — `write` and `revise` results
    bypass the reader role and tool-result condensation.
@@ -94,19 +96,25 @@ state to the user or start a fresh `write()` with a revised spec.
 
 ## Failure and rollback
 
-Before every `write` or `revise` round, Wakil snapshots the workspace (using a
-temporary git index tree in git repos — leaving your real index and `HEAD`
-untouched — or an in-memory file snapshot in non-git directories).
+Before every `write` or `revise` round, Wakil snapshots the workspace: in git
+repos it writes a temporary-index tree object (leaving your real index and
+`HEAD` untouched during capture) and backs up `.git/index` and `HEAD`; in
+non-git directories it takes a bounded, executor-backed file snapshot (up to
+2,000 files / 32 MiB, skipping `node_modules`, `vendor`, and symlinks).
 
-If the writer backend returns an error, times out (`timeout_seconds`), or
-produces an empty result:
+If the writer backend returns an error, times out (`timeout_seconds`), stops
+abnormally (e.g. iteration or budget exhaustion), or produces an empty result
+(no file changes and no note):
 
 - Wakil restores the workspace to the exact pre-round snapshot using a detached
-  rollback context, removing any stray newly created files and reverting
-  partial edits (while preserving pre-existing uncommitted work from before the
-  call).
-- On a failed `revise`, the writer's conversation is also rewound to before that
-  round so earlier successful rounds remain intact.
+  rollback context, removing any stray newly created files, reverting partial
+  edits, and restoring `.git/index` and `HEAD` (while preserving pre-existing
+  uncommitted and staged work from before the call).
+- On a failed `revise`, the writer's conversation is restored from a deep clone
+  taken before that round (and its tool cache cleared) so earlier successful
+  rounds remain intact.
+- On a failed new `write`, any earlier active writer run is cleared so a
+  subsequent `revise` cannot act on a stale run.
 - The tool returns a clear `ERROR: ... working tree restored to pre-call state`
   to main so it can retry or report the failure to the user.
 

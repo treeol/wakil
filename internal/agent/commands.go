@@ -960,6 +960,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					return true, false, note("writer: off")
 				}
 				app.SetWriterModelOverride(name)
+				app.resetWriterRun()
 				app.saveRepoState(func(s *RepoState) {
 					s.WriterModel = name
 					s.WriterDisabled = false
