@@ -25,7 +25,6 @@ func TestDetachedShellDonePath_ReturnsFullOutputAbovePreviewCap(t *testing.T) {
 	app, f := newDetachedApp(t)
 	app.Cfg.ShellTimeoutSec = 10 // > 0: run_shell takes the deadline path
 
-	const outLines = 50
 	const line = "record filler cedar quartz harbor meadow amber violet\n" // 54 B
 	output := ""
 	for i := 0; i < 2500; i++ { // ~132 KB

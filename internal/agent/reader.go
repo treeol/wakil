@@ -17,16 +17,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
 )
-
-// readerTimeout is the hard per-call budget for one reader Stream call.
-// Derived from the turn context, so a user interrupt cancels the reader
-// (and is NOT counted as a fallback — the turn itself was interrupted).
-const readerTimeout = 30 * time.Second
 
 // readerMaxDigestChars caps the digest the reader may return. The reader
 // client's MaxTokens is sized to (readerMaxDigestChars/4)+256 tokens so
