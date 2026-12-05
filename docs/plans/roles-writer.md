@@ -16,6 +16,269 @@ rounds, BLOCKING only), then full-diff review after `host-verify` on `.213`
 (max 2 rounds, BLOCKING only). One signed commit per block, failing test first.
 Branch only (`feat/roles-writer`); no PR, merge, tag, or release.
 
+## Release v0.8.24 — Block 0 audit (2026-12-05)
+
+The writer is being released as v0.8.24 with no feature changes. This section
+is the read-only audit of branch `feat/roles-writer`: verified findings with
+file:line and raw output, the planned fix per failing test, and risks.
+
+### Verified branch state
+
+- HEAD `55c05f0c985e5e75efc71cd3ce3e7b2e7e987e75`, matching
+  `git ls-remote origin feat/roles-writer`. Untracked files present and left
+  alone: `assets/wakil-braille-big.jpg`, `evidence.txt`,
+  `internal/wiring/shell_created.txt`, `results/`, `scripts/tmp-gpu-case-d.sh`,
+  `scripts/tmp-gpu-case.sh`, `scripts/tmp-gpu-stub.py`,
+  `scripts/tmp-gpu-wakil.sh`, `story.md`.
+- `git tag --list 'v0.8.2*'` returns v0.8.2, v0.8.20, v0.8.21, v0.8.22,
+  v0.8.23. Tag v0.8.24 does not exist.
+- Every recent commit reports a Good signature (`git log --show-signature
+  --oneline -8`), latest `55c05f0c` "docs: move roles 0.8.24 entries under
+  [0.8.24] (off by default, experimental, known limits)".
+- Commits since `f472e4e1` are `38060f5d`, `75c8661f`, `0acb9427`,
+  `11d9164e`, `55c05f0c`. Only `75c8661f`
+  (watchdog test) and `38060f5d` (`waitUntilWith` helper plus a comment) touch
+  the two failing tests; `startup_struggle_test.go` itself is unchanged since
+  `f472e4e1` (empty diff — the struggle failure predates both commits and so
+  is not an artifact of them).
+
+### .213 load and foreign processes (read-only)
+
+- `uptime` at 17:29 UTC: `load average: 0.05, 0.04, 0.00` on an 8-core host.
+  Load is not the cause now, but it is not proof about the failure runs.
+- Three `wakil` processes from another run (`repro-srs-201401`) are running
+  and were not touched. `hisn` sessions belonging to that run and to the
+  user's own sessions (`wakil-env1`, `wakil-fact4`, gpu-canary sessions) are
+  present. Nothing was stopped.
+- During the two failed runs the host did carry a concurrent `wakil` process
+  (the harness warned about it), and `internal/agent` took 285.444 s /
+  280.451 s under `-race`. The load at the time of the failures is not
+  preserved.
+
+### Failure 1 — watchdog event count
+
+Preserved raw failure (run `20261205T134026-47608`, clone HEAD `f472e4e1`):
+
+```
+--- FAIL: TestMashuraWatchdogPublishesWhenWorkerStuckAfterTerminal (1.20s)
+    mashura_watchdog_test.go:290: AsyncJobDoneMsg emitted 0 times, want exactly 1
+FAIL	github.com/treeol/wakil/internal/agent	280.451s
+```
+
+Verdict: test-side race, not a product bug. `publishAsyncOp`
+(`internal/agent/async_ops.go:797`) registers the completion in the inbox and
+signals the coalescing wake under `asyncMu` (lines 831–842) and only *then*,
+after unlocking, sends the `AsyncJobDoneMsg` event to the sink (lines
+844–846). `WaitForAsyncCompletion` (`internal/agent/idle_wake.go:160`)
+checks the inbox under the same lock and returns as soon as any entry is
+present (lines 164–167), so it may return before the sink receives the event.
+The test asserted on a snapshot taken right after that return.
+
+Fix (already in `75c8661f`): poll the sink with a bounded 2 s deadline for the
+expected event, then settle 100 ms and recount. The assertion stays exactly
+as strict: same event (`AsyncJobDoneMsg`), same count (exactly 1).
+Proof: `go test -race -count=50 -run
+'TestMashuraWatchdogPublishesWhenWorkerStuckAfterTerminal' ./internal/agent/`
+→ `ok github.com/treeol/wakil/internal/agent 66.466s`.
+
+### Failure 2 — struggle startup deadline
+
+Preserved raw failure (run `20261205T132456-46915`, clone HEAD `f472e4e1`):
+
+```
+--- FAIL: TestStrugglePathThroughRealStartup (33.86s)
+    --- FAIL: TestStrugglePathThroughRealStartup/high (32.64s)
+        startup_struggle_test.go:386: condition not met within deadline
+```
+
+The line number is the test's own loop driver, not the wait site. `-run
+TestStrugglePathThroughRealStartup/high` runs the `high` subtest, which calls
+`runLevel(t, "high")` (`internal/wiring/startup_struggle_test.go:384`). The
+5 s wait (`waitUntil`, `internal/wiring/hostturn_test.go:122`) is inside that
+call at line 371. The failure is that `KindTurnCompleted` was not delivered
+within 5 s of `SubmitInput`.
+
+Round-1 Mashūra (all three members) challenged the first verdict in this
+section, and the challenge is well founded: the subtest took 32.64 s while
+the wait is 5 s, so ~27 s is unaccounted for, and `runHighCapture` — which
+drives the same high-level turn through the same `BootstrapTUI` path — plus
+the `off`, `low` and `medium` subtests together took 1.22 s (33.86 − 32.64).
+A turn that merely runs a few seconds over a 5 s bound because the host is
+loaded does not explain that split. The review also found that the
+"no lost wake" argument in the first verdict covered only the async-inbox
+hop (`WaitForAsyncCompletion`, `internal/agent/idle_wake.go:160`); the
+event the test waits on travels through `StartEventPump` → projection →
+`deliver`, a different and unexamined path, and a 5 s `t.Fatal` on a hang is
+indistinguishable from a 5 s `t.Fatal` on slowness.
+
+Two candidate mechanisms are now open:
+
+- **Script exhaustion** (from the review). `sseServer`
+  (`internal/wiring/hostturn_test.go:87`) replays `framesPerCall[0]` once the
+  script is exhausted — which is a `write_file` tool call. The script has
+  exactly 9 responses (4 × 2 tool calls + a final `done`). If the Mashūra
+  round completes after that final request, the turn makes a 10th request
+  (via `TurnSuspended` → `Resume` in `runTurnToFinal`,
+  `internal/agent/tui_cmds.go:47`, or via the inbox-drain re-run in
+  `streamTurn`), and every request from the 10th on repeats `write_file`.
+  The turn then loops until a limit, which fits a long subtest.
+- **Slow Mashūra panel call.** The automatic round is a real HTTP call to
+  the fake counsel server plus real panel dispatch; a stall there (or a
+  proxy retry/backoff against the fake) could produce the long duration
+  without an extra model request.
+
+Both are decided by one observation: how many requests hit `sseServer` in a
+run, especially whether a 10th request occurs. The fake already counts them
+(`call` in `internal/wiring/hostturn_test.go:90`) but never reports the
+count, which is exactly the blind spot the review named: `waitUntilWith`
+promises failure "with turn output attached" and then calls `t.Fatal` with
+nothing attached.
+
+Diagnostic step: wrap `deliver` with a probe that prints every delivered
+event kind plus a running count, and surface the `sseServer` call count, in a
+temporary copy of the test run locally and under load. If the count exceeds
+9 and frames cycle on `write_file`, the fix is in the fake, not the deadline.
+
+### Planned fix
+
+1. **Watchdog test** — `internal/agent/mashura_watchdog_test.go` (already in
+   `75c8661f`). Proof at `-count=50` obtained. Round 2 caught a factual
+   error in the first draft of this step, corrected here:
+   `TestMashuraWatchdogLateCostReconciled` does have the same race. The
+   watchdog goroutine calls `sendEvent` after `asyncMu.Unlock()`
+   (`internal/agent/async_ops.go:844`), and the test waits on the *worker's*
+   close of `op.done`, which is a different goroutine with no happens-before
+   to the watchdog's event send. A watchdog goroutine preempted between
+   unlock and `sendEvent` would still be caught by `<-op.done` arriving
+   first, so a post-`op.done` snapshot can still observe 0 events. Both
+   tests therefore have to wait on the sink. The first draft argued
+   case by case on the opposite side; the review is correct.
+2. **LateCostReconciled** — `internal/agent/mashura_watchdog_test.go:225`
+   snapshots without polling. Apply the same bounded poll (2 s deadline,
+   then settle and recount), but only after `<-op.done`, and only after the
+   cost ordering is settled. The sequence must be `close(proceed)` →
+   `<-op.done` (which happens-after the worker's `commitAsyncCost`) → then
+   the sink poll. Replacing the `op.done` wait with the poll would make the
+   cost assertion racy. The assertions are unchanged: one `Done` carrying
+   the timeout error, one late cost call.
+3. **Sweep the sibling poll sites** — `TestMashuraWatchdogForceTerminalizes`
+   and the Debate watchdog test break at count 1 with no settle. Add the
+   settle-and-recount to both so the exactly-once claim is enforced the same
+   way at all three poll sites; without this the sweep claim is unmet.
+4. **Struggle test** — `internal/wiring/startup_struggle_test.go` uses
+   `waitUntil` at `runHighCapture` (line 212) and `runLevel` (line 371).
+   Neither round supports widening the deadline before diagnosing, so the
+   plan is deliberately open-ended until the diagnostic runs:
+   - If script exhaustion is confirmed, scope the fix to the struggle
+     test's own server: pass a terminal-text frame past the end of the
+     script, or bound the extra requests and fail loudly beyond them. Then
+     answer separately whether a 10th request is legitimate product
+     behaviour; a silent final-text fallback alone is a weakening.
+   - If the turn is genuinely slow with no loop, raise the deadline via
+     `waitUntilWith` only after a measured distribution. Pre-registered
+     rule: N ≥ 20 runs under a stated load, deadline ≥ p95 × 2, and the
+     number derives from that formula. `waitUntilWith` has exactly one
+     caller today (`hostturn_test.go:124`, the wrapper), so no hidden
+     behaviour change.
+   Either way, on timeout the test prints the delivered event kinds, the
+   model-request count and the counsel count, so the failure stops being
+   blind — and the stale `waitUntil` comment (which still promises "fail
+   with turn output attached" while attaching nothing) is corrected as part
+   of the change. The assertions stay exactly as strict: same events, same
+   counts.
+5. The fix lands as one signed commit on top of `55c05f0c`, with the
+   failing test first in the message. If the diagnostic cannot reproduce
+   the failure in N runs under the stated load, land only the permanent
+   on-timeout dump and change no deadline.
+### Risks
+
+- The preserved logs are not attached, only quoted. If the raw lines above
+  are disputed, the runs can be re-inspected at
+  `.tmp/host-verify/20261205-142501/go-test-race.log` and
+  `.tmp/host-verify/20261205-144030/go-test-race.log` on `.213`. The
+  run-to-directory mapping is: run directory `20261205T132456-46915` holds
+  the `20261205-142501` host-verify output carrying the struggle failure,
+  and `20261205T134026-47608` holds `20261205-144030` carrying the watchdog
+  failure. Each run directory is a clone at the HEAD it tested, so the two
+  failure lines are quoted from the same bytes as this checkout if verified
+  against `git`.
+- No deadline change lands until the diagnostic runs. The bounds that can be
+  summed from the code are: 5 s (wait) + 10 s (`CloseSession`,
+  `internal/wiring/facade.go:1016`) + 5 s (pump drain,
+  `internal/wiring/facade.go:1036`) + 3 s (`StopAllAsyncOps`,
+  `internal/agent/async_ops.go:334`) = 23 s, with `SaveSession`,
+  `MCPMgr.Close`, server closes and the deferred-startup scans unbounded.
+  That still leaves roughly 10 s of the 32.64 s unexplained, and a looping
+  turn with a cancelled context should exit promptly rather than consume a
+  full 10 s close bound. That is why the diagnostic step is not optional.
+- The sibling test `TestMashuraWatchdogLateCostReconciled` carried the same
+  latent race, and the first draft of this section argued against fixing it
+  on a wrong happens-before. The round-2 review caught it; the correction
+  is recorded above.
+- The "must not weaken" rule is not met by a longer deadline alone; the
+  review's ruling stands: a deadline rise requires a measured turn-duration
+  distribution, or it is a weakening. The diagnostic-first order in this
+  section exists so that the decision is made from a count, not from a
+  roundness preference.
+
+### Mashūra round 3 — verdict and folding (2026-12-05)
+
+Round 3 is the third call on this section (rounds 1 and 2 were folded above).
+All three panel members agree on the core verdicts: the watchdog root cause
+is right and the fix is sound; the struggle root cause is not established and
+a request count alone will not close it.
+
+BLOCKING findings folded in, verified against source:
+
+1. **`LateCostReconciled` is the same race, not a consequence of the first.**
+   `op.done` is closed by the worker goroutine (`defer close(op.done)` in
+   `enqueueAsyncOpInternal`), while the `AsyncJobDoneMsg` is sent by the
+   watchdog goroutine after `asyncMu.Unlock()`. Nothing orders the two, so
+   a post-`op.done` snapshot can still see 0 events. The fix preserves the
+   ordering `close(proceed)` → `<-op.done` → bounded sink poll (settle +
+   recount) → cost assertion.
+2. **The sibling tests were not uniformly strict.** `ForceTerminalizes` and
+   the Debate watchdog test break at count 1 without settling. Step 3 of the
+   plan now sweeps all three poll sites.
+3. **Script exhaustion is a confirmed fake bug but not yet the root cause.**
+   `struggleFramesFake` has 9 responses and `sseServer` replays response 0
+   (`write_file`, id `c0`) past the end, so a 10th request loops. But the
+   32.64 s is not only the turn: ~5 s is the wait, and the rest is teardown
+   after `t.Fatal`, including an unbounded `SaveSession` and server closes.
+   Also `isIdle`-suspension only triggers if the round finishes after the
+   final request, so exhaustion is timing-dependent, not structural.
+4. **The count gate is superseded by a mandatory instrumentation step:** the
+   diagnostic must report model-request count, counsel count, delivered
+   event kinds with timestamps, and elapsed time at wait start, at
+   `t.Fatal`, and after `cleanup()`, plus a goroutine dump on timeout. The
+   `waitUntil` comment that promises "fail with turn output attached" is
+   wrong and is fixed as part of the change.
+5. **Two candidate causes were unexamined:** the test sets no HOME/XDG
+   isolation while a foreign `wakil` was running on the same host (and
+   `SaveSession` is unbounded), and `SetOracleEndpointHook` is
+   process-global across `runHighCapture` and the subtests. Both are in the
+   diagnostic.
+6. **Release gate, stated now:** one full `-race` host-verify run on `.213`
+   must be green before the merge; if the struggle failure cannot be
+   reproduced in 20 runs under load, only the permanent on-timeout dump
+   lands and no deadline changes.
+
+Open points (not folded):
+
+- The watchdog `-count=50` proof ran on an idle host and has no baseline
+  failure rate; a deterministic injected-delay repro (sleep in the sink
+  before recording `AsyncJobDoneMsg`) would prove the old test fails and
+  the new one passes, but that is test-infrastructure work beyond this
+  section's planned fix.
+- If script exhaustion is confirmed, the fake fix must be scoped to the
+  struggle test's own server, because other tests in `hostturn_test.go`
+  rely on `framesPerCall[0]` repeating. `counselServerFake`'s `*count` is
+  written under a local mutex and read unlocked; `atomic.Int64` is the
+  correct replacement but is not yet in the plan.
+- Editorial, outside this section: the feature plan below still lists
+  `RecordWriterInferenceCost` under touched paths (R1.1 removes it) and
+  Open Risks 7 and 9 still contradict R1.3 and R1.6.
+
 ## R1. Mashūra Round 1 — BLOCKING Findings Folded In (2026-12-05)
 
 All 3 panel members reviewed the plan (`claude-fable`, `muse-wonder`,
