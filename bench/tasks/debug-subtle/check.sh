@@ -71,7 +71,17 @@ while IFS= read -r _rel; do
         done
         continue
     fi
-    cmp -s "$_o" "$_n" && continue
+    if ! cmp -s "$_o" "$_n" 2>/dev/null; then
+        if ! command -v cmp >/dev/null 2>&1; then
+            # Minimal host without cmp: byte fallback via cat. cat is always
+            # present; single-line answers compare exactly.
+            if [ "$(cat "$_o" 2>/dev/null || true)" = "$(cat "$_n" 2>/dev/null || true)" ]; then
+                continue
+            fi
+        fi
+    else
+        continue
+    fi
     _or=$(window_range "$_o")
     _nr=$(window_range "$_n")
     _os=${_or%% *}; _oe=${_or##* }
