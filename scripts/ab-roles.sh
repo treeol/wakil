@@ -803,7 +803,10 @@ if [ "$self_test" -eq 1 ]; then
 # Behavior is driven by a shell file next to this binary, NOT by env
 # vars: run_one launches the binary under `env -i`, which strips the
 # whole environment. Keys: exit, no_result, cost_main, cost_reader,
-# reader_calls, err.
+# reader_calls, err. Arm shape comes from the REAL generated config
+# ($WAKIL_CONFIG, set by launch_wakil): a non-empty roles.reader.model
+# means the reader arm — the fake then emits reader_calls/read_raw and
+# a reader cost split, exactly like a real run would.
 if [ "${1:-}" = config ] && [ "${2:-}" = reader-threshold ]; then
     echo 8123
     exit 0
@@ -813,7 +816,11 @@ _behavior=$(cat "$_behavior_file" 2>/dev/null)
 [ "$WAKIL_SANDBOX_BACKEND" = hisn ] || exit 99
 [ -z "${AB_SELFTEST_UNRELATED:-}" ] || exit 99
 [ "${AB_SELFTEST_API_KEY:-}" = fixture-dotenv ] || exit 99
-_exit=0; _noread=0; _cm="0.01"; _cr="0"; _rc="0"; _err=""
+# Arm shape from the actual generated config (the same file the real
+# binary would load): reader.model non-empty = reader arm.
+_reader_model=$(jq -r '.roles.reader.model // empty' "$WAKIL_CONFIG" 2>/dev/null)
+_exit=0; _noread=0; _cm="0.01"; _cr="0"; _rc="0"; _rr="0"; _err=""
+if [ -n "$_reader_model" ]; then _rc="1"; _rr="1"; fi
 while IFS='=' read -r _key _value; do
     case "$_key" in
         exit)          _exit="$_value" ;;
@@ -826,6 +833,10 @@ while IFS='=' read -r _key _value; do
 done <<EOF_BEHAVIOR
 $_behavior
 EOF_BEHAVIOR
+# The main arm never fires the reader even if behavior asks for it: the
+# generated config assigns no reader model, so reader arms differ by
+# config, not by test fiat.
+if [ -z "$_reader_model" ]; then _rc="0"; _rr="0"; _cr="0"; fi
 result=""
 prev=""
 for a in "$@"; do
@@ -845,8 +856,10 @@ esac
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
 if [ -n "$_err" ]; then printf '%s\n' "$_err" >&2; fi
 if [ "$_noread" != "1" ] && [ -n "$result" ]; then
-    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":0}\n' \
-        "$_cm" "$_cm" "$_cr" "$_rc" > "$result"
+    if [ -n "$_reader_model" ]; then _decision="fired"; else _decision="no_model"; fi
+    _total=$(awk -v a="$_cm" -v b="$_cr" 'BEGIN { printf "%.6f", a + b }')
+    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":"%s"}\n' \
+        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision" > "$result"
 fi
 exit "$_exit"
 FAKEEOF
@@ -1070,7 +1083,7 @@ CFGJSON
     # Run the actual default smoke fixture through setup, fake inference,
     # and the real judge. The fake supplies the known-good answer only.
     reset_launch_fail
-    set_fake 0 0 0 0
+    set_fake 0 0 0.01 0.005
     for _smoke_task in $SMOKE_TASKS; do
         for _smoke_arm in main reader; do
             if ! run_one "$_smoke_task" "$_smoke_arm" 10 ||
@@ -1079,7 +1092,37 @@ CFGJSON
                 echo "$prog --self-test: FAIL: real smoke fixture did not pass setup and check" >&2
                 exit 1
             fi
+            # Block 3 gate: exit 0, real check passed, reader_calls > 0
+            # in the reader arm and 0 in the main arm, read_raw >= 1,
+            # cost split by role, decision field naming
+            # the arm's outcome.
+            if [ "$_smoke_arm" = reader ]; then
+                tail -n 1 "$AB_RUNS_JSONL" | jq -e '
+                    .reader_calls > 0 and .read_raw_calls >= 1
+                    and .cost_by_role.reader > 0 and .cost_by_role.main > 0
+                    and .reader_last_decision == "fired"
+                    and .roles.reader.tools == null' >/dev/null \
+                    || { echo "$prog --self-test: FAIL: reader arm must fire, use read_raw, split cost, tools default" >&2; exit 1; }
+            else
+                tail -n 1 "$AB_RUNS_JSONL" | jq -e '
+                    .reader_calls == 0 and .read_raw_calls == 0
+                    and .cost_by_role.reader == 0
+                    and .reader_last_decision == "no_model"' >/dev/null \
+                    || { echo "$prog --self-test: FAIL: main arm must not fire the reader" >&2; exit 1; }
+            fi
         done
+    done
+    # roles.reader.tools absent from the generated config means the
+    # product's default allowlist applies (run_shell/read_file/
+    # search_files — ReaderToolEnabled default, no per-run override).
+    jq -es --arg task reader-smoke '
+        map(select(.task == $task and .arm == "reader")) | last
+        | .roles.reader.tools == null and .roles.reader.model != ""
+    ' "$AB_RUNS_JSONL" >/dev/null \
+        || { echo "$prog --self-test: FAIL: roles.reader.tools must be absent (default list)" >&2; exit 1; }
+    # Every run leaves a stashed .ab-run.out log (not only failures).
+    for _ls in reader-smoke-main-10 reader-smoke-reader-10 reader-file-smoke-main-10 reader-file-smoke-reader-10; do
+        [ -f "$AB_LOGS_DIR/$_ls.log" ] || { echo "$prog --self-test: FAIL: every run must stash its output log ($_ls)" >&2; exit 1; }
     done
     for _smoke_task in $SMOKE_TASKS; do
         jq -es --arg task "$_smoke_task" --argjson threshold "$reader_threshold" '
