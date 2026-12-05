@@ -269,8 +269,12 @@ type WriterRoleConfig struct {
 	Backend   string `json:"backend,omitempty"`
 	MaxRounds int    `json:"max_rounds,omitempty"`
 	// MaxSteps (default 120) caps writer agent steps per round.
-	MaxSteps       int `json:"max_steps,omitempty"`
-	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	MaxSteps int `json:"max_steps,omitempty"`
+	// DirectEditMaxLines bounds main's direct edit_file edits while the
+	// writer is on: nil = default 20, 0 = no direct edits, >0 = per-call
+	// changed-line limit. Larger edits and new files go through write.
+	DirectEditMaxLines *int `json:"direct_edit_max_lines,omitempty"`
+	TimeoutSeconds     int  `json:"timeout_seconds,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed so an
@@ -4004,6 +4008,9 @@ func validateRolesConfig(cfg *Config) error {
 		if w.MaxSteps < 0 {
 			return fmt.Errorf("roles.writer.max_steps must be >= 0 (got %d)", w.MaxSteps)
 		}
+		if w.DirectEditMaxLines != nil && *w.DirectEditMaxLines < 0 {
+			return fmt.Errorf("roles.writer.direct_edit_max_lines must be >= 0 (got %d)", *w.DirectEditMaxLines)
+		}
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
 		}
@@ -4068,6 +4075,15 @@ func (c Config) EffectiveWriterBackend() string {
 		return ""
 	}
 	return c.Roles.Writer.Backend
+}
+
+// EffectiveWriterDirectEditMaxLines returns main's direct-edit line
+// limit while the writer is on: 20 when unset (nil), else the value.
+func (c Config) EffectiveWriterDirectEditMaxLines() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.DirectEditMaxLines == nil {
+		return 20
+	}
+	return *c.Roles.Writer.DirectEditMaxLines
 }
 
 // EffectiveWriterTimeout returns the writer's per-round timeout, applying the

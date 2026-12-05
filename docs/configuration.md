@@ -221,6 +221,7 @@ reference covering every section below.
 | `roles.writer.model` | `""` (off) | Writer role model on the active endpoint. Session override: `/model writer <model>` \| `off` |
 | `roles.writer.max_rounds` | `0` (→ `3`) | Total rounds per `write` run (1 `write` + up to `max_rounds - 1` `revise` calls). `0` = default `3`; negative is a load-time error |
 | `roles.writer.max_steps` | `0` (→ `120`) | Max writer agent steps per round. `0` = default `120`; negative is a load-time error |
+| `roles.writer.direct_edit_max_lines` | `20` | While the writer is on, main may edit_file directly up to this many changed lines per call; larger edits and new files go through `write`. `0` = no direct edits; negative is a load-time error |
 | `roles.reader.endpoint` | `""` (main endpoint) | Named endpoint for reader role (key in `endpoints` block) on which reader calls run. `""` = use the main endpoint; an unknown name is a load-time error |
 | `roles.reader.backend` | `""` | Backend within an ilm-proxy endpoint for reader role calls. `""` = no backend override |
 | `roles.writer.endpoint` | `""` (main endpoint) | Named endpoint for writer role (key in `endpoints` block) on which writer calls run. `""` = use the main endpoint; an unknown name is a load-time error |

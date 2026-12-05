@@ -226,13 +226,17 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 		t.Fatalf("expected >= 3 main requests, got %d", len(mainReqs))
 	}
 	mainTools := mainReqs[0].toolNames()
-	for _, forbidden := range []string{"write_file", "edit_file", "write_binary_file", "delete_file", "move_file", "apply_skill_template"} {
+	for _, forbidden := range []string{"write_file", "write_binary_file", "delete_file", "move_file", "apply_skill_template"} {
 		if mainTools[forbidden] {
 			t.Errorf("main tool list must NOT include %q when writer is on", forbidden)
 		}
 	}
 	if !mainTools["write"] || !mainTools["revise"] {
 		t.Errorf("main tool list must include write and revise; got %v", mainTools)
+	}
+	// Block 4: at the default direct_edit_max_lines (20), edit_file stays.
+	if !mainTools["edit_file"] {
+		t.Errorf("main tool list must include edit_file at the default direct-edit limit; got %v", mainTools)
 	}
 
 	// 2. First write return reached main RAW with diff, outside-listed-files notice, and raw failing check output.

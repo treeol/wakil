@@ -302,3 +302,24 @@ func TestRolesConfig_UnknownRoleEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestRolesConfig_WriterDirectEditMaxLines(t *testing.T) {
+	d := DefaultConfig()
+	if got := d.EffectiveWriterDirectEditMaxLines(); got != 20 {
+		t.Errorf("default = %d, want 20", got)
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","direct_edit_max_lines":0}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveWriterDirectEditMaxLines(); got != 0 {
+		t.Errorf("explicit 0 = %d, want 0 (no direct edits)", got)
+	}
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","direct_edit_max_lines":-2}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err == nil || !strings.Contains(err.Error(), "direct_edit_max_lines") {
+		t.Errorf("negative must be rejected naming direct_edit_max_lines, got %v", err)
+	}
+}

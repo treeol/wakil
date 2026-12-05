@@ -432,7 +432,11 @@ func (a *App) rolesActiveHint() string {
 		if ep := a.EffectiveWriterEndpoint(); ep != "" {
 			disp = ep + ":" + disp
 		}
-		fmt.Fprintf(&b, "\n- writer (%s): %s", disp, writerActiveHint)
+		hintText := writerActiveHint
+		if limit := a.Cfg.EffectiveWriterDirectEditMaxLines(); limit > 0 {
+			hintText += fmt.Sprintf(" Small direct edits of up to %d changed lines per edit_file call are allowed; larger edits and new files go through write.", limit)
+		}
+		fmt.Fprintf(&b, "\n- writer (%s): %s", disp, hintText)
 	}
 	return b.String()
 }

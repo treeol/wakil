@@ -982,7 +982,7 @@ func (a *App) toolsForTurn() []proxy.Tool {
 	// Writer role: when active on main, remove direct file-writing tools and
 	// expose write + revise. When unset/off, untouched (byte-identical golden).
 	if a.writerActive() {
-		tools = withWriterTools(tools)
+		tools = a.withWriterTools(tools)
 	}
 	return tools
 }

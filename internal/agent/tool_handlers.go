@@ -914,6 +914,15 @@ func (a *App) handleReadFile(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
+	// Diff-serve (Block 4): an unranged re-read of a file the writer just
+	// changed is answered from the returned diff (once per file per
+	// write) when the file is untouched since the write. Ranged reads
+	// and read_file_full always read the real file.
+	if args.Offset == 0 && args.Limit == 0 {
+		if served := a.diffServedRead(ctx, canonical); served != "" {
+			return served
+		}
+	}
 	// Guard 1a: stat before reading — refuse oversized unbounded reads without
 	// loading the file. When the caller explicitly bounded the read with a
 	// positive Limit the refusal would be a dead end ("specify a range" —

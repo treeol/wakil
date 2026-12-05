@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -140,11 +141,17 @@ func writerToolDefs() []proxy.Tool {
 }
 
 // withWriterTools swaps out main's direct file-writing tools and appends write
-// and revise. Never mutates the input slice.
-func withWriterTools(tools []proxy.Tool) []proxy.Tool {
+// and revise. Never mutates the input slice. edit_file stays available
+// when direct_edit_max_lines > 0 (small direct edits, gated in
+// handleEditFile).
+func (a *App) withWriterTools(tools []proxy.Tool) []proxy.Tool {
+	keepEdit := a.Cfg.EffectiveWriterDirectEditMaxLines() > 0
 	out := make([]proxy.Tool, 0, len(tools)+2)
 	for _, t := range tools {
 		if mainHiddenWhenWriterOn[t.Function.Name] {
+			if keepEdit && t.Function.Name == "edit_file" {
+				out = append(out, t)
+			}
 			continue
 		}
 		out = append(out, t)
@@ -169,6 +176,11 @@ type writerRun struct {
 	lastChanged []string
 	lastIgnored []string
 	lastNote    string
+	// lastFileHashes records sha256 of each changed file as of the
+	// completed round (after checks), for diff-serve staleness checks.
+	lastFileHashes map[string]string
+	// diffServed marks files already answered from the diff once.
+	diffServed map[string]bool
 }
 
 type writerCheckResult struct {
@@ -412,6 +424,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		lastIgnored: ignored,
 		lastNote:    note,
 	}
+	a.snapshotWriterFileHashes(ctx, run)
 	if !a.installActiveWriter(run, startEpoch) {
 		cleanupSnapshot(a, baseSnap)
 	}
@@ -549,6 +562,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	run.lastChanged = changed
 	run.lastIgnored = ignored
 	run.lastNote = note
+	a.snapshotWriterFileHashes(ctx, run)
 
 	a.stateMu.Lock()
 	a.writerRevisions++
@@ -836,6 +850,100 @@ func writerAbortError(a *App, child *App, snap *workspaceSnapshot, roundErr erro
 		cause = roundErr.Error()
 	}
 	return fmt.Sprintf("%swriter failed (writer stopped abnormally (%s): limit %d steps (roles.writer.max_steps), used %d steps, files written before abort were rolled back: %s); working tree restored to pre-call state", prefix, cause, maxSteps, steps, joinOrNone(files))
+}
+
+// snapshotWriterFileHashes records the post-round content hash of every
+// changed file so a later main read can be answered from the diff when
+// (and only when) the file is untouched since the write.
+func (a *App) snapshotWriterFileHashes(ctx context.Context, run *writerRun) {
+	run.lastFileHashes = map[string]string{}
+	run.diffServed = map[string]bool{}
+	for _, rel := range run.lastChanged {
+		content, err := a.Exec.ReadFile(ctx, rel)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256([]byte(content))
+		run.lastFileHashes[filepath.ToSlash(rel)] = hex.EncodeToString(sum[:])
+	}
+}
+
+// diffServedRead answers an unranged read of a writer-changed file from
+// the diff returned to main, once per file per write, when the file's
+// current hash still matches the post-write hash. Returns "" to fall
+// through to a real read.
+func (a *App) diffServedRead(ctx context.Context, canonical string) string {
+	run, _ := a.getActiveWriter()
+	if run == nil || run.lastDiff == "" || len(run.lastFileHashes) == 0 {
+		return ""
+	}
+	slashCanon := filepath.ToSlash(canonical)
+	var rel string
+	for k := range run.lastFileHashes {
+		if slashCanon == k || strings.HasSuffix(slashCanon, "/"+k) {
+			rel = k
+			break
+		}
+	}
+	if rel == "" || run.diffServed[rel] {
+		return ""
+	}
+	content, err := a.Exec.ReadFile(ctx, canonical)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(content))
+	if hex.EncodeToString(sum[:]) != run.lastFileHashes[rel] {
+		return ""
+	}
+	hunk := diffHunkFor(run.lastDiff, rel)
+	if hunk == "" {
+		return ""
+	}
+	run.diffServed[rel] = true
+	return fmt.Sprintf("[served from the writer diff for %s — file unchanged since the write; use read_file_full or a ranged read for the full current file]\n%s", rel, hunk)
+}
+
+// diffHunkFor returns the per-file section of a unified diff for rel, or
+// "" when the file has no unambiguous section.
+func diffHunkFor(diff, rel string) string {
+	lines := strings.Split(diff, "\n")
+	var cur strings.Builder
+	flush := func() string {
+		sec := cur.String()
+		cur.Reset()
+		if strings.Contains(sec, "+++ b/"+rel) || strings.Contains(sec, "+++ "+rel) {
+			return sec
+		}
+		return ""
+	}
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "diff --git ") || strings.HasPrefix(ln, "--- ") {
+			if out := flush(); out != "" {
+				return out
+			}
+		}
+		cur.WriteString(ln + "\n")
+	}
+	return flush()
+}
+
+// editChangedLines counts changed lines between old and new edit strings:
+// common prefix/suffix lines are stripped, the rest counts added+deleted
+// (replacing one line with one line counts 2).
+func editChangedLines(oldS, newS string) int {
+	oldLines := strings.Split(oldS, "\n")
+	newLines := strings.Split(newS, "\n")
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+	return (len(oldLines) - prefix - suffix) + (len(newLines) - prefix - suffix)
 }
 
 // foldWriterCost merges the child's CostTracker rows into the parent tracker
@@ -1161,6 +1269,17 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString(fence + "\n")
 		if spillNote != "" {
 			b.WriteString(spillNote)
+		}
+	}
+	if len(run.lastChecks) > 0 {
+		allPassed := true
+		for _, c := range run.lastChecks {
+			if !c.Passed {
+				allPassed = false
+			}
+		}
+		if allPassed {
+			b.WriteString("\nAll checks passed. Review the diff above directly \u2014 do not re-read the changed files, do not re-run the checks, and do not start a subagent for the review; use revise only for a concrete defect.\n")
 		}
 	}
 	return b.String()

@@ -3846,7 +3846,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	// Writer role active on main: block direct file-writing tools (including
 	// via call_tool / edit-extras / apply_skill_template) and direct main to
 	// write/revise instead.
-	if a.writerActive() && mainHiddenWhenWriterOn[name] {
+	if a.writerActive() && mainHiddenWhenWriterOn[name] &&
+		!(name == "edit_file" && a.Cfg.EffectiveWriterDirectEditMaxLines() > 0) {
 		return errResult(fmt.Sprintf("ERROR: %s is disabled while the writer role is active — use write(spec, files, checks) or revise(notes)", name))
 	}
 
@@ -4341,6 +4342,23 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if count > 1 && !args.ReplaceAll {
 		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
 	}
+	// Direct-edit gate (Block 4): while the writer role is on, main may
+	// edit directly only up to direct_edit_max_lines changed lines per
+	// call; larger edits go through write.
+	if a.writerActive() {
+		limit := a.Cfg.EffectiveWriterDirectEditMaxLines()
+		if limit <= 0 {
+			return "ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks)"
+		}
+		changed := editChangedLines(args.OldString, args.NewString)
+		if args.ReplaceAll {
+			changed *= count
+		}
+		if changed > limit {
+			return fmt.Sprintf("ERROR: edit changes %d lines, over the direct-edit limit of %d (roles.writer.direct_edit_max_lines) — use write(spec, files, checks) for larger edits", changed, limit)
+		}
+	}
+
 	var updated string
 	if args.ReplaceAll {
 		updated = strings.ReplaceAll(cur, args.OldString, args.NewString)
