@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -214,18 +215,26 @@ func ReaderToolSupported(name string) bool {
 
 // ReaderToolEnabled reports whether the tool is both supported and selected.
 func (r RoleConfig) ReaderToolEnabled(name string) bool {
-	if !ReaderToolSupported(name) {
-		return false
-	}
+	return slices.Contains(r.EffectiveReaderTools(), name)
+}
+
+// EffectiveReaderTools resolves the reader's condensation allowlist: when
+// Tools is unset (nil) the default list (run_shell, read_file,
+// search_files) applies; when set, it is filtered to supported tools
+// (unknown names dropped, order kept). The A/B harness records this
+// resolved list rather than the raw config value, so "tools": null never
+// reads as "no tools".
+func (r RoleConfig) EffectiveReaderTools() []string {
 	if r.Tools == nil {
-		return name == "run_shell" || name == "read_file" || name == "search_files"
+		return []string{"run_shell", "read_file", "search_files"}
 	}
+	out := make([]string, 0, len(r.Tools))
 	for _, tool := range r.Tools {
-		if tool == name {
-			return true
+		if ReaderToolSupported(tool) {
+			out = append(out, tool)
 		}
 	}
-	return false
+	return out
 }
 
 // RoleConfig is one per-role model binding. Model empty = the role is

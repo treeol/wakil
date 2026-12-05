@@ -64,6 +64,12 @@ type ResultJSON struct {
 	ReaderCalls     *int `json:"reader_calls,omitempty"`
 	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
 	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
+	// ReaderToolsResolved is the condensation allowlist the binary
+	// actually used (the resolved default when roles.reader.tools is
+	// unset) — never the raw config value, so "null" never reads as "no
+	// tools". Omitted only for a nil app (bootstrap failure).
+	ReaderToolsResolved []string `json:"reader_tools_resolved,omitempty"`
+
 	// BudgetUSD is the per-run spending ceiling (--budget). BudgetExhausted
 	// is true when the run stopped because it breached that ceiling.
 	// Omitted when no budget was set — the A/B harness classifies
@@ -125,6 +131,9 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 	}
 	if app != nil && app.Client != nil {
 		res.Model = app.Client.Model
+		// The resolved reader allowlist (the binary's effective list,
+		// not the raw config value).
+		res.ReaderToolsResolved = app.Cfg.Roles.Reader.EffectiveReaderTools()
 		// Budget: report the cap and whether the run breached it (the
 		// harness classifies budget_stopped from these; nil when unset).
 		if app.BudgetUSD > 0 {

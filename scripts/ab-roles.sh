@@ -671,6 +671,7 @@ run_one() {
           read_raw_calls:(.read_raw_calls // 0),
           declined_calls:(.declined_calls // 0),
           wall_seconds:$wall, exit:$exit, roles:$roles}
+          + (if .reader_tools_resolved == null then {} else {reader_tools_resolved:.reader_tools_resolved} end)
           + (if .reader_last_decision == null then {} else {reader_last_decision:.reader_last_decision} end)
           + (if .budget_exhausted == null then {} else {budget_exhausted:.budget_exhausted} end)
           + (if $note == "ok" then {} else {note:$note} end)
@@ -865,9 +866,11 @@ printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
 if [ -n "$_err" ]; then printf '%s\n' "$_err" >&2; fi
 if [ "$_noread" != "1" ] && [ -n "$result" ]; then
     if [ -n "$_reader_model" ]; then _decision="fired"; else _decision="no_model"; fi
+    _tools=$(jq -r '.roles.reader.tools // empty' "$WAKIL_CONFIG" 2>/dev/null)
+    if [ -z "$_tools" ]; then _tools='["run_shell","read_file","search_files"]'; fi
     _total=$(awk -v a="$_cm" -v b="$_cr" 'BEGIN { printf "%.6f", a + b }')
-    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":"%s"}\n' \
-        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision" > "$result"
+    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":"%s","reader_tools_resolved":%s}\n' \
+        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision" "$_tools" > "$result"
 fi
 exit "$_exit"
 FAKEEOF
@@ -1115,7 +1118,8 @@ CFGJSON
                     .reader_calls > 0 and .read_raw_calls >= 1
                     and .cost_by_role.reader > 0 and .cost_by_role.main > 0
                     and .reader_last_decision == "fired"
-                    and .roles.reader.tools == null' >/dev/null \
+                    and .roles.reader.tools == null
+                    and .reader_tools_resolved == ["run_shell","read_file","search_files"]' >/dev/null \
                     || { echo "$prog --self-test: FAIL: reader arm must fire, use read_raw, split cost, tools default" >&2; exit 1; }
             else
                 tail -n 1 "$AB_RUNS_JSONL" | jq -e '
