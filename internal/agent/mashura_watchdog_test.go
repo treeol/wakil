@@ -279,8 +279,29 @@ func TestMashuraWatchdogPublishesWhenWorkerStuckAfterTerminal(t *testing.T) {
 		t.Errorf("expected 0 active ops, got %d", n)
 	}
 	// Exactly one Done, using the worker's already-set result (the watchdog only
-	// publishes; it does not overwrite).
+	// publishes; it does not overwrite). WaitForAsyncCompletion returns on the
+	// registry wake, but publishAsyncOp sends the Done event to the sink AFTER
+	// registry publication — so poll (bounded) for the event like the sibling
+	// watchdog tests, rather than snapshotting immediately.
 	var doneCount int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		doneCount = 0
+		for _, e := range col.snapshot() {
+			if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
+				doneCount++
+			}
+		}
+		if doneCount >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Settle briefly and recount so a duplicate async emit cannot hide behind
+	// the early break — the assertions stay exactly as strict (same event,
+	// same count).
+	time.Sleep(100 * time.Millisecond)
+	doneCount = 0
 	for _, e := range col.snapshot() {
 		if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
 			doneCount++
