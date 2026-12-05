@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/config"
@@ -124,6 +125,84 @@ func struggleFramesFake() [][]string {
 	return calls
 }
 
+// struggleCountingServer wraps sseServer's script with a thread-safe request
+// counter in the SAME handler, so the struggle test can report how many model
+// requests its turn made. sseServer itself must not change: 46 call sites
+// across the package, many of which rely on its framesPerCall[0] repeat. The
+// counter is a struct field here, not a closure local, so it can be read from
+// the test body after the turn; count > script length means exhaustion — a
+// 10th request replaying response 0.
+type struggleCountingServer struct {
+	srv    *httptest.Server
+	mu     sync.Mutex
+	attain int
+}
+
+// newStruggleCountingServer builds a scripted model server with the same
+// framing as sseServer, plus a request counter.
+func newStruggleCountingServer(t *testing.T, framesPerCall ...[]string) *struggleCountingServer {
+	t.Helper()
+	cs := &struggleCountingServer{}
+	cs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/v1/chat/completions") {
+			http.NotFound(w, r)
+			return
+		}
+		cs.mu.Lock()
+		frames := framesPerCall[0]
+		if cs.attain < len(framesPerCall) {
+			frames = framesPerCall[cs.attain]
+		}
+		cs.attain++
+		cs.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Errorf("ResponseWriter does not implement http.Flusher")
+			return
+		}
+		flusher.Flush()
+		for _, f := range frames {
+			fmt.Fprintf(w, "data: %s\n\n", f)
+			flusher.Flush()
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	return cs
+}
+
+// Count returns the number of model requests the server has received.
+func (cs *struggleCountingServer) Count() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.attain
+}
+
+// Close stops the server.
+func (cs *struggleCountingServer) Close() { cs.srv.Close() }
+
+// URL returns the base URL of the counting server.
+func (cs *struggleCountingServer) URL() string { return cs.srv.URL }
+
+// dumpStruggleDiagnosis prints the durable failure evidence for a struggle
+// test that timed out waiting for KindTurnCompleted: how many model requests
+// the turn made (count > script length means script exhaustion, i.e. a 10th
+// request replaying the first response), how many panel calls fired, and the
+// delivered event kinds in order. It is a permanent on-timeout diagnostic,
+// not a temporary local probe.
+func dumpStruggleDiagnosis(t *testing.T, where string, srv *struggleCountingServer, count *int, delivered []event.Event, mu2 *sync.Mutex) {
+	t.Helper()
+	mu2.Lock()
+	kinds := make([]string, 0, len(delivered))
+	for _, ev := range delivered {
+		kinds = append(kinds, ev.Kind.String())
+	}
+	mu2.Unlock()
+	t.Errorf("%s: KindTurnCompleted not delivered within deadline; model requests=%d, counsel calls=%d, delivered events (%d)=%v",
+		where, srv.Count(), *count, len(delivered), kinds)
+}
+
 // TestStrugglePathThroughRealStartup drives the real startup path
 // (BootstrapTUI — the same bootstrap cmd/wakil calls) with an empty config
 // and temp directories, sets the level with the same code /mashura <level>
@@ -149,7 +228,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		t.Helper()
 		count, cleanupCounsel := counselServerFake(t)
 		t.Cleanup(cleanupCounsel)
-		srv := sseServer(t, struggleFramesFake()...)
+		srv := newStruggleCountingServer(t, struggleFramesFake()...)
 		t.Cleanup(srv.Close)
 		exe := &struggleExec{shellErr: fmt.Errorf("check failed")}
 
@@ -163,8 +242,8 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		cfg.OpenRouterAPIKeyEnv = "MASHURA_TEST_OR_KEY"
 		cfg.OracleAPIKeyEnv = "MASHURA_TEST_KEY"
 		cfg.OracleModel = "test-model"
-		cfg.Endpoint = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: srv.URL, Model: "ilm"}
-		cfg.BaseURL = srv.URL
+		cfg.Endpoint = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: srv.URL(), Model: "ilm"}
+		cfg.BaseURL = srv.URL()
 
 		var mu2 sync.Mutex
 		var delivered []event.Event
@@ -209,7 +288,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SubmitInput: %v", err)
 		}
-		waitUntil(t, func() bool {
+		if !waitEvent(t, 5*time.Second, func() bool {
 			mu2.Lock()
 			defer mu2.Unlock()
 			for _, ev := range delivered {
@@ -218,7 +297,9 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 				}
 			}
 			return false
-		})
+		}) {
+			dumpStruggleDiagnosis(t, "runHighCapture", srv, count, delivered, &mu2)
+		}
 		return out.String(), *count, delivered, []*agent.App{app}
 	}
 
@@ -274,7 +355,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		t.Helper()
 		count, cleanupCounsel := counselServerFake(t)
 		t.Cleanup(cleanupCounsel)
-		srv := sseServer(t, struggleFramesFake()...)
+		srv := newStruggleCountingServer(t, struggleFramesFake()...)
 		t.Cleanup(srv.Close)
 		exe := &struggleExec{shellErr: fmt.Errorf("check failed")}
 
@@ -292,8 +373,8 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		cfg.OracleAPIKeyEnv = "MASHURA_TEST_KEY"
 		cfg.OracleModel = "test-model"
 		// Point the session client at the fake model server.
-		cfg.Endpoint = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: srv.URL, Model: "ilm"}
-		cfg.BaseURL = srv.URL
+		cfg.Endpoint = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: srv.URL(), Model: "ilm"}
+		cfg.BaseURL = srv.URL()
 
 		// Deliver via BootstrapTUI's deliver callback. It must be created
 		// before BootstrapTUI, so declare the delivery state here and pass
@@ -368,7 +449,7 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SubmitInput: %v", err)
 		}
-		waitUntil(t, func() bool {
+		if !waitEvent(t, 5*time.Second, func() bool {
 			mu2.Lock()
 			defer mu2.Unlock()
 			for _, ev := range delivered {
@@ -377,7 +458,9 @@ func TestStrugglePathThroughRealStartup(t *testing.T) {
 				}
 			}
 			return false
-		})
+		}) {
+			dumpStruggleDiagnosis(t, "runLevel/"+level, srv, count, delivered, &mu2)
+		}
 		return out.String(), *count
 	}
 
