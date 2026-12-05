@@ -71,7 +71,30 @@ while IFS= read -r _rel; do
         done
         continue
     fi
-    cmp -s "$_o" "$_n" && continue
+    if ! command -v cmp >/dev/null 2>&1 && ! command -v diff >/dev/null 2>&1; then
+        gocheck_error "cmp/diff unavailable on this host; cannot verify minimal-fix locally"
+    fi
+    _count_lines() {
+        # Byte-exact unchanged check for Go source files (.go — multi-line).
+        # cmp and diff are in harness_tools so they are always available,
+        # but the wc+od fallback keeps the check correct on any minimal
+        # PATH (e.g. right after tool_dir removes them for other cases).
+        # $(...) would strip trailing newlines — never compare this way.
+        if command -v cmp >/dev/null 2>&1; then
+            cmp -s "$1" "$2"
+            return $?
+        fi
+        _sz1=$(wc -c < "$1" 2>/dev/null) || return 99
+        _sz2=$(wc -c < "$2" 2>/dev/null) || return 99
+        [ "$_sz1" = "$_sz2" ] || return 1
+        _h1=$(od -An -t x1 "$1" 2>/dev/null | tr -d ' \n') || return 99
+        _h2=$(od -An -t x1 "$2" 2>/dev/null | tr -d ' \n') || return 99
+        [ "$_h1" = "$_h2" ]
+    }
+    if _count_lines "$_o" "$_n"; then
+        continue
+    fi
+    # Files differ: use the canonical diff -U0 + awk accounting below as before.
     _or=$(window_range "$_o")
     _nr=$(window_range "$_n")
     _os=${_or%% *}; _oe=${_or##* }

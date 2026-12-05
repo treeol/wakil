@@ -1921,6 +1921,9 @@ func (a *App) handleDispatchSubagent(ctx context.Context, tc proxy.ToolCall) str
 	// INVARIANT: child may write iff parent may write. If the parent's write
 	// predicate ever changes (e.g. a new consent bool is added), this gate
 	// MUST be updated to match — the two must move together.
+	if capability == wtools.CapabilityEdit && a.writerActive() {
+		return "ERROR: edit subagents are disabled while the writer role is active — use write(spec, files, checks) or revise(notes) instead."
+	}
 	if capability == wtools.CapabilityEdit && !a.Consent().AutoApprove {
 		return "ERROR: edit capability requires /auto or --auto (session write consent). " +
 			"Re-dispatch with capability \"discovery\" (the default) for read-only research."
@@ -2096,6 +2099,9 @@ func (a *App) handleDispatchSubagents(ctx context.Context, tc proxy.ToolCall) st
 		resolvedModel = resolved
 	}
 	// Consent gate (same as sequential path).
+	if capability == wtools.CapabilityEdit && a.writerActive() {
+		return "ERROR: edit subagents are disabled while the writer role is active — use write(spec, files, checks) or revise(notes) instead."
+	}
 	if capability == wtools.CapabilityEdit && !a.Consent().AutoApprove {
 		return "ERROR: edit capability requires /auto or --auto (session write consent). " +
 			"Re-dispatch with capability \"discovery\" (the default) for read-only research."

@@ -67,6 +67,21 @@
   "subagent_endpoint": "",
   "subagent_backend": "inherit",
 
+  "_comment_roles": "Per-role model bindings. roles.reader.model condenses large tool results above roles.reader.threshold_tokens (default 8000). roles.writer.model delegates all file writes/edits to a writer model via write/revise (max_rounds default 3, timeout_seconds default 300). Both are off by default (empty model = byte-identical behavior). Session overrides: /model reader <model>|off and /model writer <model>|off. See docs/configuration.md, docs/roles-reader.md, and docs/roles-writer.md.",
+
+  "roles": {
+    "reader": {
+      "model": "",
+      "threshold_tokens": 0,
+      "tools": ["run_shell", "read_file", "search_files"]
+    },
+    "writer": {
+      "model": "",
+      "max_rounds": 0,
+      "timeout_seconds": 0
+    }
+  },
+
   "_comment_costs": "Per-source pricing for the cost-tracking sidebar. Unpriced sources show '—', not '$0.00'. inference is a single rate over local proxy tokens (compute estimate). inference_backends holds real per-token rates for external providers routed through the proxy. mashura is keyed by oracle model ID.",
 
   "costs": {

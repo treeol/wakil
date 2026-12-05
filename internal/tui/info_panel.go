@@ -248,11 +248,20 @@ func (m tuiModel) costSegments() []string {
 	// has priced spend.
 	ct, _ := costs.SnapshotDetail()
 	if ct.Total > 0 {
-		segs = append(segs, dimStyle.Render("split")+" "+
-			dimStyle.Render("main")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(proxy.FmtUSDSplit(ct.Main))+" · "+
-			dimStyle.Render("sub")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(proxy.FmtUSDSplit(ct.Subagent))+" · "+
-			dimStyle.Render("mash")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(proxy.FmtUSDSplit(ct.Mashura))+" · "+
-			dimStyle.Render("aux")+" "+lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(proxy.FmtUSDSplit(ct.Aux)))
+		valStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+		split := dimStyle.Render("split") + " " +
+			dimStyle.Render("main") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Main))
+		if ct.Reader > 0 {
+			split += " · " + dimStyle.Render("reader") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Reader))
+		}
+		if ct.Writer > 0 {
+			split += " · " + dimStyle.Render("writer") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Writer))
+		}
+		split += " · " +
+			dimStyle.Render("sub") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Subagent)) + " · " +
+			dimStyle.Render("mash") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Mashura)) + " · " +
+			dimStyle.Render("aux") + " " + valStyle.Render(proxy.FmtUSDSplit(ct.Aux))
+		segs = append(segs, split)
 	}
 	// Unpriced calls are shown as a count, never folded into a dollar figure:
 	// a call with no cost and no price entry must not read as free.

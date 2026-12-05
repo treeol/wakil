@@ -116,17 +116,36 @@ func sseServer(t *testing.T, framesPerCall ...[]string) *httptest.Server {
 	}))
 }
 
-// waitUntil polls cond until it is true or the deadline passes.
+// waitUntil polls cond until it is true or the 5s deadline passes, failing
+// with a plain "condition not met within deadline". Callers that need to
+// distinguish a missed event from a stuck turn use waitEvent instead and
+// dump their own evidence on a false return.
 func waitUntil(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	waitUntilWith(t, 5*time.Second, cond)
+}
+
+// waitEvent polls cond until it is true or the deadline passes and reports
+// whether it fired. Unlike waitUntil it does not fatal: the caller decides
+// what to dump (the struggle test dumps its model-request count and the
+// delivered event kinds) and then fails with that evidence attached.
+func waitEvent(t *testing.T, timeout time.Duration, cond func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
-			return
+			return true
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	t.Fatal("condition not met within deadline")
+	return false
+}
+
+func waitUntilWith(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	if !waitEvent(t, timeout, cond) {
+		t.Fatal("condition not met within deadline")
+	}
 }
 
 // waitUntilTurnCompletes polls ListEvents until the expected number of

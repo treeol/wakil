@@ -5,6 +5,14 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.24
+
+- Cost: report the fixed base context per request in tokens (system prompt + tool definitions) in `runs.jsonl`/`summary.md`. Measured on the 2026-12-05 rubin smoke the per-request floor dominates: both arms spend ~$0.06 for ~95–117k input tokens because every request resends the base context (reader does not reduce it; it only replaces the tool-result payload). Per-role cached/uncached input tokens (a170689e) let the next check show what the reader really saves in money. Also worth measuring: base context is resent per request — caching policy per provider determines how much of the bill is avoidable.
+
+- Reader: subagent tool results and parent-facing subagent summaries bypass condensation. Evaluate child opt-in separately with per-child budgets and raw-reference isolation; widening the main-agent allowlist does not change this.
+
+- Reader: evaluate a per-turn aggregate trigger for many individually small tool results. The rubin `long-read` smoke had 60 fixture files and reported about 111k main input tokens per arm (cumulative across requests, not 111k bytes of raw results). The current trigger is per eligible result (`internal/agent/reader.go:98–141`); compare an aggregate trigger against pass rate, cost, and raw-evidence recovery before changing it.
+
 ## 0.8.22
 
 - `TestHostProcessOwnershipNeedsMarker` (`internal/browser/session_test.go:258`) failed once on PR CI (run `47294711916`, `feat/0.8.21-gpu` branch) and passed on rerun. Not in `known_flaky.txt` (not added per release rules). The failure is a CI timing issue on shared runners, not a product regression. `docs/plans/0.8.21-gpu.md`.

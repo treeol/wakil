@@ -34,6 +34,12 @@ type InfoSnapshot struct {
 	ConfigBackend   string // the config-level default backend
 	EffectiveModel  string
 	SubagentModel   string
+	// ReaderModel is the effective reader-role model (0.8.24); empty means
+	// the reader is off. The status line renders a "reader:<model>" segment.
+	ReaderModel string
+	// WriterModel is the effective writer-role model; empty means the writer
+	// is off. The status line renders a "writer:<model>" segment.
+	WriterModel string
 
 	// Prompt / config bits the panel displays.
 	PromptNote  string   // agent prompt note (file the system prompt came from)

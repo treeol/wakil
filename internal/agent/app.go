@@ -620,6 +620,69 @@ type App struct {
 	// the model within it. Empty = use the resolved endpoint's model.
 	SubagentModelOverride string
 
+	// ReaderModelOverride is the session-scoped reader-model override, set
+	// by /model reader <model> (cleared by /model reader inherit). When
+	// non-empty it wins over Cfg.Roles.Reader.Model. Empty = config value.
+	ReaderModelOverride string
+
+	// ReaderDisabled is the session-scoped reader kill switch set by
+	// /model reader off. It wins over both the override and the config
+	// until /model reader <model> re-enables. Persisted in RepoState.
+	ReaderDisabled bool
+
+	// WriterModelOverride is the session-scoped writer-role override set by
+	// /model writer <model>. When non-empty it wins over Cfg.Roles.Writer.Model.
+	WriterModelOverride string
+
+	// WriterDisabled is the session-scoped writer kill switch set by
+	// /model writer off. Wins over both override and config until re-enabled.
+	WriterDisabled bool
+
+	// CostCategory overrides the category recorded by recordUsage when non-empty
+	// (e.g. proxy.CostCatWriter on writer child Apps). Empty preserves the
+	// default main/subagent classification.
+	CostCategory string
+
+	// AllowedTools, when non-nil, enforces a hard dispatch-time allowlist
+	// (used by the writer child so hallucinated calls to excluded tools like
+	// write, revise, mashura__*, dispatch_subagent, memory_* are rejected).
+	AllowedTools map[string]bool
+
+	// Writer role counters (guarded by stateMu) and active write-run state.
+	// writerMu serializes write/revise execution; writerStateMu guards the
+	// activeWriter pointer + writerEpoch counter so UI commands (/model writer
+	// off, /new, /resume) never block waiting for a long round and an in-flight
+	// round cannot resurrect a cleared session.
+	writerCalls     int
+	writerRevisions int
+	writerMu        sync.Mutex
+	writerStateMu   sync.Mutex
+	writerEpoch     uint64
+	activeWriter    *writerRun
+	writerTabSetter func(string)
+
+	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
+	// surfaced in headless ResultJSON. readerFallbackStreak drives the
+	// circuit breaker (3 consecutive fallbacks latch the reader off for
+	// the session); readerLatched is the breaker state, reset by
+	// /model reader <model>.
+	readerCalls          int
+	readerFallbacks      int
+	readerFallbackStreak int
+	readerLatched        bool
+	readerRawBytes       int64
+	readerDigestBytes    int64
+	readRawCalls         int
+	readerCallsThisTurn  int
+	// readerDecision records the gate outcome of the last eligibility
+	// check ("fired" or the rejection reason: "subagent", "disabled",
+	// "no_model", "per_turn_cap", "budget", "tool_not_enabled",
+	// "not_ok", "failure_shape", "oversize", "under_threshold",
+	// "args_empty", "args_scrubbed", "args_sensitive"). Empty = no check
+	// ran this session. Observability only (0.8.24 continuation): the A/B
+	// harness surfaces it so a silent reader_calls:0 names its gate.
+	readerDecision string
+
 	// ReasoningEffort is the session-scoped OpenRouter reasoning effort level,
 	// set by /thinking <effort>. Empty = not set (the model's default behavior
 	// applies). Valid values: "max", "xhigh", "high", "medium", "low",
@@ -1194,6 +1257,7 @@ func (a *App) InstallSession(s *Session) {
 	// resumed bgN ids cannot collide (Block 3 re-attach works from here).
 	a.installDetachedFromSession(s)
 	a.resetStyleGuides()
+	a.resetWriterRun()
 	a.resetBackendConsent()
 	a.preambleDay = ""
 	a.preambleNet = ""
@@ -1253,6 +1317,7 @@ func (a *App) NewConversationTransition(chatID string) {
 	// Reset split-prompt activation so a new session re-classifies.
 	a.extensionActivated = false
 	a.resetStyleGuides()
+	a.resetWriterRun()
 
 	a.preambleDay = ""
 	a.preambleNet = ""
@@ -1831,9 +1896,13 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 // main (or subagent) category. Used by the success and failed-stream
 // recorders.
 func (a *App) recordUsage(u proxy.UsageStat) {
-	cat := proxy.CostCatMain
-	if a.IsSubagent {
-		cat = proxy.CostCatSubagent
+	cat := a.CostCategory
+	if cat == "" {
+		if a.IsSubagent {
+			cat = proxy.CostCatSubagent
+		} else {
+			cat = proxy.CostCatMain
+		}
 	}
 	usd, priced, conf, source := a.priceUsage(a.Client, u)
 	a.Costs.RecordCategorized(source, cat, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
@@ -1897,6 +1966,129 @@ func (a *App) RecordAuxInferenceCost(client *proxy.Client, sourceKey string, err
 		CachedTok:     u.CachedTok,
 		CacheWriteTok: u.CacheWriteTok,
 	})
+}
+
+// RecordReaderInferenceCost records one reader-role Stream call's usage
+// under the reader category (0.8.24). It mirrors RecordAuxInferenceCost —
+// same provider-cost-wins pricing from the servicing reader client, same
+// failed-side rules — but with category reader and the per-backend/model
+// source, so reader spend splits out from main and aux. A nil client
+// records nothing (never falls back to a.Client).
+func (a *App) RecordReaderInferenceCost(client *proxy.Client, err ...error) {
+	if a.Costs == nil {
+		return
+	}
+	if client == nil {
+		return
+	}
+	for _, e := range err {
+		if e == nil {
+			continue
+		}
+		if errors.Is(e, context.Canceled) || proxy.IsPreStreamStatus(e) {
+			return
+		}
+	}
+	c := client
+	u := c.LastUsage()
+	// Zero usage means the client published nothing for this request
+	// (policy refusal, build error, or a pre-stream failure) — nothing
+	// to attribute, the same no-row rule RecordFailedStreamCost uses.
+	// A timeout MID-stream publishes a provisional input estimate
+	// (Exact=false), so it lands in the nonzero branch below via
+	// priceUsage and is recorded as approx — never as a fake $0 billed
+	// row. Cancellation and pre-stream statuses returned above.
+	if u.InputTok == 0 && u.OutputTok == 0 {
+		return
+	}
+	usd, priced, conf, source := a.priceUsage(c, u)
+	a.Costs.RecordCategorized(source, proxy.CostCatReader, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
+		CachedTok:     u.CachedTok,
+		CacheWriteTok: u.CacheWriteTok,
+	})
+}
+
+// EffectiveReaderModel returns the model the reader role runs on: the
+// session override if set, else roles.reader.model from config, else ""
+// (off). ReaderDisabled wins over both.
+func (a *App) EffectiveReaderModel() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.effectiveReaderModelLocked()
+}
+
+// effectiveReaderModelLocked is EffectiveReaderModel without the lock.
+// Caller MUST hold stateMu (read or write).
+func (a *App) effectiveReaderModelLocked() string {
+	if a.ReaderDisabled {
+		return ""
+	}
+	if a.ReaderModelOverride != "" {
+		return a.ReaderModelOverride
+	}
+	return a.Cfg.Roles.Reader.Model
+}
+
+// SetReaderModelOverride sets the session reader-model override and clears
+// the disabled flag + the breaker latch (a fresh model resets the
+// failure streak). Mirrors SetSubagentModelOverride's lock discipline.
+func (a *App) SetReaderModelOverride(name string) {
+	a.stateMu.Lock()
+	a.ReaderModelOverride = name
+	a.ReaderDisabled = false
+	a.readerLatched = false
+	a.readerFallbackStreak = 0
+	a.stateMu.Unlock()
+}
+
+// SetReaderDisabled sets the session reader kill switch (/model reader off).
+func (a *App) SetReaderDisabled(off bool) {
+	a.stateMu.Lock()
+	a.ReaderDisabled = off
+	a.stateMu.Unlock()
+}
+
+// EffectiveWriterModel returns the model the writer role runs on: the session
+// override if set, else roles.writer.model from config, else "" (off).
+// WriterDisabled wins over both.
+func (a *App) EffectiveWriterModel() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.effectiveWriterModelLocked()
+}
+
+func (a *App) effectiveWriterModelLocked() string {
+	if a.WriterDisabled {
+		return ""
+	}
+	if a.WriterModelOverride != "" {
+		return a.WriterModelOverride
+	}
+	return a.Cfg.EffectiveWriterModel()
+}
+
+// SetWriterModelOverride sets the session writer-model override and clears
+// the disabled flag.
+func (a *App) SetWriterModelOverride(name string) {
+	a.stateMu.Lock()
+	a.WriterModelOverride = name
+	a.WriterDisabled = false
+	a.stateMu.Unlock()
+}
+
+// SetWriterDisabled sets the session writer kill switch (/model writer off).
+func (a *App) SetWriterDisabled(off bool) {
+	a.stateMu.Lock()
+	a.WriterDisabled = off
+	a.stateMu.Unlock()
+}
+
+// WriterCallCounts returns the session's cumulative write and revise call
+// counts (both 0 when the writer never fired).
+func (a *App) WriterCallCounts() (calls, revisions int) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.writerCalls, a.writerRevisions
 }
 
 // externalInferenceCost resolves the cost of one external-inference call with
@@ -2462,7 +2654,7 @@ func (a *App) reasoningSink() proxy.Sink {
 	return func(s string) { a.OnReasoning(s) }
 }
 
-// capOrStub applies the per-turn budget gate to a single tool result.
+// CapOrStub applies the per-turn budget gate to a single tool result.
 // While the turn budget is not yet exhausted, the normal ToolResultCap applies.
 // Once the budget is exhausted the result is fully spilled to disk and only a
 // ~50-char pointer stub enters ctx — zero raw bytes, deterministic bound.
@@ -2472,6 +2664,20 @@ func (a *App) reasoningSink() proxy.Sink {
 // so the subagent processes overflow content independently, keeping the parent
 // ctx lean. The stub pointer becomes the handoff token.
 func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string {
+	return a.CapOrStubTyped(toolResult{ok: true, text: result, capToolName: toolName}, turnToolBytesSoFar)
+}
+
+// CapOrStubTyped is the typed-result variant: ok carries the handler's
+// authoritative success flag (handleToolCall's toolResult.ok), so a
+// failed command never reaches the reader even when its text is large
+// and failure-shaped-free. The untyped CapOrStub passes ok=true (its
+// callers — simulation, subagents, tests — only see text).
+func (a *App) CapOrStubTyped(res toolResult, turnToolBytesSoFar int) string {
+	return a.capToolCallResult(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{Name: res.capToolName}}, res, turnToolBytesSoFar)
+}
+
+func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res toolResult, turnToolBytesSoFar int) string {
+	result, toolName := res.text, tc.Function.Name
 	// Mashūra responses are precision-crafted answers; truncating them mid-sentence
 	// produces a worse outcome than no counsel call at all — always keep in full.
 	//
@@ -2482,7 +2688,7 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 	// check_pending serves async results — most often full mashūra
 	// answers — so it shares the mashūra exemption; capping it would defeat the
 	// "retrieve the full result on demand" contract.
-	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
+	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
 		return result
 	}
 	if a.Cfg.TurnToolBudget > 0 && turnToolBytesSoFar >= a.Cfg.TurnToolBudget {
@@ -2502,8 +2708,30 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 	if toolName == "read_file_full" || toolName == "load_skill" {
 		return wtools.SpillFullResult(result, toolName, a.chatID())
 	}
+	// Reader role (0.8.24): when the reader is enabled and this result is
+	// condensable, the reader step replaces today's CapToolResult call in
+	// the remaining non-exempt branch (the exemption gauntlet above has
+	// already run). The gate is a pure function of (toolName, result) +
+	// session state; when it returns false we fall through to the exact
+	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
+	// never blocks the turn beyond its timeout and never fails it.
+	if a.readerEligibleCall(tc, res) {
+		if text, ok := a.tryReader(ctx, tc, res); ok {
+			return text
+		}
+		// tryReader counts its own fallback and returns false; fall
+		// through to CapToolResult below (single spill, reused).
+	}
 	return wtools.CapToolResult(result, toolName, a.chatID(), a.Cfg.ToolResultCap)
 }
+
+// CapOrStubTyped is the typed-result entry point for the cap/stub gate:
+// it threads the tool result's ok flag (from handleToolCall's typed
+// result) into the reader eligibility so a `run_shell` failure that
+// surfaced as ok=false is never condensed. It delegates to CapOrStub
+// when the reader is off/never-eligible (byte-identical). The untyped
+// CapOrStub keeps its contract for every other caller (simulation,
+// subagents, tests) and always passes ok=true there.
 
 // evictStaleToolResults replaces the content of tool-result messages that are
 // older than ToolResultTTL turns with a compact stub. The model already
@@ -2626,7 +2854,7 @@ func dedupToolAllowed(name string) bool {
 func clearsToolCache(name string) bool {
 	switch name {
 	case "write_file", "write_binary_file", "edit_file", "delete_file", "move_file",
-		"run_shell", "run_background":
+		"run_shell", "run_background", "write", "revise":
 		return true
 	}
 	if strings.HasPrefix(name, "mashura__") {
@@ -3390,7 +3618,7 @@ func (a *App) wfPhaseBlock(toolName, argsJSON string) string {
 			if json.Unmarshal([]byte(argsJSON), &args) == nil && args.Path != "" && !workflow.IsWakilPath(args.Path) {
 				return "workflow phase " + wf.PhaseName() + writeRejected
 			}
-		case "run_background", "apply_skill_template":
+		case "run_background", "apply_skill_template", "write", "revise":
 			return "workflow phase " + wf.PhaseName() + writeRejected
 		}
 	}
@@ -3521,6 +3749,19 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	tc = tc2
 	name := tc.Function.Name
 
+	// Hard dispatch allowlist (e.g. writer child): reject any tool not
+	// explicitly allowed even if the model hallucinates its name.
+	if a.AllowedTools != nil && !a.AllowedTools[name] {
+		return errResult(fmt.Sprintf("ERROR: tool %q is not available to this role", name))
+	}
+
+	// Writer role active on main: block direct file-writing tools (including
+	// via call_tool / edit-extras / apply_skill_template) and direct main to
+	// write/revise instead.
+	if a.writerActive() && mainHiddenWhenWriterOn[name] {
+		return errResult(fmt.Sprintf("ERROR: %s is disabled while the writer role is active — use write(spec, files, checks) or revise(notes)", name))
+	}
+
 	// Phase enforcement: reject tool calls that violate the workflow write-containment
 	// invariant. The error is a regular tool result so the model reads it and can
 	// self-correct within the same turn.
@@ -3549,6 +3790,12 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleOpenURL(ctx, tc))
 	case "read_file":
 		return stringToToolResult(a.handleReadFile(ctx, tc))
+	case "read_raw":
+		return stringToToolResult(a.handleReadRaw(tc))
+	case "write":
+		return stringToToolResult(a.handleWrite(ctx, tc))
+	case "revise":
+		return stringToToolResult(a.handleRevise(ctx, tc))
 	case "read_file_full":
 		return stringToToolResult(a.handleReadFileFull(ctx, tc))
 	case "list_dir":
@@ -3995,7 +4242,11 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	count := strings.Count(cur, args.OldString)
 	if count == 0 {
-		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).", args.Path)
+		hint := ""
+		if a.readerSchemaAdvertised() {
+			hint = " If you used a reader digest, use read_raw with its reference to fetch exact text before retrying."
+		}
+		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint)
 	}
 	if count > 1 && !args.ReplaceAll {
 		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
@@ -4079,7 +4330,7 @@ func toolPrimaryArg(tc proxy.ToolCall) string {
 	if json.Unmarshal([]byte(tc.Function.Arguments), &m) != nil {
 		return ""
 	}
-	for _, k := range []string{"path", "command", "query", "url", "pattern", "file", "src", "summary"} {
+	for _, k := range []string{"path", "command", "query", "url", "pattern", "file", "src", "spec", "notes", "summary"} {
 		if v, ok := m[k].(string); ok && v != "" {
 			return Truncate(strings.Join(strings.Fields(v), " "), 50)
 		}

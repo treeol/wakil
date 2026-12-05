@@ -57,6 +57,12 @@ func main() {
 		os.Exit(runInit(os.Args[2:]))
 	}
 
+	// Machine-readable default for the A/B harness; no user config is loaded.
+	if len(os.Args) == 3 && os.Args[1] == "config" && os.Args[2] == "reader-threshold" {
+		fmt.Fprintln(os.Stdout, config.DefaultReaderThresholdTokens)
+		return
+	}
+
 	// "wakil config show [--json]": the effective config with sources.
 	if len(os.Args) >= 3 && os.Args[1] == "config" && os.Args[2] == "show" {
 		os.Exit(runConfigShow(os.Stdout, os.Stderr, os.Args[3:], os.Getenv))

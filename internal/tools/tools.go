@@ -494,6 +494,108 @@ func EditTools(cwd string) []proxy.Tool {
 	return append(append(append(tools, StagingTools()...), MemoryTools()...), SkillTools()...)
 }
 
+// WriterTools returns the writer-role tool set: read files, write/edit files,
+// and run_shell. It intentionally omits write/revise, Mashura, subagents,
+// memory, staging, skills, math_eval, git_*, open_url, background/kill, MCP,
+// and LSP tools.
+func WriterTools(cwd string) []proxy.Tool {
+	cwdNote := fmt.Sprintf("Working directory: %s — prefer relative paths.", cwd)
+	return []proxy.Tool{
+		{Type: "function", Function: proxy.ToolFunction{
+			Name: "read_file",
+			Description: "Read a file and return its contents with line numbers. Reads the whole file by default; " +
+				"pass offset/limit to read only a line range. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path":   StrProp("Path to the file to read."),
+				"offset": IntProp("Optional 1-based line number to start reading from."),
+				"limit":  IntProp("Optional maximum number of lines to read from offset."),
+			}, "path"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "read_file_full",
+			Description: "Read an entire file in one call and return its complete contents with line numbers. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path": StrProp("Path to the file to read."),
+			}, "path"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "search_files",
+			Description: "Search for a pattern in files and return matching lines with file:line context. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"pattern":          StrProp("Search pattern (literal string or basic regex)."),
+				"path":             StrProp("File or directory to search (defaults to the working directory)."),
+				"file_pattern":     StrProp("Optional glob to restrict which files are searched, e.g. '*.go'."),
+				"case_insensitive": BoolProp("Case-insensitive search (default false)."),
+			}, "pattern"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "find_files",
+			Description: "Find files by name recursively under a path. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"pattern": StrProp("Filename glob, e.g. '*.go' or 'config.*'."),
+				"path":    StrProp("Directory to search under (defaults to the working directory)."),
+			}, "pattern"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "list_dir",
+			Description: "List the entries of a directory. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path":          StrProp("Directory to list (defaults to the working directory)."),
+				"include_stats": BoolProp("When true, include file sizes and directory aggregate stats."),
+			}),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name: "edit_file",
+			Description: "Replace an exact substring in a file. old_string must match the file's raw text verbatim " +
+				"(including whitespace, without line-number gutter) and must be unique unless replace_all is set. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path":        StrProp("Path to the file to edit."),
+				"old_string":  StrProp("Exact text to replace."),
+				"new_string":  StrProp("Replacement text."),
+				"replace_all": BoolProp("Replace every occurrence instead of requiring a unique match (default false)."),
+			}, "path", "old_string", "new_string"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "write_file",
+			Description: "Write content to a file, overwriting it if it exists (parent directories are created). " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path":    StrProp("Path to the file to write."),
+				"content": StrProp("The full content to write to the file."),
+			}, "path", "content"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "write_binary_file",
+			Description: "Decode a base64-encoded string to raw bytes and write them to a file. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path":           StrProp("Path to the file to write."),
+				"content_base64": StrProp("Base64-encoded content to decode and write as raw bytes."),
+			}, "path", "content_base64"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "delete_file",
+			Description: "Delete a file or empty directory inside the workspace. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"path": StrProp("Path to the file or empty directory to delete."),
+			}, "path"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "move_file",
+			Description: "Rename or move a file or directory within the workspace. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"src": StrProp("Source path (file or directory to move)."),
+				"dst": StrProp("Destination path. Must not already exist."),
+			}, "src", "dst"),
+		}},
+		{Type: "function", Function: proxy.ToolFunction{
+			Name:        "run_shell",
+			Description: "Run a shell command in the working directory and return combined stdout/stderr. " + cwdNote,
+			Parameters: SchemaObj(map[string]interface{}{
+				"command": StrProp("The shell command to run."),
+			}, "command"),
+		}},
+	}
+}
+
 // IsEditTool reports whether name is one of the edit-category tools that mutate
 // files (write_file, write_binary_file, edit_file, delete_file, move_file). Used by the files_changed
 // recorder to decide which tool calls to track.

@@ -573,6 +573,13 @@ func (a *App) SubagentModelOverrideLocked() string {
 	return a.SubagentModelOverride
 }
 
+// ReaderModelOverrideLocked returns ReaderModelOverride under stateMu.RLock.
+func (a *App) ReaderModelOverrideLocked() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.ReaderModelOverride
+}
+
 // MaxParallelLocked returns Cfg.MaxParallelSubagents under stateMu.RLock.
 func (a *App) MaxParallelLocked() int {
 	a.stateMu.RLock()
