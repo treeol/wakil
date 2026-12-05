@@ -364,6 +364,12 @@ child_env = {
     "WAKIL_SKILLS_DB": home + "/skills.db", "WAKIL_SESSIONS_DIR": home + "/sessions",
     "WAKIL_REPO_STATE_DIR": home + "/repo-state",
 }
+# hisn needs its runtime dir and state home to START a session; stripping
+# them (the old env -i shape) made every tool-using run fail with
+# "sandbox session could not be started".
+for _xdg in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME"):
+    if os.environ.get(_xdg):
+        child_env[_xdg] = os.environ[_xdg]
 child_env.update(credentials)
 # Buffer only partial lines; redact literal known values before stdout or
 # stderr reaches the shell's log file. Keep credential bytes out of argv.
@@ -814,6 +820,8 @@ fi
 _behavior_file="$FAKE_BEHAVIOR_FILE_PLACEHOLDER"
 _behavior=$(cat "$_behavior_file" 2>/dev/null)
 [ "$WAKIL_SANDBOX_BACKEND" = hisn ] || exit 99
+[ -n "$XDG_RUNTIME_DIR" ] || exit 99
+[ -n "$XDG_STATE_HOME" ] || exit 99
 [ -z "${AB_SELFTEST_UNRELATED:-}" ] || exit 99
 [ "${AB_SELFTEST_API_KEY:-}" = fixture-dotenv ] || exit 99
 # Arm shape from the actual generated config (the same file the real
@@ -900,6 +908,12 @@ FAKEEOF
 CFGJSON
     unset AB_SELFTEST_API_KEY
     export AB_SELFTEST_UNRELATED=must-not-cross
+    # hisn's runtime dir + state home must reach the child: launch_wakil
+    # passes them through, so the sandbox can start the same way it does
+    # interactively (the fake binary asserts both are set).
+    export XDG_RUNTIME_DIR="$FAKE_BIN_DIR/xdg-runtime"
+    export XDG_STATE_HOME="$FAKE_BIN_DIR/xdg-state"
+    mkdir -p "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME" || exit 1
     printf '%s\n' 'export AB_SELFTEST_API_KEY="fixture-dotenv"' 'AB_SELFTEST_UNRELATED=must-not-cross' > "$FAKE_BIN_DIR/.env"
     FAKE_ARGV_FILE="$FAKE_BIN_DIR/argv.txt"
     export FAKE_ARGV_FILE
