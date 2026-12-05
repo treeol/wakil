@@ -75,3 +75,9 @@ ok  	github.com/treeol/wakil/internal/wiring	0.329s
 ## Next
 
 Read the committed plan and revalidate branch/worktree state. Close the missing Block 5b acceptance evidence with scripted real-headless tests and only the permitted pinned-hisn checks on `.213`. Then start Block 6 with a failing real-headless JSON test for direct-edit metrics and a writer-arm script self-test. Continue with Blocks 7 and 8 and the final sequence in `roles-followups.md` and the original task. No live model runs; no push or final gates between blocks.
+
+## Continuation 2
+
+- **Committed at intake:** `feat/roles-followups` was at `3055d6a7c71f4f01faebfa8b3a7a5bf4f508c954`, with no configured upstream. `git log --show-signature --oneline -20` reported a good local signature for the plan, Blocks 1–5, the writer-off tests, the 5b amendment and WIP, the continuation audit, the pricing fixture, the 5b implementation and the handover. `git status --short` showed only unrelated untracked files; no WIP commit was needed. Local signature verification does not establish GitHub verification.
+- **Re-proven at intake HEAD:** `go test ./internal/agent ./internal/wiring -run '^(TestRolesGolden(Request|ResultJSON)Unset|TestWriterIntegration_OffRestoresMainWriteTools|TestRecordInferenceCost_DirectOpenRouterEndpoint)$' -count=1 -v` passed. Both roles-off goldens, the pricing fixture, and all four scripted writer-off cases passed. The reported live `/model writer off` bug remains open.
+- **Left:** exact-HEAD pinned-hisn evidence on `.213`, concurrent failure/success isolation, failing-first evidence for capacity/revision/serialized checks, and synchronous-path confirmation in Block 5b; then Blocks 6–8 and final gates. The earlier candidate `.213` run is not exact-commit proof. The carried model-call and failing-first deviations above still apply.
