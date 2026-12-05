@@ -96,6 +96,25 @@ func TestDeletePathFileAndNonEmptyDir(t *testing.T) {
 	}
 }
 
+func TestDirectExecutorDeletePathRelativeToRoot(t *testing.T) {
+	ex, root := newDirectExec(t)
+	ctx := context.Background()
+
+	f := filepath.Join(root, "sub", "file.txt")
+	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.DeletePath(ctx, "sub/file.txt"); err != nil {
+		t.Fatalf("DeletePath relative path: %v", err)
+	}
+	if _, err := os.Stat(f); !os.IsNotExist(err) {
+		t.Error("file should be gone")
+	}
+}
+
 func TestMovePathRenameAndExists(t *testing.T) {
 	ex, root := newDirectExec(t)
 	ctx := context.Background()

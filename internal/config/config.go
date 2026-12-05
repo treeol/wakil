@@ -208,6 +208,7 @@ const DefaultReaderThresholdTokens = 8000
 const (
 	DefaultWriterMaxRounds      = 3
 	DefaultWriterTimeoutSeconds = 300
+	DefaultWriterMaxSteps       = 120
 )
 
 // ReaderToolSupported reports whether a tool can be selected for condensation.
@@ -261,9 +262,11 @@ type RoleConfig struct {
 // MaxRounds (default 3) bounds one write plus up to MaxRounds-1 revise calls.
 // TimeoutSeconds (default 300) bounds one writer model round.
 type WriterRoleConfig struct {
-	Model          string `json:"model,omitempty"`
-	MaxRounds      int    `json:"max_rounds,omitempty"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	Model     string `json:"model,omitempty"`
+	MaxRounds int    `json:"max_rounds,omitempty"`
+	// MaxSteps (default 120) caps writer agent steps per round.
+	MaxSteps       int `json:"max_steps,omitempty"`
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed so an
@@ -3994,6 +3997,9 @@ func validateRolesConfig(cfg *Config) error {
 		if w.MaxRounds < 0 {
 			return fmt.Errorf("roles.writer.max_rounds must be >= 0 (got %d)", w.MaxRounds)
 		}
+		if w.MaxSteps < 0 {
+			return fmt.Errorf("roles.writer.max_steps must be >= 0 (got %d)", w.MaxSteps)
+		}
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
 		}
@@ -4017,6 +4023,15 @@ func (c Config) EffectiveWriterMaxRounds() int {
 		return DefaultWriterMaxRounds
 	}
 	return c.Roles.Writer.MaxRounds
+}
+
+// EffectiveWriterMaxSteps returns the writer's step cap, applying the
+// default (120) when unset (0).
+func (c Config) EffectiveWriterMaxSteps() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxSteps <= 0 {
+		return DefaultWriterMaxSteps
+	}
+	return c.Roles.Writer.MaxSteps
 }
 
 // EffectiveWriterTimeout returns the writer's per-round timeout, applying the

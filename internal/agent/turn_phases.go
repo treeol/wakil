@@ -254,6 +254,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	var confinementPaths []string
 	confinementTrip := false
 	for iter := 0; ; iter++ {
+		a.toolIterations = iter + 1
 		wantsSuspend = false // one wait_for_completion per round
 		// Budget already exhausted from a prior turn: skip inference entirely,
 		// produce a budget-exceeded notice, and end the turn. This prevents
@@ -285,16 +286,18 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		rawToolsForBudget := a.RawTools
 		a.stateMu.RUnlock()
 		if a.IsSubagent && iter > 0 && a.Cfg.MaxToolIterations > 0 && a.Cfg.TurnToolBudget > 0 && !rawToolsForBudget {
-			budgetLeft := a.Cfg.TurnToolBudget - turnToolBytes
-			if budgetLeft < 0 {
-				budgetLeft = 0
+			if a.Cfg.TurnToolBudget > 0 {
+				budgetLeft := a.Cfg.TurnToolBudget - turnToolBytes
+				if budgetLeft < 0 {
+					budgetLeft = 0
+				}
+				itersRemaining := a.Cfg.MaxToolIterations - iter
+				if itersRemaining < 0 {
+					itersRemaining = 0
+				}
+				budgetMsg := subagentBudgetMessage(itersRemaining, budgetLeft, a.Cfg.TurnToolBudget)
+				a.appendConv(proxy.Message{Role: "user", Content: StrPtr(budgetMsg)})
 			}
-			itersRemaining := a.Cfg.MaxToolIterations - iter
-			if itersRemaining < 0 {
-				itersRemaining = 0
-			}
-			budgetMsg := subagentBudgetMessage(itersRemaining, budgetLeft, a.Cfg.TurnToolBudget)
-			a.appendConv(proxy.Message{Role: "user", Content: StrPtr(budgetMsg)})
 		}
 		// Hard backstop against runaway tool loops: on the final allowed iteration
 		// drop the tools and force the model to answer from what it already has.

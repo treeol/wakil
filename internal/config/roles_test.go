@@ -216,3 +216,34 @@ func TestReaderToolSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestRolesConfig_WriterMaxSteps(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","max_steps":7}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveWriterMaxSteps(); got != 7 {
+		t.Errorf("EffectiveWriterMaxSteps()=%d want 7", got)
+	}
+	cfg = Config{}
+	// DefaultConfig path: use DefaultConfig then unmarshal overwrite check
+	d := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x"}}}`), &d); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.EffectiveWriterMaxSteps(); got != 120 {
+		t.Errorf("default EffectiveWriterMaxSteps()=%d want 120", got)
+	}
+	_ = cfg
+	d2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","max_steps":-1}}}`), &d2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&d2); err == nil || !strings.Contains(err.Error(), "max_steps") {
+		t.Errorf("validateRolesConfig()=%v want error containing max_steps", err)
+	}
+	// Also direct DefaultConfig should give 120
+	if got := DefaultConfig().EffectiveWriterMaxSteps(); got != 120 {
+		t.Errorf("DefaultConfig EffectiveWriterMaxSteps()=%d want 120", got)
+	}
+}

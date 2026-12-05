@@ -179,6 +179,10 @@ type App struct {
 	// which exists for deduplication and is not a reliable presence signal.
 	IsSubagent bool
 
+	// toolIterations counts completed tool-loop iterations in the current
+	// streamTurn run (writer steps used). Set at each loop top as iter+1.
+	toolIterations int
+
 	// AgentPrefix is the staging key prefix for this agent ("main" or "sub-<id>").
 	// The staging tool layer unconditionally prepends this to the agent-supplied
 	// key on staging_put and staging_delete. Set by the main agent ("main") and

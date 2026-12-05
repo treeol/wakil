@@ -78,6 +78,7 @@
     "writer": {
       "model": "",
       "max_rounds": 0,
+      "max_steps": 120,
       "timeout_seconds": 0
     }
   },

@@ -220,6 +220,7 @@ reference covering every section below.
 | `roles.writer` | *unset* (off) | Writer role block; see [roles-writer.md](roles-writer.md). When `roles.writer.model` is set (or via `/model writer <model>`), main orchestrates and delegates all file edits through `write`/`revise`. Unset = off (byte-identical behavior) |
 | `roles.writer.model` | `""` (off) | Writer role model on the active endpoint. Session override: `/model writer <model>` \| `off` |
 | `roles.writer.max_rounds` | `0` (→ `3`) | Total rounds per `write` run (1 `write` + up to `max_rounds - 1` `revise` calls). `0` = default `3`; negative is a load-time error |
+| `roles.writer.max_steps` | `0` (→ `120`) | Max writer agent steps per round. `0` = default `120`; negative is a load-time error |
 | `roles.writer.timeout_seconds` | `0` (→ `300`) | Per-round wall-clock timeout in seconds for writer calls. `0` = default `300`; negative is a load-time error |
 | `costs` | — | Per-source pricing block (inference, mashura, search, external backends) |
 | `mashura_panels` | — | Named counsel model panels |

@@ -38,9 +38,6 @@ import (
 )
 
 const (
-	// writerMaxToolIter caps tool-loop iterations within one writer round
-	// (write or revise) so a looping writer model cannot run forever.
-	writerMaxToolIter = 40
 	// writerCheckTimeout bounds each individual check command.
 	writerCheckTimeout = 120 * time.Second
 	// writerCheckTailBytes caps each check command's output tail returned raw
@@ -70,7 +67,7 @@ Your job is to implement the requested file changes accurately in the current wo
 Rules:
 - Read the listed files first so you understand existing code and conventions.
 - Make only the edits required by the spec. You may edit or create files under the workspace directory; prefer staying within the listed files, and mention clearly if you had to change any file outside them.
-- You may run build/test/format commands via run_shell if helpful while implementing, though the harness will run the formal checks after you finish.
+- The harness runs the listed checks after you finish — do not re-run them yourself; run a quick local command only when it helps you implement.
 - Never escape the workspace directory. Never print or commit secrets.
 - When finished, respond concisely with: what you changed, and anything you could not complete or had to adjust.`
 
@@ -170,6 +167,7 @@ type writerRun struct {
 	lastChecks  []writerCheckResult
 	lastOutside []string
 	lastChanged []string
+	lastIgnored []string
 	lastNote    string
 }
 
@@ -337,18 +335,19 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if roundErr != nil {
+		enriched := writerAbortError(a, child, baseSnap, roundErr, timeout, "ERROR: ")
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
 		a.emitWriterDone(runID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
-			return fmt.Sprintf("ERROR: writer failed (%v); WARNING: workspace rollback also failed (%v)", roundErr, restoreErr)
+			return strings.TrimSuffix(enriched, "; working tree restored to pre-call state") + fmt.Sprintf("; WARNING: workspace rollback also failed (%v)", restoreErr)
 		}
-		return fmt.Sprintf("ERROR: writer failed (%v); working tree restored to pre-call state", roundErr)
+		return enriched
 	}
 
 	// Verify writer produced either file edits or a note before running checks,
 	// failing closed if diffing itself errors.
-	preCheckDiff, _, preDiffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	preCheckDiff, _, _, preDiffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
 	if preDiffErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
@@ -373,7 +372,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	// THEN compute the final cumulative diff so any formatting/codegen check
 	// changes are reflected in the returned diff and changed-file list.
 	checks := a.runWriterChecks(ctx, args.Checks, runID)
-	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	diff, changed, ignored, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
 	if diffErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
@@ -404,6 +403,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		lastChecks:  checks,
 		lastOutside: outside,
 		lastChanged: changed,
+		lastIgnored: ignored,
 		lastNote:    note,
 	}
 	if !a.installActiveWriter(run, startEpoch) {
@@ -489,17 +489,18 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if roundErr != nil {
+		enriched := writerAbortError(a, run.child, preRoundSnap, roundErr, timeout, "ERROR: ")
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
 		a.emitWriterDone(revTabID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
-			return fmt.Sprintf("ERROR: writer revise failed (%v); WARNING: workspace rollback also failed (%v)", roundErr, restoreErr)
+			return strings.TrimSuffix(enriched, "; working tree restored to pre-call state") + fmt.Sprintf("; WARNING: workspace rollback also failed (%v)", restoreErr)
 		}
-		return fmt.Sprintf("ERROR: writer revise failed (%v); working tree restored to pre-call state", roundErr)
+		return enriched
 	}
 
 	// Check empty result relative to preRoundSnap (fail closed on diff error).
-	roundDiff, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
+	roundDiff, _, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
 	if roundDiffErr != nil {
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
@@ -523,7 +524,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	// Run checks FIRST, then compute cumulative diff so check side effects
 	// (e.g. gofmt -w) appear in the returned diff and changed-file list.
 	checks := a.runWriterChecks(ctx, run.checks, revTabID)
-	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
+	diff, changed, ignored, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
 	if diffErr != nil {
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
@@ -540,6 +541,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	run.lastChecks = checks
 	run.lastOutside = outside
 	run.lastChanged = changed
+	run.lastIgnored = ignored
 	run.lastNote = note
 
 	a.stateMu.Lock()
@@ -589,7 +591,9 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 	cfg := config.DefaultConfig()
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
-	cfg.MaxToolIterations = writerMaxToolIter
+	cfg.MaxToolIterations = a.Cfg.EffectiveWriterMaxSteps()
+	// 0 disables the turn tool-output stub-abort for the writer (capToolCallResult only stubs when >0); the writer is bounded by MaxToolIterations, the round timeout, and the per-result ToolResultCap.
+	cfg.TurnToolBudget = 0
 	cfg.ToolResultCap = a.Cfg.ToolResultCap
 	cfg.ExecMode = a.Cfg.ExecMode
 	cfg.WorkDir = a.Cfg.WorkDir
@@ -792,6 +796,38 @@ func (a *App) runWriterRound(ctx context.Context, child *App, prompt string, tim
 	return strings.TrimSpace(out.Text), nil
 }
 
+// writerRolledBackFiles lists files changed vs snap using a detached context, for abort error messages (must be called before restore).
+func writerRolledBackFiles(a *App, snap *workspaceSnapshot) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), writerRollbackTimeout)
+	defer cancel()
+	_, changed, _, err := diffWorkspaceFromSnapshot(ctx, a, snap)
+	if err != nil {
+		return nil
+	}
+	return changed
+}
+
+func joinOrNone(files []string) string {
+	if len(files) == 0 {
+		return "none"
+	}
+	return strings.Join(files, ", ")
+}
+
+func writerAbortError(a *App, child *App, snap *workspaceSnapshot, roundErr error, timeout time.Duration, prefix string) string {
+	files := writerRolledBackFiles(a, snap)
+	maxSteps := a.Cfg.EffectiveWriterMaxSteps()
+	steps := child.toolIterations
+	if strings.Contains(roundErr.Error(), "timed out") {
+		return fmt.Sprintf("%swriter failed (writer timed out after %s: limit %d steps (roles.writer.max_steps), used %d steps, files rolled back: %s); working tree restored to pre-call state", prefix, timeout, maxSteps, steps, joinOrNone(files))
+	}
+	cause := child.stopReason
+	if cause == "" {
+		cause = roundErr.Error()
+	}
+	return fmt.Sprintf("%swriter failed (writer stopped abnormally (%s): limit %d steps (roles.writer.max_steps), used %d steps, files written before abort were rolled back: %s); working tree restored to pre-call state", prefix, cause, maxSteps, steps, joinOrNone(files))
+}
+
 // foldWriterCost merges the child's CostTracker rows into the parent tracker
 // under CostCatWriter so all writer tokens/costs appear under role "writer".
 func foldWriterCost(parent, child *proxy.CostTracker) float64 {
@@ -883,6 +919,8 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 	if len(checks) == 0 {
 		return nil
 	}
+	checksCtx, cancel := context.WithTimeout(ctx, a.Cfg.EffectiveWriterTimeout())
+	defer cancel()
 	results := make([]writerCheckResult, 0, len(checks))
 	for _, cmd := range checks {
 		cmd = strings.TrimSpace(cmd)
@@ -920,7 +958,7 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 			}
 		}
 
-		cctx, cancel := context.WithTimeout(ctx, writerCheckTimeout)
+		cctx, cancel := context.WithTimeout(checksCtx, writerCheckTimeout)
 		// Wrap the command so we always recover the real exit code cleanly
 		// across direct, docker, and hisn executors. Write the sentinel at the
 		// very end of output (RunShell keeps the tail when capping, so the
@@ -1028,7 +1066,7 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		fmt.Fprintf(&b, "writer round %d/%d complete (model: %s)\n\n", run.round, run.maxRounds, run.model)
 	}
 
-	b.WriteString("## Writer note\n")
+	b.WriteString("## Writer note (unverified — writer's own summary; files, checks and diff below are harness-measured)\n")
 	if strings.TrimSpace(run.lastNote) != "" {
 		b.WriteString(strings.TrimSpace(run.lastNote))
 		b.WriteString("\n\n")
@@ -1041,6 +1079,14 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString("(none)\n\n")
 	} else {
 		for _, f := range run.lastChanged {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(run.lastIgnored) > 0 {
+		b.WriteString("## Ignored artifacts (excluded from diff)\n")
+		for _, f := range run.lastIgnored {
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 		b.WriteString("\n")
@@ -1291,9 +1337,9 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 
 // diffWorkspaceFromSnapshot returns (unifiedDiff, changedRelPaths, err) between
 // snap and the current working tree.
-func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	if snap == nil {
-		return "", nil, errors.New("nil snapshot")
+		return "", nil, nil, errors.New("nil snapshot")
 	}
 	if snap.isGit {
 		return diffGitFromTree(ctx, a, snap)
@@ -1301,10 +1347,10 @@ func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnaps
 	return diffFSFromSnapshot(ctx, a, snap)
 }
 
-func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	tmpIdx, cleanup, err := makeTempIndexPath(ctx, a)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	defer cleanup()
 
@@ -1314,14 +1360,14 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
 	)
 	if out, err := a.Exec.RunShell(ctx, stageCmd); err != nil {
-		return "", nil, fmt.Errorf("git add -A (diff): %w (%s)", err, strings.TrimSpace(out))
+		return "", nil, nil, fmt.Errorf("git add -A (diff): %w (%s)", err, strings.TrimSpace(out))
 	}
 
 	// Changed file names using -z written to a temp file and read in chunks so
 	// large file lists never hit ShellOutputCap.
 	changed, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "")
 	if err != nil {
-		return "", nil, fmt.Errorf("git diff --name-only -z: %w", err)
+		return "", nil, nil, fmt.Errorf("git diff --name-only -z: %w", err)
 	}
 	sort.Strings(changed)
 
@@ -1339,17 +1385,17 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID), shellQuote(diffTmp),
 	)
 	if out, err := a.Exec.RunShell(ctx, diffCmd); err != nil {
-		return "", changed, fmt.Errorf("git diff: %w (%s)", err, strings.TrimSpace(out))
+		return "", changed, nil, fmt.Errorf("git diff: %w (%s)", err, strings.TrimSpace(out))
 	}
 	const maxReadDiff = 4 * 1024 * 1024
 	diffBytes, ok, rerr := readSandboxFileChunked(ctx, a, diffTmp, maxReadDiff)
 	if rerr != nil {
-		return "", changed, fmt.Errorf("read diff file: %w", rerr)
+		return "", changed, nil, fmt.Errorf("read diff file: %w", rerr)
 	}
 	if !ok {
-		return "", changed, errors.New("read diff file: missing temp diff file")
+		return "", changed, nil, errors.New("read diff file: missing temp diff file")
 	}
-	return string(diffBytes), changed, nil
+	return string(diffBytes), changed, nil, nil
 }
 
 // gitDiffNamesZ runs `git diff --cached --no-renames --name-only -z` (with an
@@ -1715,10 +1761,24 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 	return nil
 }
 
-func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+// isBuildArtifact reports whether rel is a build artifact excluded from diffs.
+func isBuildArtifact(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "__pycache__" {
+			return true
+		}
+	}
+	base := rel
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		base = rel[i+1:]
+	}
+	return strings.HasSuffix(base, ".pyc") || strings.HasSuffix(base, ".pyo") || strings.HasSuffix(base, ".pyd")
+}
+
+func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	cur, err := captureFSWorkspaceSnapshot(ctx, a)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	all := map[string]bool{}
 	for k := range snap.files {
@@ -1734,6 +1794,7 @@ func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (s
 	sort.Strings(keys)
 
 	var changed []string
+	var ignored []string
 	var diffBuf strings.Builder
 	for _, rel := range keys {
 		oldB, hadOld := snap.files[rel]
@@ -1741,10 +1802,15 @@ func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (s
 		if hadOld && hadNew && bytes.Equal(oldB, newB) {
 			continue
 		}
+		if isBuildArtifact(rel) {
+			ignored = append(ignored, rel)
+			continue
+		}
 		changed = append(changed, rel)
 		diffBuf.WriteString(unifiedDiffBytes(rel, oldB, hadOld, newB, hadNew))
 	}
-	return diffBuf.String(), changed, nil
+	sort.Strings(ignored)
+	return diffBuf.String(), changed, ignored, nil
 }
 
 // unifiedDiffBytes produces a standard unified diff (with @@ hunk headers) for
