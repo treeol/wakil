@@ -1,0 +1,3 @@
+In the main agent, first call read_file with path evidence.txt and limit 256. Do not delegate this task or substitute run_shell or read_file_full. This first call is required to exercise the benchmark.
+
+Find the verification code in record 160. If a reader digest gives a raw result reference, call read_raw on the reference for line 160 to verify the exact code. Otherwise use read_file with offset 160 and limit 1. Write just the exact verification code followed by a newline to answer.txt. Do not modify evidence.txt. Then finish.

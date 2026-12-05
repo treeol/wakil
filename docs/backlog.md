@@ -7,6 +7,8 @@ cited plan.
 
 ## 0.8.24
 
+- Reader: subagent tool results and parent-facing subagent summaries bypass condensation. Evaluate child opt-in separately with per-child budgets and raw-reference isolation; widening the main-agent allowlist does not change this.
+
 - Reader: evaluate a per-turn aggregate trigger for many individually small tool results. The rubin `long-read` smoke had 60 fixture files and reported about 111k main input tokens per arm (cumulative across requests, not 111k bytes of raw results). The current trigger is per eligible result (`internal/agent/reader.go:98–141`); compare an aggregate trigger against pass rate, cost, and raw-evidence recovery before changing it.
 
 ## 0.8.22

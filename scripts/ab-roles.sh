@@ -14,7 +14,7 @@
 #
 # --budget is REQUIRED (no default): a run that would breach it is never
 # started. Spent is the sum of REAL recorded costs only (a run with no
-# cost data adds 0, never the remaining budget). --smoke: reader-smoke
+# cost data adds 0, never the remaining budget). --smoke: reader-smoke and reader-file-smoke
 # (one large eligible main-agent tool result), 1 repeat, both arms.
 # --self-test: the whole script against
 # a fake wakil binary (no keys, no models).
@@ -67,7 +67,7 @@ wakil_bin="wakil"
 out_dir=""
 smoke=0
 self_test=0
-reader_threshold=2000
+reader_threshold=0
 reader_timeout_s=30
 reader_max_calls=8
 
@@ -117,10 +117,10 @@ fi
 # Numeric validation (POSIX-safe integer checks via case patterns).
 case "$repeats" in ''|*[!0-9]*) echo "$prog: --repeats must be a positive integer, got '$repeats'" >&2; exit 2 ;; esac
 case "$timeout_sec" in ''|*[!0-9]*) echo "$prog: --timeout must be a positive integer, got '$timeout_sec'" >&2; exit 2 ;; esac
-case "$reader_threshold" in ''|*[!0-9]*) echo "$prog: --reader-threshold must be a positive integer, got '$reader_threshold'" >&2; exit 2 ;; esac
+case "$reader_threshold" in ''|*[!0-9]*) echo "$prog: --reader-threshold must be a nonnegative integer (0 = product default), got '$reader_threshold'" >&2; exit 2 ;; esac
 case "$reader_timeout_s" in ''|*[!0-9]*) echo "$prog: --reader-timeout must be a positive integer, got '$reader_timeout_s'" >&2; exit 2 ;; esac
-if [ "$repeats" -le 0 ] || [ "$timeout_sec" -le 0 ] || [ "$reader_threshold" -le 0 ] || [ "$reader_timeout_s" -le 0 ]; then
-    echo "$prog: --repeats/--timeout/--reader-threshold/--reader-timeout must be positive" >&2; exit 2
+if [ "$repeats" -le 0 ] || [ "$timeout_sec" -le 0 ] || [ "$reader_threshold" -lt 0 ] || [ "$reader_timeout_s" -le 0 ]; then
+    echo "$prog: --repeats/--timeout/--reader-timeout must be positive" >&2; exit 2
 fi
 if [ "$self_test" -eq 0 ]; then
     case "$budget_usd" in ''|*[!0-9.]*|.|..*.*) echo "$prog: --budget must be a positive number, got '$budget_usd'" >&2; exit 2 ;; esac
@@ -152,7 +152,7 @@ for _t in $AB_TASKS; do
 done
 unset _t
 
-SMOKE_TASKS=reader-smoke
+SMOKE_TASKS="reader-smoke reader-file-smoke"
 if [ "$smoke" -eq 1 ]; then
     AB_TASKS=$SMOKE_TASKS
     repeats=1
@@ -289,7 +289,7 @@ base_config() {
     fi
     jq '{endpoints: (.endpoints // {}), default_endpoint: (.default_endpoint // ""),
          costs: (.costs // {}), external_backends: (.external_backends // []),
-         roles: {reader: {model: (.roles.reader.model // "")}},
+         roles: {reader: {model: (.roles.reader.model // ""), tools: .roles.reader.tools}},
          ssh_signing: "off", sandbox: {backend: "hisn"}}' "$_f" || return 1
 }
 
@@ -423,12 +423,21 @@ generate_config() {
                      elif (.endpoints | length) > 0 then (.endpoints | to_entries[0].value.model) = $main
                      else . end
                  else . end
-                 | .roles = {reader: {model: $reader, threshold_tokens: $thr, timeout_seconds: $tmo, max_calls_per_turn: $cap}}'
+                 | .roles.reader = ((.roles.reader // {}) + {model: $reader, threshold_tokens: $thr, timeout_seconds: $tmo, max_calls_per_turn: $cap})
+                 | if .roles.reader.tools == null then del(.roles.reader.tools) else . end'
         } > "$_path"
     ) || return 1
     chmod 600 "$_path" 2>/dev/null || true
 }
 
+
+resolve_reader_threshold() {
+    [ "$reader_threshold" = 0 ] || return 0
+    reader_threshold=$("$wakil_bin" config reader-threshold 2>/dev/null) || reader_threshold=""
+    case "$reader_threshold" in
+        ''|*[!0-9]*|0) echo "$prog: cannot read product reader threshold; build this branch and pass --wakil" >&2; return 1 ;;
+    esac
+}
 
 # --- fresh workspace --------------------------------------------------
 # Each run gets its own mktemp -d, populated bench-style: cp -R repo/,
@@ -478,9 +487,10 @@ run_one() {
     generate_config "$_cfg" "$_arm" "$USER_CFG" "$AB_BASE_JSON" || return 1
     require_hisn "$_cfg" || return 1
     # Keep only the non-secret role settings actually passed to this run.
-    _roles=$(jq -ce '.roles | {reader: (.reader | {model, threshold_tokens, timeout_seconds, max_calls_per_turn})}' "$_cfg") || return 1
+    _roles=$(jq -ce '.roles | {reader: (.reader | {model, threshold_tokens, timeout_seconds, max_calls_per_turn, tools})}' "$_cfg") || return 1
     _smoke_bytes=0
-    if [ "$_task" = "$SMOKE_TASKS" ]; then
+    case "$_task" in
+    reader-smoke|reader-file-smoke)
         _smoke_bytes=$(wc -c < "$_work/evidence.txt") || return 1
         _smoke_bytes=$((_smoke_bytes + 0))
         _threshold=$(printf '%s\n' "$_roles" | jq -r '.reader.threshold_tokens') || return 1
@@ -488,7 +498,8 @@ run_one() {
             echo "$prog: smoke payload ($_smoke_bytes bytes) is not above the reader threshold ($_threshold tokens) within the 128 KiB input limit" >&2
             return 1
         fi
-    fi
+    ;;
+    esac
     _task_text=$(cat "$AB_TASKS_DIR/$_task/task.txt")
     _result_json="$_work/.ab-result.json"
     _start=$(date +%s)
@@ -739,10 +750,12 @@ write_summary() {
 }
 
 require_smoke_reader() {
-    if ! jq -es 'any(.[]; .arm == "reader" and (.reader_calls // 0) > 0)' "$AB_RUNS_JSONL" >/dev/null; then
-        echo "$prog: reader never fired — see $out_dir/summary.md" >&2
-        return 1
-    fi
+    for _required_task in $SMOKE_TASKS; do
+        if ! jq -es --arg task "$_required_task" 'any(.[]; .task == $task and .arm == "reader" and (.reader_calls // 0) > 0)' "$AB_RUNS_JSONL" >/dev/null; then
+            echo "$prog: reader never fired for $_required_task — see $out_dir/summary.md" >&2
+            return 1
+        fi
+    done
 }
 
 # --- self-test ---------------------------------------------------------
@@ -762,6 +775,10 @@ if [ "$self_test" -eq 1 ]; then
 # vars: run_one launches the binary under `env -i`, which strips the
 # whole environment. Keys: exit, no_result, cost_main, cost_reader,
 # reader_calls, err.
+if [ "${1:-}" = config ] && [ "${2:-}" = reader-threshold ]; then
+    echo 8123
+    exit 0
+fi
 _behavior_file="$FAKE_BEHAVIOR_FILE_PLACEHOLDER"
 _behavior=$(cat "$_behavior_file" 2>/dev/null)
 [ "$WAKIL_SANDBOX_BACKEND" = hisn ] || exit 99
@@ -790,7 +807,10 @@ done
 case "$result" in
     */reader-smoke-*-10/.ab-result.json)
         [ -s "${result%/*}/evidence.txt" ] || exit 99
-        cp "$SMOKE_SOLUTION_PLACEHOLDER" "${result%/*}/answer.txt" || exit 99 ;;
+        cp "$TASKS_DIR_PLACEHOLDER/reader-smoke/solution/answer.txt" "${result%/*}/answer.txt" || exit 99 ;;
+    */reader-file-smoke-*-10/.ab-result.json)
+        [ -s "${result%/*}/evidence.txt" ] || exit 99
+        cp "$TASKS_DIR_PLACEHOLDER/reader-file-smoke/solution/answer.txt" "${result%/*}/answer.txt" || exit 99 ;;
 esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
@@ -808,7 +828,7 @@ FAKEEOF
     : > "$FAKE_ARGV_FILE"
     printf 'exit=0\nno_result=0\ncost_main=0.01\ncost_reader=0\n' > "$FAKE_BEHAVIOR"
     # Compile the two paths into the generated fake (env -i strips env).
-    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g; s|\$SMOKE_SOLUTION_PLACEHOLDER|$AB_TASKS_DIR/$SMOKE_TASKS/solution/answer.txt|g" "$FAKE_BIN_DIR/wakil")
+    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g; s|\$TASKS_DIR_PLACEHOLDER|$AB_TASKS_DIR|g" "$FAKE_BIN_DIR/wakil")
     printf '%s' "$_expanded" > "$FAKE_BIN_DIR/wakil"
     # set_fake <exit> <no_result> <cost_main> <cost_reader> [err]
     set_fake() {
@@ -827,6 +847,8 @@ FAKEEOF
     budget_usd="1"
     reader_model=""
     wakil_bin="$FAKE_BIN_DIR/wakil"
+    (reader_threshold=0; resolve_reader_threshold && [ "$reader_threshold" = 8123 ]) || exit 1
+    resolve_reader_threshold || exit 1
     # The run_one path needs a user config to merge; use a fixture that
     # carries no secrets. It deliberately requests signing and SSH agent
     # forwarding; the generated config must instead use stock hisn.
@@ -1030,18 +1052,17 @@ CFGJSON
             fi
         done
     done
-    if ! jq -es --arg task "$SMOKE_TASKS" '
-        map(select(.task == $task and .arm == "reader")) | last
-        | .roles.reader.model != "" and .smoke_payload_bytes > (.roles.reader.threshold_tokens * 4)
-          and .smoke_payload_bytes <= 131072
-    ' "$AB_RUNS_JSONL" >/dev/null; then
-        echo "$prog --self-test: FAIL: smoke payload is not above the configured reader threshold" >&2
-        exit 1
-    fi
-    for _smoke_arm in main reader; do
-        run_one "$SMOKE_TASKS" "$_smoke_arm" 12 || exit 1
-        tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == false and .exit == 0 and .fail_reason == "answer.txt missing"' >/dev/null || exit 1
-        grep -qx 'check: answer.txt missing' "$AB_LOGS_DIR/$SMOKE_TASKS-$_smoke_arm-12.check.log" || exit 1
+    for _smoke_task in $SMOKE_TASKS; do
+        jq -es --arg task "$_smoke_task" --argjson threshold "$reader_threshold" '
+            map(select(.task == $task and .arm == "reader")) | last
+            | .roles.reader.model != "" and .roles.reader.threshold_tokens == $threshold
+              and .smoke_payload_bytes > ($threshold * 4) and .smoke_payload_bytes <= 131072
+        ' "$AB_RUNS_JSONL" >/dev/null || { echo "$prog --self-test: FAIL: smoke threshold for $_smoke_task" >&2; exit 1; }
+        for _smoke_arm in main reader; do
+            run_one "$_smoke_task" "$_smoke_arm" 12 || exit 1
+            tail -n 1 "$AB_RUNS_JSONL" | jq -e '.pass == false and .exit == 0 and .fail_reason == "answer.txt missing"' >/dev/null || exit 1
+            grep -qx 'check: answer.txt missing' "$AB_LOGS_DIR/$_smoke_task-$_smoke_arm-12.check.log" || exit 1
+        done
     done
     # A real setup hook failure must reach the outer run loop as an error,
     # before the fake binary starts. Keep the failure fixture outside the repo.
@@ -1073,6 +1094,8 @@ CFGJSON
             exit 1
         fi
         printf '%s\n' '{"task":"reader-smoke","arm":"reader","reader_calls":1}' >> "$AB_RUNS_JSONL"
+        if require_smoke_reader 2>/dev/null; then exit 1; fi
+        printf '%s\n' '{"task":"reader-file-smoke","arm":"reader","reader_calls":1}' >> "$AB_RUNS_JSONL"
         require_smoke_reader
     ) || exit 1
     echo "$prog --self-test: ok"
@@ -1136,6 +1159,7 @@ if [ "$self_test" -eq 0 ]; then
     echo "$prog: preflight: wakil version: $_pf_version"
     echo "$prog: preflight: config: $USER_CFG"
     echo "$prog: preflight: main model: ${main_model:-<from config>}  reader model: ${reader_model:-<from config>}"
+    resolve_reader_threshold || exit 1
     # The generated per-run config must carry both model ids (main
     # endpoint model after the --main-model rewrite, reader arm
     # roles.reader.model). Generate one probe config and validate.

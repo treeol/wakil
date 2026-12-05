@@ -634,7 +634,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			rawTools := a.RawTools
 			a.stateMu.RUnlock()
 			if !rawTools {
-				text = a.CapOrStubTyped(cappedResult, turnToolBytes)
+				text = a.capToolCallResult(ctx, tc, cappedResult, turnToolBytes)
 				// After capping, if the result was spilled to disk, update the
 				// dedup entry with the spill path so future dedup hits can
 				// point the child at the recoverable content. Only updates an

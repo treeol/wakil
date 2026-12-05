@@ -2576,7 +2576,7 @@ func (a *App) reasoningSink() proxy.Sink {
 // so the subagent processes overflow content independently, keeping the parent
 // ctx lean. The stub pointer becomes the handoff token.
 func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string {
-	return a.capOrStubImpl(result, toolName, turnToolBytesSoFar, true)
+	return a.CapOrStubTyped(toolResult{ok: true, text: result, capToolName: toolName}, turnToolBytesSoFar)
 }
 
 // CapOrStubTyped is the typed-result variant: ok carries the handler's
@@ -2585,10 +2585,11 @@ func (a *App) CapOrStub(result, toolName string, turnToolBytesSoFar int) string 
 // and failure-shaped-free. The untyped CapOrStub passes ok=true (its
 // callers — simulation, subagents, tests — only see text).
 func (a *App) CapOrStubTyped(res toolResult, turnToolBytesSoFar int) string {
-	return a.capOrStubImpl(res.text, res.capToolName, turnToolBytesSoFar, res.ok)
+	return a.capToolCallResult(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{Name: res.capToolName}}, res, turnToolBytesSoFar)
 }
 
-func (a *App) capOrStubImpl(result, toolName string, turnToolBytesSoFar int, ok bool) string {
+func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res toolResult, turnToolBytesSoFar int) string {
+	result, toolName := res.text, tc.Function.Name
 	// Mashūra responses are precision-crafted answers; truncating them mid-sentence
 	// produces a worse outcome than no counsel call at all — always keep in full.
 	//
@@ -2626,10 +2627,8 @@ func (a *App) capOrStubImpl(result, toolName string, turnToolBytesSoFar int, ok 
 	// session state; when it returns false we fall through to the exact
 	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
 	// never blocks the turn beyond its timeout and never fails it.
-	if a.readerEligible(toolName, toolResult{
-		ok: ok, text: result, capToolName: toolName,
-	}) {
-		if text, ok := a.tryReaderForCap(toolName, result); ok {
+	if a.readerEligibleCall(tc, res) {
+		if text, ok := a.tryReader(ctx, tc, res); ok {
 			return text
 		}
 		// tryReader counts its own fallback and returns false; fall
@@ -4138,7 +4137,11 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	count := strings.Count(cur, args.OldString)
 	if count == 0 {
-		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).", args.Path)
+		hint := ""
+		if a.readerSchemaAdvertised() {
+			hint = " If you used a reader digest, use read_raw with its reference to fetch exact text before retrying."
+		}
+		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint)
 	}
 	if count > 1 && !args.ReplaceAll {
 		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)

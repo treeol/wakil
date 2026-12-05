@@ -16,7 +16,7 @@ func TestRolesConfig_DefaultsOff(t *testing.T) {
 		t.Errorf("default reader model = %q, want empty (off)", cfg.Roles.Reader.Model)
 	}
 	if got := cfg.Roles.Reader.ThresholdTokens; got != 0 {
-		t.Errorf("default reader threshold = %d, want 0 (meaning default 2000 after validation)", got)
+		t.Errorf("default reader threshold = %d, want 0 (meaning default 8000 after validation)", got)
 	}
 	if cfg.Roles.Writer != nil {
 		t.Error("default writer must be absent (nil pointer)")
@@ -46,8 +46,8 @@ func TestRolesConfig_ThresholdZeroMeansDefault(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.EffectiveReaderThreshold(); got != 2000 {
-		t.Errorf("EffectiveReaderThreshold = %d, want 2000", got)
+	if got := cfg.EffectiveReaderThreshold(); got != 8000 {
+		t.Errorf("EffectiveReaderThreshold = %d, want 8000", got)
 	}
 }
 
@@ -122,8 +122,8 @@ func TestRolesConfig_ThresholdOnlyStaysOff(t *testing.T) {
 
 func TestRolesEffectiveReaderThreshold(t *testing.T) {
 	cfg := DefaultConfig()
-	if got := cfg.EffectiveReaderThreshold(); got != 2000 {
-		t.Errorf("EffectiveReaderThreshold unset = %d, want 2000", got)
+	if got := cfg.EffectiveReaderThreshold(); got != 8000 {
+		t.Errorf("EffectiveReaderThreshold unset = %d, want 8000", got)
 	}
 	cfg.Roles.Reader.ThresholdTokens = 5000
 	if got := cfg.EffectiveReaderThreshold(); got != 5000 {
@@ -139,5 +139,23 @@ func TestRolesEffectiveReaderThreshold(t *testing.T) {
 	}
 	if cfg2.Roles.Reader.Model != "cheap" {
 		t.Errorf("reader model after trim = %q, want cheap", cfg2.Roles.Reader.Model)
+	}
+}
+
+func TestReaderToolSelection(t *testing.T) {
+	for _, tool := range []string{"list_dir", "find_files", "git_log", "git_status"} {
+		if (RoleConfig{}).ReaderToolEnabled(tool) || !(RoleConfig{Tools: []string{tool}}).ReaderToolEnabled(tool) {
+			t.Errorf("%s should be opt-in", tool)
+		}
+	}
+	if (RoleConfig{Tools: []string{}}).ReaderToolEnabled("read_file") {
+		t.Fatal("explicit empty tool list must select none")
+	}
+	for _, tool := range []string{"edit_file", "write_file", "git_diff", "read_raw", "read_file_full"} {
+		cfg := DefaultConfig()
+		cfg.Roles.Reader.Tools = []string{tool}
+		if validateRolesConfig(&cfg) == nil || cfg.Roles.Reader.ReaderToolEnabled(tool) {
+			t.Errorf("%s must never be selectable", tool)
+		}
 	}
 }

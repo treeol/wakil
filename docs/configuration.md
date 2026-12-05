@@ -215,7 +215,8 @@ reference covering every section below.
 | `subagent_endpoint` | `""` (inherit) | Named endpoint for subagents (`""`/`"inherit"` = follow parent) |
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |
 | `roles.reader.model` | `""` (off) | Reader role model (0.8.24): when set, large tool results above `roles.reader.threshold_tokens` are condensed by this model (on the active endpoint) before reaching the main model. Session override: `/model reader <model>` \| `off`. Per-role cost split in the session cost display |
-| `roles.reader.threshold_tokens` | `0` (→ `2000`) | Reader trigger in tokens (~4 chars/token, aligned with the 8000-char tool-result cap). `0` = use the default; a threshold without a model stays off. Negative is a load-time error |
+| `roles.reader.threshold_tokens` | `0` (→ `8000`) | Reader trigger in estimated tokens (~4 bytes/token), independent of `tool_result_cap`. `0` = use the default; a threshold without a model stays off. Negative is a load-time error |
+| `roles.reader.tools` | `["run_shell", "read_file", "search_files"]` | Eligible result sources. An explicit list replaces the defaults; `[]` selects none. See [tool eligibility](roles-reader.md#tool-eligibility) for supported tools and exclusions. |
 | `roles.writer` | — | **Reserved, not implemented.** Setting this block (even `{}`) is a config-load error. The writer role ships in a later release |
 | `costs` | — | Per-source pricing block (inference, mashura, search, external backends) |
 | `mashura_panels` | — | Named counsel model panels |

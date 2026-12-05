@@ -16,17 +16,15 @@ rejected until it ships).
 
 - **`roles.reader.model` (off by default).** When set (or via session
   `/model reader <model>`), large tool results above
-  `roles.reader.threshold_tokens` (default 2000 tokens ≈ 8000 chars,
-  aligned with the tool-result cap) are condensed by a cheaper model —
+  `roles.reader.threshold_tokens` (default 8,000 estimated tokens) are condensed by a cheaper model —
   the reader — before they reach the main model. The reader runs on the
   active endpoint with the same backend/provider mechanism as main.
   Off by default: with the reader unset, the request/response flow is
   byte-identical to 0.8.23 (golden-tested).
-- **Tool allowlist, never-condense by construction.** Only
-  `run_shell` (exit-0), `search_files`, `list_dir`, `find_files`,
-  `git_log`, `git_status` are condensable. Everything else — `read_file`,
-  edits, errors (`ok=false`), failed-command shapes, diffs — is never
-  condensed. Existing truncation/collapse rules still apply.
+- **`roles.reader.tools`.** Defaults to `run_shell`, `read_file`, and
+  `search_files`. Existing inventory/history tools are opt-in. Edits,
+  errors, diff and failure outputs, and raw recovery bypass the reader.
+  Existing truncation/collapse rules still apply.
 - **`read_raw(ref, start_line, end_line)`.** A new tool to fetch exact
   passages of a condensed result's toolcache spill by line window
   (400 lines / 32 KiB per call, both server-side; no whole-file mode;
@@ -47,8 +45,8 @@ rejected until it ships).
   error ("not implemented yet"); `/model` lists `writer: not available`.
 - **`scripts/ab-roles.sh`.** A/B harness: headless `wakil run --auto`
   over `bench/tasks/` in interleaved main/reader arms with a required
-  `--budget` (per-run `--budget`, stop-starting at cap, pessimistic
-  timeout charging). Emits `runs.jsonl` + `summary.md` (median/mean cost
+  `--budget` (per-run `--budget`, stop starting runs at the cap;
+  missing costs are not charged). Smoke covers shell and file reads. Emits `runs.jsonl` + `summary.md` (median/mean cost
   split by role, pass rate, cost ratio, underpowered and
   never-fired flags). See `docs/roles-reader.md`.
 

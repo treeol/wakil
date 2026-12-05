@@ -111,7 +111,7 @@ func (a *App) handleReadRaw(tc proxy.ToolCall) string {
 	if end < start {
 		return "ERROR: end_line must be >= start_line"
 	}
-	if end-start+1 > readRawMaxLines {
+	if end-start >= readRawMaxLines {
 		return fmt.Sprintf("ERROR: window is %d lines, max is %d — narrow the range", end-start+1, readRawMaxLines)
 	}
 	// Own-toolcache confinement (this session's chat dir only).
@@ -119,8 +119,8 @@ func (a *App) handleReadRaw(tc proxy.ToolCall) string {
 	if !wtools.OwnToolCachePath(chatID, args.Ref) {
 		return "ERROR: ref is not in this session's tool cache — copy the path verbatim from the condensed result's [full content at: PATH] ref"
 	}
-	// Bounded read, hard-capped at readRawMaxBytes.
-	content, _, err := wtools.ReadHostCacheFileBounded(args.Ref, readRawMaxBytes)
+	// Reach late lines in any reader spill without unbounded allocation.
+	content, truncated, err := wtools.ReadHostCacheFileBounded(args.Ref, readerMaxInputChars)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "ERROR: spill no longer available (pruned or expired) — the raw result cannot be recovered"
@@ -129,47 +129,31 @@ func (a *App) handleReadRaw(tc proxy.ToolCall) string {
 	}
 	// Line window.
 	lines := strings.Split(content, "\n")
-	// Trailing-newline element is not a real line.
-	if n := len(lines); n > 0 && lines[n-1] == "" {
+	// Drop a partial last line when the input ceiling clipped the spill.
+	if n := len(lines); n > 0 && (lines[n-1] == "" || truncated) {
 		lines = lines[:n-1]
 	}
 	total := len(lines)
 	if start > total {
-		return fmt.Sprintf("ERROR: start_line %d is past end of spill (%d lines)", start, total)
+		return fmt.Sprintf("ERROR: start_line %d is past end of spill (%d lines available)", start, total)
 	}
-	if end > total {
-		end = total
-	}
-	window := lines[start-1 : end]
-	body := formatFileViewOffset(window, start)
-	if len(body) > readRawMaxBytes {
-		// The read was capped, so this is defence in depth: enforce the
-		// byte cap line-safely anyway.
-		var kept []string
-		used := 0
-		for _, l := range window {
-			if used+len(l)+8 > readRawMaxBytes { // +digits+tab+newline slack
-				kept = append(kept, fmt.Sprintf("[... window cut at %d bytes — narrow the range ...]", readRawMaxBytes))
-				break
+	end = min(end, total)
+	var b strings.Builder
+	for i := start - 1; i < end; i++ {
+		line := fmt.Sprintf("%6d\t%s\n", i+1, lines[i])
+		marker := fmt.Sprintf("[... window cut at %d bytes; resume at spill line %d ...]", readRawMaxBytes, i+1)
+		if b.Len()+len(line)+len(marker) > readRawMaxBytes {
+			if b.Len() == 0 {
+				return "ERROR: one line exceeds the read_raw byte limit — use an exact bounded file read or search instead"
 			}
-			kept = append(kept, l)
-			used += len(l) + 1
+			b.WriteString(marker)
+			break
 		}
-		body = formatFileViewOffset(kept, start)
+		b.WriteString(line)
 	}
+	body := strings.TrimSuffix(b.String(), "\n")
 	a.stateMu.Lock()
 	a.readRawCalls++
 	a.stateMu.Unlock()
 	return body
-}
-
-// formatFileViewOffset renders window lines with their true spill line
-// numbers (first line = start). Mirrors formatFileView's cat -n style
-// but with an explicit starting line.
-func formatFileViewOffset(window []string, start int) string {
-	var b strings.Builder
-	for i, line := range window {
-		fmt.Fprintf(&b, "%6d\t%s\n", start+i, line)
-	}
-	return strings.TrimRight(b.String(), "\n")
 }

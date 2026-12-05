@@ -15,7 +15,7 @@ Two ways to turn it on:
 
 ```json
 "roles": {
-  "reader": { "model": "anthropic/claude-haiku-4-5-20251001", "threshold_tokens": 2000 }
+  "reader": { "model": "anthropic/claude-haiku-4-5-20251001", "threshold_tokens": 8000 }
 }
 ```
 
@@ -29,28 +29,41 @@ Two ways to turn it on:
 ```
 
 The reader runs on the **active endpoint** with the same backend/provider
-mechanism as main — no new endpoint plumbing. Threshold is in tokens
-(~4 chars/token, aligned with the 8000-char tool-result cap, so the reader
-fires exactly where truncation would start).
+mechanism as main. The default is **8,000 estimated tokens** (about 32 KB
+at four bytes per token), independent of the tool-result cap. Under-threshold
+results, including narrow `read_file` windows, follow the existing cap rules.
 
-## What is never condensed
+## Tool eligibility
 
-Only an explicit **allowlist** of high-volume, low-precision tools is
-condensable — everything else is never condensed, even when huge:
+`roles.reader.tools` defaults to `["run_shell", "read_file", "search_files"]`.
+An explicit array replaces the defaults; `[]` disables condensation. Only the
+seven tools marked eligible below can be selected. Unsupported names are a
+configuration error. All other tools (including future tools and dynamic MCP
+names) are never eligible. Common credential paths and recognizable secret
+shapes bypass the reader. These checks are not exhaustive: enabling a reader
+authorizes a second model to receive eligible raw results, including bytes
+main might otherwise have received only as a preview. Choose a model you trust
+with that data.
 
-| Condensable (allowlist) | Never condensed |
+| Tools | Eligibility and reason |
 |---|---|
-| `run_shell` (exit-0 only) | `read_file`, `edit_file`, `write_file` |
-| `search_files` | `read_file_full`, `load_skill` |
-| `list_dir`, `find_files` | `read_raw` itself |
-| `git_log`, `git_status` | Mashūra / subagent / exempt tools |
-|  | Error messages (`ok=false`) |
-|  | Failed-command output: `^exit [1-9]`, `^FAIL`, `--- FAIL`, `panic:` (line-anchored, run_shell-scoped) |
-|  | Diffs and edit results (not on the allowlist by construction) |
+| `run_shell` | Eligible by default for successful output only; recognized diff, command-error and test-failure output is preserved. |
+| `read_file` | Eligible by default; large file views are summarized, but toolcache recovery is excluded. |
+| `search_files` | Eligible by default for large match lists, except toolcache recovery. |
+| `list_dir`, `find_files`, `git_log`, `git_status` | Optional eligibility; large inventories or history listings. |
+| `git_diff`, `git_show`, `git_blame` | Never; preserve patches, object contents, and exact source attribution. |
+| `edit_file`, `write_file`, `write_binary_file`, `move_file`, `delete_file` | Never; preserve mutation results. |
+| `read_file_full`, `read_raw` | Never; exact readback. |
+| `run_background`, `read_process_log`, `kill_process` | Never; preserve lifecycle status and logs that may contain failures. |
+| `dispatch_subagent`, `dispatch_subagents`, `check_pending`, `wait_for_completion`, `collapse_context`, `load_module`, `mashura__*` | Never; task, review or context-management results are already structured or exempt. |
+| `load_skill`, `list_skills`, `skill_search`, `skill_history`, `save_skill`, `update_skill`, `forget_skill`, `apply_skill_template`, `capture_skill_template`, `check_skill_template` | Never; preserve references and skill-operation results. |
+| `memory_get`, `memory_list`, `memory_search`, `memory_put`, `memory_forget`, `memory_promote`, `memory_reject`, `memory_promote_from_staging`; `staging_get`, `staging_get_many`, `staging_list`, `staging_put`, `staging_delete` | Never; preserve stored data, provenance and operation status. |
+| `lsp_*`, `browser_*`, `searxng_search`, `searxng_url_read`, MCP tools | Never; preserve typed or externally sourced results. |
+| `math_eval`, `open_url`, `finalize_goal`, other unlisted tools | Never; exact result or operation status, not an eligible reader source. |
 
-A large benign file containing `error:` IS condensable — the classifier
-only blocks the line-anchored failure shapes above, so one keyword in a
-megabyte of log output doesn't disable the optimization.
+Errors and nonzero command exits always bypass the reader. For shell output
+that reports success, the reader also checks for recognizable diff and failure
+markers; arbitrary program output cannot always be classified from text alone.
 
 ## Digest + read_raw
 
@@ -83,8 +96,10 @@ by line window — the primitive digest pointers resolve against:
   `read_raw` results themselves are capped by `CapOrStub` as usual; a
   400-line window is already small. Repeated `read_raw` windows re-read
   the spill (the spill is never mutated).
-- `read_raw` and `read_file` on toolcache paths are reader-INELIGIBLE
-  (not on the allowlist) — no digest→read_raw→digest loop is possible.
+- `read_raw` and toolcache recovery via `read_file` or `search_files` are
+  never digested again. For an edit, fetch the exact lines with `read_raw`;
+  copy `old_string` verbatim without line-number prefixes. `edit_file`
+  checks the current file for an exact match before offering a diff.
 
 The `read_raw` schema is **gated**: it is advertised in the outgoing tools
 array only when the reader is enabled or has produced a spill this
@@ -111,8 +126,8 @@ The reader **never blocks or fails a turn**:
 - **Input bound**: results over 128k chars skip the call (a guaranteed
   paid failure).
 
-Subagent children do NOT run the reader (their config comes from
-`DefaultConfig()` — `Roles` is not copied).
+**Known limit:** Results inside subagent turns bypass the reader, and parent
+subagent summaries also bypass it. `Roles` is not copied into child config.
 
 ## Per-role costs
 
@@ -156,10 +171,12 @@ check runner. A setup failure stops the harness before model launch; a check
 that cannot run is a harness error, not a failed model answer. `--self-test`
 runs the real smoke fixture setup and check with a fake Wakil binary.
 
-`--smoke` uses `reader-smoke`: the main agent is asked to return one roughly
-103 KiB fixture through `run_shell`, then use `read_raw` if a digest is returned.
-The harness checks the payload size against the generated threshold before
-launch and fails with `reader never fired` if no reader arm recorded a call.
+`--smoke` runs both arms on two tasks: `reader-smoke` (`run_shell`) and
+`reader-file-smoke` (`read_file`). Both request `read_raw` after a digest.
+The harness sizes both fixtures against the configured threshold and fails
+with `reader never fired` if either task has no recorded reader call. By
+default it queries the selected Wakil binary's `config reader-threshold`;
+`--reader-threshold` explicitly overrides that value.
 `runs.jsonl` includes the per-run `roles` settings (not the endpoint config)
 and a short `fail_reason` for unsuccessful runs. The judge's output is retained
 in `logs/<task>-<arm>-<repeat>.check.log`. The summary shows subagent cost

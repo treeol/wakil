@@ -199,12 +199,34 @@ func NormalizeContextMode(s string) (string, bool) {
 }
 
 // DefaultReaderThresholdTokens is the reader trigger default when
-// roles.reader.threshold_tokens is unset (0). At ~4 chars per token this
-// aligns with the 8000-char tool-result cap: the reader fires exactly
-// where truncation would start, so results below threshold still hit
-// today's lossy truncation — the reader never replaces truncation for the
-// common case.
-const DefaultReaderThresholdTokens = 2000
+// roles.reader.threshold_tokens is unset (0).
+const DefaultReaderThresholdTokens = 8000
+
+// ReaderToolSupported reports whether a tool can be selected for condensation.
+func ReaderToolSupported(name string) bool {
+	switch name {
+	case "run_shell", "read_file", "search_files", "list_dir", "find_files", "git_log", "git_status":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReaderToolEnabled reports whether the tool is both supported and selected.
+func (r RoleConfig) ReaderToolEnabled(name string) bool {
+	if !ReaderToolSupported(name) {
+		return false
+	}
+	if r.Tools == nil {
+		return name == "run_shell" || name == "read_file" || name == "search_files"
+	}
+	for _, tool := range r.Tools {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
 
 // RoleConfig is one per-role model binding. Model empty = the role is
 // off. ThresholdTokens is only meaningful for roles that condense input
@@ -212,6 +234,7 @@ const DefaultReaderThresholdTokens = 2000
 // MaxCallsPerTurn bound the reader's per-call and per-turn spend and are
 // exposed so the A/B harness can sweep them; 0 = defaults.
 type RoleConfig struct {
+	Tools           []string `json:"tools,omitzero"`
 	Model           string `json:"model,omitempty"`
 	ThresholdTokens int    `json:"threshold_tokens,omitempty"`
 	TimeoutSeconds  int    `json:"timeout_seconds,omitempty"`
@@ -3934,6 +3957,11 @@ func validateRolesConfig(cfg *Config) error {
 	}
 	if r.MaxCallsPerTurn < 0 {
 		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
+	}
+	for _, tool := range r.Tools {
+		if !ReaderToolSupported(tool) {
+			return fmt.Errorf("roles.reader.tools: unsupported tool %q", tool)
+		}
 	}
 	cfg.Roles.Reader = r
 	if cfg.Roles.Writer != nil {

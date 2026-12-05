@@ -105,7 +105,7 @@ func TestReader_Allowlist(t *testing.T) {
 	app := readerTestApp(t, srv)
 	big := strings.Repeat("y", 20000)
 
-	for _, tool := range []string{"read_file", "edit_file", "write_file", "read_file_full", "read_raw", "load_skill", "mashura__review", "dispatch_subagent", "unknown_tool"} {
+	for _, tool := range []string{"list_dir", "find_files", "git_log", "git_status", "git_diff", "edit_file", "write_file", "read_file_full", "read_raw", "load_skill", "mashura__review", "dispatch_subagent", "unknown_tool"} {
 		out := app.CapOrStub(big, tool, 0)
 		if strings.Contains(out, "digest text") {
 			t.Errorf("%s must never condense (not allowlisted)", tool)
@@ -116,14 +116,14 @@ func TestReader_Allowlist(t *testing.T) {
 	}
 
 	// Allowlisted tools DO condense.
-	for _, tool := range []string{"run_shell", "search_files", "list_dir", "find_files", "git_log", "git_status"} {
-		out := app.CapOrStub(big, tool, 0)
+	for _, tool := range []string{"run_shell", "read_file", "search_files"} {
+		out := app.capToolCallResult(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{Name: tool, Arguments: `{"path":"plain.txt"}`}}, toolResult{ok: true, text: big}, 0)
 		if !strings.Contains(out, "digest text") {
 			t.Errorf("%s should condense (allowlisted), got: %q", tool, out[:min(80, len(out))])
 		}
 	}
-	if *calls != 6 {
-		t.Errorf("allowlisted tools should have made 6 reader calls, got %d", *calls)
+	if *calls != 3 {
+		t.Errorf("allowlisted tools should have made 3 reader calls, got %d", *calls)
 	}
 }
 
@@ -222,14 +222,8 @@ func TestReader_SingleSpillOnFallback(t *testing.T) {
 		t.Error("fallback output must be today's cap path, not a digest marker")
 	}
 	after := countFiles(t, chatDir)
-	// tryReader's no-benefit check itself calls CapToolResult on the raw
-	// (to measure the capped size) — that spills once. The fallback then
-	// goes through CapOrStub's CapToolResult again — a second spill of the
-	// same content. Both are ONE spillToDisk per call; the double-spill is
-	// the no-benefit measurement, not a per-result double-spill. The
-	// single-spill guarantee this test pins is: no MORE than those two.
-	if after-before != 2 {
-		t.Errorf("no-benefit fallback must spill at most twice (got %d new files, want 2)", after-before)
+	if after-before != 1 {
+		t.Errorf("fallback wrote %d spills, want 1", after-before)
 	}
 }
 
@@ -326,6 +320,10 @@ func TestReader_ReadRawBounds(t *testing.T) {
 	if !strings.Contains(out, "cut at") {
 		t.Errorf("byte-capped window must carry a cut marker, got head: %q", out[:min(120, len(out))])
 	}
+	out = tc(`{"ref":` + jsonStr(longSpill) + `,"start_line":350,"end_line":350}`)
+	if !strings.Contains(out, "L350-") || strings.Contains(out, "L349-") {
+		t.Fatalf("read_raw must reach an exact line beyond the first 32 KiB: %q", out)
+	}
 }
 
 // TestReader_Breaker: 3 consecutive fallbacks latch; /model reader resets.
@@ -403,17 +401,36 @@ func TestReader_TurnCancelNotFallback(t *testing.T) {
 func TestReader_ReaderIneligibleTools(t *testing.T) {
 	srv, calls := digestServer(t, "d")
 	app := readerTestApp(t, srv)
-	// read_raw is not on the allowlist (checked above); read_file is too.
-	// This test pins the explicit loop-impossibility statement: even a
-	// toolcache-path read_file result (which is huge) stays raw.
-	spillPath := wtools.SpillToCache(app.chatID(), "run_shell", strings.Repeat("s", 20000))
-	huge := "content of " + spillPath + "\n" + strings.Repeat("s", 20000)
-	tr := toolResult{ok: true, text: huge, capToolName: "read_file"}
-	if app.readerEligible("read_file", tr) {
-		t.Error("read_file must never condense (no read_raw→digest loop)")
+	spillPath := wtools.SpillToCache(app.chatID(), "run_shell", strings.Repeat("s\n", 10000))
+	tc := proxy.ToolCall{Function: proxy.FunctionCall{Name: "read_file", Arguments: fmt.Sprintf(`{"path":%q,"limit":1500}`, spillPath)}}
+	text := app.handleReadFile(context.Background(), tc)
+	if strings.HasPrefix(text, "ERROR:") || len(text) <= 800 {
+		t.Fatal("fixture did not exercise a large toolcache read")
+	}
+	if app.readerEligibleCall(tc, toolResult{ok: true, text: text}) {
+		t.Error("toolcache read must never be digested again")
 	}
 	if *calls != 0 {
 		t.Errorf("no reader call expected, got %d", *calls)
+	}
+}
+
+func TestReader_DigestIsNotEditText(t *testing.T) {
+	srv, calls := digestServer(t, "summary of the original text (line 1)")
+	app := readerTestApp(t, srv)
+	fs := app.Exec.(*fakeExecutor)
+	original := "exact := 42\n" + strings.Repeat("filler line\n", 400)
+	fs.files["example.go"] = original
+	tc := proxy.ToolCall{Function: proxy.FunctionCall{Name: "read_file", Arguments: `{"path":"example.go"}`}}
+	out := app.capToolCallResult(context.Background(), tc, toolResult{ok: true, text: app.handleReadFile(context.Background(), tc)}, 0)
+	digest, _, _ := strings.Cut(out, "\n")
+	if *calls != 1 || !strings.Contains(out, "read_raw") {
+		t.Fatalf("expected digest and exact-text guidance; reader calls = %d", *calls)
+	}
+	args := fmt.Sprintf(`{"path":"example.go","old_string":%q,"new_string":"replacement"}`, digest)
+	result := app.handleEditFile(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{Arguments: args}})
+	if !strings.Contains(result, "old_string not found") || !strings.Contains(result, "read_raw") || len(fs.writeCalls) != 0 {
+		t.Fatalf("digest edit did not fail cleanly: %s", result)
 	}
 }
 
@@ -428,7 +445,7 @@ func TestReader_CostAttribution(t *testing.T) {
 	// count by checking the reader category appears at most once per
 	// call. Here we drive one call and verify the totals identity.
 	big := strings.Repeat("k", 20000)
-	_, ok := app.tryReaderForCap("run_shell", big)
+	_, ok := app.tryReader(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{Name: "run_shell"}}, toolResult{ok: true, text: big, capToolName: "run_shell"})
 	if !ok {
 		t.Fatal("reader should succeed with the fake digest")
 	}
@@ -691,4 +708,65 @@ func TestReader_RetryAfterComplete(t *testing.T) {
 func jsonStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestReader_PreflightExclusions(t *testing.T) {
+	srv, calls := digestServer(t, "must not be called")
+	app := readerTestApp(t, srv)
+	for _, tt := range []struct{ name, args, prefix string }{
+		{"read_file", `{"path":"example.patch"}`, "    15\t@@ -1 +1 @@\n"},
+		{"search_files", `{"pattern":"test"}`, "report.txt:8:--- FAIL: test\n"},
+		{"read_file", `{"path":".env.local"}`, ""},
+		{"run_shell", `{"command":"cat toolcache/chat/spill.txt"}`, ""},
+		{"run_shell", `{"command":"go test ./..."}`, "exit status 1\n"},
+	} {
+		tc := proxy.ToolCall{Function: proxy.FunctionCall{Name: tt.name, Arguments: tt.args}}
+		app.capToolCallResult(context.Background(), tc, toolResult{ok: true, text: tt.prefix + strings.Repeat("plain line\n", 400)}, 0)
+	}
+	if *calls != 0 {
+		t.Fatalf("excluded results reached the reader %d times", *calls)
+	}
+}
+
+func TestReader_FileReadTurn(t *testing.T) {
+	const file = "fixture.txt"
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		var frames []string
+		switch calls.Add(1) {
+		case 1:
+			frames = toolCallFrames("read", "read_file", `{"path":"fixture.txt","offset":60,"limit":500}`)
+		case 2:
+			frames = []string{contentChunk("fixture digest (spill lines 2-5)")}
+		case 3:
+			frames = toolCallFrames("narrow", "read_file", `{"path":"fixture.txt","offset":60,"limit":1}`)
+		default:
+			frames = []string{contentChunk("done")}
+		}
+		for _, f := range frames {
+			fmt.Fprintf(w, "data: %s\n\n", f)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	app := readerTestApp(t, srv)
+	app.Exec.(*fakeExecutor).files[file] = strings.Repeat("exact source line\n", 700)
+	if _, err := app.Send(context.Background(), "Read the fixture"); err != nil {
+		t.Fatal(err)
+	}
+	results := map[string]string{}
+	for _, msg := range app.Conv {
+		if msg.Role == "tool" {
+			results[msg.ToolCallID] = DerefStr(msg.Content)
+		}
+	}
+	if calls.Load() != 4 || !strings.Contains(results["read"], "fixture digest") || !strings.Contains(results["narrow"], "exact source line") {
+		t.Fatalf("calls=%d, tool results=%v", calls.Load(), results)
+	}
+	ref := wtools.ExtractSpillPath(results["read"])
+	out := app.handleReadRaw(proxy.ToolCall{Function: proxy.FunctionCall{Arguments: fmt.Sprintf(`{"ref":%q,"start_line":2,"end_line":2}`, ref)}})
+	if !strings.Contains(out, "2\t    60\texact source line") {
+		t.Fatalf("spill-relative line 2 should contain original file line 60: %q", out)
+	}
 }
