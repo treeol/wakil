@@ -124,8 +124,58 @@ func (a *App) FormatCostSummary() string {
 		}
 	}
 	fmt.Fprintf(&b, " | tokens: %dk in, %dk out", inTok/1000, outTok/1000)
+	// Per-role tail: shown whenever the reader or writer role has EVER
+	// been on this session or has spend, so the tail always sums to the
+	// total. When roles are unused the summary is byte-identical to
+	// pre-0.8.24 (golden).
+	if a.EffectiveReaderModel() != "" || a.EffectiveWriterModel() != "" ||
+		anyRowHasCategory(rows, proxy.CostCatReader) || anyRowHasCategory(rows, proxy.CostCatWriter) {
+		catUSD := map[string]float64{}
+		for _, r := range rows {
+			for c, v := range r.CatUSD {
+				catUSD[c] += v
+			}
+			if len(r.CatUSD) == 0 && r.Priced {
+				catUSD[r.Category] += r.CostUSD
+			}
+		}
+		// Fixed display order so the tail is stable and sums to the total.
+		order := []string{proxy.CostCatMain, proxy.CostCatReader, proxy.CostCatWriter, proxy.CostCatMashura, proxy.CostCatSubagent, proxy.CostCatAux}
+		labels := map[string]string{
+			proxy.CostCatMain: "main", proxy.CostCatReader: "reader",
+			proxy.CostCatWriter: "writer", proxy.CostCatMashura: "mashura",
+			proxy.CostCatSubagent: "subagent", proxy.CostCatAux: "aux",
+		}
+		var parts []string
+		for _, c := range order {
+			if v, ok := catUSD[c]; ok && v != 0 {
+				parts = append(parts, fmt.Sprintf("%s %s", labels[c], proxy.FmtUSDCompact(v)))
+			}
+		}
+		if len(parts) > 0 {
+			b.WriteString(" (")
+			for i, p := range parts {
+				if i > 0 {
+					b.WriteString(" · ")
+				}
+				b.WriteString(p)
+			}
+			b.WriteString(")")
+		}
+	}
 	if hasUnpriced {
 		b.WriteString(" (some sources unpriced — actual cost may be higher)")
 	}
 	return b.String()
+}
+
+// anyRowHasCategory reports whether any snapshot row carries spend in the
+// given cost category.
+func anyRowHasCategory(rows []proxy.CostRow, cat string) bool {
+	for _, r := range rows {
+		if v, ok := r.CatUSD[cat]; ok && v != 0 {
+			return true
+		}
+	}
+	return false
 }

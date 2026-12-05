@@ -11,10 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/treeol/wakil/internal/buildinfo"
 	"github.com/treeol/wakil/internal/sandbox"
@@ -195,6 +197,81 @@ func NormalizeContextMode(s string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// DefaultReaderThresholdTokens is the reader trigger default when
+// roles.reader.threshold_tokens is unset (0).
+const DefaultReaderThresholdTokens = 8000
+
+// Writer role defaults when roles.writer.max_rounds or
+// roles.writer.timeout_seconds are unset (0).
+const (
+	DefaultWriterMaxRounds      = 3
+	DefaultWriterTimeoutSeconds = 300
+)
+
+// ReaderToolSupported reports whether a tool can be selected for condensation.
+func ReaderToolSupported(name string) bool {
+	switch name {
+	case "run_shell", "read_file", "search_files", "list_dir", "find_files", "git_log", "git_status":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReaderToolEnabled reports whether the tool is both supported and selected.
+func (r RoleConfig) ReaderToolEnabled(name string) bool {
+	return slices.Contains(r.EffectiveReaderTools(), name)
+}
+
+// EffectiveReaderTools resolves the reader's condensation allowlist: when
+// Tools is unset (nil) the default list (run_shell, read_file,
+// search_files) applies; when set, it is filtered to supported tools
+// (unknown names dropped, order kept). The A/B harness records this
+// resolved list rather than the raw config value, so "tools": null never
+// reads as "no tools".
+func (r RoleConfig) EffectiveReaderTools() []string {
+	if r.Tools == nil {
+		return []string{"run_shell", "read_file", "search_files"}
+	}
+	out := make([]string, 0, len(r.Tools))
+	for _, tool := range r.Tools {
+		if ReaderToolSupported(tool) {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// RoleConfig is one per-role model binding. Model empty = the role is
+// off. ThresholdTokens is only meaningful for roles that condense input
+// (the reader); 0 means "use the default". TimeoutSeconds and
+// MaxCallsPerTurn bound the reader's per-call and per-turn spend and are
+// exposed so the A/B harness can sweep them; 0 = defaults.
+type RoleConfig struct {
+	Tools           []string `json:"tools,omitzero"`
+	Model           string   `json:"model,omitempty"`
+	ThresholdTokens int      `json:"threshold_tokens,omitempty"`
+	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
+	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
+}
+
+// WriterRoleConfig configures the writer role. Model empty = off.
+// MaxRounds (default 3) bounds one write plus up to MaxRounds-1 revise calls.
+// TimeoutSeconds (default 300) bounds one writer model round.
+type WriterRoleConfig struct {
+	Model          string `json:"model,omitempty"`
+	MaxRounds      int    `json:"max_rounds,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+// RolesConfig holds the per-role bindings. Writer is pointer-typed so an
+// unset writer is omitted from marshaled JSON (encoding/json ignores omitempty
+// on value structs) and keeps unset configs byte-identical.
+type RolesConfig struct {
+	Reader RoleConfig        `json:"reader,omitempty"`
+	Writer *WriterRoleConfig `json:"writer,omitempty"`
 }
 
 // Config is resolved with precedence: defaults < config file < env < flags.
@@ -785,6 +862,13 @@ type Config struct {
 	// default to zero (unpriced): an unpriced source shows its call/token counts
 	// but "—" for cost rather than a misleading "$0.00".
 	Costs CostsConfig `json:"costs,omitempty"`
+
+	// Roles holds per-role model bindings for cost optimization (0.8.24).
+	// The reader role condenses large tool results on a cheaper model
+	// before they reach the main model; the writer role is reserved
+	// (parsed, rejected as not implemented). Empty/absent = roles off,
+	// byte-identical behavior to pre-0.8.24.
+	Roles RolesConfig `json:"roles,omitempty"`
 
 	// Hooks holds user-configurable shell commands triggered on lifecycle
 	// events. Hooks run on the HOST (not the sandbox), with user privileges,
@@ -2607,6 +2691,9 @@ func LoadConfig(argv []string) (Config, error) {
 	if err := validateEnums(cfg); err != nil {
 		return cfg, err
 	}
+	if err := validateRolesConfig(&cfg); err != nil {
+		return cfg, err
+	}
 	if err := validateTimeouts(cfg); err != nil {
 		return cfg, err
 	}
@@ -3874,4 +3961,96 @@ func validateTimeouts(cfg Config) error {
 		return fmt.Errorf("lsp_index_timeout_seconds must be >= 0 (got %d)", cfg.LSPIndexTimeoutSeconds)
 	}
 	return nil
+}
+
+// validateRolesConfig validates the roles block and normalizes it in
+// place: the reader model is whitespace-trimmed. Any writer block (even
+// empty) is rejected as not implemented — fail-fast is the honest
+// signal for a future config on an older binary. A threshold without a
+// model stays off (no error) so partial hand-written config is forgiven.
+// The roles block is never carried into subagent children (DefaultConfig
+// only), so reader never leaks into dispatch_subagent.
+func validateRolesConfig(cfg *Config) error {
+	r := cfg.Roles.Reader
+	r.Model = strings.TrimSpace(r.Model)
+	if r.ThresholdTokens < 0 {
+		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
+	}
+	if r.TimeoutSeconds < 0 {
+		return fmt.Errorf("roles.reader.timeout_seconds must be >= 0 (got %d)", r.TimeoutSeconds)
+	}
+	if r.MaxCallsPerTurn < 0 {
+		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
+	}
+	for _, tool := range r.Tools {
+		if !ReaderToolSupported(tool) {
+			return fmt.Errorf("roles.reader.tools: unsupported tool %q", tool)
+		}
+	}
+	cfg.Roles.Reader = r
+	if cfg.Roles.Writer != nil {
+		w := *cfg.Roles.Writer
+		w.Model = strings.TrimSpace(w.Model)
+		if w.MaxRounds < 0 {
+			return fmt.Errorf("roles.writer.max_rounds must be >= 0 (got %d)", w.MaxRounds)
+		}
+		if w.TimeoutSeconds < 0 {
+			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
+		}
+		*cfg.Roles.Writer = w
+	}
+	return nil
+}
+
+// EffectiveWriterModel returns the configured writer model, or "" when off.
+func (c Config) EffectiveWriterModel() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Model
+}
+
+// EffectiveWriterMaxRounds returns the writer's round cap (one write plus up
+// to max_rounds-1 revisions), applying the default (3) when unset (0).
+func (c Config) EffectiveWriterMaxRounds() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxRounds <= 0 {
+		return DefaultWriterMaxRounds
+	}
+	return c.Roles.Writer.MaxRounds
+}
+
+// EffectiveWriterTimeout returns the writer's per-round timeout, applying the
+// default (300s) when unset (0).
+func (c Config) EffectiveWriterTimeout() time.Duration {
+	if c.Roles.Writer == nil || c.Roles.Writer.TimeoutSeconds <= 0 {
+		return DefaultWriterTimeoutSeconds * time.Second
+	}
+	return time.Duration(c.Roles.Writer.TimeoutSeconds) * time.Second
+}
+
+// EffectiveReaderThreshold returns the reader trigger threshold in tokens,
+// applying the default when unset (0).
+func (c Config) EffectiveReaderThreshold() int {
+	if c.Roles.Reader.ThresholdTokens <= 0 {
+		return DefaultReaderThresholdTokens
+	}
+	return c.Roles.Reader.ThresholdTokens
+}
+
+// EffectiveReaderTimeout returns the reader's per-call timeout, applying
+// the 30s default when unset (0).
+func (c Config) EffectiveReaderTimeout() time.Duration {
+	if c.Roles.Reader.TimeoutSeconds <= 0 {
+		return 30 * time.Second
+	}
+	return time.Duration(c.Roles.Reader.TimeoutSeconds) * time.Second
+}
+
+// EffectiveReaderMaxCallsPerTurn returns the reader's per-turn call cap,
+// applying the 8 default when unset (0).
+func (c Config) EffectiveReaderMaxCallsPerTurn() int {
+	if c.Roles.Reader.MaxCallsPerTurn <= 0 {
+		return 8
+	}
+	return c.Roles.Reader.MaxCallsPerTurn
 }

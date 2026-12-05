@@ -105,6 +105,10 @@ func (a *App) prepareTurn() {
 	a.stopReason = ""
 	a.turnBudgetStubbed = false
 	a.turnBudgetStubbedIter = -1
+	// Per-turn reader call cap (0.8.24): readerCallsThisTurn scopes the
+	// 8-calls-per-turn cap to one turn. readerCalls/readerFallbacks/etc.
+	// are session-scoped and are NOT reset here.
+	a.readerCallsThisTurn = 0
 	// NOTE: budgetExhausted is NOT reset here — it's session-scoped. Once
 	// the budget is breached, all subsequent turns are force-finished
 	// immediately to prevent further spending.
@@ -620,12 +624,17 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			// tool output, not the truncated version the model sees.
 			text := result.text
 			preCapBytes := len(text)
+			// The typed result (with the tool name carried for the cap
+			// path and the authoritative ok flag for the reader gate) is
+			// what the cap/stub gate consumes.
+			cappedResult := result
+			cappedResult.capToolName = tc.Function.Name
 			// RawTools is LIVE — re-read under stateMu.RLock per tool result.
 			a.stateMu.RLock()
 			rawTools := a.RawTools
 			a.stateMu.RUnlock()
 			if !rawTools {
-				text = a.CapOrStub(text, tc.Function.Name, turnToolBytes)
+				text = a.capToolCallResult(ctx, tc, cappedResult, turnToolBytes)
 				// After capping, if the result was spilled to disk, update the
 				// dedup entry with the spill path so future dedup hits can
 				// point the child at the recoverable content. Only updates an

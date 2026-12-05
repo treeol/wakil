@@ -313,6 +313,8 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 		ConfigBackend:   app.Cfg.Backend,
 		EffectiveModel:  app.EffectiveModel(),
 		SubagentModel:   app.EffectiveSubagentModel(),
+		ReaderModel:     app.EffectiveReaderModel(),
+		WriterModel:     app.EffectiveWriterModel(),
 		PromptNote:      app.AgentPromptNote(),
 		Image:           app.Cfg.Image,
 		SearXngURL:      app.Cfg.SearXngURL,

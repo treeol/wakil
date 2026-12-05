@@ -705,6 +705,12 @@ func statusSegments(in statusLineInput) []string {
 	if in.submodel != "" && in.submodel != in.model {
 		segs = append(segs, dim2("sub:"+in.submodel))
 	}
+	if in.readermodel != "" && in.readermodel != in.model {
+		segs = append(segs, dim2("reader:"+in.readermodel))
+	}
+	if in.writermodel != "" {
+		segs = append(segs, dim2("writer:"+in.writermodel))
+	}
 	if in.workflowLabel != "" {
 		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Render("plan "+in.workflowLabel))
 	}
@@ -850,6 +856,8 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		backendDefault:          info.ConfigBackend,
 		model:                   info.EffectiveModel,
 		submodel:                info.SubagentModel,
+		readermodel:             info.ReaderModel,
+		writermodel:             info.WriterModel,
 		modelPending:            m.deferredPending,
 		arm:                     m.armNotice(),
 		queueLen:                len(m.queuedPrompts),
@@ -1042,8 +1050,13 @@ type statusLineInput struct {
 	// shown so the most-glanceable former-sidebar fields survive without opening
 	// the info panel. Empty = omitted. modelPending means the deferred startup
 	// (endpoint probe) has not finished, so an empty model shows "…".
-	model        string
-	submodel     string
+	model    string
+	submodel string
+	// readermodel is the effective reader-role model (0.8.24). Empty = the
+	// reader is off; nil renders no segment (same as submodel).
+	readermodel string
+	// writermodel is the effective writer-role model. Empty = writer off.
+	writermodel  string
 	modelPending bool
 	// arm is the rendered double-press confirmation notice (quit/cancel), "" when
 	// no arm is active. Rendered from arm state (not m.flash, which clears on key).

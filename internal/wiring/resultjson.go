@@ -53,6 +53,39 @@ type ResultJSON struct {
 	// on commas are not broken. Omitted when the switch is off or no modules
 	// were loaded.
 	ModulesLoaded string `json:"modules_loaded,omitempty"`
+	// Per-role attribution (0.8.24, Block 2): cost and tokens split by the
+	// model role that spent them, so an A/B run can compare main vs reader
+	// arms. Omitted when no role spend was recorded.
+	CostByRole   map[string]float64 `json:"cost_by_role,omitempty"`
+	TokensByRole map[string]struct {
+		In     int64 `json:"in"`
+		Out    int64 `json:"out"`
+		Cached int64 `json:"cached,omitempty"`
+	} `json:"tokens_by_role,omitempty"`
+	ReaderCalls     *int `json:"reader_calls,omitempty"`
+	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
+	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
+	WriterCalls     *int `json:"writer_calls,omitempty"`
+	WriterRevisions *int `json:"writer_revisions,omitempty"`
+	// ReaderToolsResolved is the condensation allowlist the binary
+	// actually used (the resolved default when roles.reader.tools is
+	// unset) — never the raw config value, so "null" never reads as "no
+	// tools". Omitted only for a nil app (bootstrap failure).
+	ReaderToolsResolved []string `json:"reader_tools_resolved,omitempty"`
+
+	// BudgetUSD is the per-run spending ceiling (--budget). BudgetExhausted
+	// is true when the run stopped because it breached that ceiling.
+	// Omitted when no budget was set — the A/B harness classifies
+	// budget_stopped from these (a run far below its cap must never be
+	// counted as budget-stopped).
+	BudgetUSD       *float64 `json:"budget_usd,omitempty"`
+	BudgetExhausted *bool    `json:"budget_exhausted,omitempty"`
+
+	ReaderLastDecision *string `json:"reader_last_decision,omitempty"`
+	// ReaderRawBytes/ReaderDigestBytes: cumulative raw/digest byte
+	// counts of condensed results (0 when the reader never fired).
+	ReaderRawBytes    *int64 `json:"reader_raw_bytes,omitempty"`
+	ReaderDigestBytes *int64 `json:"reader_digest_bytes,omitempty"`
 }
 
 // exitReasonName maps a headless exit code to the bench-facing reason
@@ -101,6 +134,17 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 	}
 	if app != nil && app.Client != nil {
 		res.Model = app.Client.Model
+		// The resolved reader allowlist (the binary's effective list,
+		// not the raw config value).
+		res.ReaderToolsResolved = app.Cfg.Roles.Reader.EffectiveReaderTools()
+		// Budget: report the cap and whether the run breached it (the
+		// harness classifies budget_stopped from these; nil when unset).
+		if app.BudgetUSD > 0 {
+			b := app.BudgetUSD
+			res.BudgetUSD = &b
+			be := app.BudgetExhausted()
+			res.BudgetExhausted = &be
+		}
 		// Tokens, cost stay null when the run made no model call, so the
 		// caller can distinguish "not observed" from a true 0 (unpriced
 		// model or zero-cost backend). The sum over rows is the
@@ -109,10 +153,37 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 			total, rows := app.Costs.Snapshot()
 			if len(rows) > 0 {
 				var inTok, outTok, cachedTok int64
+				roleCost := map[string]float64{}
+				roleTok := map[string]struct {
+					In     int64 `json:"in"`
+					Out    int64 `json:"out"`
+					Cached int64 `json:"cached,omitempty"`
+				}{}
 				for _, r := range rows {
 					inTok += r.InputTok
 					outTok += r.OutputTok
 					cachedTok += r.CachedTok
+					for c, v := range r.CatUSD {
+						roleCost[c] += v
+					}
+					// Roles with only unpriced calls still show their
+					// tokens (never a fake $0): tokens_by_role tracks
+					// every record, priced or not.
+					for c, v := range r.CatInTok {
+						t := roleTok[c]
+						t.In += v
+						roleTok[c] = t
+					}
+					for c, v := range r.CatOutTok {
+						t := roleTok[c]
+						t.Out += v
+						roleTok[c] = t
+					}
+					for c, v := range r.CatCachedTok {
+						t := roleTok[c]
+						t.Cached += v
+						roleTok[c] = t
+					}
 				}
 				res.TokensIn = &inTok
 				res.TokensOut = &outTok
@@ -120,6 +191,38 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 					res.TokensCached = &cachedTok
 				}
 				res.CostUSD = &total
+				if len(roleCost) > 0 {
+					res.CostByRole = roleCost
+				}
+				if len(roleTok) > 0 {
+					res.TokensByRole = roleTok
+				}
+			}
+			// Reader counters (session-scoped; zero when the reader never
+			// fired, which is the common case — the fields stay absent).
+			if c := app.ReaderCallCount(); c > 0 {
+				res.ReaderCalls = &c
+			}
+			if f := app.ReaderFallbackCount(); f > 0 {
+				res.ReaderFallbacks = &f
+			}
+			if rc := app.ReadRawCallCount(); rc > 0 {
+				res.ReadRawCalls = &rc
+			}
+			if wc, wr := app.WriterCallCounts(); wc > 0 || wr > 0 {
+				if wc > 0 {
+					res.WriterCalls = &wc
+				}
+				if wr > 0 {
+					res.WriterRevisions = &wr
+				}
+			}
+			if d := app.ReaderLastDecision(); d != "" {
+				res.ReaderLastDecision = &d
+			}
+			if rb, db := app.ReaderBytes(); rb > 0 || db > 0 {
+				res.ReaderRawBytes = &rb
+				res.ReaderDigestBytes = &db
 			}
 		}
 		toolCalls := 0

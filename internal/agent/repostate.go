@@ -33,9 +33,18 @@ type RepoState struct {
 	Backend          string `json:"backend,omitempty"`
 	SubagentEndpoint string `json:"subagent_endpoint,omitempty"`
 	SubagentModel    string `json:"subagent_model,omitempty"`
-	RawTools         bool   `json:"raw_tools,omitempty"`
-	ContextMode      string `json:"context_mode,omitempty"`
-	PromptMode       string `json:"prompt_mode,omitempty"`
+	// ReaderModel / ReaderDisabled persist the /model reader session
+	// override (0.8.24). Endpoint-independent: the reader runs on the
+	// active endpoint whatever it is, so these restore outside the
+	// endpointMatches guard like submodel.
+	ReaderModel    string `json:"reader_model,omitempty"`
+	ReaderDisabled bool   `json:"reader_disabled,omitempty"`
+	// WriterModel / WriterDisabled persist the /model writer session override.
+	WriterModel    string `json:"writer_model,omitempty"`
+	WriterDisabled bool   `json:"writer_disabled,omitempty"`
+	RawTools       bool   `json:"raw_tools,omitempty"`
+	ContextMode    string `json:"context_mode,omitempty"`
+	PromptMode     string `json:"prompt_mode,omitempty"`
 
 	// MaxParallelSubagents persists the /maxpar session override (0 = not set;
 	// the config default is used). Restored outside the endpointMatches guard
@@ -384,6 +393,22 @@ func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	if st.SubagentModel != "" {
 		a.SubagentModelOverride = st.SubagentModel
 		applied = append(applied, "submodel="+st.SubagentModel)
+	}
+	if st.ReaderModel != "" {
+		a.ReaderModelOverride = st.ReaderModel
+		applied = append(applied, "reader-model="+st.ReaderModel)
+	}
+	if st.ReaderDisabled {
+		a.ReaderDisabled = true
+		applied = append(applied, "reader=off")
+	}
+	if st.WriterModel != "" {
+		a.WriterModelOverride = st.WriterModel
+		applied = append(applied, "writer-model="+st.WriterModel)
+	}
+	if st.WriterDisabled {
+		a.WriterDisabled = true
+		applied = append(applied, "writer=off")
 	}
 
 	// MaxParallelSubagents: 0 = not persisted → keep the config default.

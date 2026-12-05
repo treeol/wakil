@@ -33,6 +33,10 @@ type toolResult struct {
 	ok      bool
 	text    string
 	endTurn bool
+	// capToolName carries the originating tool name through CapOrStub's
+	// reader path (the typed result does not otherwise store it). Set by
+	// CapOrStub before tryReader; empty elsewhere.
+	capToolName string
 	// dedupRefusal marks the ToolCache repeat-read refusal ("[already called
 	// ...]"), so the trace entry built from it says so by a field rather than
 	// by matching the text.

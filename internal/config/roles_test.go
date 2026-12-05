@@ -1,0 +1,218 @@
+package config
+
+// Roles config tests (0.8.24, Block 1). The roles block binds optional
+// per-role models (reader today; writer reserved). Off by default: an
+// absent roles block is byte-identical behavior to pre-0.8.24.
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestRolesConfig_DefaultsOff(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Roles.Reader.Model != "" {
+		t.Errorf("default reader model = %q, want empty (off)", cfg.Roles.Reader.Model)
+	}
+	if got := cfg.Roles.Reader.ThresholdTokens; got != 0 {
+		t.Errorf("default reader threshold = %d, want 0 (meaning default 8000 after validation)", got)
+	}
+	if cfg.Roles.Writer != nil {
+		t.Error("default writer must be absent (nil pointer)")
+	}
+}
+
+func TestRolesConfig_ReaderRoundTrip(t *testing.T) {
+	raw := `{"roles":{"reader":{"model":"gpt-4o-mini","threshold_tokens":5000}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Roles.Reader.Model != "gpt-4o-mini" {
+		t.Errorf("reader model = %q, want gpt-4o-mini", cfg.Roles.Reader.Model)
+	}
+	if cfg.Roles.Reader.ThresholdTokens != 5000 {
+		t.Errorf("reader threshold = %d, want 5000", cfg.Roles.Reader.ThresholdTokens)
+	}
+}
+
+func TestRolesConfig_ThresholdZeroMeansDefault(t *testing.T) {
+	// threshold_tokens: 0 means "use default", never "always condense".
+	// EffectiveReaderThreshold applies the default at read time so the
+	// reader trigger never special-cases zero.
+	raw := `{"roles":{"reader":{"model":"cheap-model"}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveReaderThreshold(); got != 8000 {
+		t.Errorf("EffectiveReaderThreshold = %d, want 8000", got)
+	}
+}
+
+func TestRolesConfig_NegativeThresholdRejected(t *testing.T) {
+	raw := `{"roles":{"reader":{"model":"cheap","threshold_tokens":-1}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg); err == nil {
+		t.Fatal("negative threshold must be rejected")
+	} else if !strings.Contains(err.Error(), "threshold_tokens") {
+		t.Errorf("error should name threshold_tokens, got: %v", err)
+	}
+}
+
+func TestRolesConfig_WriterRoundTripAndDefaults(t *testing.T) {
+	raw := `{"roles":{"writer":{"model":"claude-sonnet","max_rounds":5,"timeout_seconds":180}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg); err != nil {
+		t.Fatalf("valid writer config rejected: %v", err)
+	}
+	if cfg.EffectiveWriterModel() != "claude-sonnet" {
+		t.Errorf("EffectiveWriterModel = %q, want claude-sonnet", cfg.EffectiveWriterModel())
+	}
+	if cfg.EffectiveWriterMaxRounds() != 5 {
+		t.Errorf("EffectiveWriterMaxRounds = %d, want 5", cfg.EffectiveWriterMaxRounds())
+	}
+	if cfg.EffectiveWriterTimeout() != 180*time.Second {
+		t.Errorf("EffectiveWriterTimeout = %v, want 180s", cfg.EffectiveWriterTimeout())
+	}
+
+	// Defaults when fields are omitted or zero.
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"  writer-m  "}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err != nil {
+		t.Fatalf("writer config with defaults rejected: %v", err)
+	}
+	if cfg2.EffectiveWriterModel() != "writer-m" {
+		t.Errorf("EffectiveWriterModel after trim = %q, want writer-m", cfg2.EffectiveWriterModel())
+	}
+	if cfg2.EffectiveWriterMaxRounds() != DefaultWriterMaxRounds {
+		t.Errorf("default max_rounds = %d, want %d", cfg2.EffectiveWriterMaxRounds(), DefaultWriterMaxRounds)
+	}
+	if cfg2.EffectiveWriterTimeout() != DefaultWriterTimeoutSeconds*time.Second {
+		t.Errorf("default timeout = %v, want %ds", cfg2.EffectiveWriterTimeout(), DefaultWriterTimeoutSeconds)
+	}
+
+	// Empty writer block parses cleanly and stays off.
+	cfg3 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{}}}`), &cfg3); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg3); err != nil {
+		t.Fatalf("empty writer block rejected: %v", err)
+	}
+	if cfg3.EffectiveWriterModel() != "" {
+		t.Errorf("empty writer block model = %q, want empty", cfg3.EffectiveWriterModel())
+	}
+}
+
+func TestRolesConfig_WriterValidationRejectsNegative(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`{"roles":{"writer":{"model":"x","max_rounds":-1}}}`, "max_rounds"},
+		{`{"roles":{"writer":{"model":"x","timeout_seconds":-5}}}`, "timeout_seconds"},
+	} {
+		cfg := DefaultConfig()
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateRolesConfig(&cfg); err == nil {
+			t.Fatalf("config %s must be rejected", tc.raw)
+		} else if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("error %v must mention %q", err, tc.want)
+		}
+	}
+}
+
+func TestRolesConfig_WriterUnsetOmittedInJSON(t *testing.T) {
+	cfg := DefaultConfig()
+	raw, err := json.Marshal(cfg.Roles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"writer"`) {
+		t.Errorf("unset writer must be omitted from marshaled JSON, got: %s", string(raw))
+	}
+}
+
+func TestRolesConfig_WriterAbsentIsFine(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := validateRolesConfig(&cfg); err != nil {
+		t.Fatalf("absent writer must validate: %v", err)
+	}
+	raw := `{"roles":{"reader":{"model":"cheap"}}}`
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err != nil {
+		t.Fatalf("reader-only config must validate: %v", err)
+	}
+}
+
+func TestRolesConfig_ThresholdOnlyStaysOff(t *testing.T) {
+	// A threshold without a model keeps the reader off (no error) —
+	// forgiving of partial hand-written config.
+	raw := `{"roles":{"reader":{"threshold_tokens":1234}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg); err != nil {
+		t.Fatalf("threshold-only must validate: %v", err)
+	}
+	if cfg.Roles.Reader.Model != "" {
+		t.Errorf("threshold-only config must keep reader model empty, got %q", cfg.Roles.Reader.Model)
+	}
+}
+
+func TestRolesEffectiveReaderThreshold(t *testing.T) {
+	cfg := DefaultConfig()
+	if got := cfg.EffectiveReaderThreshold(); got != 8000 {
+		t.Errorf("EffectiveReaderThreshold unset = %d, want 8000", got)
+	}
+	cfg.Roles.Reader.ThresholdTokens = 5000
+	if got := cfg.EffectiveReaderThreshold(); got != 5000 {
+		t.Errorf("EffectiveReaderThreshold set = %d, want 5000", got)
+	}
+	// Model whitespace is trimmed at load.
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"reader":{"model":"  cheap  "}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.Roles.Reader.Model != "cheap" {
+		t.Errorf("reader model after trim = %q, want cheap", cfg2.Roles.Reader.Model)
+	}
+}
+
+func TestReaderToolSelection(t *testing.T) {
+	for _, tool := range []string{"list_dir", "find_files", "git_log", "git_status"} {
+		if (RoleConfig{}).ReaderToolEnabled(tool) || !(RoleConfig{Tools: []string{tool}}).ReaderToolEnabled(tool) {
+			t.Errorf("%s should be opt-in", tool)
+		}
+	}
+	if (RoleConfig{Tools: []string{}}).ReaderToolEnabled("read_file") {
+		t.Fatal("explicit empty tool list must select none")
+	}
+	for _, tool := range []string{"edit_file", "write_file", "git_diff", "read_raw", "read_file_full"} {
+		cfg := DefaultConfig()
+		cfg.Roles.Reader.Tools = []string{tool}
+		if validateRolesConfig(&cfg) == nil || cfg.Roles.Reader.ReaderToolEnabled(tool) {
+			t.Errorf("%s must never be selectable", tool)
+		}
+	}
+}

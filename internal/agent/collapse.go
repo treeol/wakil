@@ -2376,6 +2376,56 @@ func (a *App) DeclinedCallCount() int {
 	return a.declinedCalls
 }
 
+// ReaderCallCount returns the session-cumulative number of reader calls
+// made (0.8.24). Used by the headless ResultJSON writer.
+func (a *App) ReaderCallCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerCalls
+}
+
+// ReaderFallbackCount returns the session-cumulative number of reader
+// fallbacks (error/timeout/empty/length/no-benefit). Used by ResultJSON.
+func (a *App) ReaderFallbackCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerFallbacks
+}
+
+// ReaderBytes returns the session-cumulative (rawBytes, digestBytes) the
+// reader has condensed. Used by the headless ResultJSON writer so the
+// A/B harness can compare compressed sizes without re-reading spills.
+func (a *App) ReaderBytes() (int64, int64) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerRawBytes, a.readerDigestBytes
+}
+
+// ReadRawCallCount returns the session-cumulative number of read_raw
+// calls served. Used by ResultJSON.
+func (a *App) ReadRawCallCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readRawCalls
+}
+
+// ReaderLastDecision returns the eligibility-gate outcome of the last
+// gate check ("fired" or the rejection reason). Empty when no check ran.
+// Observability only: the A/B harness surfaces it so a silent
+// reader_calls:0 names the gate that refused.
+func (a *App) ReaderLastDecision() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.readerDecision
+}
+
+// recordReaderDecision stores the last gate outcome (observability only).
+func (a *App) recordReaderDecision(d string) {
+	a.stateMu.Lock()
+	a.readerDecision = d
+	a.stateMu.Unlock()
+}
+
 // SetDeclinedCallCount sets the declined-call counter. Test helper for
 // wiring-package tests that cannot access the unexported field directly.
 func (a *App) SetDeclinedCallCount(n int) {
