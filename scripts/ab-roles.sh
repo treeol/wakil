@@ -561,11 +561,20 @@ run_one() {
     elif [ ! -f "$_result_json" ]; then
         _class="no_result"
     fi
-    if [ "$_class" != ok ]; then _failed=1; fi
     _have_result=0
     if [ -f "$_result_json" ]; then
         _have_result=1
     fi
+    # A budget stop is the most specific diagnosis: the result JSON's
+    # budget_exhausted (RunHeadless writes it from --budget) overrides
+    # run_failed (the exit code for a budget stop is 5). A run far below
+    # its cap never sets it, so it can never be misclassified.
+    if [ "$_have_result" -eq 1 ] && [ "$_class" != timeout_no_result ]; then
+        if [ "$(jq -r '.budget_exhausted // false' "$_result_json" 2>/dev/null)" = "true" ]; then
+            _class="budget_stopped"
+        fi
+    fi
+    if [ "$_class" != ok ]; then _failed=1; fi
     # Cost: sum of REAL recorded costs only. A run with no result file,
     # or a result-json without .cost_usd, adds 0 — never the remaining
     # budget.
@@ -578,13 +587,16 @@ run_one() {
     fi
     add_spent "$_cost"
 
-    # Failed runs: stash the (redacted) stdout+stderr under logs/ and
-    # print FAILED + the executor error line (never the startup notices).
+    # Every run leaves its (redacted) stdout+stderr under logs/ for
+    # diagnosis — not only failures: a silent pass with reader_calls 0
+    # (the 2026-12-05 live run) is undiagnosable without it.
+    _logdest="$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.log"
+    redact_log "$_work/.ab-run.out" "$_logdest" || return 1
+    printf 'exit=%s wall=%ss class=%s\n' "$_run_rc" "$_wall" "$_class" >> "$_logdest"
+
+    # Failed runs: print FAILED + the executor error line (never the startup notices).
     if [ "$_failed" -eq 1 ]; then
-        _logdest="$AB_LOGS_DIR/${_task}-${_arm}-${_repeat}.log"
-        redact_log "$_work/.ab-run.out" "$_logdest" || return 1
         _errline=$(grep -m1 'executor error:' "$_logdest" || true)
-        printf 'exit=%s wall=%ss class=%s\n' "$_run_rc" "$_wall" "$_class" >> "$_logdest"
         echo "$prog: run ${_task}/${_arm}/$_repeat FAILED (exit $_run_rc, ${_wall}s, class=$_class) — log: $_logdest" >&2
         if [ -n "$_errline" ]; then
             echo "  $_errline" >&2
@@ -620,6 +632,17 @@ run_one() {
     else
         printf 'check not run: %s (exit %s)\n' "$_class" "$_run_rc" > "$_check_log" || return 1
     fi
+    # A tool denial during the run is recorded in the run row
+    # (declined_calls) and folded into fail_reason, so a silent headless
+    # denial can never hide: the latch sets fail_reason from the
+    # result-JSON count, then surfaces on the terminal below.
+    _declined=0
+    if [ "$_have_result" -eq 1 ]; then
+        _declined=$(jq -r '.declined_calls // 0' "$_result_json" 2>/dev/null) || _declined=0
+    fi
+    if [ "$_declined" != "0" ] && [ -n "$_declined" ]; then
+        if [ -n "$_reason" ]; then _reason="$_reason; declined_calls=$_declined"; else _reason="declined_calls=$_declined"; fi
+    fi
     # A missing result still gets a row with diagnostic evidence.
     _result_input=$_result_json
     if [ "$_have_result" -eq 0 ]; then
@@ -640,11 +663,17 @@ run_one() {
           reader_calls:(.reader_calls // 0),
           reader_fallbacks:(.reader_fallbacks // 0),
           read_raw_calls:(.read_raw_calls // 0),
+          declined_calls:(.declined_calls // 0),
           wall_seconds:$wall, exit:$exit, roles:$roles}
+          + (if .reader_last_decision == null then {} else {reader_last_decision:.reader_last_decision} end)
+          + (if .budget_exhausted == null then {} else {budget_exhausted:.budget_exhausted} end)
           + (if $note == "ok" then {} else {note:$note} end)
           + (if $reason == "" then {} else {fail_reason:$reason} end)
           + (if $bytes == 0 then {} else {smoke_payload_bytes:$bytes} end)' \
         "$_result_input" >> "$AB_RUNS_JSONL" || return 1
+    if [ "$_declined" != "0" ] && [ -n "$_declined" ]; then
+        echo "$prog: run ${_task}/${_arm}/$_repeat had ${_declined} denied tool call(s) — recorded as declined_calls=$_declined in the run row" >&2
+    fi
     if [ "$_judge_error" -eq 1 ]; then
         echo "$prog: check could not judge $_task ($_arm, exit $_check_rc) — see $_check_log" >&2
         return 1

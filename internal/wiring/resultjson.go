@@ -64,10 +64,14 @@ type ResultJSON struct {
 	ReaderCalls     *int `json:"reader_calls,omitempty"`
 	ReaderFallbacks *int `json:"reader_fallbacks,omitempty"`
 	ReadRawCalls    *int `json:"read_raw_calls,omitempty"`
-	// ReaderLastDecision is the eligibility-gate outcome of the last gate
-	// check ("fired" or the rejection reason; see App.ReaderLastDecision).
-	// Omitted when no check ran — the A/B harness surfaces it so a silent
-	// reader_calls:0 names the gate that refused.
+	// BudgetUSD is the per-run spending ceiling (--budget). BudgetExhausted
+	// is true when the run stopped because it breached that ceiling.
+	// Omitted when no budget was set — the A/B harness classifies
+	// budget_stopped from these (a run far below its cap must never be
+	// counted as budget-stopped).
+	BudgetUSD       *float64 `json:"budget_usd,omitempty"`
+	BudgetExhausted *bool    `json:"budget_exhausted,omitempty"`
+
 	ReaderLastDecision *string `json:"reader_last_decision,omitempty"`
 	// ReaderRawBytes/ReaderDigestBytes: cumulative raw/digest byte
 	// counts of condensed results (0 when the reader never fired).
@@ -121,6 +125,14 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 	}
 	if app != nil && app.Client != nil {
 		res.Model = app.Client.Model
+		// Budget: report the cap and whether the run breached it (the
+		// harness classifies budget_stopped from these; nil when unset).
+		if app.BudgetUSD > 0 {
+			b := app.BudgetUSD
+			res.BudgetUSD = &b
+			be := app.BudgetExhausted()
+			res.BudgetExhausted = &be
+		}
 		// Tokens, cost stay null when the run made no model call, so the
 		// caller can distinguish "not observed" from a true 0 (unpriced
 		// model or zero-cost backend). The sum over rows is the
