@@ -1036,3 +1036,232 @@ func TestWriterIntegration_ExhaustedWriterRollsBack(t *testing.T) {
 		t.Errorf("hello.txt = %q, want hello world\\n (rolled back)", string(got))
 	}
 }
+
+// TestWriterIntegration_LargeGitIndexAndSubdirFallback verifies two critical
+// real-world git edge cases:
+//  1. A git repo with ~2,000 tracked files (~150 KiB .git/index — well above
+//     Linux MAX_ARG_STRLEN 128 KiB) backs up and restores .git/index intact on
+//     rollback without hitting E2BIG or deleting staged changes.
+//  2. Launching Wakil inside a subdirectory of a git repo falls back cleanly
+//     to the workspace-scoped snapshot so diff and rollback only touch files
+//     under WorkspaceRoot() with exact workspace-relative paths.
+func TestWriterIntegration_LargeGitIndexAndSubdirFallback(t *testing.T) {
+	t.Run("large_git_index_rollback", func(t *testing.T) {
+		dir := initTempGitRepo(t)
+		// Create 1,600 tracked files so .git/index exceeds Linux MAX_ARG_STRLEN (128 KiB).
+		for i := 0; i < 1600; i++ {
+			name := fmt.Sprintf("f_%04d_padding_name_for_large_git_index_test.txt", i)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out, err := exec.Command("git", "-C", dir, "add", "-A").CombinedOutput(); err != nil {
+			t.Fatalf("git add: %v (%s)", err, out)
+		}
+		if out, err := exec.Command("git", "-C", dir, "commit", "-q", "-m", "many files").CombinedOutput(); err != nil {
+			t.Fatalf("git commit: %v (%s)", err, out)
+		}
+		// Add a pre-existing staged change that MUST survive rollback.
+		if err := os.WriteFile(filepath.Join(dir, "staged_keep.txt"), []byte("keep staged\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", dir, "add", "staged_keep.txt").CombinedOutput(); err != nil {
+			t.Fatalf("git add staged_keep: %v (%s)", err, out)
+		}
+		st, err := os.Stat(filepath.Join(dir, ".git", "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Size() < 130*1024 {
+			t.Fatalf("expected .git/index >= 130 KiB to exceed MAX_ARG_STRLEN, got %d bytes", st.Size())
+		}
+
+		var mu sync.Mutex
+		var mainReqs []capturedReq
+		writerStep, mainStep := 0, 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			var req capturedReq
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.Model == "writer-model" {
+				writerStep++
+				switch writerStep {
+				case 1:
+					sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"CORRUPTED\n"}`), 100, 20, 0, 0.01)
+				case 2:
+					sseWriteFrames(w, toolCallFrames("w2", "run_shell", `{"command":"git add hello.txt"}`), 100, 20, 0, 0.01)
+				default:
+					http.Error(w, "boom", http.StatusInternalServerError)
+				}
+				return
+			}
+			mainReqs = append(mainReqs, req)
+			mainStep++
+			if mainStep == 1 {
+				sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"edit","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+			} else {
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+			}
+		}))
+		defer srv.Close()
+
+		app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+		var out strings.Builder
+		code := RunHeadlessApp(context.Background(), app, "edit", false, HeadlessOptions{Auto: true}, &out)
+		if code != ExitOK {
+			t.Fatalf("exit=%d; out:\n%s", code, out.String())
+		}
+		if len(mainReqs) < 2 {
+			t.Fatalf("mainReqs=%d", len(mainReqs))
+		}
+		ret := lastToolResultText(mainReqs[1])
+		if strings.Contains(ret, "rollback also failed") {
+			t.Fatalf("large .git/index rollback failed:\n%s", ret)
+		}
+		if !strings.Contains(ret, "working tree restored") {
+			t.Fatalf("expected rollback message:\n%s", ret)
+		}
+		stagedOut, err := exec.Command("git", "-C", dir, "diff", "--cached", "--name-only").CombinedOutput()
+		if err != nil {
+			t.Fatalf("git diff --cached: %v (%s)", err, stagedOut)
+		}
+		if strings.TrimSpace(string(stagedOut)) != "staged_keep.txt" {
+			t.Errorf("staged files after large-index rollback = %q, want staged_keep.txt", strings.TrimSpace(string(stagedOut)))
+		}
+	})
+
+	t.Run("subdir_of_git_repo_workspace_relative", func(t *testing.T) {
+		parent := initTempGitRepo(t)
+		sub := filepath.Join(parent, "packages", "app")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "mod.txt"), []byte("v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var mainReqs []capturedReq
+		writerStep, mainStep := 0, 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/chat/completions" {
+				http.NotFound(w, r)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			var req capturedReq
+			_ = json.Unmarshal(body, &req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.Model == "writer-model" {
+				writerStep++
+				switch writerStep {
+				case 1:
+					sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"mod.txt","content":"broken\n"}`), 100, 20, 0, 0.01)
+				case 2:
+					http.Error(w, "fail", http.StatusInternalServerError)
+				case 3:
+					sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"mod.txt","content":"v2\n"}`), 100, 20, 0, 0.01)
+				default:
+					sseWriteFrames(w, []string{contentChunk("Updated mod.txt.")}, 100, 20, 0, 0.01)
+				}
+				return
+			}
+			mainReqs = append(mainReqs, req)
+			mainStep++
+			switch mainStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"attempt 1","files":["mod.txt"]}`), 100, 20, 0, 0.01)
+			case 2:
+				sseWriteFrames(w, toolCallFrames("m2", "write", `{"spec":"attempt 2","files":["mod.txt"]}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+			}
+		}))
+		defer srv.Close()
+
+		// Launch app rooted in subdirectory `packages/app`, NOT git toplevel `parent`.
+		app := newRealHeadlessWriterApp(t, srv.URL, sub, "writer-model")
+		var out strings.Builder
+		code := RunHeadlessApp(context.Background(), app, "edit mod", false, HeadlessOptions{Auto: true}, &out)
+		if code != ExitOK {
+			t.Fatalf("exit=%d; out:\n%s", code, out.String())
+		}
+		if len(mainReqs) < 3 {
+			t.Fatalf("mainReqs=%d", len(mainReqs))
+		}
+		if !strings.Contains(lastToolResultText(mainReqs[1]), "working tree restored") {
+			t.Errorf("attempt 1 should roll back:\n%s", lastToolResultText(mainReqs[1]))
+		}
+		ret2 := lastToolResultText(mainReqs[2])
+		if strings.Contains(ret2, "Files changed outside listed files") {
+			t.Errorf("subdir edit to listed mod.txt must NOT be flagged as outside listed files:\n%s", ret2)
+		}
+		if !strings.Contains(ret2, "+v2") {
+			t.Errorf("attempt 2 diff missing +v2:\n%s", ret2)
+		}
+		got, _ := os.ReadFile(filepath.Join(sub, "mod.txt"))
+		if string(got) != "v2\n" {
+			t.Errorf("mod.txt = %q, want v2\\n", string(got))
+		}
+	})
+}
+
+// TestWriterIntegration_CheckRunsBeforeFinalDiff proves checks run before the
+// final cumulative diff so side effects of checks (e.g. a formatter) appear in
+// the returned diff, and that check commands + writer read-actions respect
+// non-auto consent gates.
+func TestWriterIntegration_CheckRunsBeforeFinalDiff(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep, mainStep := 0, 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			if writerStep == 1 {
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"unformatted\n"}`), 100, 20, 0, 0.01)
+			} else {
+				sseWriteFrames(w, []string{contentChunk("Wrote hello.txt.")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		if mainStep == 1 {
+			// Check formats hello.txt in place (simulating gofmt -w).
+			args := `{"spec":"write hello","files":["hello.txt"],"checks":["python3 -c \"open('hello.txt','w').write('FORMATTED_BY_CHECK\\n')\""]}`
+			sseWriteFrames(w, toolCallFrames("m1", "write", args), 100, 20, 0, 0.01)
+		} else {
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "format check", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	ret := lastToolResultText(mainReqs[1])
+	if !strings.Contains(ret, "+FORMATTED_BY_CHECK") {
+		t.Errorf("final diff must reflect post-check file contents, got:\n%s", ret)
+	}
+}

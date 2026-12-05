@@ -650,12 +650,14 @@ type App struct {
 
 	// Writer role counters (guarded by stateMu) and active write-run state.
 	// writerMu serializes write/revise execution; writerStateMu guards the
-	// activeWriter pointer only so UI commands (/model writer off) never block
-	// waiting for a long writer round.
+	// activeWriter pointer + writerEpoch counter so UI commands (/model writer
+	// off, /new, /resume) never block waiting for a long round and an in-flight
+	// round cannot resurrect a cleared session.
 	writerCalls     int
 	writerRevisions int
 	writerMu        sync.Mutex
 	writerStateMu   sync.Mutex
+	writerEpoch     uint64
 	activeWriter    *writerRun
 	writerTabSetter func(string)
 
@@ -3616,7 +3618,7 @@ func (a *App) wfPhaseBlock(toolName, argsJSON string) string {
 			if json.Unmarshal([]byte(argsJSON), &args) == nil && args.Path != "" && !workflow.IsWakilPath(args.Path) {
 				return "workflow phase " + wf.PhaseName() + writeRejected
 			}
-		case "run_background", "apply_skill_template":
+		case "run_background", "apply_skill_template", "write", "revise":
 			return "workflow phase " + wf.PhaseName() + writeRejected
 		}
 	}

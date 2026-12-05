@@ -128,7 +128,7 @@ func writerToolDefs() []proxy.Tool {
 					"items":       map[string]interface{}{"type": "string"},
 					"description": "Optional shell commands that must pass after the writer finishes.",
 				},
-			}, "spec", "files"),
+			}, "spec"),
 		}},
 		{Type: "function", Function: proxy.ToolFunction{
 			Name: "revise",
@@ -187,43 +187,78 @@ type writerCheckResult struct {
 //  2. roll back completely on backend error, timeout, exhaustion, or empty result.
 type workspaceSnapshot struct {
 	isGit    bool
-	repoRoot string
+	repoRoot string // git toplevel (equals workRoot when git path is used)
 	gitDir   string
 	treeOID  string // git write-tree OID from a temp index (never touches real index/HEAD)
-	// Exact backup of .git/index and .git/HEAD (plus resolved branch ref if
-	// symbolic) so a writer that ran git add/commit/reset via run_shell is also
-	// undone on rollback.
-	hadIndex   bool
-	indexBytes []byte
-	headRaw    []byte
-	headSymRef string // e.g. "refs/heads/main" if HEAD is symbolic
-	headRefHad bool
-	headRefRaw []byte
+	// Exact backup of .git/index, HEAD, symbolic branch ref, and packed-refs as
+	// sandbox-local temp files (copied via `cp -p` so arbitrarily large indexes
+	// never traverse RunShell stdout or argv).
+	hadIndex        bool
+	indexBackupPath string
+	headBackupPath  string
+	headSymRef      string // e.g. "refs/heads/main" if HEAD is symbolic
+	headRefHad      bool
+	headRefBackup   string
+	packedHad       bool
+	packedBackup    string
 	// Non-git fallback: bounded executor-backed file map.
 	rootDir string
 	files   map[string][]byte
 }
 
-// resetWriterRun clears any active writer run (called on /new, /resume,
-// /model writer off, /model writer <new>). Non-blocking with respect to an
-// in-flight writer round: only activeWriterMu protects the pointer; the long
-// round itself is serialized by writerExecMu (never held by UI commands).
+// cleanupSnapshot removes any sandbox temp backup files attached to snap.
+func cleanupSnapshot(a *App, snap *workspaceSnapshot) {
+	if snap == nil || a == nil || a.Exec == nil {
+		return
+	}
+	var toRemove []string
+	for _, p := range []string{snap.indexBackupPath, snap.headBackupPath, snap.headRefBackup, snap.packedBackup} {
+		if p != "" {
+			toRemove = append(toRemove, shellQuote(p))
+		}
+	}
+	if len(toRemove) == 0 {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = a.Exec.RunShell(cctx, "rm -f "+strings.Join(toRemove, " "))
+}
+
+// resetWriterRun clears any active writer run and advances writerEpoch so an
+// in-flight handleWrite/handleRevise cannot resurrect a cleared session when
+// it finishes. Non-blocking with respect to writerMu (safe from UI commands).
 func (a *App) resetWriterRun() {
 	a.writerStateMu.Lock()
+	old := a.activeWriter
 	a.activeWriter = nil
+	a.writerEpoch++
 	a.writerStateMu.Unlock()
+	if old != nil {
+		cleanupSnapshot(a, old.baseSnap)
+	}
 }
 
-func (a *App) getActiveWriter() *writerRun {
+func (a *App) currentWriterEpoch() uint64 {
 	a.writerStateMu.Lock()
 	defer a.writerStateMu.Unlock()
-	return a.activeWriter
+	return a.writerEpoch
 }
 
-func (a *App) setActiveWriter(run *writerRun) {
+func (a *App) getActiveWriter() (*writerRun, uint64) {
 	a.writerStateMu.Lock()
+	defer a.writerStateMu.Unlock()
+	return a.activeWriter, a.writerEpoch
+}
+
+func (a *App) installActiveWriter(run *writerRun, expectedEpoch uint64) bool {
+	a.writerStateMu.Lock()
+	defer a.writerStateMu.Unlock()
+	if a.writerEpoch != expectedEpoch {
+		return false
+	}
 	a.activeWriter = run
-	a.writerStateMu.Unlock()
+	return true
 }
 
 // writerActive reports whether the writer role is currently enabled on this
@@ -263,8 +298,10 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	defer a.writerMu.Unlock()
 
 	// Clear any prior active run immediately so a failed new write() never
-	// leaves an earlier run silently revisable.
-	a.setActiveWriter(nil)
+	// leaves an earlier run silently revisable; capture epoch after reset so
+	// a concurrent /model writer off or /new prevents resurrecting this run.
+	a.resetWriterRun()
+	startEpoch := a.currentWriterEpoch()
 
 	// External-backend egress consent check (same gate as subagents).
 	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy {
@@ -301,6 +338,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 
 	if roundErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
+		cleanupSnapshot(a, baseSnap)
 		a.emitWriterDone(runID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
 			return fmt.Sprintf("ERROR: writer failed (%v); WARNING: workspace rollback also failed (%v)", roundErr, restoreErr)
@@ -308,12 +346,21 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: writer failed (%v); working tree restored to pre-call state", roundErr)
 	}
 
-	// Compute diff first so we can apply the true empty-result rule: empty note
-	// with real file changes is valid; empty note AND empty diff is an empty
-	// result (failure → rollback).
-	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
-	if diffErr == nil && strings.TrimSpace(diff) == "" && strings.TrimSpace(note) == "" {
+	// Verify writer produced either file edits or a note before running checks,
+	// failing closed if diffing itself errors.
+	preCheckDiff, _, preDiffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	if preDiffErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
+		cleanupSnapshot(a, baseSnap)
+		a.emitWriterDone(runID, writerCost, nil, preDiffErr.Error())
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer diff failed (%v); WARNING: workspace rollback also failed (%v)", preDiffErr, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer diff failed (%v); working tree restored to pre-call state", preDiffErr)
+	}
+	if strings.TrimSpace(preCheckDiff) == "" && strings.TrimSpace(note) == "" {
+		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
+		cleanupSnapshot(a, baseSnap)
 		errMsg := "writer returned an empty result"
 		a.emitWriterDone(runID, writerCost, nil, errMsg)
 		if restoreErr != nil {
@@ -321,12 +368,21 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		}
 		return fmt.Sprintf("ERROR: writer failed (%s); working tree restored to pre-call state", errMsg)
 	}
-	if diffErr != nil {
-		diff = fmt.Sprintf("(diff unavailable: %v)", diffErr)
-	}
 
-	// Run requested checks against the updated workspace (gated through a.Confirm).
+	// Run requested checks against the updated workspace (gated through a.Confirm),
+	// THEN compute the final cumulative diff so any formatting/codegen check
+	// changes are reflected in the returned diff and changed-file list.
 	checks := a.runWriterChecks(ctx, args.Checks, runID)
+	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	if diffErr != nil {
+		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
+		cleanupSnapshot(a, baseSnap)
+		a.emitWriterDone(runID, writerCost, nil, diffErr.Error())
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer post-check diff failed (%v); WARNING: workspace rollback also failed (%v)", diffErr, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer post-check diff failed (%v); working tree restored to pre-call state", diffErr)
+	}
 	outside := filesOutsideListed(changed, listed)
 
 	// Record counters.
@@ -350,7 +406,9 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		lastChanged: changed,
 		lastNote:    note,
 	}
-	a.setActiveWriter(run)
+	if !a.installActiveWriter(run, startEpoch) {
+		cleanupSnapshot(a, baseSnap)
+	}
 
 	a.emitWriterActivitySummary(runID, changed, checks)
 	a.emitWriterDone(runID, writerCost, changed, "")
@@ -381,7 +439,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
 
-	run := a.getActiveWriter()
+	run, _ := a.getActiveWriter()
 	if run == nil || run.child == nil {
 		return "ERROR: no active write run to revise — call write(spec, files, checks) first"
 	}
@@ -397,6 +455,11 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return fmt.Sprintf("ERROR: failed to snapshot workspace before revise: %v", err)
 	}
+	defer cleanupSnapshot(a, preRoundSnap)
+
+	// Re-sync consent from parent before every revise round so tightened
+	// permissions take effect immediately.
+	run.child.SetConsent(a.Consent())
 
 	// Deep-clone child conversation before the revise round so compaction
 	// cannot defeat rollback; on failure we restore the cloned slice and clear
@@ -435,10 +498,18 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: writer revise failed (%v); working tree restored to pre-call state", roundErr)
 	}
 
-	// Check empty result relative to preRoundSnap (did this revise produce
-	// either a note or a workspace change?).
+	// Check empty result relative to preRoundSnap (fail closed on diff error).
 	roundDiff, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
-	if roundDiffErr == nil && strings.TrimSpace(roundDiff) == "" && strings.TrimSpace(note) == "" {
+	if roundDiffErr != nil {
+		rollbackChildConv(run.child, prevConv)
+		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
+		a.emitWriterDone(revTabID, writerCost, nil, roundDiffErr.Error())
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer revise diff failed (%v); WARNING: workspace rollback also failed (%v)", roundDiffErr, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer revise diff failed (%v); working tree restored to pre-call state", roundDiffErr)
+	}
+	if strings.TrimSpace(roundDiff) == "" && strings.TrimSpace(note) == "" {
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
 		errMsg := "writer returned an empty result"
@@ -449,11 +520,19 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: writer revise failed (%s); working tree restored to pre-call state", errMsg)
 	}
 
+	// Run checks FIRST, then compute cumulative diff so check side effects
+	// (e.g. gofmt -w) appear in the returned diff and changed-file list.
+	checks := a.runWriterChecks(ctx, run.checks, revTabID)
 	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
 	if diffErr != nil {
-		diff = fmt.Sprintf("(diff unavailable: %v)", diffErr)
+		rollbackChildConv(run.child, prevConv)
+		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
+		a.emitWriterDone(revTabID, writerCost, nil, diffErr.Error())
+		if restoreErr != nil {
+			return fmt.Sprintf("ERROR: writer revise post-check diff failed (%v); WARNING: workspace rollback also failed (%v)", diffErr, restoreErr)
+		}
+		return fmt.Sprintf("ERROR: writer revise post-check diff failed (%v); working tree restored to pre-call state", diffErr)
 	}
-	checks := a.runWriterChecks(ctx, run.checks, revTabID)
 	outside := filesOutsideListed(changed, run.listedFiles)
 
 	run.round++
@@ -659,13 +738,11 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 	return child
 }
 
-// writerConfirmer delegates confirmation to the parent's confirmer so session
-// approval rules (/auto, --auto, destructive shell prompts) are never loosened.
+// writerConfirmer delegates EVERY confirmation to the parent's confirmer
+// without any readAction shortcut so session approval rules (/auto, --auto,
+// AllowReads, destructive shell prompts) are never loosened.
 func (a *App) writerConfirmer() Confirmer {
 	return func(toolName, summary, reason string, readAction bool) bool {
-		if readAction {
-			return true
-		}
 		if a.Confirm != nil {
 			return a.Confirm(toolName, summary, reason, readAction)
 		}
@@ -1035,26 +1112,94 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 
 // --- Workspace snapshot, diff, and rollback (git + non-git) ---
 
-func isWorkspaceGitRepo(ctx context.Context, a *App) bool {
+// isWorkspaceGitToplevel reports whether a.Exec.WorkspaceRoot() is the toplevel
+// directory of a git repository. When Wakil is launched inside a subdirectory
+// of a larger git repo (e.g. a monorepo package), git paths are relative to the
+// ancestor toplevel rather than WorkspaceRoot(), so we fall back cleanly to the
+// bounded non-git workspace snapshot instead of misjoining paths or touching
+// files outside the workspace.
+func isWorkspaceGitToplevel(ctx context.Context, a *App) bool {
 	if a.Exec == nil {
 		return false
 	}
-	out, err := a.Exec.RunShell(ctx, gitBaseEnv()+"git "+gitBaseArgs()+" rev-parse --is-inside-work-tree 2>/dev/null")
-	return err == nil && strings.TrimSpace(out) == "true"
+	ws := a.Exec.WorkspaceRoot()
+	out, err := a.Exec.RunShell(ctx, fmt.Sprintf("%sgit -C %s %s rev-parse --show-toplevel 2>/dev/null",
+		gitBaseEnv(), shellQuote(ws), gitBaseArgs()))
+	if err != nil {
+		return false
+	}
+	top := filepath.Clean(strings.TrimSpace(out))
+	if top == "" {
+		return false
+	}
+	// Resolve symlinks inside the sandbox to compare canonical paths (e.g. /tmp vs /private/tmp).
+	cmpCmd := fmt.Sprintf("p1=$(cd %s 2>/dev/null && pwd -P); p2=$(cd %s 2>/dev/null && pwd -P); [ -n \"$p1\" ] && [ \"$p1\" = \"$p2\" ]",
+		shellQuote(top), shellQuote(ws))
+	_, cmpErr := a.Exec.RunShell(ctx, cmpCmd)
+	return cmpErr == nil
 }
 
 func captureWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
-	if isWorkspaceGitRepo(ctx, a) {
+	if isWorkspaceGitToplevel(ctx, a) {
 		return captureGitTreeSnapshot(ctx, a)
 	}
 	return captureFSWorkspaceSnapshot(ctx, a)
 }
 
+// sandboxTempDir returns a temp dir accessible inside a.Exec (sandbox /tmp for
+// docker/hisn, host os.TempDir() for direct).
+func writerSandboxTempDir(a *App) string {
+	if isDockerExecutor(a.Exec) {
+		return sandboxTmp(a.Exec)
+	}
+	return os.TempDir()
+}
+
+// backupSandboxFile copies src to a new sandbox-local temp file via `cp -p` so
+// arbitrarily large files (such as a multi-MiB .git/index) never traverse
+// RunShell stdout or argv. Returns (backupPath, existed, err). Errors are never
+// swallowed — a failed copy returns a non-nil error so rollback never mistakes
+// a capture failure for a missing file.
+func backupSandboxFile(ctx context.Context, a *App, src, label string) (string, bool, error) {
+	dst := filepath.Join(writerSandboxTempDir(a), fmt.Sprintf("wakil-writer-%s-%s", label, shortRandomHex(6)))
+	// Distinguish "absent" cleanly from "exists but copy failed".
+	cmd := fmt.Sprintf("if [ -f %s ]; then cp -p %s %s && printf '__COPIED__'; else printf '__MISSING__'; fi",
+		shellQuote(src), shellQuote(src), shellQuote(dst))
+	out, err := a.Exec.RunShell(ctx, cmd)
+	if err != nil {
+		_, _ = a.Exec.RunShell(context.Background(), "rm -f "+shellQuote(dst))
+		return "", false, fmt.Errorf("backup %s: %v (%s)", label, err, strings.TrimSpace(out))
+	}
+	switch strings.TrimSpace(out) {
+	case "__COPIED__":
+		return dst, true, nil
+	case "__MISSING__":
+		return "", false, nil
+	default:
+		_, _ = a.Exec.RunShell(context.Background(), "rm -f "+shellQuote(dst))
+		return "", false, fmt.Errorf("backup %s: unexpected status %q", label, strings.TrimSpace(out))
+	}
+}
+
+// restoreSandboxFileFromBackup restores dst from backupPath only if dst is
+// missing or differs from backupPath (`cmp -s`), avoiding unnecessary writes.
+func restoreSandboxFileFromBackup(ctx context.Context, a *App, dst, backupPath string) error {
+	dir := filepath.Dir(dst)
+	cmd := fmt.Sprintf("if [ ! -f %s ] || ! cmp -s %s %s; then mkdir -p %s && cp -p %s %s; fi",
+		shellQuote(dst), shellQuote(backupPath), shellQuote(dst),
+		shellQuote(dir), shellQuote(backupPath), shellQuote(dst))
+	out, err := a.Exec.RunShell(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("restore %s: %v (%s)", dst, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
 // captureGitTreeSnapshot stages the current working tree (tracked + untracked
 // non-ignored files) into a temporary git index file and writes a tree OID,
-// AND backs up the real .git/index and HEAD (plus symbolic branch ref) so
-// rollback undoes both working-tree and git-index/HEAD mutations without ever
-// touching the real index during capture.
+// AND backs up the real .git/index, HEAD, symbolic branch ref, and packed-refs
+// via sandbox-local `cp -p` files so rollback undoes both working-tree and
+// git-index/HEAD mutations regardless of index size.
 func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
 	repoRoot := a.Exec.WorkspaceRoot()
 	gitDirOut, err := a.Exec.RunShell(ctx, fmt.Sprintf("%sgit -C %s %s rev-parse --absolute-git-dir",
@@ -1093,26 +1238,53 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 		treeOID:  treeOID,
 	}
 
-	// Backup real .git/index and .git/HEAD (and symbolic ref target if any)
-	// via the executor so docker/hisn/direct all work identically.
-	if b, ok, err := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, "index")); err == nil && ok {
-		snap.hadIndex = true
-		snap.indexBytes = b
+	// Backup real .git/index, HEAD, symbolic branch ref, and packed-refs via
+	// sandbox-local `cp -p`. Any backup error is fatal (fail closed — never
+	// proceed with hadIndex=false on a failed backup).
+	idxBackup, hadIdx, err := backupSandboxFile(ctx, a, filepath.Join(gitDir, "index"), "idx")
+	if err != nil {
+		cleanupSnapshot(a, snap)
+		return nil, err
 	}
-	if b, ok, err := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, "HEAD")); err == nil && ok {
-		snap.headRaw = b
-		headStr := strings.TrimSpace(string(b))
+	snap.hadIndex = hadIdx
+	snap.indexBackupPath = idxBackup
+
+	headBackup, hadHead, err := backupSandboxFile(ctx, a, filepath.Join(gitDir, "HEAD"), "head")
+	if err != nil {
+		cleanupSnapshot(a, snap)
+		return nil, err
+	}
+	if hadHead {
+		snap.headBackupPath = headBackup
+		headBytes, _, rerr := readSandboxFileChunked(ctx, a, headBackup, 4096)
+		if rerr != nil {
+			cleanupSnapshot(a, snap)
+			return nil, fmt.Errorf("read HEAD backup: %w", rerr)
+		}
+		headStr := strings.TrimSpace(string(headBytes))
 		if strings.HasPrefix(headStr, "ref: ") {
 			refName := strings.TrimSpace(strings.TrimPrefix(headStr, "ref: "))
 			if refName != "" && !strings.Contains(refName, "..") {
 				snap.headSymRef = refName
-				if rb, rok, rerr := readSandboxFileBase64(ctx, a, filepath.Join(gitDir, filepath.FromSlash(refName))); rerr == nil && rok {
-					snap.headRefHad = true
-					snap.headRefRaw = rb
+				refBackup, hadRef, err := backupSandboxFile(ctx, a, filepath.Join(gitDir, filepath.FromSlash(refName)), "ref")
+				if err != nil {
+					cleanupSnapshot(a, snap)
+					return nil, err
 				}
+				snap.headRefHad = hadRef
+				snap.headRefBackup = refBackup
 			}
 		}
 	}
+
+	packedBackup, hadPacked, err := backupSandboxFile(ctx, a, filepath.Join(gitDir, "packed-refs"), "packed")
+	if err != nil {
+		cleanupSnapshot(a, snap)
+		return nil, err
+	}
+	snap.packedHad = hadPacked
+	snap.packedBackup = packedBackup
+
 	return snap, nil
 }
 
@@ -1144,8 +1316,8 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		return "", nil, fmt.Errorf("git add -A (diff): %v (%s)", err, strings.TrimSpace(out))
 	}
 
-	// Changed file names using -z (base64-encoded so NUL bytes survive
-	// RunShell cleanly regardless of executor quoting/trimming).
+	// Changed file names using -z written to a temp file and read in chunks so
+	// large file lists never hit ShellOutputCap.
 	changed, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "")
 	if err != nil {
 		return "", nil, fmt.Errorf("git diff --name-only -z: %w", err)
@@ -1153,8 +1325,9 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 	sort.Strings(changed)
 
 	// Unified diff with --no-ext-diff --no-textconv --no-renames written to a
-	// temp file inside the sandbox and read back via executor so ShellOutputCap
-	// cannot silently drop bytes on large diffs.
+	// temp file inside the sandbox and read back in chunks strictly below
+	// DefaultShellOutputCap so large diffs up to 4 MiB never get truncated by
+	// RunShell before spilling to toolcache.
 	diffTmp := tmpIdx + ".diff"
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1167,11 +1340,8 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 	if out, err := a.Exec.RunShell(ctx, diffCmd); err != nil {
 		return "", changed, fmt.Errorf("git diff: %v (%s)", err, strings.TrimSpace(out))
 	}
-	// Read up to 4 MiB of the diff (well above the 256 KiB inline cap so the
-	// toolcache spill gets the full diff for realistic edits without unbounded
-	// memory allocation).
 	const maxReadDiff = 4 * 1024 * 1024
-	diffBytes, ok, rerr := readSandboxFileBase64Bounded(ctx, a, diffTmp, maxReadDiff)
+	diffBytes, ok, rerr := readSandboxFileChunked(ctx, a, diffTmp, maxReadDiff)
 	if rerr != nil || !ok {
 		return "", changed, fmt.Errorf("read diff file: %v", rerr)
 	}
@@ -1179,28 +1349,32 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 }
 
 // gitDiffNamesZ runs `git diff --cached --no-renames --name-only -z` (with an
-// optional --diff-filter) and base64-decodes the NUL-delimited path list so
-// filenames with spaces, quotes, newlines, or non-ASCII bytes are handled
-// losslessly.
+// optional --diff-filter) into a temp file and reads it via chunked transfer so
+// arbitrarily many filenames with spaces, quotes, newlines, or non-ASCII bytes
+// are handled losslessly without hitting ShellOutputCap.
 func gitDiffNamesZ(ctx context.Context, a *App, tmpIdx, repoRoot, treeOID, diffFilter string) ([]string, error) {
 	filterArg := ""
 	if diffFilter != "" {
 		filterArg = " --diff-filter=" + diffFilter
 	}
-	cmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s -c core.quotePath=false diff --cached --no-renames%s --name-only -z %s | base64 | tr -d '\\r\\n'",
-		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(repoRoot), gitBaseArgs(), filterArg, shellQuote(treeOID),
+	namesTmp := tmpIdx + ".names"
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = a.Exec.RunShell(cctx, "rm -f "+shellQuote(namesTmp))
+	}()
+	cmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s -c core.quotePath=false diff --cached --no-renames%s --name-only -z %s > %s",
+		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(repoRoot), gitBaseArgs(), filterArg, shellQuote(treeOID), shellQuote(namesTmp),
 	)
-	b64Out, err := a.Exec.RunShell(ctx, cmd)
-	if err != nil {
-		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(b64Out))
+	if out, err := a.Exec.RunShell(ctx, cmd); err != nil {
+		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(out))
 	}
-	b64Out = strings.TrimSpace(b64Out)
-	if b64Out == "" {
+	raw, ok, err := readSandboxFileChunked(ctx, a, namesTmp, 4*1024*1024)
+	if err != nil {
+		return nil, fmt.Errorf("read name-only -z: %w", err)
+	}
+	if !ok || len(raw) == 0 {
 		return nil, nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64Out)
-	if err != nil {
-		return nil, fmt.Errorf("decode name-only -z: %w", err)
 	}
 	var paths []string
 	for _, entry := range bytes.Split(raw, []byte{0}) {
@@ -1229,8 +1403,9 @@ func restoreWorkspaceSnapshotDetached(a *App, snap *workspaceSnapshot) error {
 
 // restoreGitTreeSnapshot restores ONLY files that differ between snap.treeOID
 // and the current working tree, removes newly created files and empty parent
-// directories, and restores the backed-up .git/index and HEAD/ref so real
-// staged state is preserved even if the writer ran git add/commit/reset.
+// directories, and restores the backed-up .git/index, HEAD, symbolic ref, and
+// packed-refs (only if altered) so real staged state is preserved even if the
+// writer ran git add/commit/reset.
 func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
 	tmpIdx, cleanup, err := makeTempIndexPath(ctx, a)
 	if err != nil {
@@ -1279,14 +1454,14 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 	}
 
 	// 3. Find modified/deleted/type-changed paths (--no-renames --diff-filter=MDT -z)
-	// and checkout ONLY those paths from snap.treeOID via the temp index (avoids
-	// rewriting mtimes repo-wide and keeps rollback fast on large repos).
+	// and checkout ONLY those paths from snap.treeOID via the temp index,
+	// chunked well below Linux MAX_ARG_STRLEN (128 KiB) so large deltas never
+	// hit E2BIG.
 	restorePaths, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "MDT")
 	if err != nil {
 		return fmt.Errorf("rollback list modified/deleted: %w", err)
 	}
 	if len(restorePaths) > 0 {
-		// Read snap.treeOID into temp index first.
 		readTreeCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s read-tree %s",
 			gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
 		)
@@ -1299,46 +1474,71 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 			_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi",
 				shellQuote(full), shellQuote(full), shellQuote(full)))
 		}
-		// Checkout changed paths in batches via --stdin -z using base64 payload.
-		var nulBuf bytes.Buffer
-		for _, rel := range restorePaths {
-			nulBuf.WriteString(rel)
-			nulBuf.WriteByte(0)
+		// Chunk NUL-delimited path batches so base64 payload stays <= 32 KiB per argv.
+		const maxChunkRaw = 24 * 1024
+		var batch bytes.Buffer
+		flushBatch := func() error {
+			if batch.Len() == 0 {
+				return nil
+			}
+			b64 := base64.StdEncoding.EncodeToString(batch.Bytes())
+			batch.Reset()
+			coCmd := fmt.Sprintf("printf '%%s' %s | base64 -d | %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -f -z --stdin",
+				shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
+			)
+			if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
+				return fmt.Errorf("rollback checkout-index: %v (%s)", err, strings.TrimSpace(out))
+			}
+			return nil
 		}
-		b64 := base64.StdEncoding.EncodeToString(nulBuf.Bytes())
-		coCmd := fmt.Sprintf("printf '%%s' %s | base64 -d | %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -f -z --stdin",
-			shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
-		)
-		if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
-			return fmt.Errorf("rollback checkout-index: %v (%s)", err, strings.TrimSpace(out))
+		for _, rel := range restorePaths {
+			if batch.Len() > 0 && batch.Len()+len(rel)+1 > maxChunkRaw {
+				if err := flushBatch(); err != nil {
+					return err
+				}
+			}
+			batch.WriteString(rel)
+			batch.WriteByte(0)
+		}
+		if err := flushBatch(); err != nil {
+			return err
 		}
 	}
 
-	// 4. Restore the real .git/index and HEAD (+ symbolic ref target) so any
-	// git add/commit/reset run by the writer is also reverted.
+	// 4. Restore real .git/index, HEAD, symbolic branch ref, and packed-refs
+	// from sandbox-local backup files (only when changed, via `cp -p` — never
+	// passing index bytes through argv or RunShell stdout).
 	if snap.gitDir != "" {
 		idxPath := filepath.Join(snap.gitDir, "index")
-		if snap.hadIndex {
-			if err := writeSandboxFileBase64(ctx, a, idxPath, snap.indexBytes); err != nil {
+		if snap.hadIndex && snap.indexBackupPath != "" {
+			if err := restoreSandboxFileFromBackup(ctx, a, idxPath, snap.indexBackupPath); err != nil {
 				return fmt.Errorf("rollback restore .git/index: %w", err)
 			}
-		} else {
+		} else if !snap.hadIndex {
 			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(idxPath))
 		}
-		if len(snap.headRaw) > 0 {
-			if err := writeSandboxFileBase64(ctx, a, filepath.Join(snap.gitDir, "HEAD"), snap.headRaw); err != nil {
+		if snap.headBackupPath != "" {
+			if err := restoreSandboxFileFromBackup(ctx, a, filepath.Join(snap.gitDir, "HEAD"), snap.headBackupPath); err != nil {
 				return fmt.Errorf("rollback restore HEAD: %w", err)
 			}
 		}
 		if snap.headSymRef != "" {
 			refPath := filepath.Join(snap.gitDir, filepath.FromSlash(snap.headSymRef))
-			if snap.headRefHad {
-				if err := writeSandboxFileBase64(ctx, a, refPath, snap.headRefRaw); err != nil {
+			if snap.headRefHad && snap.headRefBackup != "" {
+				if err := restoreSandboxFileFromBackup(ctx, a, refPath, snap.headRefBackup); err != nil {
 					return fmt.Errorf("rollback restore %s: %w", snap.headSymRef, err)
 				}
-			} else {
+			} else if !snap.headRefHad {
 				_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(refPath))
 			}
+		}
+		packedPath := filepath.Join(snap.gitDir, "packed-refs")
+		if snap.packedHad && snap.packedBackup != "" {
+			if err := restoreSandboxFileFromBackup(ctx, a, packedPath, snap.packedBackup); err != nil {
+				return fmt.Errorf("rollback restore packed-refs: %w", err)
+			}
+		} else if !snap.packedHad {
+			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(packedPath))
 		}
 	}
 	return nil
@@ -1346,61 +1546,72 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 
 func makeTempIndexPath(ctx context.Context, a *App) (string, func(), error) {
 	name := "wakil-writer-idx-" + shortRandomHex(6)
-	if isDockerExecutor(a.Exec) {
-		p := filepath.Join(sandboxTmp(a.Exec), name)
-		return p, func() {
-			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = a.Exec.RunShell(cctx, "rm -f "+shellQuote(p))
-		}, nil
-	}
-	p := filepath.Join(os.TempDir(), name)
-	return p, func() { _ = os.Remove(p) }, nil
+	p := filepath.Join(writerSandboxTempDir(a), name)
+	return p, func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = a.Exec.RunShell(cctx, "rm -f "+shellQuote(p))
+	}, nil
 }
 
-// readSandboxFileBase64 reads a file inside the executor's filesystem as raw
-// bytes (works identically for direct, docker, and hisn executors).
-func readSandboxFileBase64(ctx context.Context, a *App, path string) ([]byte, bool, error) {
-	return readSandboxFileBase64Bounded(ctx, a, path, 0)
-}
-
-func readSandboxFileBase64Bounded(ctx context.Context, a *App, path string, maxBytes int64) ([]byte, bool, error) {
-	var cmd string
-	if maxBytes > 0 {
-		cmd = fmt.Sprintf("if [ -f %s ]; then head -c %d %s | base64 | tr -d '\\r\\n'; else printf '__MISSING__'; fi",
-			shellQuote(path), maxBytes, shellQuote(path))
-	} else {
-		cmd = fmt.Sprintf("if [ -f %s ]; then base64 %s | tr -d '\\r\\n'; else printf '__MISSING__'; fi",
-			shellQuote(path), shellQuote(path))
-	}
-	out, err := a.Exec.RunShell(ctx, cmd)
+// readSandboxFileChunked reads up to maxBytes of path inside the executor's
+// filesystem in 256 KiB raw chunks (~342 KiB base64 each, strictly below the
+// 1 MiB DefaultShellOutputCap) so large diffs and non-git files never trigger
+// RunShell output truncation. maxBytes <= 0 means unbounded (caller enforces
+// its own cap).
+func readSandboxFileChunked(ctx context.Context, a *App, path string, maxBytes int64) ([]byte, bool, error) {
+	// Check existence and byte size first.
+	statCmd := fmt.Sprintf("if [ -f %s ]; then wc -c < %s; else printf '__MISSING__'; fi",
+		shellQuote(path), shellQuote(path))
+	statOut, err := a.Exec.RunShell(ctx, statCmd)
 	if err != nil {
 		return nil, false, err
 	}
-	trimmed := strings.TrimSpace(out)
+	trimmed := strings.TrimSpace(statOut)
 	if trimmed == "__MISSING__" {
 		return nil, false, nil
 	}
-	if trimmed == "" {
+	var size int64
+	if _, err := fmt.Sscanf(trimmed, "%d", &size); err != nil {
+		return nil, false, fmt.Errorf("parse file size %q: %w", trimmed, err)
+	}
+	if size == 0 {
 		return []byte{}, true, nil
 	}
-	raw, err := base64.StdEncoding.DecodeString(trimmed)
-	if err != nil {
-		return nil, false, err
+	toRead := size
+	if maxBytes > 0 && toRead > maxBytes {
+		toRead = maxBytes
 	}
-	return raw, true, nil
-}
 
-func writeSandboxFileBase64(ctx context.Context, a *App, path string, data []byte) error {
-	b64 := base64.StdEncoding.EncodeToString(data)
-	dir := filepath.Dir(path)
-	cmd := fmt.Sprintf("mkdir -p %s && printf '%%s' %s | base64 -d > %s",
-		shellQuote(dir), shellQuote(b64), shellQuote(path))
-	out, err := a.Exec.RunShell(ctx, cmd)
-	if err != nil {
-		return fmt.Errorf("%v (%s)", err, strings.TrimSpace(out))
+	const chunkBytes int64 = 256 * 1024 // 256 KiB raw -> ~342 KiB base64 (well under 1 MiB ShellOutputCap)
+	var out bytes.Buffer
+	out.Grow(int(toRead))
+	for offset := int64(0); offset < toRead; offset += chunkBytes {
+		n := chunkBytes
+		if offset+n > toRead {
+			n = toRead - offset
+		}
+		// dd with bs=65536 or tail -c +<1-based> | head -c <n> (POSIX).
+		chunkCmd := fmt.Sprintf("tail -c +%d %s | head -c %d | base64 | tr -d '\\r\\n'",
+			offset+1, shellQuote(path), n)
+		b64, err := a.Exec.RunShell(ctx, chunkCmd)
+		if err != nil {
+			return nil, false, err
+		}
+		b64 = strings.TrimSpace(b64)
+		if b64 == "" {
+			break
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, false, err
+		}
+		out.Write(raw)
+		if int64(len(raw)) < n {
+			break
+		}
 	}
-	return nil
+	return out.Bytes(), true, nil
 }
 
 // --- Non-git filesystem snapshot fallback (executor-backed & bounded) ---
@@ -1455,7 +1666,7 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 				return nil, fmt.Errorf("non-git workspace exceeds snapshot byte limit (> %d MiB); initialize git for writer snapshot/rollback", writerFSMaxBytes/(1024*1024))
 			}
 		}
-		data, ok, err := readSandboxFileBase64(ctx, a, full)
+		data, ok, err := readSandboxFileChunked(ctx, a, full, writerFSMaxBytes-totalBytes+1)
 		if err != nil {
 			return nil, fmt.Errorf("non-git snapshot read %s: %w", rel, err)
 		}
