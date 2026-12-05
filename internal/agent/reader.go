@@ -171,15 +171,21 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 	// only those update the recorded decision — a small result's routine
 	// "tool_not_enabled"/"under_threshold" would otherwise drown the
 	// signal for the big result that actually mattered.
-	big := proxy.ApproxTokens(len(result.text)) > int64(a.Cfg.EffectiveReaderThreshold())
+	approx := proxy.ApproxTokens(len(result.text))
+	a.stateMu.RLock()
+	turnTokens := a.readerTurnRawTokens
+	a.stateMu.RUnlock()
+	big := approx > int64(a.Cfg.EffectiveReaderThreshold()) ||
+		(turnTokens > int64(a.Cfg.EffectiveReaderTurnThreshold()) && approx > 2000)
 	rec := func(d string) {
 		if big {
 			a.recordReaderDecision(d)
 		}
 	}
-	if a.IsSubagent {
-		// Subagent children never run the reader (their cfg comes from
-		// DefaultConfig — Roles is not copied; pinned by test).
+	if a.IsSubagent && !a.Cfg.EffectiveReaderSubagents() {
+		// Subagent children run the reader only when
+		// roles.reader.subagents is on (default); their cfg carries the
+		// reader block copied at dispatch (writer stays cleared).
 		rec("subagent")
 		return false
 	}

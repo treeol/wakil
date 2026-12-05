@@ -216,6 +216,8 @@ reference covering every section below.
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |
 | `roles.reader.model` | `""` (off) | Reader role model (0.8.24): when set, large tool results above `roles.reader.threshold_tokens` are condensed by this model (on the active endpoint) before reaching the main model. Session override: `/model reader <model>` \| `off`. Per-role cost split in the session cost display |
 | `roles.reader.threshold_tokens` | `0` (→ `8000`) | Reader trigger in estimated tokens (~4 bytes/token), independent of `tool_result_cap`. `0` = use the default; a threshold without a model stays off. Negative is a load-time error |
+| `roles.reader.turn_threshold_tokens` | `0` (→ `24000`) | Once one turn's eligible raw results total more than this (estimated tokens), further eligible results over 2000 tokens are condensed even if each is under `threshold_tokens` |
+| `roles.reader.subagents` | `true` | Whether the reader gate also applies to tool results inside subagents (costs stay under role `reader`) |
 | `roles.reader.tools` | `["run_shell", "read_file", "search_files"]` | Eligible result sources. An explicit list replaces the defaults; `[]` selects none. See [tool eligibility](roles-reader.md#tool-eligibility) for supported tools and exclusions. |
 | `roles.writer` | *unset* (off) | Writer role block; see [roles-writer.md](roles-writer.md). When `roles.writer.model` is set (or via `/model writer <model>`), main orchestrates and delegates all file edits through `write`/`revise`. Unset = off (byte-identical behavior) |
 | `roles.writer.model` | `""` (off) | Writer role model on the active endpoint. Session override: `/model writer <model>` \| `off` |

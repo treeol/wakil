@@ -323,3 +323,30 @@ func TestRolesConfig_WriterDirectEditMaxLines(t *testing.T) {
 		t.Errorf("negative must be rejected naming direct_edit_max_lines, got %v", err)
 	}
 }
+
+func TestRolesConfig_ReaderTurnThresholdAndSubagents(t *testing.T) {
+	d := DefaultConfig()
+	if got := d.EffectiveReaderTurnThreshold(); got != 24000 {
+		t.Errorf("default turn threshold = %d, want 24000", got)
+	}
+	if !d.EffectiveReaderSubagents() {
+		t.Error("reader subagents must default to true")
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"reader":{"model":"r","turn_threshold_tokens":5000,"subagents":false}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveReaderTurnThreshold(); got != 5000 {
+		t.Errorf("turn threshold = %d, want 5000", got)
+	}
+	if cfg.EffectiveReaderSubagents() {
+		t.Error("subagents:false must be honored")
+	}
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"reader":{"model":"r","turn_threshold_tokens":-1}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err == nil || !strings.Contains(err.Error(), "turn_threshold_tokens") {
+		t.Errorf("negative turn threshold must be rejected, got %v", err)
+	}
+}

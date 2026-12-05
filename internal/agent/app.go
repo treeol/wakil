@@ -694,6 +694,9 @@ type App struct {
 	readerDigestBytes    int64
 	readRawCalls         int
 	readerCallsThisTurn  int
+	// readerTurnRawTokens accumulates estimated tokens of eligible raw
+	// tool results this turn (Block 5 turn threshold).
+	readerTurnRawTokens int64
 	// readerDecision records the gate outcome of the last eligibility
 	// check ("fired" or the rejection reason: "subagent", "disabled",
 	// "no_model", "per_turn_cap", "budget", "tool_not_enabled",
@@ -2803,7 +2806,17 @@ func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res tool
 	// session state; when it returns false we fall through to the exact
 	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
 	// never blocks the turn beyond its timeout and never fails it.
-	if a.readerEligibleCall(tc, res) {
+	// The result that crosses the turn threshold counts toward it but does
+	// not trigger it. Only subsequent eligible results use the lower limit.
+	eligible := a.readerEligibleCall(tc, res)
+	if a.EffectiveReaderModel() != "" && res.ok && a.Cfg.Roles.Reader.ReaderToolEnabled(toolName) &&
+		len(result) <= readerMaxInputChars && !readerFailureShape(result) &&
+		!readerSensitiveContent.MatchString(result) && traceScrubber.Scrub(result) == result {
+		a.stateMu.Lock()
+		a.readerTurnRawTokens += proxy.ApproxTokens(len(result))
+		a.stateMu.Unlock()
+	}
+	if eligible {
 		if text, ok := a.tryReader(ctx, tc, res); ok {
 			return text
 		}

@@ -181,6 +181,7 @@ func (a *App) runSubagentJobs(ctx context.Context, jobs []subagentJob, backend s
 					Result:       rendered,
 					Grounding:    r.Grounding,
 					CostRows:     r.CostRows,
+					ReaderCalls:  r.Summary.ReaderCalls,
 					FilesChanged: r.FilesChanged,
 					CtxSize:      r.CtxSize,
 					UsedBackend:  r.UsedBackend,
@@ -459,6 +460,7 @@ func (a *App) finalizeSubagentBlock(jobs []subagentJob, results []subagentJobRes
 	for k, j := range jobs {
 		r := results[k]
 		subagentCostUSD := foldSubagentCost(a.Costs, r.CostRows)
+		a.addReaderCalls(r.Summary.ReaderCalls)
 		doneErr := subagentDoneErr(r.Summary)
 		a.sendEvent(SubagentDoneMsg{
 			ChatID:       j.ChatID,

@@ -75,6 +75,8 @@
       "endpoint": "",
       "backend": "",
       "threshold_tokens": 0,
+      "turn_threshold_tokens": 0,
+      "subagents": true,
       "tools": ["run_shell", "read_file", "search_files"]
     },
     "writer": {

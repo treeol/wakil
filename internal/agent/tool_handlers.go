@@ -2006,6 +2006,7 @@ func (a *App) handleDispatchSubagent(ctx context.Context, tc proxy.ToolCall) str
 	// dispatchSubagent. The child's fresh CostTracker never touches a.Costs
 	// directly; this is the only place its rows are merged in.
 	subagentCostUSD := foldSubagentCost(a.Costs, costRows)
+	a.addReaderCalls(summary.ReaderCalls)
 	doneErr := subagentDoneErr(summary)
 	a.sendEvent(SubagentDoneMsg{
 		ChatID:       subChatID,

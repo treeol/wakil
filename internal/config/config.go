@@ -256,8 +256,15 @@ type RoleConfig struct {
 	Endpoint        string   `json:"endpoint,omitempty"`
 	Backend         string   `json:"backend,omitempty"`
 	ThresholdTokens int      `json:"threshold_tokens,omitempty"`
-	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
-	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
+	// TurnThresholdTokens: once a turn's eligible raw results exceed
+	// this many estimated tokens in total, further eligible results
+	// over 2000 tokens are condensed even when each is under
+	// ThresholdTokens. 0 = default 24000.
+	TurnThresholdTokens int `json:"turn_threshold_tokens,omitempty"`
+	// Subagents enables the reader gate inside subagents (nil = true).
+	Subagents       *bool `json:"subagents,omitempty"`
+	TimeoutSeconds  int   `json:"timeout_seconds,omitempty"`
+	MaxCallsPerTurn int   `json:"max_calls_per_turn,omitempty"`
 }
 
 // WriterRoleConfig configures the writer role. Model empty = off.
@@ -3987,6 +3994,9 @@ func validateRolesConfig(cfg *Config) error {
 	if r.ThresholdTokens < 0 {
 		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
 	}
+	if r.TurnThresholdTokens < 0 {
+		return fmt.Errorf("roles.reader.turn_threshold_tokens must be >= 0 (got %d)", r.TurnThresholdTokens)
+	}
 	if r.TimeoutSeconds < 0 {
 		return fmt.Errorf("roles.reader.timeout_seconds must be >= 0 (got %d)", r.TimeoutSeconds)
 	}
@@ -4102,6 +4112,24 @@ func (c Config) EffectiveReaderThreshold() int {
 		return DefaultReaderThresholdTokens
 	}
 	return c.Roles.Reader.ThresholdTokens
+}
+
+// EffectiveReaderTurnThreshold returns the per-turn accumulation
+// threshold in tokens, applying the 24000 default when unset (0).
+func (c Config) EffectiveReaderTurnThreshold() int {
+	if c.Roles.Reader.TurnThresholdTokens <= 0 {
+		return 24000
+	}
+	return c.Roles.Reader.TurnThresholdTokens
+}
+
+// EffectiveReaderSubagents reports whether the reader gate applies
+// inside subagents (default true).
+func (c Config) EffectiveReaderSubagents() bool {
+	if c.Roles.Reader.Subagents == nil {
+		return true
+	}
+	return *c.Roles.Reader.Subagents
 }
 
 // EffectiveReaderTimeout returns the reader's per-call timeout, applying

@@ -2378,6 +2378,17 @@ func (a *App) DeclinedCallCount() int {
 
 // ReaderCallCount returns the session-cumulative number of reader calls
 // made (0.8.24). Used by the headless ResultJSON writer.
+// addReaderCalls folds reader calls made inside subagents into the
+// session counter (Block 5), mutex-guarded for parallel join points.
+func (a *App) addReaderCalls(n int) {
+	if n == 0 {
+		return
+	}
+	a.stateMu.Lock()
+	a.readerCalls += n
+	a.stateMu.Unlock()
+}
+
 func (a *App) ReaderCallCount() int {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
