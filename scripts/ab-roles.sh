@@ -672,7 +672,7 @@ run_one() {
           declined_calls:(.declined_calls // 0),
           wall_seconds:$wall, exit:$exit, roles:$roles}
           + (if .reader_tools_resolved == null then {} else {reader_tools_resolved:.reader_tools_resolved} end)
-          + (if .reader_last_decision == null then {} else {reader_last_decision:.reader_last_decision} end)
+          + {reader_last_decision:(.reader_last_decision // "no_gate_check")}
           + (if .budget_exhausted == null then {} else {budget_exhausted:.budget_exhausted} end)
           + (if $note == "ok" then {} else {note:$note} end)
           + (if $reason == "" then {} else {fail_reason:$reason} end)
@@ -828,7 +828,7 @@ _behavior=$(cat "$_behavior_file" 2>/dev/null)
 # Arm shape from the actual generated config (the same file the real
 # binary would load): reader.model non-empty = reader arm.
 _reader_model=$(jq -r '.roles.reader.model // empty' "$WAKIL_CONFIG" 2>/dev/null)
-_exit=0; _noread=0; _cm="0.01"; _cr="0"; _rc="0"; _rr="0"; _err=""
+_exit=0; _noread=0; _cm="0.01"; _cr="0"; _rc="0"; _rr="0"; _err=""; _absent=""
 if [ -n "$_reader_model" ]; then _rc="1"; _rr="1"; fi
 while IFS='=' read -r _key _value; do
     case "$_key" in
@@ -837,6 +837,7 @@ while IFS='=' read -r _key _value; do
         cost_main)     _cm="$_value" ;;
         cost_reader)   _cr="$_value" ;;
         reader_calls)  _rc="$_value" ;;
+        decision_absent) _absent="$_value" ;;
         err)           _err="$_value" ;;
     esac
 done <<EOF_BEHAVIOR
@@ -869,8 +870,11 @@ if [ "$_noread" != "1" ] && [ -n "$result" ]; then
     _tools=$(jq -r '.roles.reader.tools // empty' "$WAKIL_CONFIG" 2>/dev/null)
     if [ -z "$_tools" ]; then _tools='["run_shell","read_file","search_files"]'; fi
     _total=$(awk -v a="$_cm" -v b="$_cr" 'BEGIN { printf "%.6f", a + b }')
-    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":"%s","reader_tools_resolved":%s}\n' \
-        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision" "$_tools" > "$result"
+    # decision_absent=1 omits reader_last_decision, as a real binary
+    # does when no gate check ran (omitempty on the empty value).
+    if [ "$_absent" = "1" ]; then _decision_json="null"; else _decision_json="\"$_decision\""; fi
+    printf '{"wakil_version":"fake","model":"fake","exit_reason":"pass","seconds":0.1,"tokens_in":100,"tokens_out":20,"cost_usd":%s,"tool_calls":1,"cost_by_role":{"main":%s,"reader":%s},"tokens_by_role":{"main":{"in":100,"out":20},"reader":{"in":0,"out":0}},"reader_calls":%s,"reader_fallbacks":0,"read_raw_calls":%s,"reader_last_decision":%s,"reader_tools_resolved":%s}\n' \
+        "$_total" "$_cm" "$_cr" "$_rc" "$_rr" "$_decision_json" "$_tools" > "$result"
 fi
 exit "$_exit"
 FAKEEOF
@@ -1142,6 +1146,15 @@ CFGJSON
     for _ls in reader-smoke-main-10 reader-smoke-reader-10 reader-file-smoke-main-10 reader-file-smoke-reader-10; do
         [ -f "$AB_LOGS_DIR/$_ls.log" ] || { echo "$prog --self-test: FAIL: every run must stash its output log ($_ls)" >&2; exit 1; }
     done
+    # A run whose gate never evaluated (e.g. sandbox failed before any
+    # large tool result) records reader_last_decision "no_gate_check"
+    # in the runs row — never silently absent.
+    printf '0\n' > "$spent_file"
+    printf '0\n' > "$launch_fail_file"
+    printf 'exit=0\nno_result=0\ncost_main=0.01\ncost_reader=0\ndecision_absent=1\n' > "$FAKE_BEHAVIOR"
+    run_one "reader-smoke" reader 20 || exit 1
+    tail -n 1 "$AB_RUNS_JSONL" | jq -e '.reader_last_decision == "no_gate_check"' >/dev/null \
+        || { echo "$prog --self-test: FAIL: a run with no gate check must record no_gate_check" >&2; exit 1; }
     # The task prompts must disclose the fixture is synthetic (the live
     # model refused to cat it otherwise — "may be a credential") and
     # must require the answer file, not a chat answer.
