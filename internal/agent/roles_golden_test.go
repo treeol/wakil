@@ -112,22 +112,23 @@ func TestRolesGoldenRequestUnset(t *testing.T) {
 	if strings.Contains(joined, "read_raw") {
 		t.Fatalf("golden: read_raw must not appear in the tools array when the reader is unset: %s", joined)
 	}
+	if strings.Contains(joined, ",write,") || strings.HasPrefix(joined, "write,") || strings.HasSuffix(joined, ",write") ||
+		strings.Contains(joined, "revise") {
+		t.Fatalf("golden: write/revise must not appear in the tools array when the writer is unset: %s", joined)
+	}
 	fmt.Printf("golden tools (%d): %s\n", len(names), joined)
 }
 
 // TestRolesGoldenResultJSONUnset pins that the headless result JSON with
-// the reader unset carries NO per-role fields — CostByRole/TokensByRole
-// and the reader counters stay absent (all omitempty). A future run whose
-// writer emits cost_by_role on an unset reader is a golden break by
-// design; the A/B consumer depends on the fields being absent then.
+// the reader and writer unset carries NO per-role fields — CostByRole/TokensByRole
+// and the reader/writer counters stay absent (all omitempty).
 func TestRolesGoldenResultJSONUnset(t *testing.T) {
 	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
-	// Simulate a simple completed headless run: one main-cost row, no
-	// reader counters. writeResultJSON is exercised through the wiring
-	// package's harness in resultjson tests; here we assert the App
-	// state the writer reads is empty for a reader-unset session.
 	if app.ReaderCallCount() != 0 || app.ReaderFallbackCount() != 0 || app.ReadRawCallCount() != 0 {
 		t.Error("reader-unset session must have zero reader counters")
+	}
+	if wc, wr := app.WriterCallCounts(); wc != 0 || wr != 0 {
+		t.Errorf("writer-unset session must have zero writer counters, got (%d, %d)", wc, wr)
 	}
 }
 

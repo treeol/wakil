@@ -943,6 +943,34 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			}
 			return true, false, note("reader: " + cur)
 		}
+		if len(fields) >= 2 && fields[1] == "writer" {
+			// /model writer [<model>|off] — set, show, or disable the
+			// session writer-role model. Runs on the active endpoint;
+			// persisted in RepoState like /model reader.
+			if len(fields) >= 3 {
+				name := fields[2]
+				if name == "off" {
+					app.SetWriterModelOverride("")
+					app.SetWriterDisabled(true)
+					app.saveRepoState(func(s *RepoState) {
+						s.WriterModel = ""
+						s.WriterDisabled = true
+					})
+					return true, false, note("writer: off")
+				}
+				app.SetWriterModelOverride(name)
+				app.saveRepoState(func(s *RepoState) {
+					s.WriterModel = name
+					s.WriterDisabled = false
+				})
+				return true, false, note("writer: set to " + name)
+			}
+			cur := app.EffectiveWriterModel()
+			if cur == "" {
+				cur = "off"
+			}
+			return true, false, note("writer: " + cur)
+		}
 		// kind=openai: pass A forces ConfiguredModel into every request, which
 		// would make /model a silent no-op (apparent success, zero effect).
 		// Instead, update the endpoint's effective model for the session —
@@ -983,7 +1011,11 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		if reader == "" {
 			reader = "off"
 		}
-		return true, false, note("model: " + cur + "\nreader: " + reader + "\nwriter: not available")
+		writer := app.EffectiveWriterModel()
+		if writer == "" {
+			writer = "off"
+		}
+		return true, false, note("model: " + cur + "\nreader: " + reader + "\nwriter: " + writer)
 
 	case "/subagent":
 		// /subagent [<endpoint-name>|inherit] — set, show, or reset which

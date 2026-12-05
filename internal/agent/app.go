@@ -630,6 +630,24 @@ type App struct {
 	// until /model reader <model> re-enables. Persisted in RepoState.
 	ReaderDisabled bool
 
+	// WriterModelOverride is the session-scoped writer-role override set by
+	// /model writer <model>. When non-empty it wins over Cfg.Roles.Writer.Model.
+	WriterModelOverride string
+
+	// WriterDisabled is the session-scoped writer kill switch set by
+	// /model writer off. Wins over both override and config until re-enabled.
+	WriterDisabled bool
+
+	// CostCategory overrides the category recorded by recordUsage when non-empty
+	// (e.g. proxy.CostCatWriter on writer child Apps). Empty preserves the
+	// default main/subagent classification.
+	CostCategory string
+
+	// Writer role counters (guarded by stateMu) and active write-run mutex.
+	writerCalls     int
+	writerRevisions int
+	writerMu        sync.Mutex
+
 	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
 	// surfaced in headless ResultJSON. readerFallbackStreak drives the
 	// circuit breaker (3 consecutive fallbacks latch the reader off for
@@ -1863,9 +1881,13 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 // main (or subagent) category. Used by the success and failed-stream
 // recorders.
 func (a *App) recordUsage(u proxy.UsageStat) {
-	cat := proxy.CostCatMain
-	if a.IsSubagent {
-		cat = proxy.CostCatSubagent
+	cat := a.CostCategory
+	if cat == "" {
+		if a.IsSubagent {
+			cat = proxy.CostCatSubagent
+		} else {
+			cat = proxy.CostCatMain
+		}
 	}
 	usd, priced, conf, source := a.priceUsage(a.Client, u)
 	a.Costs.RecordCategorized(source, cat, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
@@ -2009,6 +2031,49 @@ func (a *App) SetReaderDisabled(off bool) {
 	a.stateMu.Lock()
 	a.ReaderDisabled = off
 	a.stateMu.Unlock()
+}
+
+// EffectiveWriterModel returns the model the writer role runs on: the session
+// override if set, else roles.writer.model from config, else "" (off).
+// WriterDisabled wins over both.
+func (a *App) EffectiveWriterModel() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.effectiveWriterModelLocked()
+}
+
+func (a *App) effectiveWriterModelLocked() string {
+	if a.WriterDisabled {
+		return ""
+	}
+	if a.WriterModelOverride != "" {
+		return a.WriterModelOverride
+	}
+	return a.Cfg.EffectiveWriterModel()
+}
+
+// SetWriterModelOverride sets the session writer-model override and clears
+// the disabled flag.
+func (a *App) SetWriterModelOverride(name string) {
+	a.stateMu.Lock()
+	a.WriterModelOverride = name
+	a.WriterDisabled = false
+	a.stateMu.Unlock()
+}
+
+// SetWriterDisabled sets the session writer kill switch (/model writer off).
+func (a *App) SetWriterDisabled(off bool) {
+	a.stateMu.Lock()
+	a.WriterDisabled = off
+	a.stateMu.Unlock()
+}
+
+// WriterCallCounts returns the session's cumulative write and revise call
+// counts (both 0 when the writer never fired).
+func (a *App) WriterCallCounts() (calls, revisions int) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.writerCalls, a.writerRevisions
 }
 
 // externalInferenceCost resolves the cost of one external-inference call with

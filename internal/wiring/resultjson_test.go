@@ -344,3 +344,37 @@ func TestResultJSON_ContextModules(t *testing.T) {
 		t.Errorf("modules_loaded = %q, want empty (off)", res2.ModulesLoaded)
 	}
 }
+
+func TestResultJSON_WriterRoleCostAttribution(t *testing.T) {
+	app := fakeApp("http://unused.invalid")
+	app.Client.Model = "openrouter/main-model"
+	app.Costs = &proxy.CostTracker{}
+	app.Costs.RecordCategorized("inference·openrouter/main-model", proxy.CostCatMain, 2000, 400, 0.02, true, proxy.ConfExact, config.TokenDetail{CachedTok: 500})
+	app.Costs.RecordCategorized("inference·openrouter/writer-model", proxy.CostCatWriter, 5000, 1500, 0.05, true, proxy.ConfExact, config.TokenDetail{CachedTok: 1200})
+
+	p := filepath.Join(t.TempDir(), "r.json")
+	if err := writeResultJSON(p, app, ExitOK, "", time.Now(), "/tmp/ws", "direct"); err != nil {
+		t.Fatalf("writeResultJSON: %v", err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res ResultJSON
+	if err := json.Unmarshal(data, &res); err != nil {
+		t.Fatal(err)
+	}
+	if got := res.CostByRole[proxy.CostCatWriter]; got < 0.049 || got > 0.051 {
+		t.Errorf("cost_by_role[writer] = %v, want ~0.05", got)
+	}
+	if got := res.CostByRole[proxy.CostCatMain]; got < 0.019 || got > 0.021 {
+		t.Errorf("cost_by_role[main] = %v, want ~0.02", got)
+	}
+	wt := res.TokensByRole[proxy.CostCatWriter]
+	if wt.In != 5000 || wt.Out != 1500 || wt.Cached != 1200 {
+		t.Errorf("tokens_by_role[writer] = %+v, want {In:5000 Out:1500 Cached:1200}", wt)
+	}
+	if res.WriterCalls != nil || res.WriterRevisions != nil {
+		t.Errorf("writer counters must stay omitted when zero, got calls=%v rev=%v", res.WriterCalls, res.WriterRevisions)
+	}
+}

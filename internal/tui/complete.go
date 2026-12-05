@@ -307,7 +307,7 @@ func computeSlashCompletion(ta textarea.Model, src compSources, fetchSessions fu
 	case "/backend":
 		cands = listNameCandidates(argLeaf, src.backends)
 	case "/model":
-		cands = listNameCandidates(argLeaf, src.models)
+		cands = listNameCandidates(argLeaf, append([]string{"reader", "writer"}, src.models...))
 	case "/resume":
 		sessions := src.sessions
 		if sessions == nil && fetchSessions != nil {

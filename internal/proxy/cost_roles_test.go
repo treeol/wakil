@@ -77,3 +77,52 @@ func TestCostRow_TokenMapsRoundTrip(t *testing.T) {
 	}
 	_ = strings.Contains
 }
+
+func TestCostCatWriter_RecordedAndRoundTrip(t *testing.T) {
+	ct := &CostTracker{}
+	ct.RecordCategorized("inference·openai/main-m", CostCatMain, 1000, 500, 0.10, true, ConfExact, config.TokenDetail{CachedTok: 200})
+	ct.RecordCategorized("inference·openai/writer-m", CostCatWriter, 3000, 800, 0.05, true, ConfExact, config.TokenDetail{CachedTok: 600})
+
+	total, rows := ct.Snapshot()
+	if total < 0.149 || total > 0.151 {
+		t.Errorf("total = %f, want ~0.15", total)
+	}
+	var writerRow *CostRow
+	for i := range rows {
+		if rows[i].CatUSD[CostCatWriter] > 0 {
+			writerRow = &rows[i]
+		}
+	}
+	if writerRow == nil {
+		t.Fatal("no row carries CatUSD[writer]")
+	}
+	if writerRow.Category != CostCatWriter {
+		t.Errorf("writer row category = %q, want %q", writerRow.Category, CostCatWriter)
+	}
+	if writerRow.CatInTok[CostCatWriter] != 3000 || writerRow.CatOutTok[CostCatWriter] != 800 || writerRow.CatCachedTok[CostCatWriter] != 600 {
+		t.Errorf("writer token maps = in:%v out:%v cached:%v", writerRow.CatInTok, writerRow.CatOutTok, writerRow.CatCachedTok)
+	}
+	detail, _ := ct.SnapshotDetail()
+	if detail.Writer < 0.049 || detail.Writer > 0.051 {
+		t.Errorf("CategoryTotals.Writer = %f, want ~0.05", detail.Writer)
+	}
+
+	// Fold/restore round-trip preserves writer bucket.
+	dst := &CostTracker{}
+	for _, r := range ct.ExportRows() {
+		dst.RecordRow(r, "")
+	}
+	detail2, rows2 := dst.SnapshotDetail()
+	if detail2.Writer < 0.049 || detail2.Writer > 0.051 {
+		t.Errorf("restored CategoryTotals.Writer = %f, want ~0.05", detail2.Writer)
+	}
+	found := false
+	for _, r := range rows2 {
+		if r.CatInTok[CostCatWriter] == 3000 && r.CatOutTok[CostCatWriter] == 800 && r.CatCachedTok[CostCatWriter] == 600 {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("restored rows lost writer token maps: %+v", rows2)
+	}
+}

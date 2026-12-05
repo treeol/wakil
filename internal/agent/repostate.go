@@ -39,6 +39,9 @@ type RepoState struct {
 	// endpointMatches guard like submodel.
 	ReaderModel    string `json:"reader_model,omitempty"`
 	ReaderDisabled bool   `json:"reader_disabled,omitempty"`
+	// WriterModel / WriterDisabled persist the /model writer session override.
+	WriterModel    string `json:"writer_model,omitempty"`
+	WriterDisabled bool   `json:"writer_disabled,omitempty"`
 	RawTools       bool   `json:"raw_tools,omitempty"`
 	ContextMode    string `json:"context_mode,omitempty"`
 	PromptMode     string `json:"prompt_mode,omitempty"`
@@ -398,6 +401,14 @@ func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	if st.ReaderDisabled {
 		a.ReaderDisabled = true
 		applied = append(applied, "reader=off")
+	}
+	if st.WriterModel != "" {
+		a.WriterModelOverride = st.WriterModel
+		applied = append(applied, "writer-model="+st.WriterModel)
+	}
+	if st.WriterDisabled {
+		a.WriterDisabled = true
+		applied = append(applied, "writer=off")
 	}
 
 	// MaxParallelSubagents: 0 = not persisted → keep the config default.

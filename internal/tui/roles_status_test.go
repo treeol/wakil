@@ -42,3 +42,24 @@ func TestStatusSegmentsReaderHiddenWhenSameAsMain(t *testing.T) {
 		t.Errorf("reader segment must be hidden when it equals the main model (mirrors sub:); got: %s", joined)
 	}
 }
+
+func TestStatusSegmentsWriterShown(t *testing.T) {
+	segs := statusSegTexts(statusLineInput{
+		state:       stateIdle,
+		hadTurn:     true,
+		model:       "main-model",
+		writermodel: "writer-model",
+	})
+	joined := strings.Join(segs, " | ")
+	if !strings.Contains(joined, "writer:writer-model") {
+		t.Errorf("status segments must show writer model; got: %s", joined)
+	}
+}
+
+func TestStatusSegmentsWriterHiddenWhenOff(t *testing.T) {
+	segs := statusSegTexts(statusLineInput{state: stateIdle, hadTurn: true, model: "main-model"})
+	joined := strings.Join(segs, " | ")
+	if strings.Contains(joined, "writer:") {
+		t.Errorf("writer segment must be absent when off; got: %s", joined)
+	}
+}

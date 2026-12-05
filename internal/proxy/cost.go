@@ -54,6 +54,10 @@ const (
 	// calls (0.8.24): the reader condenses large tool results on a
 	// cheaper model; its spend must split out from main.
 	CostCatReader = "reader"
+	// CostCatWriter is the per-category bucket for writer-role model
+	// calls: the writer performs file edits on behalf of main; its spend
+	// splits out under its own role.
+	CostCatWriter = "writer"
 )
 
 // CategoryForSource infers a category from a legacy source key.
@@ -365,7 +369,9 @@ func rowFromEntry(name string, e *costEntry) CostRow {
 type CategoryTotals struct {
 	Main, Subagent, Mashura, Aux float64
 	// Reader is the priced USD of reader-role calls (0.8.24).
-	Reader              float64
+	Reader float64
+	// Writer is the priced USD of writer-role calls.
+	Writer              float64
 	Provider, Estimated float64
 	Billed, Total       float64
 	InputTok, CachedTok int64
@@ -409,6 +415,8 @@ func (t *CostTracker) SnapshotDetail() (CategoryTotals, []CostRow) {
 				ct.Aux += v
 			case CostCatReader:
 				ct.Reader += v
+			case CostCatWriter:
+				ct.Writer += v
 			default:
 				ct.Main += v
 			}

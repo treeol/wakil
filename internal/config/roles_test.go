@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRolesConfig_DefaultsOff(t *testing.T) {
@@ -64,28 +65,84 @@ func TestRolesConfig_NegativeThresholdRejected(t *testing.T) {
 	}
 }
 
-func TestRolesConfig_WriterRejectedWhenPresent(t *testing.T) {
-	// Any writer block (even empty) is a load-time error: the writer role
-	// is reserved, not implemented. The pointer shape is what makes an
-	// empty `{}` detectable — a value struct could not tell "absent" from
-	// "present but empty".
-	for _, raw := range []string{
-		`{"roles":{"writer":{"model":"x"}}}`,
-		`{"roles":{"writer":{}}}`,
-		`{"roles":{"writer":{"threshold_tokens":1}}}`,
+func TestRolesConfig_WriterRoundTripAndDefaults(t *testing.T) {
+	raw := `{"roles":{"writer":{"model":"claude-sonnet","max_rounds":5,"timeout_seconds":180}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg); err != nil {
+		t.Fatalf("valid writer config rejected: %v", err)
+	}
+	if cfg.EffectiveWriterModel() != "claude-sonnet" {
+		t.Errorf("EffectiveWriterModel = %q, want claude-sonnet", cfg.EffectiveWriterModel())
+	}
+	if cfg.EffectiveWriterMaxRounds() != 5 {
+		t.Errorf("EffectiveWriterMaxRounds = %d, want 5", cfg.EffectiveWriterMaxRounds())
+	}
+	if cfg.EffectiveWriterTimeout() != 180*time.Second {
+		t.Errorf("EffectiveWriterTimeout = %v, want 180s", cfg.EffectiveWriterTimeout())
+	}
+
+	// Defaults when fields are omitted or zero.
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"  writer-m  "}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err != nil {
+		t.Fatalf("writer config with defaults rejected: %v", err)
+	}
+	if cfg2.EffectiveWriterModel() != "writer-m" {
+		t.Errorf("EffectiveWriterModel after trim = %q, want writer-m", cfg2.EffectiveWriterModel())
+	}
+	if cfg2.EffectiveWriterMaxRounds() != DefaultWriterMaxRounds {
+		t.Errorf("default max_rounds = %d, want %d", cfg2.EffectiveWriterMaxRounds(), DefaultWriterMaxRounds)
+	}
+	if cfg2.EffectiveWriterTimeout() != DefaultWriterTimeoutSeconds*time.Second {
+		t.Errorf("default timeout = %v, want %ds", cfg2.EffectiveWriterTimeout(), DefaultWriterTimeoutSeconds)
+	}
+
+	// Empty writer block parses cleanly and stays off.
+	cfg3 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{}}}`), &cfg3); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg3); err != nil {
+		t.Fatalf("empty writer block rejected: %v", err)
+	}
+	if cfg3.EffectiveWriterModel() != "" {
+		t.Errorf("empty writer block model = %q, want empty", cfg3.EffectiveWriterModel())
+	}
+}
+
+func TestRolesConfig_WriterValidationRejectsNegative(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`{"roles":{"writer":{"model":"x","max_rounds":-1}}}`, "max_rounds"},
+		{`{"roles":{"writer":{"model":"x","timeout_seconds":-5}}}`, "timeout_seconds"},
 	} {
 		cfg := DefaultConfig()
-		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil {
 			t.Fatal(err)
 		}
-		if cfg.Roles.Writer == nil {
-			t.Fatalf("writer block %s must be non-nil after unmarshal", raw)
-		}
 		if err := validateRolesConfig(&cfg); err == nil {
-			t.Fatalf("writer block %s must be rejected", raw)
-		} else if !strings.Contains(err.Error(), "roles.writer") {
-			t.Errorf("writer error should name roles.writer, got: %v", err)
+			t.Fatalf("config %s must be rejected", tc.raw)
+		} else if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("error %v must mention %q", err, tc.want)
 		}
+	}
+}
+
+func TestRolesConfig_WriterUnsetOmittedInJSON(t *testing.T) {
+	cfg := DefaultConfig()
+	raw, err := json.Marshal(cfg.Roles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"writer"`) {
+		t.Errorf("unset writer must be omitted from marshaled JSON, got: %s", string(raw))
 	}
 }
 

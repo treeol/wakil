@@ -203,6 +203,13 @@ func NormalizeContextMode(s string) (string, bool) {
 // roles.reader.threshold_tokens is unset (0).
 const DefaultReaderThresholdTokens = 8000
 
+// Writer role defaults when roles.writer.max_rounds or
+// roles.writer.timeout_seconds are unset (0).
+const (
+	DefaultWriterMaxRounds      = 3
+	DefaultWriterTimeoutSeconds = 300
+)
+
 // ReaderToolSupported reports whether a tool can be selected for condensation.
 func ReaderToolSupported(name string) bool {
 	switch name {
@@ -250,13 +257,21 @@ type RoleConfig struct {
 	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
 }
 
-// RolesConfig holds the per-role bindings. Writer is pointer-typed on
-// purpose: nil = the block is absent (fine), non-nil = the block is
-// present (even as `{}`) and must be rejected as not implemented. A value
-// struct could not distinguish absent from present-but-empty.
+// WriterRoleConfig configures the writer role. Model empty = off.
+// MaxRounds (default 3) bounds one write plus up to MaxRounds-1 revise calls.
+// TimeoutSeconds (default 300) bounds one writer model round.
+type WriterRoleConfig struct {
+	Model          string `json:"model,omitempty"`
+	MaxRounds      int    `json:"max_rounds,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+}
+
+// RolesConfig holds the per-role bindings. Writer is pointer-typed so an
+// unset writer is omitted from marshaled JSON (encoding/json ignores omitempty
+// on value structs) and keeps unset configs byte-identical.
 type RolesConfig struct {
-	Reader RoleConfig  `json:"reader,omitempty"`
-	Writer *RoleConfig `json:"writer,omitempty"`
+	Reader RoleConfig        `json:"reader,omitempty"`
+	Writer *WriterRoleConfig `json:"writer,omitempty"`
 }
 
 // Config is resolved with precedence: defaults < config file < env < flags.
@@ -3974,9 +3989,43 @@ func validateRolesConfig(cfg *Config) error {
 	}
 	cfg.Roles.Reader = r
 	if cfg.Roles.Writer != nil {
-		return fmt.Errorf("roles.writer: not implemented yet")
+		w := *cfg.Roles.Writer
+		w.Model = strings.TrimSpace(w.Model)
+		if w.MaxRounds < 0 {
+			return fmt.Errorf("roles.writer.max_rounds must be >= 0 (got %d)", w.MaxRounds)
+		}
+		if w.TimeoutSeconds < 0 {
+			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
+		}
+		*cfg.Roles.Writer = w
 	}
 	return nil
+}
+
+// EffectiveWriterModel returns the configured writer model, or "" when off.
+func (c Config) EffectiveWriterModel() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Model
+}
+
+// EffectiveWriterMaxRounds returns the writer's round cap (one write plus up
+// to max_rounds-1 revisions), applying the default (3) when unset (0).
+func (c Config) EffectiveWriterMaxRounds() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxRounds <= 0 {
+		return DefaultWriterMaxRounds
+	}
+	return c.Roles.Writer.MaxRounds
+}
+
+// EffectiveWriterTimeout returns the writer's per-round timeout, applying the
+// default (300s) when unset (0).
+func (c Config) EffectiveWriterTimeout() time.Duration {
+	if c.Roles.Writer == nil || c.Roles.Writer.TimeoutSeconds <= 0 {
+		return DefaultWriterTimeoutSeconds * time.Second
+	}
+	return time.Duration(c.Roles.Writer.TimeoutSeconds) * time.Second
 }
 
 // EffectiveReaderThreshold returns the reader trigger threshold in tokens,

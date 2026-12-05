@@ -124,11 +124,12 @@ func (a *App) FormatCostSummary() string {
 		}
 	}
 	fmt.Fprintf(&b, " | tokens: %dk in, %dk out", inTok/1000, outTok/1000)
-	// Per-role tail (0.8.24): shown whenever the reader role has EVER
+	// Per-role tail: shown whenever the reader or writer role has EVER
 	// been on this session or has spend, so the tail always sums to the
 	// total. When roles are unused the summary is byte-identical to
 	// pre-0.8.24 (golden).
-	if a.EffectiveReaderModel() != "" || anyRowHasCategory(rows, proxy.CostCatReader) {
+	if a.EffectiveReaderModel() != "" || a.EffectiveWriterModel() != "" ||
+		anyRowHasCategory(rows, proxy.CostCatReader) || anyRowHasCategory(rows, proxy.CostCatWriter) {
 		catUSD := map[string]float64{}
 		for _, r := range rows {
 			for c, v := range r.CatUSD {
@@ -139,11 +140,11 @@ func (a *App) FormatCostSummary() string {
 			}
 		}
 		// Fixed display order so the tail is stable and sums to the total.
-		order := []string{proxy.CostCatMain, proxy.CostCatReader, proxy.CostCatMashura, proxy.CostCatSubagent, proxy.CostCatAux}
+		order := []string{proxy.CostCatMain, proxy.CostCatReader, proxy.CostCatWriter, proxy.CostCatMashura, proxy.CostCatSubagent, proxy.CostCatAux}
 		labels := map[string]string{
 			proxy.CostCatMain: "main", proxy.CostCatReader: "reader",
-			proxy.CostCatMashura: "mashura", proxy.CostCatSubagent: "subagent",
-			proxy.CostCatAux: "aux",
+			proxy.CostCatWriter: "writer", proxy.CostCatMashura: "mashura",
+			proxy.CostCatSubagent: "subagent", proxy.CostCatAux: "aux",
 		}
 		var parts []string
 		for _, c := range order {

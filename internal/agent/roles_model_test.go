@@ -95,8 +95,72 @@ func TestModelReader_PlainListsRoles(t *testing.T) {
 	if !strings.Contains(res, "reader:") {
 		t.Errorf("plain /model = %q, want reader line", res)
 	}
-	if !strings.Contains(res, "writer: not available") {
-		t.Errorf("plain /model = %q, want writer reservation line", res)
+	if !strings.Contains(res, "writer: off") {
+		t.Errorf("plain /model = %q, want writer: off line", res)
+	}
+}
+
+func TestModelWriter_SetOffShowAndRepoState(t *testing.T) {
+	withRepoStateDir(t)
+	ws := t.TempDir()
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.HostWorkDir = ws
+	app.Cfg.ExecMode = "direct"
+	app.Cfg.WorkDir = ws
+	app.Cfg.Roles.Writer = &config.WriterRoleConfig{Model: "cfg-writer"}
+
+	// Config fallback works.
+	if got := app.EffectiveWriterModel(); got != "cfg-writer" {
+		t.Fatalf("config fallback EffectiveWriterModel = %q, want cfg-writer", got)
+	}
+	// Plain /model lists main, reader, writer.
+	_, plain := runModelCmd(t, "/model", app)
+	if !strings.Contains(plain, "writer: cfg-writer") {
+		t.Errorf("plain /model = %q, want writer: cfg-writer", plain)
+	}
+	// /model writer shows current writer model.
+	_, show := runModelCmd(t, "/model writer", app)
+	if !strings.Contains(show, "writer: cfg-writer") {
+		t.Errorf("/model writer = %q, want writer: cfg-writer", show)
+	}
+	// /model writer <model> overrides config and persists.
+	handled, setOut := runModelCmd(t, "/model writer claude-sonnet", app)
+	if !handled || !strings.Contains(setOut, "claude-sonnet") {
+		t.Errorf("/model writer set = (%v, %q)", handled, setOut)
+	}
+	if got := app.EffectiveWriterModel(); got != "claude-sonnet" {
+		t.Errorf("after set EffectiveWriterModel = %q, want claude-sonnet", got)
+	}
+	st, err := LoadRepoState(ws)
+	if err != nil || st == nil || st.WriterModel != "claude-sonnet" || st.WriterDisabled {
+		t.Fatalf("RepoState after set = %+v, err=%v", st, err)
+	}
+	// /model writer off disables even when config has a writer model, and persists.
+	_, offOut := runModelCmd(t, "/model writer off", app)
+	if !strings.Contains(offOut, "off") {
+		t.Errorf("/model writer off = %q, want off", offOut)
+	}
+	if got := app.EffectiveWriterModel(); got != "" {
+		t.Errorf("after off EffectiveWriterModel = %q, want empty", got)
+	}
+	app2 := &App{Cfg: config.DefaultConfig()}
+	app2.Cfg.HostWorkDir = ws
+	app2.Cfg.ExecMode = "direct"
+	app2.Cfg.WorkDir = ws
+	app2.Cfg.Roles.Writer = &config.WriterRoleConfig{Model: "cfg-writer"}
+	RestoreRepoStateApply(app2, mustLoadRepoState(t, ws))
+	if got := app2.EffectiveWriterModel(); got != "" {
+		t.Errorf("restored off writer must stay off, got %q", got)
+	}
+}
+
+func TestFormatCostSummary_WriterTail(t *testing.T) {
+	app := newBudgetApp(0, ioForRolesTest())
+	app.Costs.RecordCategorized("src-main", "main", 1000, 500, 0.10, true, "exact", config.TokenDetail{})
+	app.Costs.RecordCategorized("src-writer", "writer", 4000, 1200, 0.04, true, "exact", config.TokenDetail{})
+	summary := app.FormatCostSummary()
+	if !strings.Contains(summary, "main $") || !strings.Contains(summary, "writer $") {
+		t.Errorf("summary with writer spend must split by role, got: %s", summary)
 	}
 }
 
