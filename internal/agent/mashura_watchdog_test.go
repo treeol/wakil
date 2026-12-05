@@ -16,6 +16,43 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
+// waitForDoneEvents polls col for at least 1 AsyncJobDoneMsg for opID until
+// the 2s deadline, then settles 100ms and recounts, so a duplicate emitted
+// after the first event cannot hide behind an early break. It returns the
+// settled count and whether any Done carried an error.
+func waitForDoneEvents(t *testing.T, col *collectEvents, opID string) (int, bool) {
+	t.Helper()
+	count := 0
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		count = 0
+		for _, e := range col.snapshot() {
+			if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == opID {
+				count++
+			}
+		}
+		if count >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Settle briefly and recount so a duplicate async emit cannot hide
+	// behind the early break — the assertions stay exactly as strict (same
+	// event, same count).
+	time.Sleep(100 * time.Millisecond)
+	count = 0
+	gotErr := false
+	for _, e := range col.snapshot() {
+		if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == opID {
+			count++
+			if m.Err != "" {
+				gotErr = true
+			}
+		}
+	}
+	return count, gotErr
+}
+
 // TestMashuraWatchdogForceTerminalizes verifies that if the Mashūra worker
 // doesn't return within timeout + grace, the watchdog force-terminalizes the
 // op: slot released, exactly one AsyncJobDoneMsg with a timeout error, op.done
@@ -55,26 +92,10 @@ func TestMashuraWatchdogForceTerminalizes(t *testing.T) {
 
 	// Exactly one AsyncJobDoneMsg with a timeout error. WaitForAsyncCompletion
 	// returns on the registry wake, but publishAsyncOp sends the Done event to
-	// the sink AFTER the registry publication — so poll for it (bounded) rather
-	// than snapshotting immediately, to avoid a wake-vs-event timing race.
-	var doneCount int
-	var gotErr bool
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		doneCount, gotErr = 0, false
-		for _, e := range col.snapshot() {
-			if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
-				doneCount++
-				if m.Err != "" {
-					gotErr = true
-				}
-			}
-		}
-		if doneCount == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// the sink AFTER the registry publication — so poll for it (bounded, with a
+	// settle-and-recount) rather than snapshotting immediately, to avoid a
+	// wake-vs-event timing race.
+	doneCount, gotErr := waitForDoneEvents(t, col, op.id)
 	if doneCount != 1 {
 		t.Errorf("AsyncJobDoneMsg emitted %d times, want exactly 1", doneCount)
 	}
@@ -211,17 +232,13 @@ func TestMashuraWatchdogLateCostReconciled(t *testing.T) {
 	}
 
 	// The timeout outcome remains authoritative: only ONE Done, with the error,
-	// not overwritten by the late "answer".
-	var doneCount int
-	var gotErr bool
-	for _, e := range col.snapshot() {
-		if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
-			doneCount++
-			if m.Err != "" {
-				gotErr = true
-			}
-		}
-	}
+	// not overwritten by the late "answer". This must be a sink poll, not a
+	// snapshot: <-op.done only orders against the worker, and the worker's own
+	// publishAsyncOp is a no-op (op.published already true), while the watchdog
+	// goroutine's sendEvent is a different goroutine after its unlock — so it
+	// may not have emitted yet. The poll must run AFTER <-op.done, which is
+	// what orders the cost assertion below.
+	doneCount, gotErr := waitForDoneEvents(t, col, op.id)
 	if doneCount != 1 {
 		t.Errorf("AsyncJobDoneMsg emitted %d times, want exactly 1", doneCount)
 	}
@@ -281,32 +298,9 @@ func TestMashuraWatchdogPublishesWhenWorkerStuckAfterTerminal(t *testing.T) {
 	// Exactly one Done, using the worker's already-set result (the watchdog only
 	// publishes; it does not overwrite). WaitForAsyncCompletion returns on the
 	// registry wake, but publishAsyncOp sends the Done event to the sink AFTER
-	// registry publication — so poll (bounded) for the event like the sibling
-	// watchdog tests, rather than snapshotting immediately.
-	var doneCount int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		doneCount = 0
-		for _, e := range col.snapshot() {
-			if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
-				doneCount++
-			}
-		}
-		if doneCount >= 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Settle briefly and recount so a duplicate async emit cannot hide behind
-	// the early break — the assertions stay exactly as strict (same event,
-	// same count).
-	time.Sleep(100 * time.Millisecond)
-	doneCount = 0
-	for _, e := range col.snapshot() {
-		if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id {
-			doneCount++
-		}
-	}
+	// registry publication — so poll (bounded, with a settle-and-recount) rather
+	// than snapshotting immediately.
+	doneCount, _ := waitForDoneEvents(t, col, op.id)
 	if doneCount != 1 {
 		t.Errorf("AsyncJobDoneMsg emitted %d times, want exactly 1", doneCount)
 	}
@@ -411,24 +405,15 @@ func TestMashuraDebateWatchdogNotClippedTo1x(t *testing.T) {
 		t.Errorf("op.err = %v, want 2× timeout error", perr)
 	}
 	// publishAsyncOp sends the Done event to the sink AFTER the registry
-	// publication, so poll for it (bounded) rather than snapshotting
-	// immediately — same timing race as TestMashuraWatchdogForceTerminalizes.
-	var timeoutDone int
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		timeoutDone = 0
-		for _, e := range col.snapshot() {
-			if m, ok := e.(AsyncJobDoneMsg); ok && m.OpID == op.id && m.Err != "" {
-				timeoutDone++
-			}
-		}
-		if timeoutDone == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	// publication, so poll for it (bounded, with a settle-and-recount) rather
+	// than snapshotting immediately — same timing race as
+	// TestMashuraWatchdogForceTerminalizes.
+	timeoutDone, timeoutErr := waitForDoneEvents(t, col, op.id)
 	if timeoutDone != 1 {
 		t.Errorf("timeout AsyncJobDoneMsg emitted %d times, want exactly 1", timeoutDone)
+	}
+	if !timeoutErr {
+		t.Error("timeout AsyncJobDoneMsg should carry the timeout error")
 	}
 	// Let the blocked worker unwind so it doesn't linger.
 	close(blocked)
