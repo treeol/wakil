@@ -235,10 +235,10 @@ func (r RoleConfig) ReaderToolEnabled(name string) bool {
 // exposed so the A/B harness can sweep them; 0 = defaults.
 type RoleConfig struct {
 	Tools           []string `json:"tools,omitzero"`
-	Model           string `json:"model,omitempty"`
-	ThresholdTokens int    `json:"threshold_tokens,omitempty"`
-	TimeoutSeconds  int    `json:"timeout_seconds,omitempty"`
-	MaxCallsPerTurn int    `json:"max_calls_per_turn,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ThresholdTokens int      `json:"threshold_tokens,omitempty"`
+	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
+	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed on
