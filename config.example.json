@@ -67,13 +67,18 @@
   "subagent_endpoint": "",
   "subagent_backend": "inherit",
 
-  "_comment_roles": "Per-role model bindings for cost optimization (0.8.24). roles.reader.model enables the reader role: large tool results above roles.reader.threshold_tokens are condensed by the reader model before they reach the main model (the reader runs on the active endpoint; same backend/provider mechanism as main). Empty = off, byte-identical behavior. threshold_tokens defaults to 8000 (~32000 bytes). roles.writer is RESERVED: setting it (even an empty object) is a config-load error until the writer role ships. The session override is /model reader <model> | off. See docs/configuration.md.",
+  "_comment_roles": "Per-role model bindings. roles.reader.model condenses large tool results above roles.reader.threshold_tokens (default 8000). roles.writer.model delegates all file writes/edits to a writer model via write/revise (max_rounds default 3, timeout_seconds default 300). Both are off by default (empty model = byte-identical behavior). Session overrides: /model reader <model>|off and /model writer <model>|off. See docs/configuration.md, docs/roles-reader.md, and docs/roles-writer.md.",
 
   "roles": {
     "reader": {
       "model": "",
       "threshold_tokens": 0,
       "tools": ["run_shell", "read_file", "search_files"]
+    },
+    "writer": {
+      "model": "",
+      "max_rounds": 0,
+      "timeout_seconds": 0
     }
   },
 

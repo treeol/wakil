@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Writer role (`roles.writer.*`).** Off by default (byte-identical behavior when unset). Configure `roles.writer.model`, `roles.writer.max_rounds` (default `3`), and `roles.writer.timeout_seconds` (default `300`), or toggle per session with `/model writer <model>` / `/model writer off`. Plain `/model` lists `main`, `reader`, and `writer`, and the status bar shows `writer:<model>` when active.
+- **`write(spec, files, checks)` and `revise(notes)`.** When the writer role is active, main's direct file-writing tools (`write_file`, `edit_file`, `write_binary_file`, `delete_file`, `move_file`, `apply_skill_template`) and edit-tier subagents are disabled and replaced by `write` and `revise`. The writer runs synchronously in the same sandbox/workspace with restricted tools (read/write/edit/shell only — no `write`/`revise`, Mashūra, subagents, or memory tools), returns raw unified diffs, check exit codes + output tails, explicit out-of-list file notices, and a short note (never condensed by the reader), and rolls back the workspace cleanly on backend error, timeout, or empty result.
+- **Writer cost attribution and TUI activity.** Writer model calls are recorded under role `"writer"` in the session cost summary, TUI info panel, and headless `--result-json` (`cost_by_role.writer`, `tokens_by_role.writer`, `writer_calls`, `writer_revisions`). TUI shows live writer tool/file/check activity in a writer tab. Docs: `docs/roles-writer.md`.
+
 ## [0.8.24] - 2026-12-05
 
 Model roles: per-role model bindings for cost optimization. This release
