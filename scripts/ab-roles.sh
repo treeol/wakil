@@ -1138,6 +1138,15 @@ CFGJSON
     for _ls in reader-smoke-main-10 reader-smoke-reader-10 reader-file-smoke-main-10 reader-file-smoke-reader-10; do
         [ -f "$AB_LOGS_DIR/$_ls.log" ] || { echo "$prog --self-test: FAIL: every run must stash its output log ($_ls)" >&2; exit 1; }
     done
+    # The task prompts must disclose the fixture is synthetic (the live
+    # model refused to cat it otherwise — "may be a credential") and
+    # must require the answer file, not a chat answer.
+    for _t in reader-smoke reader-file-smoke; do
+        grep -q 'synthetic benchmark fixture' "$AB_TASKS_DIR/$_t/task.txt" \
+            || { echo "$prog --self-test: FAIL: $_t task.txt must disclose the synthetic fixture" >&2; exit 1; }
+        grep -q 'answer.txt' "$AB_TASKS_DIR/$_t/task.txt" \
+            || { echo "$prog --self-test: FAIL: $_t task.txt must name answer.txt" >&2; exit 1; }
+    done
     for _smoke_task in $SMOKE_TASKS; do
         jq -es --arg task "$_smoke_task" --argjson threshold "$reader_threshold" '
             map(select(.task == $task and .arm == "reader")) | last
