@@ -599,12 +599,15 @@ func (a *App) detachedProbeStatus(ctx context.Context, de exec.DetachedExecer, r
 	return exitCode, running, err
 }
 
-// readDetachedTail reads the bounded tail for a detached run_shell that
-// finished inside its deadline (1 MB cap, same as the legacy inline
-// tail). The exit code comes from exec-status (the journal record carries
-// it too; status is the re-check path).
+// readDetachedTail reads the full bounded output for a detached
+// run_shell that finished inside its deadline (exec.DetachedShellOutputCap
+// — the same 1 MB tail as the legacy inline path). The exit code comes
+// from exec-status (the journal record carries it too; status is the
+// re-check path). The 8 KB tail preview is a DISPLAY concern only
+// (readDetachedTailPreview for the tab/inbox notice) — returning it
+// here would starve the model (and the reader gate) of the real output.
 func (a *App) readDetachedTail(e *bgEntry) (string, int) {
-	_, out := a.readDetachedTailPreview(e)
+	_, out := a.readDetachedOutput(e)
 	code := 0
 	if e.detachedExec != nil {
 		if d, ok := a.Exec.(exec.DetachedExecer); ok {
@@ -616,11 +619,12 @@ func (a *App) readDetachedTail(e *bgEntry) (string, int) {
 	return out, code
 }
 
-// readDetachedTailPreview returns the exit-status line plus a bounded
-// output preview for a detached entry (shared by the tab-Done path and
-// the model inbox notice). stdout+stderr are merged by hisn on the
-// detached path (disclosed in the reply).
-func (a *App) readDetachedTailPreview(e *bgEntry) (statusLine, tail string) {
+// readDetachedOutput returns the full output window (up to
+// exec.DetachedShellOutputCap) for a detached entry, with the rotation
+// loss note when the kept window dropped the head. Shared by the
+// inline return (readDetachedTail) — the preview variant truncates
+// further for display.
+func (a *App) readDetachedOutput(e *bgEntry) (statusLine, out string) {
 	statusLine = exec.ExitStatusLine(0, false)
 	if e.detachedExec == nil {
 		return statusLine, ""
@@ -628,17 +632,13 @@ func (a *App) readDetachedTailPreview(e *bgEntry) (statusLine, tail string) {
 	rec := e.detachedExec
 	if d, ok := a.Exec.(exec.DetachedExecer); ok {
 		ctx := context.Background()
-		// The tail preview keeps the last 8 KB of the kept window, but the
-		// offset-0 read only returns the oldest kept page (at most 1 MB);
-		// truncate first, then prepend the loss note, or the slice below
-		// cuts the note away.
 		data, next, base, total, rotatedAway, err := d.DetachedOutputWindow(ctx, rec.ExecID, rec.Incarnation, 0, 1<<62)
 		if err != nil {
 			// Fall through with unknown status; never fabricate.
 			return statusLine, ""
 		}
-		if len(data) > shellPreviewReadTail {
-			data = data[len(data)-shellPreviewReadTail:]
+		if len(data) > exec.DetachedShellOutputCap {
+			data = data[len(data)-exec.DetachedShellOutputCap:]
 		}
 		if rotatedAway && base > 0 {
 			data = fmt.Sprintf("[detached output rotated: the earliest %d byte(s) were lost; showing bytes %d-%d of %d]\n%s", base, next-int64(len(data)), next, total, data)
@@ -646,9 +646,22 @@ func (a *App) readDetachedTailPreview(e *bgEntry) (statusLine, tail string) {
 		// No exit marker on the detached path: the exit code comes from
 		// exec-status / the bound journal record. The status line is
 		// derived there; here we return the output tail only.
-		return statusLine, shellOutputPreview("", 0, strings.TrimRight(data, "\n"), "detached output (stdout+stderr merged)")
+		return statusLine, strings.TrimRight(data, "\n")
 	}
 	return statusLine, ""
+}
+
+// readDetachedTailPreview returns the exit-status line plus a bounded
+// output preview for a detached entry (shared by the tab-Done path and
+// the model inbox notice). stdout+stderr are merged by hisn on the
+// detached path (disclosed in the reply).
+func (a *App) readDetachedTailPreview(e *bgEntry) (statusLine, tail string) {
+	statusLine, data := a.readDetachedOutput(e)
+	// The tail preview keeps the last 8 KB of the full window.
+	if len(data) > shellPreviewReadTail {
+		data = data[len(data)-shellPreviewReadTail:]
+	}
+	return statusLine, shellOutputPreview("", 0, strings.TrimRight(data, "\n"), "detached output (stdout+stderr merged)")
 }
 
 // notifyDetachedShellExitDetached is the deadline-arm notify path for a
