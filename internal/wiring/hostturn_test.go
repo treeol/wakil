@@ -116,10 +116,17 @@ func sseServer(t *testing.T, framesPerCall ...[]string) *httptest.Server {
 	}))
 }
 
-// waitUntil polls cond until it is true or the deadline passes.
+// waitUntil polls cond until it is true or the deadline passes. The deadline
+// is returned (not reported here) so callers can distinguish a missed event
+// from a stuck turn and fail with turn output attached.
 func waitUntil(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	waitUntilWith(t, 5*time.Second, cond)
+}
+
+func waitUntilWith(t *testing.T, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
