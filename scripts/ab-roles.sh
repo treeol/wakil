@@ -853,14 +853,19 @@ for a in "$@"; do
     if [ "$prev" = "--result-json" ]; then result="$a"; fi
     prev="$a"
 done
-# A canned answer exercises the real smoke judge; repeat 12 leaves it missing.
+# Perform the smoke task the way the prompt asks: read the fixture
+# (run_shell cat for reader-smoke, read_file for reader-file-smoke —
+# both reduce to reading evidence.txt in the work folder), extract the
+# record-160 code, write answer.txt. Repeat 12 leaves it missing. If
+# setup.sh's fixture is unreadable, exit 99: the gate fails loudly
+# instead of copying an answer key that proves nothing.
 case "$result" in
-    */reader-smoke-*-10/.ab-result.json)
-        [ -s "${result%/*}/evidence.txt" ] || exit 99
-        cp "$TASKS_DIR_PLACEHOLDER/reader-smoke/solution/answer.txt" "${result%/*}/answer.txt" || exit 99 ;;
-    */reader-file-smoke-*-10/.ab-result.json)
-        [ -s "${result%/*}/evidence.txt" ] || exit 99
-        cp "$TASKS_DIR_PLACEHOLDER/reader-file-smoke/solution/answer.txt" "${result%/*}/answer.txt" || exit 99 ;;
+    */reader-smoke-*-10/.ab-result.json|*/reader-file-smoke-*-10/.ab-result.json)
+        _workdir="${result%/*}"
+        [ -s "$_workdir/evidence.txt" ] || exit 99
+        _code=$(sed -n '160p' "$_workdir/evidence.txt" | sed 's/.*verification code: //')
+        [ -n "$_code" ] || exit 99
+        printf '%s\n' "$_code" > "$_workdir/answer.txt" || exit 99 ;;
 esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
