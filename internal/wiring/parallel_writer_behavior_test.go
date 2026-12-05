@@ -128,6 +128,96 @@ func TestParallelWriterHeadlessCapacityFailureAndRevision(t *testing.T) {
 	}
 }
 
+func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
+	var mainCalls atomic.Int32
+	winnerWrote := make(chan struct{})
+	releaseWinner := make(chan struct{})
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req capturedReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		var frames []string
+		if req.Model == "writer-model" {
+			var loser bool
+			for _, m := range req.Messages {
+				if m.Role == "user" && m.Content != nil && strings.Contains(*m.Content, "failed.txt") {
+					loser = true
+				}
+			}
+			if req.Messages[len(req.Messages)-1].Role != "tool" {
+				path := "accepted.txt"
+				if loser {
+					path = "failed.txt"
+				}
+				frames = toolCallFrames("w1", "write_file", fmt.Sprintf(`{"path":%q,"content":"candidate"}`, path))
+			} else if loser {
+				select {
+				case <-winnerWrote:
+				case <-r.Context().Done():
+					return
+				}
+				http.Error(w, "scripted concurrent writer failure", http.StatusBadRequest)
+				return
+			} else {
+				close(winnerWrote)
+				select {
+				case <-releaseWinner:
+				case <-r.Context().Done():
+					return
+				}
+				frames = []string{contentChunk("done")}
+			}
+		} else {
+			switch mainCalls.Add(1) {
+			case 1:
+				frames = toolCallFrames("m1", "write", `{"spec":"edit failed.txt","files":["failed.txt"],"background":true}`)
+			case 2:
+				frames = toolCallFrames("m2", "write", `{"spec":"edit accepted.txt","files":["accepted.txt"],"background":true}`)
+			case 3:
+				frames = toolCallFrames("wait1", "wait_for_completion", `{}`)
+			case 4:
+				// A parked wait retains the placeholder as its tool result and
+				// injects the actual outcome elsewhere in the resumed request.
+				var gotFailure bool
+				for _, m := range req.Messages {
+					if m.Content != nil && strings.Contains(*m.Content, "scripted concurrent writer failure") {
+						gotFailure = true
+					}
+				}
+				if !gotFailure {
+					t.Error("main did not receive the failing writer's error")
+				}
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+					t.Errorf("main tree changed before winner release: %v, %v", entries, err)
+				}
+				close(releaseWinner)
+				frames = toolCallFrames("wait2", "wait_for_completion", `{}`)
+			default:
+				frames = []string{contentChunk("done")}
+			}
+		}
+		sseWriteFrames(w, frames, 10, 20, 0, 0.01)
+	}))
+	defer srv.Close()
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Exec = privateWriterTestHost{app.Exec}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out strings.Builder
+	if code := RunHeadlessApp(ctx, app, "test concurrent write failure", false, HeadlessOptions{Auto: true}, &out); code != ExitOK {
+		t.Fatalf("headless exit %d:\n%s", code, out.String())
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != "accepted.txt" {
+		t.Fatalf("main tree after both writers: %v, %v; want only accepted.txt", entries, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "accepted.txt")); err != nil || string(data) != "candidate" {
+		t.Errorf("accepted.txt: %q, %v; want candidate", data, err)
+	}
+}
+
 type checkTrackingWriterHost struct {
 	exec.Executor
 	active, total *atomic.Int32
@@ -152,6 +242,14 @@ func (e checkTrackingWriterExecutor) RunShell(ctx context.Context, command strin
 		return "", fmt.Errorf("checks overlapped: %d", n)
 	}
 	defer e.active.Add(-1)
-	e.total.Add(1)
+	if e.total.Add(1) == 1 {
+		// Keep the first check open long enough to expose an unconstrained
+		// second check after both writers leave their shared model barrier.
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	return e.Executor.RunShell(ctx, command)
 }

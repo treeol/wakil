@@ -242,6 +242,9 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 
 	// 2. First write return reached main RAW with diff, outside-listed-files notice, and raw failing check output.
 	writeRet := lastToolResultText(mainReqs[1])
+	if strings.Contains(writeRet, "queued as op-") || app.BackgroundWriterJobs() != 0 {
+		t.Errorf("write without background must run synchronously: jobs=%d, result=%q", app.BackgroundWriterJobs(), writeRet)
+	}
 	for _, want := range []string{
 		"RAW_CHECK_FAILURE_MARKER_42",
 		"extra.txt",
