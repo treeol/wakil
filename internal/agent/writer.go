@@ -1224,7 +1224,7 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 	)
 	out, err := a.Exec.RunShell(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("git snapshot failed: %v (%s)", err, strings.TrimSpace(out))
+		return nil, fmt.Errorf("git snapshot failed: %w (%s)", err, strings.TrimSpace(out))
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	treeOID := strings.TrimSpace(lines[len(lines)-1])
@@ -1314,7 +1314,7 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
 	)
 	if out, err := a.Exec.RunShell(ctx, stageCmd); err != nil {
-		return "", nil, fmt.Errorf("git add -A (diff): %v (%s)", err, strings.TrimSpace(out))
+		return "", nil, fmt.Errorf("git add -A (diff): %w (%s)", err, strings.TrimSpace(out))
 	}
 
 	// Changed file names using -z written to a temp file and read in chunks so
@@ -1339,12 +1339,15 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID), shellQuote(diffTmp),
 	)
 	if out, err := a.Exec.RunShell(ctx, diffCmd); err != nil {
-		return "", changed, fmt.Errorf("git diff: %v (%s)", err, strings.TrimSpace(out))
+		return "", changed, fmt.Errorf("git diff: %w (%s)", err, strings.TrimSpace(out))
 	}
 	const maxReadDiff = 4 * 1024 * 1024
 	diffBytes, ok, rerr := readSandboxFileChunked(ctx, a, diffTmp, maxReadDiff)
-	if rerr != nil || !ok {
-		return "", changed, fmt.Errorf("read diff file: %v", rerr)
+	if rerr != nil {
+		return "", changed, fmt.Errorf("read diff file: %w", rerr)
+	}
+	if !ok {
+		return "", changed, errors.New("read diff file: missing temp diff file")
 	}
 	return string(diffBytes), changed, nil
 }
@@ -1368,7 +1371,7 @@ func gitDiffNamesZ(ctx context.Context, a *App, tmpIdx, repoRoot, treeOID, diffF
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(repoRoot), gitBaseArgs(), filterArg, shellQuote(treeOID), shellQuote(namesTmp),
 	)
 	if out, err := a.Exec.RunShell(ctx, cmd); err != nil {
-		return nil, fmt.Errorf("%v (%s)", err, strings.TrimSpace(out))
+		return nil, fmt.Errorf("%w (%s)", err, strings.TrimSpace(out))
 	}
 	raw, ok, err := readSandboxFileChunked(ctx, a, namesTmp, 4*1024*1024)
 	if err != nil {
@@ -1420,7 +1423,7 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
 	)
 	if out, err := a.Exec.RunShell(ctx, stageCmd); err != nil {
-		return fmt.Errorf("rollback stage: %v (%s)", err, strings.TrimSpace(out))
+		return fmt.Errorf("rollback stage: %w (%s)", err, strings.TrimSpace(out))
 	}
 
 	// 2. Find newly added files (--no-renames --diff-filter=A -z) and remove them,
@@ -1434,7 +1437,7 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 		full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
 		rmCmd := fmt.Sprintf("rm -rf %s", shellQuote(full))
 		if out, err := a.Exec.RunShell(ctx, rmCmd); err != nil {
-			return fmt.Errorf("rollback remove %s: %v (%s)", rel, err, strings.TrimSpace(out))
+			return fmt.Errorf("rollback remove %s: %w (%s)", rel, err, strings.TrimSpace(out))
 		}
 		for d := filepath.Dir(rel); d != "." && d != "/" && d != ""; d = filepath.Dir(d) {
 			parentDirs[d] = true
@@ -1467,7 +1470,7 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 			gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
 		)
 		if out, err := a.Exec.RunShell(ctx, readTreeCmd); err != nil {
-			return fmt.Errorf("rollback read-tree: %v (%s)", err, strings.TrimSpace(out))
+			return fmt.Errorf("rollback read-tree: %w (%s)", err, strings.TrimSpace(out))
 		}
 		// Remove any directory that replaced a tracked file (type change) before checkout-index.
 		for _, rel := range restorePaths {
@@ -1488,7 +1491,7 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 				shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
 			)
 			if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
-				return fmt.Errorf("rollback checkout-index: %v (%s)", err, strings.TrimSpace(out))
+				return fmt.Errorf("rollback checkout-index: %w (%s)", err, strings.TrimSpace(out))
 			}
 			return nil
 		}
@@ -1633,7 +1636,7 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 	)
 	b64Out, err := a.Exec.RunShell(ctx, findCmd)
 	if err != nil {
-		return nil, fmt.Errorf("non-git snapshot find: %v (%s)", err, strings.TrimSpace(b64Out))
+		return nil, fmt.Errorf("non-git snapshot find: %w (%s)", err, strings.TrimSpace(b64Out))
 	}
 	var relPaths []string
 	if trimmed := strings.TrimSpace(b64Out); trimmed != "" {
