@@ -81,3 +81,37 @@ Read the committed plan and revalidate branch/worktree state. Close the missing 
 - **Committed at intake:** `feat/roles-followups` was at `3055d6a7c71f4f01faebfa8b3a7a5bf4f508c954`, with no configured upstream. `git log --show-signature --oneline -20` reported a good local signature for the plan, Blocks 1–5, the writer-off tests, the 5b amendment and WIP, the continuation audit, the pricing fixture, the 5b implementation and the handover. `git status --short` showed only unrelated untracked files; no WIP commit was needed. Local signature verification does not establish GitHub verification.
 - **Re-proven at intake HEAD:** `go test ./internal/agent ./internal/wiring -run '^(TestRolesGolden(Request|ResultJSON)Unset|TestWriterIntegration_OffRestoresMainWriteTools|TestRecordInferenceCost_DirectOpenRouterEndpoint)$' -count=1 -v` passed. Both roles-off goldens, the pricing fixture, and all four scripted writer-off cases passed. The reported live `/model writer off` bug remains open.
 - **Left:** exact-HEAD pinned-hisn evidence on `.213`, concurrent failure/success isolation, failing-first evidence for capacity/revision/serialized checks, and synchronous-path confirmation in Block 5b; then Blocks 6–8 and final gates. The earlier candidate `.213` run is not exact-commit proof. The carried model-call and failing-first deviations above still apply.
+
+## Stop after Block 6 (second context collapse)
+
+The Block 5b acceptance gaps listed in Continuation 2 are now closed. On `.213`, the three pinned-hisn tests passed on a Git archive of exact commit `b86c6cd183f402477b0c130b7c75599bff50a989` (the audit-only commit above the 5b implementation):
+
+```text
+Exact source commit: b86c6cd183f402477b0c130b7c75599bff50a989
+/home/valon/wakil/bin/hisn-0.6.7: OK
+go version go1.27.4 linux/amd64
+=== RUN   TestParallelWriterHisnRollback
+--- PASS: TestParallelWriterHisnRollback (0.17s)
+=== RUN   TestParallelWriterHisnPolicy
+=== RUN   TestParallelWriterHisnPolicy/named_profile
+=== RUN   TestParallelWriterHisnPolicy/mask
+--- PASS: TestParallelWriterHisnPolicy (0.00s)
+    --- PASS: TestParallelWriterHisnPolicy/named_profile (0.00s)
+    --- PASS: TestParallelWriterHisnPolicy/mask (0.00s)
+=== RUN   TestParallelWriterHisnPrivateWorkspace
+--- PASS: TestParallelWriterHisnPrivateWorkspace (0.15s)
+PASS
+ok  	github.com/treeol/wakil/internal/wiring	0.347s
+```
+
+- **Block 5b gap tests** (`32819544cc4940883040a96844418fa86fef64ae`): real headless with scripted models proved concurrent failure isolation and the synchronous path with `background` absent. Deliberately publishing the failed writer's changes leaked `failed.txt`; the restored code left only `accepted.txt`. Independently breaking capacity, job-ID revision, check serialization, and mode selection made each relevant test fail. All mutations were restored and the targeted tests, roles-off goldens, and full `internal/wiring` package passed.
+- **Block 6** (`e21c8dee21dc827ccff6fe16a156cee7dde2fd30`): four A/B arms, named role endpoints, a checked multi-file writer fixture, writer/revision/direct-edit/background-job metrics and subagent cost. A missing direct-edit metric failed the scripted real-headless test; missing four-arm projection failed the script self-test. Both passed after implementation, as did the full `internal/agent` and `internal/wiring` packages, config-doc consistency and shell syntax. `docs/roles-reader.md` documents the harness. No live benchmark or model call was made.
+
+On rubin, run from this checkout. Set `WAKIL_BIN` to the branch-built executable, `AB_BUDGET_USD` to the intended budget, and the model/endpoint variables to your choices (endpoint names from your config):
+
+```sh
+scripts/ab-roles.sh --wakil "$WAKIL_BIN" --budget "$AB_BUDGET_USD" --reader-model "$READER_MODEL" --writer-model "$WRITER_MODEL" --reader-endpoint "$READER_ENDPOINT" --writer-endpoint "$WRITER_ENDPOINT" --smoke
+scripts/ab-roles.sh --wakil "$WAKIL_BIN" --budget "$AB_BUDGET_USD" --reader-model "$READER_MODEL" --writer-model "$WRITER_MODEL" --reader-endpoint "$READER_ENDPOINT" --writer-endpoint "$WRITER_ENDPOINT"
+```
+
+Resume with **Block 7**, then **Block 8**, then the final gates in the original task. No final vet/format/full suites, host verification, full-diff Mashūra, push, or GitHub signature check has run. The live `/model writer off` bug is still open despite four passing scripted cases; the earlier model-call and failing-first deviations are still part of the final report.
