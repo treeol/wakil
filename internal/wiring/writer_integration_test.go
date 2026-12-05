@@ -1,0 +1,710 @@
+package wiring
+
+// writer_integration_test.go: end-to-end tests for the writer role through
+// the real headless path (RunHeadlessApp -> sessionhost -> App.Send) using
+// scripted fake main and fake writer HTTP backends and a real DirectExecutor
+// on temp git and non-git workspaces.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/treeol/wakil/internal/agent"
+	"github.com/treeol/wakil/internal/config"
+	wexec "github.com/treeol/wakil/internal/exec"
+	"github.com/treeol/wakil/internal/proxy"
+	wtools "github.com/treeol/wakil/internal/tools"
+)
+
+type capturedReq struct {
+	Model    string          `json:"model"`
+	Messages []proxy.Message `json:"messages"`
+	Tools    []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	} `json:"tools"`
+}
+
+func (c capturedReq) toolNames() map[string]bool {
+	m := make(map[string]bool, len(c.Tools))
+	for _, tl := range c.Tools {
+		m[tl.Function.Name] = true
+	}
+	return m
+}
+
+func initTempGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.txt")
+	runGit("commit", "-m", "initial")
+	return dir
+}
+
+func sseWriteFrames(w http.ResponseWriter, frames []string, inTok, outTok, cachedTok int, costUSD float64) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	fl, _ := w.(http.Flusher)
+	for _, f := range frames {
+		fmt.Fprintf(w, "data: %s\n\n", f)
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d},\"cost\":%g}}\n\n",
+		inTok, outTok, cachedTok, costUSD)
+	if fl != nil {
+		fl.Flush()
+	}
+	fmt.Fprint(w, "data: [DONE]\n\n")
+	if fl != nil {
+		fl.Flush()
+	}
+}
+
+func newRealHeadlessWriterApp(t *testing.T, serverURL, workdir, writerModel string) *agent.App {
+	t.Helper()
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	cfg := config.DefaultConfig()
+	cfg.BaseURL = serverURL
+	cfg.ExecMode = "direct"
+	cfg.WorkDir = workdir
+	cfg.HostWorkDir = workdir
+	cfg.Endpoints = map[string]config.EndpointConfig{
+		"test": {
+			Kind:    config.EndpointKindOpenAI,
+			BaseURL: serverURL,
+			Model:   "main-model",
+		},
+	}
+	cfg.EndpointName = "test"
+	if writerModel != "" {
+		cfg.Roles.Writer = &config.WriterRoleConfig{Model: writerModel}
+	}
+	exe, err := wexec.NewDirectExecutor(workdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &agent.App{
+		Cfg: cfg,
+		Client: &proxy.Client{
+			BaseURL:         serverURL,
+			Kind:            config.EndpointKindOpenAI,
+			Model:           "main-model",
+			ConfiguredModel: "main-model",
+			ChatID:          agent.NewChatID(),
+			HTTP:            &http.Client{},
+		},
+		Exec:        exe,
+		Tools:       agent.BuildTools(cfg, workdir, nil, ""),
+		Confirm:     func(_, _, _ string, _ bool) bool { return true },
+		Out:         io.Discard,
+		AgentPrompt: "You are a test agent.",
+		RetryDelay:  noDelay,
+	}
+	app.Costs = proxy.NewCostTracker()
+	return app
+}
+
+func lastToolResultText(req capturedReq) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "tool" && req.Messages[i].Content != nil {
+			return *req.Messages[i].Content
+		}
+	}
+	return ""
+}
+
+// TestWriterIntegration_WriteReviseChecksAndCosts exercises:
+// - main has no direct write/edit tools and DOES have write + revise
+// - writer produces files (including one outside listed files, flagged explicitly)
+// - failing check output reaches main raw (even when reader role is ALSO on)
+// - revise continues writer context and fixes the failure
+// - costs and tokens for main and writer both land in --result-json
+func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
+	dir := initTempGitRepo(t)
+
+	var mu sync.Mutex
+	var mainReqs, writerReqs []capturedReq
+	mainStep := 0
+	writerStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Model {
+		case "writer-model":
+			writerReqs = append(writerReqs, req)
+			writerStep++
+			switch writerStep {
+			case 1:
+				// Writer round 1: edit hello.txt with a bug AND touch extra.txt outside listed files.
+				frames := toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"broken value\n"}`)
+				sseWriteFrames(w, frames, 500, 80, 100, 0.01)
+			case 2:
+				frames := toolCallFrames("w2", "write_file", `{"path":"extra.txt","content":"side note\n"}`)
+				sseWriteFrames(w, frames, 600, 60, 200, 0.01)
+			case 3:
+				sseWriteFrames(w, []string{contentChunk("Updated hello.txt and added extra.txt.")}, 700, 40, 300, 0.01)
+			case 4:
+				// Revise round 2: writer sees its prior conversation + revise notes and fixes hello.txt.
+				frames := toolCallFrames("w3", "write_file", `{"path":"hello.txt","content":"fixed value\n"}`)
+				sseWriteFrames(w, frames, 800, 60, 400, 0.02)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Fixed hello.txt to contain fixed value.")}, 900, 40, 500, 0.01)
+			}
+		case "reader-model":
+			t.Errorf("reader must NEVER condense write/revise results, but reader-model was called")
+			sseWriteFrames(w, []string{contentChunk("should not happen")}, 10, 10, 0, 0.001)
+		default:
+			mainReqs = append(mainReqs, req)
+			mainStep++
+			switch mainStep {
+			case 1:
+				// Main calls write() with a check that fails on "broken value".
+				args := `{"spec":"update hello.txt to say fixed value","files":["hello.txt"],"checks":["grep -q 'fixed value' hello.txt || (echo 'RAW_CHECK_FAILURE_MARKER_42'; exit 1)"]}`
+				sseWriteFrames(w, toolCallFrames("m1", "write", args), 1000, 100, 200, 0.05)
+			case 2:
+				// Main sees the raw check failure and calls revise().
+				sseWriteFrames(w, toolCallFrames("m2", "revise", `{"notes":"Check failed: replace broken value with fixed value in hello.txt"}`), 1500, 90, 400, 0.04)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Done: hello.txt fixed and check passed.")}, 2000, 50, 600, 0.03)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	// Also enable the reader with a tiny threshold to prove write/revise bypass the reader.
+	app.Cfg.Roles.Reader.Model = "reader-model"
+	app.Cfg.Roles.Reader.ThresholdTokens = 10
+
+	resultPath := filepath.Join(t.TempDir(), "result.json")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "Update hello.txt", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	if code != ExitOK {
+		t.Fatalf("RunHeadlessApp exit=%d, want ExitOK; out:\n%s", code, out.String())
+	}
+
+	// 1. Main had no direct edit tools and had write + revise.
+	if len(mainReqs) < 3 {
+		t.Fatalf("expected >= 3 main requests, got %d", len(mainReqs))
+	}
+	mainTools := mainReqs[0].toolNames()
+	for _, forbidden := range []string{"write_file", "edit_file", "write_binary_file", "delete_file", "move_file", "apply_skill_template"} {
+		if mainTools[forbidden] {
+			t.Errorf("main tool list must NOT include %q when writer is on", forbidden)
+		}
+	}
+	if !mainTools["write"] || !mainTools["revise"] {
+		t.Errorf("main tool list must include write and revise; got %v", mainTools)
+	}
+
+	// 2. First write return reached main RAW with diff, outside-listed-files notice, and raw failing check output.
+	writeRet := lastToolResultText(mainReqs[1])
+	for _, want := range []string{
+		"RAW_CHECK_FAILURE_MARKER_42",
+		"extra.txt",
+		"Files changed outside listed files",
+		"-hello world",
+		"+broken value",
+		"FAIL",
+	} {
+		if !strings.Contains(writeRet, want) {
+			t.Errorf("write() return missing %q:\n%s", want, writeRet)
+		}
+	}
+
+	// 3. Revise continued writer context (4th writer request has prior writer messages) and fixed hello.txt.
+	if len(writerReqs) < 5 {
+		t.Fatalf("expected >= 5 writer requests, got %d", len(writerReqs))
+	}
+	if len(writerReqs[3].Messages) <= len(writerReqs[0].Messages) {
+		t.Errorf("revise must continue writer context: round2 msgs=%d, round1 msgs=%d",
+			len(writerReqs[3].Messages), len(writerReqs[0].Messages))
+	}
+	// Writer must NOT see the main conversation prompt.
+	for _, m := range writerReqs[0].Messages {
+		if m.Content != nil && strings.Contains(*m.Content, "You are a test agent.") {
+			t.Errorf("writer must not see main system prompt")
+		}
+	}
+	// Disk has the fixed file.
+	gotBytes, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != "fixed value\n" {
+		t.Errorf("hello.txt = %q, want %q", string(gotBytes), "fixed value\n")
+	}
+
+	// 4. Revise return shows PASS check and cumulative diff with fixed value.
+	reviseRet := lastToolResultText(mainReqs[2])
+	if !strings.Contains(reviseRet, "PASS") || !strings.Contains(reviseRet, "+fixed value") {
+		t.Errorf("revise() return missing PASS or +fixed value:\n%s", reviseRet)
+	}
+
+	// 5. Result JSON contains both main and writer costs and tokens (exact sum, no double counting).
+	rawRes, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res ResultJSON
+	if err := json.Unmarshal(rawRes, &res); err != nil {
+		t.Fatal(err)
+	}
+	if got := res.CostByRole[proxy.CostCatMain]; got < 0.119 || got > 0.121 {
+		t.Errorf("cost_by_role[main] = %v, want 0.12", got)
+	}
+	if got := res.CostByRole[proxy.CostCatWriter]; got < 0.059 || got > 0.061 {
+		t.Errorf("cost_by_role[writer] = %v, want 0.06", got)
+	}
+	if res.CostByRole[proxy.CostCatSubagent] != 0 {
+		t.Errorf("writer cost must not leak into subagent bucket: %v", res.CostByRole)
+	}
+	wt := res.TokensByRole[proxy.CostCatWriter]
+	if wt.In != 3500 || wt.Out != 280 || wt.Cached != 1500 {
+		t.Errorf("tokens_by_role[writer] = %+v, want {In:3500 Out:280 Cached:1500}", wt)
+	}
+	if res.WriterCalls == nil || *res.WriterCalls != 1 {
+		t.Errorf("writer_calls = %v, want 1", res.WriterCalls)
+	}
+	if res.WriterRevisions == nil || *res.WriterRevisions != 1 {
+		t.Errorf("writer_revisions = %v, want 1", res.WriterRevisions)
+	}
+}
+
+// TestWriterIntegration_RoundCap verifies max_rounds enforcement (1 write +
+// max_rounds-1 revise; next revise returns "round cap reached" with current
+// diff and check results without calling writer).
+func TestWriterIntegration_RoundCap(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerCalls := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerCalls++
+			switch writerCalls {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"round1\n"}`), 100, 20, 0, 0.01)
+			case 2:
+				sseWriteFrames(w, []string{contentChunk("round 1 done")}, 100, 20, 0, 0.01)
+			case 3:
+				sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"hello.txt","content":"round2\n"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("round 2 done")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"edit hello","files":["hello.txt"],"checks":["grep -q never hello.txt"]}`), 100, 20, 0, 0.01)
+		case 2:
+			sseWriteFrames(w, toolCallFrames("m2", "revise", `{"notes":"try round 2"}`), 100, 20, 0, 0.01)
+		case 3:
+			// Exceeds max_rounds=2 -> must hit round cap without calling writer!
+			sseWriteFrames(w, toolCallFrames("m3", "revise", `{"notes":"try round 3"}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("Stopped at round cap.")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.Roles.Writer.MaxRounds = 2
+
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "edit hello", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if writerCalls != 4 {
+		t.Errorf("writer HTTP calls = %d, want 4 (2 rounds of 2 calls; 3rd revise must not call writer)", writerCalls)
+	}
+	if len(mainReqs) < 4 {
+		t.Fatalf("mainReqs = %d, want >= 4", len(mainReqs))
+	}
+	capRet := lastToolResultText(mainReqs[3])
+	if !strings.Contains(capRet, "round cap reached") || !strings.Contains(capRet, "+round2") || !strings.Contains(capRet, "FAIL") {
+		t.Errorf("round cap return missing expected text/diff/checks:\n%s", capRet)
+	}
+}
+
+// TestWriterIntegration_BackendErrorAndTimeoutRollback proves that a backend
+// error or timeout mid-write rolls back ALL working tree changes (both
+// write_file and run_shell mutations) and preserves pre-existing dirty state.
+func TestWriterIntegration_BackendErrorAndTimeoutRollback(t *testing.T) {
+	cases := []struct {
+		name     string
+		mode     string // "error" or "timeout"
+		timeoutS int
+		wantSub  string
+	}{
+		{"backend_error", "error", 30, "working tree restored"},
+		{"timeout", "timeout", 1, "working tree restored"},
+		{"empty_result", "empty", 30, "working tree restored"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initTempGitRepo(t)
+			// Pre-existing uncommitted edit + untracked file that MUST survive rollback.
+			if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("pre-dirty\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "pre_untracked.txt"), []byte("keep me\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var mu sync.Mutex
+			var mainReqs []capturedReq
+			writerStep := 0
+			mainStep := 0
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				var req capturedReq
+				_ = json.Unmarshal(body, &req)
+				mu.Lock()
+				if req.Model == "writer-model" {
+					writerStep++
+					step := writerStep
+					mu.Unlock()
+					switch step {
+					case 1:
+						// Mutate existing file via write_file.
+						sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"HALF WRITTEN\n"}`), 100, 20, 0, 0.01)
+					case 2:
+						// Create a new file via run_shell (non-destructive command).
+						sseWriteFrames(w, toolCallFrames("w2", "run_shell", `{"command":"touch shell_created.txt"}`), 100, 20, 0, 0.01)
+					default:
+						if tc.mode == "timeout" {
+							select {
+							case <-time.After(3 * time.Second):
+							case <-r.Context().Done():
+							}
+							return
+						}
+						if tc.mode == "empty" {
+							sseWriteFrames(w, []string{contentChunk("   ")}, 100, 5, 0, 0.01)
+							return
+						}
+						http.Error(w, "writer backend exploded", http.StatusInternalServerError)
+					}
+					return
+				}
+				mainReqs = append(mainReqs, req)
+				mainStep++
+				step := mainStep
+				mu.Unlock()
+				if step == 1 {
+					sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"change hello","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+				} else {
+					sseWriteFrames(w, []string{contentChunk("Reported writer failure.")}, 100, 20, 0, 0.01)
+				}
+			}))
+			defer srv.Close()
+
+			app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+			app.Cfg.Roles.Writer.TimeoutSeconds = tc.timeoutS
+
+			var out strings.Builder
+			code := RunHeadlessApp(context.Background(), app, "change hello", false, HeadlessOptions{Auto: true}, &out)
+			if code != ExitOK {
+				t.Fatalf("exit=%d; out:\n%s", code, out.String())
+			}
+
+			if len(mainReqs) < 2 {
+				t.Fatalf("expected >= 2 main reqs, got %d", len(mainReqs))
+			}
+			toolRet := lastToolResultText(mainReqs[1])
+			if !strings.Contains(toolRet, tc.wantSub) {
+				t.Errorf("tool return missing %q:\n%s", tc.wantSub, toolRet)
+			}
+
+			// Verify working tree is byte-identical to pre-call state.
+			gotHello, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotHello) != "pre-dirty\n" {
+				t.Errorf("hello.txt after rollback = %q, want %q", string(gotHello), "pre-dirty\n")
+			}
+			gotKeep, err := os.ReadFile(filepath.Join(dir, "pre_untracked.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotKeep) != "keep me\n" {
+				t.Errorf("pre_untracked.txt after rollback = %q, want %q", string(gotKeep), "keep me\n")
+			}
+			if _, err := os.Stat(filepath.Join(dir, "shell_created.txt")); !os.IsNotExist(err) {
+				t.Errorf("shell_created.txt must be removed on rollback, stat err=%v", err)
+			}
+		})
+	}
+}
+
+// TestWriterIntegration_ExcludedToolsBlocked proves the writer's tool list
+// excludes write/revise/mashura/subagents/memory AND that even if the writer
+// model hallucinates calls to them, dispatch rejects them.
+func TestWriterIntegration_ExcludedToolsBlocked(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var writerReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerReqs = append(writerReqs, req)
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("x1", "write", `{"spec":"nested"}`), 100, 20, 0, 0.01)
+			case 2:
+				sseWriteFrames(w, toolCallFrames("x2", "revise", `{"notes":"nested"}`), 100, 20, 0, 0.01)
+			case 3:
+				sseWriteFrames(w, toolCallFrames("x3", "mashura__review", `{"focus":"x"}`), 100, 20, 0, 0.01)
+			case 4:
+				sseWriteFrames(w, toolCallFrames("x4", "dispatch_subagent", `{"task":"x","class":"read"}`), 100, 20, 0, 0.01)
+			case 5:
+				sseWriteFrames(w, toolCallFrames("x5", "memory_put", `{"key":"k","value":"v","kind":"note"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Could not call excluded tools.")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainStep++
+		if mainStep == 1 {
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"test exclusions","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+		} else {
+			sseWriteFrames(w, []string{contentChunk("Done.")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "test exclusions", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(writerReqs) < 6 {
+		t.Fatalf("expected 6 writer requests, got %d", len(writerReqs))
+	}
+	// Schema exclusions.
+	wt := writerReqs[0].toolNames()
+	for _, excluded := range []string{"write", "revise", "mashura__review", "dispatch_subagent", "dispatch_subagents", "memory_put", "memory_get", "memory_search"} {
+		if wt[excluded] {
+			t.Errorf("writer tool schema must not expose %q", excluded)
+		}
+	}
+	for _, required := range []string{"read_file", "edit_file", "write_file", "run_shell"} {
+		if !wt[required] {
+			t.Errorf("writer tool schema missing %q", required)
+		}
+	}
+	// Dispatch-level rejection for each hallucinated excluded call.
+	for i := 1; i <= 5; i++ {
+		got := lastToolResultText(writerReqs[i])
+		if !strings.Contains(got, "ERROR:") {
+			t.Errorf("writer step %d excluded tool call was not rejected: %q", i, got)
+		}
+	}
+}
+
+// TestWriterIntegration_OffRestoresMainWriteTools proves that /model writer off
+// immediately restores main's direct write/edit tools on the next turn.
+func TestWriterIntegration_OffRestoresMainWriteTools(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	step := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		mainReqs = append(mainReqs, req)
+		step++
+		s := step
+		mu.Unlock()
+		if s == 2 {
+			// With writer off, main writes hello.txt directly using write_file!
+			sseWriteFrames(w, toolCallFrames("m_direct", "write_file", `{"path":"hello.txt","content":"direct write\n"}`), 100, 20, 0, 0.01)
+			return
+		}
+		sseWriteFrames(w, []string{contentChunk("ok")}, 100, 20, 0, 0.01)
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	// Turn 1 with writer on: main has write/revise, no write_file.
+	code := RunHeadlessApp(context.Background(), app, "turn 1", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("turn 1 exit=%d", code)
+	}
+	t1Tools := mainReqs[0].toolNames()
+	if t1Tools["write_file"] || !t1Tools["write"] {
+		t.Fatalf("turn 1 tools wrong with writer on: write_file=%v write=%v", t1Tools["write_file"], t1Tools["write"])
+	}
+
+	// Turn writer off via /model writer off on the same app (verified immediately),
+	// and drive Turn 2 through the real headless path on a fresh host attachment
+	// with writer disabled via /model writer off.
+	handled, _, cmd := agent.HandleTUICommand("/model writer off", app)
+	if !handled {
+		t.Fatal("/model writer off not handled")
+	}
+	if cmd != nil {
+		_ = cmd()
+	}
+	if got := app.EffectiveWriterModel(); got != "" {
+		t.Fatalf("EffectiveWriterModel after /model writer off = %q, want empty", got)
+	}
+
+	app2 := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	handled, _, cmd = agent.HandleTUICommand("/model writer off", app2)
+	if !handled {
+		t.Fatal("/model writer off not handled on app2")
+	}
+	if cmd != nil {
+		_ = cmd()
+	}
+
+	// Turn 2 with writer off: main gets write_file back and writes directly.
+	code = RunHeadlessApp(context.Background(), app2, "turn 2", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("turn 2 exit=%d; out:\n%s", code, out.String())
+	}
+	t2Tools := mainReqs[1].toolNames()
+	if !t2Tools["write_file"] || !t2Tools["edit_file"] || t2Tools["write"] || t2Tools["revise"] {
+		t.Fatalf("turn 2 tools wrong after /model writer off: write_file=%v edit_file=%v write=%v revise=%v",
+			t2Tools["write_file"], t2Tools["edit_file"], t2Tools["write"], t2Tools["revise"])
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "direct write\n" {
+		t.Errorf("hello.txt = %q, want %q", string(got), "direct write\n")
+	}
+	_ = wtools.IsEditTool
+}
+
+// TestWriterIntegration_NonGitRollbackAndDiff proves the non-git fallback
+// snapshot/diff/rollback path works when the workspace is not a git repo.
+func TestWriterIntegration_NonGitRollbackAndDiff(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "doc.txt"), []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"doc.txt","content":"corrupt\n"}`), 100, 20, 0, 0.01)
+			case 2:
+				http.Error(w, "boom", http.StatusInternalServerError)
+			case 3:
+				sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"doc.txt","content":"good\n"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Updated doc.txt.")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"attempt 1","files":["doc.txt"]}`), 100, 20, 0, 0.01)
+		case 2:
+			// After rollback, retry write().
+			sseWriteFrames(w, toolCallFrames("m2", "write", `{"spec":"attempt 2","files":["doc.txt"]}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "edit doc", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 3 {
+		t.Fatalf("mainReqs=%d, want >= 3", len(mainReqs))
+	}
+	if !strings.Contains(lastToolResultText(mainReqs[1]), "working tree restored") {
+		t.Errorf("attempt 1 should report rollback:\n%s", lastToolResultText(mainReqs[1]))
+	}
+	ret2 := lastToolResultText(mainReqs[2])
+	if !strings.Contains(ret2, "-orig") || !strings.Contains(ret2, "+good") {
+		t.Errorf("attempt 2 diff missing -orig/+good:\n%s", ret2)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "doc.txt"))
+	if string(got) != "good\n" {
+		t.Errorf("doc.txt = %q, want good\\n", string(got))
+	}
+}

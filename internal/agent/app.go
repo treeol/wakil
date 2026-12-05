@@ -643,10 +643,17 @@ type App struct {
 	// default main/subagent classification.
 	CostCategory string
 
-	// Writer role counters (guarded by stateMu) and active write-run mutex.
+	// AllowedTools, when non-nil, enforces a hard dispatch-time allowlist
+	// (used by the writer child so hallucinated calls to excluded tools like
+	// write, revise, mashura__*, dispatch_subagent, memory_* are rejected).
+	AllowedTools map[string]bool
+
+	// Writer role counters (guarded by stateMu) and active write-run state.
 	writerCalls     int
 	writerRevisions int
 	writerMu        sync.Mutex
+	activeWriter    *writerRun
+	writerTabSetter func(string)
 
 	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
 	// surfaced in headless ResultJSON. readerFallbackStreak drives the
@@ -1244,6 +1251,7 @@ func (a *App) InstallSession(s *Session) {
 	// resumed bgN ids cannot collide (Block 3 re-attach works from here).
 	a.installDetachedFromSession(s)
 	a.resetStyleGuides()
+	a.resetWriterRun()
 	a.resetBackendConsent()
 	a.preambleDay = ""
 	a.preambleNet = ""
@@ -1303,6 +1311,7 @@ func (a *App) NewConversationTransition(chatID string) {
 	// Reset split-prompt activation so a new session re-classifies.
 	a.extensionActivated = false
 	a.resetStyleGuides()
+	a.resetWriterRun()
 
 	a.preambleDay = ""
 	a.preambleNet = ""
@@ -2673,7 +2682,7 @@ func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res tool
 	// check_pending serves async results — most often full mashūra
 	// answers — so it shares the mashūra exemption; capping it would defeat the
 	// "retrieve the full result on demand" contract.
-	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
+	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
 		return result
 	}
 	if a.Cfg.TurnToolBudget > 0 && turnToolBytesSoFar >= a.Cfg.TurnToolBudget {
@@ -2839,7 +2848,7 @@ func dedupToolAllowed(name string) bool {
 func clearsToolCache(name string) bool {
 	switch name {
 	case "write_file", "write_binary_file", "edit_file", "delete_file", "move_file",
-		"run_shell", "run_background":
+		"run_shell", "run_background", "write", "revise":
 		return true
 	}
 	if strings.HasPrefix(name, "mashura__") {
@@ -3734,6 +3743,19 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	tc = tc2
 	name := tc.Function.Name
 
+	// Hard dispatch allowlist (e.g. writer child): reject any tool not
+	// explicitly allowed even if the model hallucinates its name.
+	if a.AllowedTools != nil && !a.AllowedTools[name] {
+		return errResult(fmt.Sprintf("ERROR: tool %q is not available to this role", name))
+	}
+
+	// Writer role active on main: block direct file-writing tools (including
+	// via call_tool / edit-extras / apply_skill_template) and direct main to
+	// write/revise instead.
+	if a.writerActive() && mainHiddenWhenWriterOn[name] {
+		return errResult(fmt.Sprintf("ERROR: %s is disabled while the writer role is active — use write(spec, files, checks) or revise(notes)", name))
+	}
+
 	// Phase enforcement: reject tool calls that violate the workflow write-containment
 	// invariant. The error is a regular tool result so the model reads it and can
 	// self-correct within the same turn.
@@ -3764,6 +3786,10 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleReadFile(ctx, tc))
 	case "read_raw":
 		return stringToToolResult(a.handleReadRaw(tc))
+	case "write":
+		return stringToToolResult(a.handleWrite(ctx, tc))
+	case "revise":
+		return stringToToolResult(a.handleRevise(ctx, tc))
 	case "read_file_full":
 		return stringToToolResult(a.handleReadFileFull(ctx, tc))
 	case "list_dir":
@@ -4298,7 +4324,7 @@ func toolPrimaryArg(tc proxy.ToolCall) string {
 	if json.Unmarshal([]byte(tc.Function.Arguments), &m) != nil {
 		return ""
 	}
-	for _, k := range []string{"path", "command", "query", "url", "pattern", "file", "src", "summary"} {
+	for _, k := range []string{"path", "command", "query", "url", "pattern", "file", "src", "spec", "notes", "summary"} {
 		if v, ok := m[k].(string); ok && v != "" {
 			return Truncate(strings.Join(strings.Fields(v), " "), 50)
 		}

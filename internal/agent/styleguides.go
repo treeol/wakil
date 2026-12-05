@@ -412,17 +412,32 @@ func (a *App) resetStyleGuides() {
 func (a *App) requestMessages() []proxy.Message {
 	projection := a.withPruneReminder(a.contextProjection())
 	text := a.styleSelection().Text()
-	if text == "" {
+	hasStyle := text != ""
+	hasWriter := a.writerActive()
+	if !hasStyle && !hasWriter {
 		return projection
 	}
 	insertAt := 0
 	if len(projection) > 0 && projection[0].Role == "system" {
 		insertAt = 1
 	}
-	out := make([]proxy.Message, 0, len(projection)+1)
+	extra := 0
+	if hasStyle {
+		extra++
+	}
+	if hasWriter {
+		extra++
+	}
+	out := make([]proxy.Message, 0, len(projection)+extra)
 	out = append(out, projection[:insertAt]...)
-	content := text
-	out = append(out, proxy.Message{Role: "system", Content: &content})
+	if hasStyle {
+		content := text
+		out = append(out, proxy.Message{Role: "system", Content: &content})
+	}
+	if hasWriter {
+		hint := writerActiveHint
+		out = append(out, proxy.Message{Role: "system", Content: &hint})
+	}
 	out = append(out, projection[insertAt:]...)
 	return out[:len(out):len(out)]
 }

@@ -966,14 +966,20 @@ func collapseContextToolDef() proxy.Tool {
 // NOT by the __ separator alone: built-in tools such as mashura__review
 // also contain "__" and must never be mistaken for MCP.
 func (a *App) toolsForTurn() []proxy.Tool {
+	tools := a.toolsForTurnCore()
 	// Reader role (0.8.24): the read_raw schema is advertised ONLY when
 	// the reader is enabled or has produced a spill this session — so a
 	// session with the reader off carries a byte-identical tools array
 	// (golden), and /model reader off mid-session doesn't strand refs.
 	if a.readerSchemaAdvertised() {
-		return withReaderTool(a.toolsForTurnCore())
+		tools = withReaderTool(tools)
 	}
-	return a.toolsForTurnCore()
+	// Writer role: when active on main, remove direct file-writing tools and
+	// expose write + revise. When unset/off, untouched (byte-identical golden).
+	if a.writerActive() {
+		tools = withWriterTools(tools)
+	}
+	return tools
 }
 
 // toolsForTurnCore is toolsForTurn without the reader schema injection.

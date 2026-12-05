@@ -368,6 +368,11 @@ func (a *App) prepareSubagentBlock(block []proxy.ToolCall) ([]subagentJob, []str
 			}
 			resolvedModel = resolved
 		}
+		if capability == wtools.CapabilityEdit && a.writerActive() {
+			out[i] = "ERROR: edit subagents are disabled while the writer role is active — use write(spec, files, checks) or revise(notes) instead."
+			pureDiscovery = false
+			continue
+		}
 		// Consent gate: edit/tools capability requires session write consent (the
 		// parent's own write predicate). INVARIANT: child may write iff parent may.
 		if (capability == wtools.CapabilityEdit || capability == wtools.CapabilityTools) && !a.Consent().AutoApprove {
