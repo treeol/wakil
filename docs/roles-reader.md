@@ -145,3 +145,16 @@ whether the reader saves money. The intended production reader model is
 the cheapest one that keeps pass rates flat; the writer role is the
 follow-up that cuts the other direction (write via a cheap model, review
 via the strong one).
+
+A/B runs require `hisn` on `PATH`. Each run gets a fresh workspace and Wakil's
+stock hisn profile, with signing off and without the user's sandbox overrides.
+The harness never asks for or records sandbox approval. If hisn refuses an
+unacknowledged risk, the harness stops and reports the refusal.
+
+The active endpoint's `auth_header`, if set, stays in the private per-run
+config. Otherwise the harness passes its `api_key_env` variable (or the legacy
+`WAKIL_API_KEY` / `ILM_API_KEY` pair if no variable is named). It looks first in
+the exported environment, then in `.env` beside the source config, then in
+`.env` in the directory where you invoked the harness. The harness reads only
+literal assignments for those variables: it does not source the file or expand
+shell syntax. Unrelated variables are not forwarded.
