@@ -2,6 +2,7 @@ package wiring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	osexec "os/exec"
@@ -159,6 +160,7 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	h := cfg.Sandbox.Hisn
 	be := exec.NewBackendExecutor(b, exec.BackendOptions{
 		Label:              "hisn",
+		PrivateWorkspace:   privateHisnWorkspace(opts.Binary, opts.Network, allowedSignersPath != ""),
 		GrantableRW:        h.GrantableRW,
 		SigningEnforced:    signingKey != "",
 		SigningKey:         signingKey,
@@ -184,6 +186,30 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 		return exec.WrapDetachedExecer(be, b), nil
 	}
 	return be, nil
+}
+
+// privateHisnWorkspace creates a fresh sandbox with no inherited mounts,
+// services or credentials. Do not downgrade a signing-enforced session.
+func privateHisnWorkspace(binary, network string, signingEnforced bool) func(context.Context, string, string) (exec.Executor, error) {
+	return func(ctx context.Context, workspace, id string) (exec.Executor, error) {
+		if signingEnforced {
+			return nil, fmt.Errorf("background writer sandbox cannot preserve signing enforcement")
+		}
+		state := filepath.Join(filepath.Dir(workspace), "sandbox-state")
+		b, err := hisn.Open(ctx, hisn.Options{
+			Binary: binary, Network: network, HostCwd: workspace,
+			StateDir: state, HomeRoot: filepath.Join(filepath.Dir(workspace), "sandbox-home"),
+			Home: hisn.HomeTmpfs, SkipReconcile: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		e := exec.NewBackendExecutor(b, exec.BackendOptions{Label: "hisn"})
+		if err := e.BindChat(ctx, id); err != nil {
+			return nil, errors.Join(err, e.Close())
+		}
+		return e, nil
+	}
 }
 
 // hisnStateDir is Wakil's per-user state root (same resolution as the other
