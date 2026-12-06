@@ -1115,13 +1115,17 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 	a.stateMu.RLock()
 	modelOverride := a.SubagentModelOverride
 	a.stateMu.RUnlock()
+	authHeader := config.EndpointCredentialHeader(ep)
+	if a.isMainRoleEndpoint(epName, ep) {
+		authHeader = a.Cfg.AuthHeaderFor(ep)
+	}
 	v := subagentEndpointView{
 		name:            epName,
 		kind:            ep.Kind,
 		baseURL:         strings.TrimRight(ep.BaseURL, "/"),
 		model:           ep.Model,
 		configuredModel: ep.Model,
-		authHeader:      config.EndpointCredentialHeader(ep),
+		authHeader:      authHeader,
 		temperature:     ep.Temperature,
 		topP:            ep.TopP,
 		maxTokens:       ep.MaxTokens,

@@ -7,7 +7,8 @@ cited plan.
 
 ## 0.8.26 Block 4 verdicts
 
-- **ROCm image hipcc/hipconfig + PATH — NOT PROVEN (v0.8.26).** Dockerfile.rocm now ships hipcc (amdclang + libclang + hipcc/hipconfig scripts) with `/opt/rocm/core-10.2/bin` on PATH, covered by the ABI gate and the sanity RUN. The proof by building the image could not run on this host: the docker daemon is down here (`failed to connect to the docker API at unix:///var/run/docker.sock`), and the pinned rocm source is a ~22 GB pull. Needs one build on a host with the daemon up, then `docker run --rm <image> ls /opt/rocm/core-10.2/bin` to list hipcc/hipconfig.
+- **ROCm image hipcc/hipconfig + PATH — NOT PROVEN, REVERTED in Mashūra review (v0.8.26).** The Dockerfile.rocm hipcc COPY block shipped unproven (docker daemon down here) and was reverted to v0.8.25 state. Still needs one build on a host with the daemon up, then `docker run --rm <image> ls /opt/rocm/core-10.2/bin` to list hipcc/hipconfig. The ABI-scan must cover clang-20 too, and the closure needs a compile proof, not just `test -x`.
+- Detached negative-deadline robustness (v0.8.26): `runDetachedShellWithDeadline` creates `time.NewTimer(deadline)` with no positive guard; `EffectiveShellTimeoutSec()=-1` would mean a zero timer firing immediately. Unreachable today (callers gate on `> 0`), but a defensive guard is worth adding when Block 5 is next touched.
 - Notices in other text — NOT REPRODUCED (v0.8.26). The async-results notice and the Mashūra panel cost line both go through the session-note path on their own line; pinned by `TestScreenAsyncNoticeOnOwnLine` (`internal/tui/async_notice_screen_test.go`) and `TestScreenCostLineWhileToolOutputExpanded` (`internal/tui/async_notice_screen_0811_test.go`), both passing.
 - Same mid-turn collapse line repeated — NOT REPRODUCED (v0.8.26). `emitCollapseNotice` (`internal/agent/collapse.go`) is called once per collapse (three emit sites, one per collapse); no emitter duplicates. The live duplication needs a live session to reproduce and was not seen in code.
 - Lost Enter at startup — NOT REPRODUCED (v0.8.26). No code evidence found in the textarea/focus path.
@@ -18,6 +19,7 @@ cited plan.
 
 - Style guides and the roles hint are inserted as the second message (style) and mid-session (roles hint), changing the prefix mid-session. Do not change here; a proposal is needed to stabilise the prefix (options: move both into messages[0] verbatim, or re-insert only at session start; measure hit-rate impact first). `docs/plans/cleanup-0.8.26.md:335`.
 - Main ends its turn although it has named the next step and nothing is wrong — auto-continue did not fire. Investigate why the auto-continue path did not trigger (small fix only; no new supervisor logic). `docs/plans/cleanup-0.8.26.md:409`.
+- Block 7 races — NOT REPRODUCED (v0.8.26). `TestStrugglePathEndToEndAtEveryLevel` (`internal/agent/mashura_levels_test.go`) passes deterministically under `-count=1` with a scripted fake backend; no race in code was found. `TestIntegrationOpenNetwork` (`internal/sandbox/hisn/integration_test.go`) skips without hisn here; the referenced accept-then-EOF handshake was already mitigated by the bounded `cdpConnectAttempts` retry in `internal/browser/lifecycle.go:203`.
 
 ## 0.8.25
 

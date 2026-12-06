@@ -1278,7 +1278,10 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		ToolChoice:    toolChoice,
 		Reasoning:     c.Reasoning,
 	}
-	if len(c.ProviderOnly) > 0 {
+	// provider.only is an OpenRouter field: never send it to a
+	// non-OpenRouter host (strict OpenAI-compatible servers reject
+	// unknown fields).
+	if len(c.ProviderOnly) > 0 && isOpenRouterHost(c.BaseURL) {
 		body.Provider = &orProvider{Only: append([]string(nil), c.ProviderOnly...)}
 	}
 	if proxyShape {
