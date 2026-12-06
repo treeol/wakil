@@ -12,7 +12,7 @@ import (
 
 func newDedupApp(exec *fakeExecutor) *App {
 	cfg := config.DefaultConfig()
-	cfg.ShellTimeoutSec = -1
+	cfg.ShellTimeoutSec = 0
 	return &App{
 		Cfg:       cfg,
 		Exec:      exec,

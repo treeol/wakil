@@ -437,10 +437,10 @@ type Config struct {
 	// ShellTimeoutSec is the detach threshold in seconds after which a
 	// blocking run_shell command is auto-backgrounded. Under the threshold:
 	// blocking, full output, exit code (same as today). Over: returns "still
-	// running as bgN — poll read_process_log". Unset = 10s (shipped v0.8.25
-	// default); an explicit 0 in the file is normalized to -1 at load time
-	// so it means "never detach, always blocking" exactly as v0.8.25;
-	// negative = never detach; positive = detach threshold in seconds.
+	// running as bgN — poll read_process_log". Unset = 10s (DefaultConfig);
+	// an explicit 0 in the file means never detach (always blocking),
+	// exactly as v0.8.25 — no load-time normalization; negative = never
+	// detach; positive = detach threshold in seconds.
 	// Separate from BgShellTimeoutSeconds below, which is the always-on
 	// watchdog on the detached path and independent of this detach threshold.
 	ShellTimeoutSec int `json:"shell_timeout_sec,omitempty"`
@@ -2173,7 +2173,6 @@ func LoadConfig(argv []string) (Config, error) {
 			var probe struct {
 				OracleEndpoint       string `json:"oracle_endpoint"`
 				OracleTimeoutSeconds *int   `json:"oracle_timeout_seconds"`
-				ShellTimeoutSec      *int   `json:"shell_timeout_sec"`
 				GoogleAPIKey         string `json:"google_api_key"`
 				GoogleCX             string `json:"google_cx"`
 				CorrectionCapture    *bool  `json:"correction_capture"`
@@ -2206,9 +2205,6 @@ func LoadConfig(argv []string) (Config, error) {
 				// means the same via the canonical alias merge below.
 				if probe.OracleTimeoutSeconds != nil && *probe.OracleTimeoutSeconds == 0 {
 					cfg.OracleTimeoutExplicitZero = true
-				}
-				if probe.ShellTimeoutSec != nil && *probe.ShellTimeoutSec == 0 {
-					cfg.ShellTimeoutSec = -1
 				}
 			}
 		}
@@ -4091,19 +4087,16 @@ func validateRolesConfig(cfg *Config) error {
 }
 
 // EffectiveShellTimeoutSec resolves the detach threshold in seconds: a
-// positive value is itself; 0 (unset) resolves to the shipped 10s default
-// (identical to v0.8.25's DefaultConfig 10s detach) — the user-visible
-// "still running as bgN" pointer threshold; -1 means none (always blocking);
-// values below -1 are treated as -1. This threshold is independent of the
+// positive value is itself; 0 or negative means always blocking (v0.8.25
+// in-memory semantics — the shipped default 10 comes from DefaultConfig,
+// not from this resolver). This threshold is independent of the
 // always-on watchdog on the detached path (BgShellTimeoutSeconds /
 // bgShellTimeout in internal/agent/async_ops.go:671, 1h default, never
 // returns 0), which bounds the detached process itself once detached.
 func (c Config) EffectiveShellTimeoutSec() int {
 	switch {
-	case c.ShellTimeoutSec < 0:
+	case c.ShellTimeoutSec <= 0:
 		return 0
-	case c.ShellTimeoutSec == 0:
-		return 10
 	default:
 		return c.ShellTimeoutSec
 	}

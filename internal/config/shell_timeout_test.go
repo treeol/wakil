@@ -8,7 +8,7 @@ func TestEffectiveShellTimeoutSec(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"unset means default", 0, 10},
+		{"zero means blocking", 0, 0},
 		{"explicit small", 10, 10},
 		{"explicit larger", 30, 30},
 		{"minus one means none", -1, 0},

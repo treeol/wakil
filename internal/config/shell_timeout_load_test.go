@@ -14,7 +14,7 @@ func TestLoadConfig_ShellTimeoutSecSemantics(t *testing.T) {
 		wantEffective int
 	}{
 		{"absent keeps default", `{"base_url":"http://unused"}`, 10, 10},
-		{"zero means blocking", `{"base_url":"http://unused","shell_timeout_sec":0}`, -1, 0},
+		{"zero stays zero (blocking)", `{"base_url":"http://unused","shell_timeout_sec":0}`, 0, 0},
 		{"explicit five", `{"base_url":"http://unused","shell_timeout_sec":5}`, 5, 5},
 		{"minus one means blocking", `{"base_url":"http://unused","shell_timeout_sec":-1}`, -1, 0},
 	}
@@ -35,7 +35,8 @@ func TestLoadConfig_ShellTimeoutSecSemantics(t *testing.T) {
 				t.Errorf("EffectiveShellTimeoutSec() = %d, want %d", got, tc.wantEffective)
 			}
 			// The detach gate is EffectiveShellTimeoutSec() > 0: 0 means
-			// always blocking, never detached.
+			// always blocking, never detached. No load-time normalization
+			// of an explicit 0: it stays 0 in ShellTimeoutSec itself.
 			if got, want := cfg.EffectiveShellTimeoutSec() > 0, tc.wantEffective > 0; got != want {
 				t.Errorf("detach gate (EffectiveShellTimeoutSec() > 0) = %v, want %v", got, want)
 			}
