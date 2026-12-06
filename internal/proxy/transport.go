@@ -299,6 +299,11 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 				usage.CachedTok = d.CachedTokens
 			}
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
+			if usage.CacheWriteTok == 0 {
+				if d := chunk.Usage.PromptTokensDetails; d != nil {
+					usage.CacheWriteTok = d.CacheWriteTokens
+				}
+			}
 			if chunk.Usage.ServerToolUse != nil {
 				usage.WebSearchRequests = int64(chunk.Usage.ServerToolUse.WebSearchRequests)
 			}
@@ -450,7 +455,8 @@ func parseChatChunk(data []byte, status int) (ChatResult, error) {
 				ReasoningTokens int64 `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details,omitempty"`
 			PromptTokensDetails *struct {
-				CachedTokens int64 `json:"cached_tokens"`
+				CachedTokens     int64 `json:"cached_tokens"`
+				CacheWriteTokens int64 `json:"cache_write_tokens"`
 			} `json:"prompt_tokens_details,omitempty"`
 			CacheCreationInputTokens int64    `json:"cache_creation_input_tokens"`
 			Cost                     *float64 `json:"cost,omitempty"`
@@ -498,6 +504,11 @@ func parseChatChunk(data []byte, status int) (ChatResult, error) {
 			res.Usage.CachedTok = body.Usage.PromptTokensDetails.CachedTokens
 		}
 		res.Usage.CacheWriteTok = body.Usage.CacheCreationInputTokens
+		if res.Usage.CacheWriteTok == 0 {
+			if d := body.Usage.PromptTokensDetails; d != nil {
+				res.Usage.CacheWriteTok = d.CacheWriteTokens
+			}
+		}
 		if body.Usage.ServerToolUse != nil {
 			res.Usage.WebSearchRequests = body.Usage.ServerToolUse.WebSearchRequests
 		}

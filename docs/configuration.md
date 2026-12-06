@@ -333,7 +333,7 @@ reference covering every section below.
 | `subagents.budget.reserve` | `0` (→ 8) | Reserve % carved out of every class budget (work budget = hardMax × (class − reserve) / 100); every effective class % must be greater than it; `0` = use built-in default |
 | `stream_idle_timeout_seconds` | `0` (→ 120) | Max seconds between SSE bytes from the backend before the stream is declared stalled and retried; `0` = use built-in default |
 | `bg_shell_timeout_seconds` | `0` (→ 3600) | Watchdog timeout for `notify_on_exit` background shells (async ops); `0` = use built-in default |
-| `shell_timeout_sec` | `0` (→ 600) | Soft deadline in seconds after which a blocking `run_shell` command is auto-backgrounded and returns a "still running as bgN" pointer; `0` = default 600s; `-1` = never auto-background |
+| `shell_timeout_sec` | `10` | Detach threshold in seconds after which a blocking `run_shell` command is auto-backgrounded and returns a "still running as bgN" pointer; unset = 10s (shipped default); an explicit `0` in the file means never auto-background (always blocking); a negative value also never auto-backgrounds; a positive value is its own threshold |
 | `hooks` | — | Lifecycle hooks block (pre_tool, post_tool, session_start, session_end, on_stop) — see [features](features.md#lifecycle-hooks) |
 | `verify` | — | Commands for `/verify` workflow verification (auto-detected from manifests if unset) |
 | `output_mode` | `"debug"` | TUI verbosity: `debug` shows all conversation items; `simple` hides transient diagnostics and the live reasoning body *(env `WAKIL_OUTPUT_MODE`, flag `--output-mode`)* |

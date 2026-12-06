@@ -417,7 +417,6 @@ func (a *App) runMashuraCore(ctx context.Context, name string, tc proxy.ToolCall
 		ServerTools:        panel.ServerTools,
 		WebSearchEngine:    panel.WebSearchEngine,
 		ServerToolMaxCalls: panel.ServerToolMaxCalls,
-		ProviderOnly:       a.Cfg.ActiveEndpoint().ProviderOnly,
 		Transport:          a.transportClient(),
 		// MinAnswerTokens 0 → dispatcher floor 4096 for every tool (incl.
 		// check). Reasoning is the role default (check: low, no max_tokens);
