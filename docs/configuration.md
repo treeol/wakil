@@ -225,9 +225,9 @@ reference covering every section below.
 | `roles.writer.max_steps` | `0` (→ `120`) | Max writer agent steps per round. `0` = default `120`; negative is a load-time error |
 | `roles.writer.max_parallel` | `0` (→ `3`) | Concurrent isolated background writer jobs. `0` = default `3`; negative is a load-time error |
 | `roles.writer.direct_edit_max_lines` | `20` | While the writer is on, main may edit_file directly up to this many changed lines per call; larger edits and new files go through `write`. `0` = no direct edits; negative is a load-time error |
-| `roles.reader.endpoint` | `""` (main endpoint) | Named endpoint for reader role (key in `endpoints` block) on which reader calls run. `""` = use the main endpoint; an unknown name is a load-time error |
+| `roles.reader.endpoint` | `""` (main endpoint) | Named endpoint for reader role (key in `endpoints` block) on which reader calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
 | `roles.reader.backend` | `""` | Backend within an ilm-proxy endpoint for reader role calls. `""` = no backend override |
-| `roles.writer.endpoint` | `""` (main endpoint) | Named endpoint for writer role (key in `endpoints` block) on which writer calls run. `""` = use the main endpoint; an unknown name is a load-time error |
+| `roles.writer.endpoint` | `""` (main endpoint) | Named endpoint for writer role (key in `endpoints` block) on which writer calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
 | `roles.writer.backend` | `""` | Backend within an ilm-proxy endpoint for writer role calls. `""` = no backend override |
 | `roles.writer.timeout_seconds` | `0` (→ `300`) | Per-round wall-clock timeout in seconds for writer calls. `0` = default `300`; negative is a load-time error |
 | `costs` | — | Per-source pricing block (inference, mashura, search, external backends) |

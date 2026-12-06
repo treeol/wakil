@@ -1960,6 +1960,7 @@ func (a *App) handleDispatchSubagent(ctx context.Context, tc proxy.ToolCall) str
 	if !a.ensureSubagentConsent(subBackend) {
 		return declinedSubagentSummary(args.Task, subBackend).Render()
 	}
+	a.prepareSubagentReaderConsent()
 	// Resolve the effective display model for the SubagentStartMsg: per-call
 	// model if set, otherwise the session-global resolved model.
 	displayModel := a.resolvedSubagentDisplayModel()

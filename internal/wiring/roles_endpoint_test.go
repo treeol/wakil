@@ -134,7 +134,7 @@ func TestRolesEndpoint_WriterReachesOnlyItsOwnBackend(t *testing.T) {
 	app := roleEndpointApp(t, mainSrv.URL, writerSrv.URL, dir, true)
 	resultPath := filepath.Join(t.TempDir(), "result.json")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "edit hello", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	code := RunHeadlessApp(context.Background(), app, "edit hello", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("exit=%d; out:\n%s", code, out.String())
 	}
@@ -238,7 +238,7 @@ func TestRolesEndpoint_UnpricedWriterShowsTokensNoCost(t *testing.T) {
 	app := roleEndpointApp(t, mainSrv.URL, writerSrv.URL, dir, true)
 	resultPath := filepath.Join(t.TempDir(), "result.json")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "edit", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	code := RunHeadlessApp(context.Background(), app, "edit", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("exit=%d; out:\n%s", code, out.String())
 	}
@@ -331,7 +331,7 @@ func TestRolesEndpoint_ReaderReachesOnlyItsOwnBackend(t *testing.T) {
 	app.Costs = proxy.NewCostTracker()
 	resultPath := filepath.Join(t.TempDir(), "result.json")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "cat evidence.txt and find the code", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	code := RunHeadlessApp(context.Background(), app, "cat evidence.txt and find the code", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("exit=%d; out:\n%s", code, out.String())
 	}
@@ -363,5 +363,207 @@ func TestRolesEndpoint_ReaderReachesOnlyItsOwnBackend(t *testing.T) {
 	}
 	if res.CostByRole[proxy.CostCatReader] <= 0 {
 		t.Errorf("reader cost not attributed: %v", res.CostByRole)
+	}
+}
+
+type roleHeaderCapture struct {
+	authorization []string
+	apiKey        []string
+	xAPIKey       []string
+}
+
+func captureRoleHeaders(h http.Header) roleHeaderCapture {
+	return roleHeaderCapture{
+		authorization: h.Values("Authorization"),
+		apiKey:        h.Values("Api-Key"),
+		xAPIKey:       h.Values("X-Api-Key"),
+	}
+}
+
+func checkRoleHeaders(t *testing.T, label string, caps []roleHeaderCapture, wantAuth string) {
+	t.Helper()
+	for i, c := range caps {
+		if wantAuth == "" {
+			if len(c.authorization) != 0 {
+				t.Errorf("%s: Authorization header must be absent on request %d", label, i)
+			}
+		} else if len(c.authorization) != 1 || c.authorization[0] != wantAuth {
+			t.Errorf("%s: Authorization header mismatch on request %d", label, i)
+		}
+		if len(c.apiKey) != 0 || len(c.xAPIKey) != 0 {
+			t.Errorf("%s: api-key headers must be absent on request %d", label, i)
+		}
+	}
+}
+
+// Regression tests for role auth and external-backend consent for both
+// writer and reader: a named endpoint must send exactly its own auth (or
+// none when undefined) rather than falling back to the main/dummy key, a
+// separately-hosted named endpoint must ask for named external_backend
+// consent, denial must block the role call, and an inherited or
+// current-endpoint-alias endpoint must use main auth without that prompt.
+func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
+	roles := []struct {
+		name    string
+		model   string
+		content string
+		prompt  string
+	}{
+		{name: "writer", model: "writer-model", content: "writer content", prompt: "edit hello"},
+		{name: "reader", model: "reader-model", content: "record 160 holds meadow-4721 (lines 160-160)", prompt: "cat evidence.txt and find the code"},
+	}
+	scenarios := []struct {
+		name string
+		mode string // named, inherit, or alias (named alias of current endpoint)
+		own  bool   // named endpoint carries the role's own auth
+		deny bool
+	}{
+		{name: "named missing auth", mode: "named"},
+		{name: "named own auth", mode: "named", own: true},
+		{name: "inherit", mode: "inherit"},
+		{name: "named denied", mode: "named", own: true, deny: true},
+		{name: "named alias of current", mode: "alias"},
+	}
+	for _, role := range roles {
+		for _, sc := range scenarios {
+			t.Run(role.name+"/"+sc.name, func(t *testing.T) {
+				dir := initTempGitRepo(t)
+				roleAuth := "Bearer WRITERKEY"
+				if role.name == "reader" {
+					roleAuth = "Bearer READERKEY"
+				}
+				wantNamedAuth := ""
+				if sc.own {
+					wantNamedAuth = roleAuth
+				}
+
+				var mu sync.Mutex
+				var mainStep int
+				var roleCaps, mainRoleCaps []roleHeaderCapture
+
+				roleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/chat/completions" {
+						http.NotFound(w, r)
+						return
+					}
+					body, _ := io.ReadAll(r.Body)
+					var req capturedReq
+					_ = json.Unmarshal(body, &req)
+					mu.Lock()
+					roleCaps = append(roleCaps, captureRoleHeaders(r.Header))
+					mu.Unlock()
+					sseWriteFrames(w, []string{contentChunk(role.content)}, 500, 20, 0, 0.07)
+				}))
+				defer roleSrv.Close()
+
+				mainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/chat/completions" {
+						http.NotFound(w, r)
+						return
+					}
+					body, _ := io.ReadAll(r.Body)
+					var req capturedReq
+					_ = json.Unmarshal(body, &req)
+					if req.Model == role.model {
+						mu.Lock()
+						mainRoleCaps = append(mainRoleCaps, captureRoleHeaders(r.Header))
+						mu.Unlock()
+						sseWriteFrames(w, []string{contentChunk(role.content)}, 100, 10, 0, 0.05)
+						return
+					}
+					mu.Lock()
+					mainStep++
+					step := mainStep
+					mu.Unlock()
+					if step == 1 {
+						if role.name == "reader" {
+							sseWriteFrames(w, toolCallFrames("m1", "run_shell", `{"command":"cat evidence.txt"}`), 100, 10, 0, 0.05)
+						} else {
+							sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"edit hello","files":["hello.txt"]}`), 100, 10, 0, 0.05)
+						}
+						return
+					}
+					sseWriteFrames(w, []string{contentChunk("done")}, 100, 10, 0, 0.05)
+				}))
+				defer mainSrv.Close()
+
+				// Pretend the role backend is a separate host: localhost
+				// still resolves to the httptest IPv4 listener, while
+				// main stays on 127.0.0.1; the two URLs are distinct
+				// hostnames for two fake local backends.
+				roleURL := strings.Replace(roleSrv.URL, "127.0.0.1", "localhost", 1)
+				app := roleEndpointApp(t, mainSrv.URL, roleURL, dir, false)
+				// A dummy fallback key must never leak into role calls;
+				// the client already carries the main auth.
+				app.Cfg.APIKey = "dummy-api-key"
+				if role.name == "reader" {
+					app.Cfg.ShellTimeoutSec = 0
+					app.Cfg.ToolResultCap = 8000
+					app.Cfg.Roles.Reader.Model = "reader-model"
+					app.Cfg.Roles.Reader.ThresholdTokens = 8000
+					app.Exec = &rolesFakeExec{shellResult: rolesSmokePayload()}
+				}
+				switch sc.mode {
+				case "named":
+					if role.name == "reader" {
+						app.Cfg.Endpoints["read-ep"] = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: roleURL, Model: "reader-model", AuthHeader: wantNamedAuth}
+						app.Cfg.Roles.Reader.Endpoint = "read-ep"
+					} else {
+						ep := app.Cfg.Endpoints["writer-ep"]
+						ep.AuthHeader = wantNamedAuth // Empty undefines auth for missing-auth.
+						app.Cfg.Endpoints["writer-ep"] = ep
+						app.Cfg.Roles.Writer.Endpoint = "writer-ep"
+					}
+				case "alias":
+					// Named alias of the current endpoint: legacy
+					// fallback to main auth, no separate-host prompt.
+					if role.name == "reader" {
+						app.Cfg.Roles.Reader.Endpoint = "main"
+					} else {
+						app.Cfg.Roles.Writer.Endpoint = "main"
+					}
+				default: // inherit
+					if role.name == "reader" {
+						app.Cfg.Roles.Reader.Endpoint = ""
+					} else {
+						app.Cfg.Roles.Writer.Endpoint = ""
+					}
+				}
+				var out strings.Builder
+				code := RunHeadlessApp(context.Background(), app, role.prompt, false, HeadlessOptions{Auto: true, AllowExternal: sc.mode == "named" && !sc.deny, ResultJSON: filepath.Join(t.TempDir(), "result.json")}, &out)
+				if !sc.deny && code != ExitOK {
+					t.Fatalf("exit=%d", code)
+				}
+
+				mu.Lock()
+				roleCapsCopy := append([]roleHeaderCapture(nil), roleCaps...)
+				mainRoleCapsCopy := append([]roleHeaderCapture(nil), mainRoleCaps...)
+				mu.Unlock()
+
+				if sc.deny {
+					if code != ExitDeclined || !strings.Contains(out.String(), "external backend requires --allow-external") {
+						t.Errorf("expected a headless external-backend denial, got exit %d", code)
+					}
+					if len(roleCapsCopy) != 0 || len(mainRoleCapsCopy) != 0 {
+						t.Errorf("neither backend may receive the role request when external egress is denied")
+					}
+					return
+				}
+				if sc.mode == "named" {
+					if len(roleCapsCopy) == 0 {
+						t.Fatal("role backend saw no requests")
+					}
+					checkRoleHeaders(t, "role", roleCapsCopy, wantNamedAuth)
+					return
+				}
+				if len(roleCapsCopy) != 0 {
+					t.Errorf("role backend must not be called for %s endpoint", sc.mode)
+				}
+				if len(mainRoleCapsCopy) == 0 {
+					t.Fatal("main backend saw no role-model requests")
+				}
+				checkRoleHeaders(t, "main role", mainRoleCapsCopy, "Bearer MAINKEY")
+			})
+		}
 	}
 }

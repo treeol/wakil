@@ -154,7 +154,7 @@ func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var out strings.Builder
-	if code := RunHeadlessApp(ctx, app, "delegate inspection", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out); code != ExitOK {
+	if code := RunHeadlessApp(ctx, app, "delegate inspection", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out); code != ExitOK {
 		t.Fatalf("headless exit %d: %s", code, &out)
 	}
 	if got := readerCalls.Load(); got != 1 {

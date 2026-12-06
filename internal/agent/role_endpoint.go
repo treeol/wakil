@@ -1,0 +1,79 @@
+package agent
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/treeol/wakil/internal/config"
+)
+
+// resolveRoleEndpointView resolves a role's named endpoint into a view.
+// Empty means inherit the live main target. A named endpoint must validate
+// via NormalizeEndpoint and resolve to a non-inherited view; otherwise it
+// fails closed. When the named endpoint is not the same live main target,
+// its auth is replaced with the endpoint's own credential so the main
+// route's credential never leaks to a different target.
+func (a *App) resolveRoleEndpointView(name string) (subagentEndpointView, bool) {
+	if name == "" {
+		view, _ := a.resolveSubagentEndpointView("")
+		return view, true
+	}
+	ep, err := a.Cfg.NormalizeEndpoint(name)
+	if err != nil {
+		return subagentEndpointView{}, false
+	}
+	view, inherited := a.resolveSubagentEndpointView(name)
+	if inherited {
+		return subagentEndpointView{}, false
+	}
+	if !a.isMainRoleEndpoint(name, ep) {
+		view.authHeader = config.EndpointCredentialHeader(ep)
+	}
+	return view, true
+}
+
+// isMainRoleEndpoint reports whether the named endpoint is the live main
+// target: the name matches the live endpoint name, the normalized base URL
+// matches the live client's, and the kinds agree. A nil client is not main.
+func (a *App) isMainRoleEndpoint(name string, ep config.EndpointConfig) bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.Client == nil {
+		return false
+	}
+	return name == a.Cfg.EndpointName &&
+		strings.TrimRight(ep.BaseURL, "/") == strings.TrimRight(a.Client.BaseURL, "/") &&
+		ep.Kind == a.Client.Kind
+}
+
+// roleEndpointConsent reports whether sending the role's context to the
+// resolved endpoint is consented. Unnamed and live-main endpoints need no
+// consent. Otherwise consent is cached per role, endpoint name, URL, and
+// backend; a cache miss fails closed unless prompting is allowed and the
+// user accepts the external-backend prompt.
+func (a *App) roleEndpointConsent(role, name, backend string, view subagentEndpointView, prompt bool) bool {
+	if name == "" || a.isMainRoleEndpoint(name, config.EndpointConfig{BaseURL: view.baseURL, Kind: view.kind}) {
+		return true
+	}
+	key := fmt.Sprintf("%q|%q|%q|%q", role, name, view.baseURL, backend)
+	if a.hasBackendConsent(key) {
+		return true
+	}
+	if !prompt || a.IsSubagent || a.Confirm == nil {
+		return false
+	}
+	if !a.Confirm("external_backend", "Send "+role+" context to endpoint "+name+"?", fmt.Sprintf("The %s role will send context to endpoint %q.", role, name), false) {
+		return false
+	}
+	a.grantBackendConsent(key)
+	return true
+}
+
+// prepareSubagentReaderConsent runs before dispatch, while the parent can
+// ask for consent. A decline leaves the child free to use raw results.
+func (a *App) prepareSubagentReaderConsent() {
+	if a.Cfg.EffectiveReaderSubagents() && a.EffectiveReaderModel() != "" &&
+		(a.EffectiveReaderEndpoint() != "" || a.EffectiveReaderBackend() != "") {
+		_ = a.roleConsentOK("reader")
+	}
+}

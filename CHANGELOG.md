@@ -16,6 +16,7 @@ Roles follow-ups: the reader and writer remain **off by default and experimental
 - The reader can trigger on cumulative per-turn tool output via `roles.reader.turn_threshold_tokens` and can run inside subagents.
 - Background writers run in isolated sandboxes, with concurrency bounded by `roles.writer.max_parallel`. Only checked, successful changes are applied to the main workspace.
 - `scripts/ab-roles.sh` compares four arms: main, reader, writer, and reader+writer.
+- A distinct named role endpoint uses only its own credentials and requires egress consent even without a backend selector; the global credential fallback is limited to main’s endpoint.
 
 ### Known issues
 

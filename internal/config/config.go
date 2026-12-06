@@ -3018,6 +3018,14 @@ func ownCredentialHeader(ep EndpointConfig) string {
 	return ""
 }
 
+// EndpointCredentialHeader is the exported form of ownCredentialHeader: the
+// Authorization value an endpoint carries on its own, never falling back to
+// the legacy global api_key. Callers resolving a non-main endpoint use it so
+// the main route's credential does not leak to a different target.
+func EndpointCredentialHeader(ep EndpointConfig) string {
+	return ownCredentialHeader(ep)
+}
+
 // ResolveOpenRouterCredential is the single credential resolver for OpenRouter
 // requests made by Mashūra (and its availability/fallback checks). Order:
 //  1. Active endpoint, if its base_url is an OpenRouter host. Uses AuthHeaderFor

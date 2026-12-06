@@ -134,6 +134,9 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 // condensation gate and its fallback/breaker contract).
 func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question string) (string, error) {
 	client := a.readerBuildClient(readerModel)
+	if client == nil {
+		return "", errors.New("reader endpoint consent not granted")
+	}
 	a.stateMu.Lock()
 	a.readerCalls++
 	a.readerCallsThisTurn++

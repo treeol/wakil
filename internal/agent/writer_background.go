@@ -302,7 +302,7 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 			return "ERROR: writer call declined (external backend consent not granted)"
 		}
 	}
-	if wb := a.EffectiveWriterBackend(); wb != "" && !a.roleConsentOK("writer") {
+	if !a.roleConsentOK("writer") {
 		return "ERROR: writer call declined (external backend consent not granted)"
 	}
 	for _, raw := range job.checks {
@@ -324,6 +324,10 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	}
 	if a.EffectiveWriterModel() != model {
 		return "ERROR: writer configuration changed during admission"
+	}
+	view, backend, ok := a.writerEndpointSnapshot()
+	if !ok {
+		return "ERROR: writer call declined (external backend consent not granted)"
 	}
 	s.mutation.Lock()
 	defer s.mutation.Unlock()
@@ -357,7 +361,7 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	a.backgroundWriterJobs++
 	a.stateMu.Unlock()
 	s.mu.Unlock()
-	job.child = a.buildWriterChildWithExecutor(ctx, job.model, job.files, op.id, nil, a.ConfirmBackgroundWriter)
+	job.child = a.buildWriterChildWithExecutor(ctx, job.model, job.files, op.id, nil, a.ConfirmBackgroundWriter, view, backend)
 	go a.runParallelWriter(jobCtx, host, rootPath, job, owned)
 	return fmt.Sprintf("queued as %s (background writer: %s) — collect with wait_for_completion or check_pending", op.id, strings.Join(job.files, ", "))
 }

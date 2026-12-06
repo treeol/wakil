@@ -279,17 +279,30 @@ func (a *App) roleBackendForView(view subagentEndpointView, roleBackend, roleEnd
 }
 
 // roleConsentOK reports whether a role call may proceed under the
-// external-backend egress consent gate. A role with no explicit backend
-// (inherit, or a named endpoint without a backend = proxy default) needs
-// no consent check. A non-external backend needs none either. An external
-// backend needs prior consent or a fresh grant via ensureSubagentConsent;
-// a reader decline is latched so it is not re-prompted.
+// external-backend egress consent gate. A named endpoint must validate
+// and pass roleEndpointConsent (prompting is allowed here; the build
+// path re-checks without prompting). A role with no explicit backend
+// (inherit, or a named endpoint without a backend = proxy default)
+// needs no backend consent check. A non-external backend needs none
+// either. An external backend needs prior consent or a fresh grant via
+// ensureSubagentConsent; a reader decline is latched so it is not
+// re-prompted. Without prior consent, subagents and callers without a
+// Confirm prompt are denied without prompting.
 func (a *App) roleConsentOK(role string) bool {
-	var b string
+	var name, b string
 	if role == "writer" {
+		name = a.EffectiveWriterEndpoint()
 		b = a.EffectiveWriterBackend()
 	} else {
+		name = a.EffectiveReaderEndpoint()
 		b = a.EffectiveReaderBackend()
+	}
+	view, ok := a.resolveRoleEndpointView(name)
+	if !ok {
+		return false
+	}
+	if !a.roleEndpointConsent(role, name, b, view, true) {
+		return false
 	}
 	if b == "" {
 		return true
@@ -300,6 +313,9 @@ func (a *App) roleConsentOK(role string) bool {
 	if a.hasBackendConsent(b) {
 		return true
 	}
+	if a.IsSubagent || a.Confirm == nil {
+		return false
+	}
 	if role == "reader" {
 		a.stateMu.RLock()
 		declined := a.readerConsentDeclined
@@ -308,7 +324,7 @@ func (a *App) roleConsentOK(role string) bool {
 			return false
 		}
 	}
-	ok := a.ensureSubagentConsent(b)
+	ok = a.ensureSubagentConsent(b)
 	if !ok && role == "reader" {
 		a.stateMu.Lock()
 		a.readerConsentDeclined = true
@@ -318,7 +334,11 @@ func (a *App) roleConsentOK(role string) bool {
 }
 
 func (a *App) readerBuildClient(readerModel string) *proxy.Client {
-	view, _ := a.resolveSubagentEndpointView(a.EffectiveReaderEndpoint())
+	name := a.EffectiveReaderEndpoint()
+	view, ok := a.resolveRoleEndpointView(name)
+	if !ok {
+		return nil
+	}
 	// applyModelOverride already set view.model/view.configuredModel to
 	// the reader model via the resolver's internal override application
 	// ONLY if we passed it — we didn't. The resolver applied
@@ -329,7 +349,12 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 	// Backend: the session's SelectedBackend ("" = proxy default). Sent
 	// only for ilm-proxy endpoints — the same rule the subagent path
 	// follows (resolveSubagentBackendForEndpoint).
-	backend := a.roleBackendForView(view, a.EffectiveReaderBackend(), a.EffectiveReaderEndpoint())
+	configuredBackend := a.EffectiveReaderBackend()
+	backend := a.roleBackendForView(view, configuredBackend, name)
+	if !a.roleEndpointConsent("reader", name, configuredBackend, view, false) ||
+		(configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
+		return nil
+	}
 	maxTok := readerMaxDigestChars/4 + 256
 	return &proxy.Client{
 		BaseURL:           view.baseURL,
@@ -394,6 +419,9 @@ func (a *App) tryReader(ctx context.Context, tc proxy.ToolCall, result toolResul
 	}
 
 	client := a.readerBuildClient(readerModel)
+	if client == nil {
+		return "", false
+	}
 
 	// Count the call and the per-turn cap.
 	a.stateMu.Lock()

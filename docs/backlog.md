@@ -13,6 +13,8 @@ cited plan.
 - Deferred — Block 7: measure the fixed base context per request and identify potential reductions. `docs/plans/roles-followups.md:129`.
 - Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub; Wakil has no commit path outside hisn; workaround not possible, cause still open. `docs/plans/roles-followups.md:132`.
 
+- Security: named subagent endpoints and named context-prune raters still use `AuthHeaderFor`, which can send the global `api_key` to a different host when the endpoint lacks its own credential (`internal/agent/subagent.go:1122`, `internal/agent/prune.go:2530`, `internal/config/config.go:2936`). Resolve these separately. Mashūra's non-active OpenRouter endpoints already use endpoint-only credentials; only an active OpenRouter endpoint can use the main fallback (`ResolveOpenRouterCredential`).
+
 ## 0.8.24
 
 - Cost: report the fixed base context per request in tokens (system prompt + tool definitions) in `runs.jsonl`/`summary.md`. Measured on the 2026-12-05 rubin smoke the per-request floor dominates: both arms spend ~$0.06 for ~95–117k input tokens because every request resends the base context (reader does not reduce it; it only replaces the tool-result payload). Per-role cached/uncached input tokens (a170689e) let the next check show what the reader really saves in money. Also worth measuring: base context is resent per request — caching policy per provider determines how much of the bill is avoidable.

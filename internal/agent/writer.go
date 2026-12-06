@@ -337,7 +337,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 			return "ERROR: writer call declined (external backend consent not granted)"
 		}
 	}
-	if wb := a.EffectiveWriterBackend(); wb != "" && !a.roleConsentOK("writer") {
+	if !a.roleConsentOK("writer") {
 		return "ERROR: writer call declined (external backend consent not granted)"
 	}
 
@@ -351,7 +351,11 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	runID := "writer-" + shortRandomHex(4)
-	child := a.buildWriterChild(ctx, writerModel, listed, runID)
+	view, backend, ok := a.writerEndpointSnapshot()
+	if !ok {
+		return "ERROR: writer call declined (external backend consent not granted)"
+	}
+	child := a.buildWriterChild(ctx, writerModel, listed, runID, view, backend)
 
 	// Announce writer activity to TUI (uses the existing subagent tab pipeline).
 	a.emitWriterStart(runID, "write: "+Truncate(strings.TrimSpace(args.Spec), 60), writerModel, child.Tools)
@@ -622,15 +626,45 @@ func rollbackChildConv(child *App, prevConv []proxy.Message) {
 	child.ToolCache = map[string]*toolDedupEntry{}
 }
 
+// writerEndpointSnapshot freezes the writer endpoint view and backend for a
+// writer call, checking named consent/auth without prompting. The view is
+// resolved from the effective writer endpoint name and the backend is derived
+// exactly as the writer builder derived it (explicit backend wins; a named
+// endpoint without a backend uses the proxy default; inherit keeps the session
+// backend for non-openai kinds). The frozen view is then checked with
+// roleEndpointConsent using the explicit configured backend and prompt=false,
+// and an explicit external backend must already have cached consent. Any
+// failure (unresolvable endpoint, missing named consent, missing external
+// backend consent) fails closed.
+func (a *App) writerEndpointSnapshot() (subagentEndpointView, string, bool) {
+	name := a.EffectiveWriterEndpoint()
+	configuredBackend := a.EffectiveWriterBackend()
+	view, ok := a.resolveRoleEndpointView(name)
+	if !ok {
+		return subagentEndpointView{}, "", false
+	}
+	backend := configuredBackend
+	if backend == "" && name == "" && view.kind != config.EndpointKindOpenAI {
+		backend = a.SelectedBackendLocked()
+	}
+	if !a.roleEndpointConsent("writer", name, configuredBackend, view, false) {
+		return subagentEndpointView{}, "", false
+	}
+	if configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
+		return subagentEndpointView{}, "", false
+	}
+	return view, backend, true
+}
+
 // buildWriterChild constructs a fresh bounded App for a writer run sharing the
 // parent's sandbox/executor and active endpoint, with the writer model, writer
 // cost category, strict AllowedTools, resolved writer context limit, and repo
-// AGENTS.md + style guides.
-func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string) *App {
-	return a.buildWriterChildWithExecutor(ctx, writerModel, listedFiles, runID, a.Exec, a.writerConfirmer())
+// AGENTS.md + style guides. Callers pass an already approved endpoint view.
+func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string, view subagentEndpointView, backend string) *App {
+	return a.buildWriterChildWithExecutor(ctx, writerModel, listedFiles, runID, a.Exec, a.writerConfirmer(), view, backend)
 }
 
-func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel string, listedFiles []string, runID string, executor exec.Executor, confirm Confirmer) *App {
+func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel string, listedFiles []string, runID string, executor exec.Executor, confirm Confirmer, view subagentEndpointView, backend string) *App {
 	cfg := config.DefaultConfig()
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
@@ -648,25 +682,14 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 	// Writer never inherits reader or writer roles.
 	cfg.Roles = config.RolesConfig{}
 
-	// Resolve active endpoint view (inherit parent live endpoint) and apply
-	// writerModel as a local override on that view.
-	view, _ := a.resolveSubagentEndpointView(a.EffectiveWriterEndpoint())
+	// Apply writerModel as a local override on the frozen view.
 	view.applyModelOverride(writerModel)
 
 	a.stateMu.RLock()
-	selectedBackend := a.SelectedBackend
 	parentReasoningEffort := a.ReasoningEffort
 	parentReasoningMaxTokens := a.ReasoningMaxTokens
 	a.stateMu.RUnlock()
 
-	backend := ""
-	if wb := a.EffectiveWriterBackend(); wb != "" {
-		backend = wb
-	} else if a.EffectiveWriterEndpoint() != "" {
-		backend = ""
-	} else if view.kind != config.EndpointKindOpenAI {
-		backend = selectedBackend
-	}
 	configuredModel := ""
 	if view.kind == config.EndpointKindOpenAI {
 		configuredModel = view.model

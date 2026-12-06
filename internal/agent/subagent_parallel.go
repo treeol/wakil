@@ -400,6 +400,7 @@ func (a *App) prepareSubagentBlock(block []proxy.ToolCall) ([]subagentJob, []str
 		}
 		return nil, out, backend, false, false
 	}
+	a.prepareSubagentReaderConsent()
 	return jobs, out, backend, len(jobs) > 0 && pureDiscovery, true
 }
 
