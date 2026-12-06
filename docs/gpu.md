@@ -194,12 +194,26 @@ for (A). A shipped in 0.8.21.
   {"sandbox": {"hisn": {"tmp_size_mb": 8192}}}
   ```
   The tmpfs counts against the session's memory limit (`limits.memory`),
-  so keep it within the session budget.
+  so keep it within the session budget. In Docker mode, `TMPDIR` and
+  `CARGO_TARGET_DIR` now point at a disk-backed dir under the session home
+  (`/home/user/tmp`) instead of the `/tmp` tmpfs (v0.8.26), so Rust builds
+  no longer hit the 4g tmpfs cap there; hisn sessions still use the hisn
+  tmpfs (raise `tmp_size_mb`).
 - **Unused `wakil-rocm-*` rootfs entries.** After an upgrade, old
   `wakil-rocm-<digest>` entries remain in the hisn rootfs store. They are
   never auto-deleted; to remove them, run `hisn rootfs remove <name>`
   manually for entries you no longer need (never run `hisn ls --prune` —
-  it is not scoped by `XDG_RUNTIME_DIR`).
+  it is not scoped by `XDG_RUNTIME_DIR`). Old `wakil-rocm-*` images
+  also pile up under `docker images` after upgrades. Removal (no
+  automatic deletion, by design): `docker rmi <image>` (or the repo with
+  `docker rmi ghcr.io/treeol/wakil-rocm:<tag>` for pulled ones).
+- **Why the first GPU start after every release downloads the ~1.33 GB
+  image again:** the pinned sandbox image carries a per-release
+  digest/ref; a new release changes it, so the unchanged image is NOT
+  reused across releases. The GPU approval binds the image name only;
+  that decision stays (no cross-release image reuse was implemented —
+  it would widen the approval surface). The download happens once per
+  release, not once per session.
 - Device nodes are 0666 on this host (`others` can open) — host DAC, not
   Wakil policy. Trust boundary is the approval store + file hash, not group
   membership.
