@@ -342,3 +342,31 @@ func TestReaderRequest400StaysErrorLine(t *testing.T) {
 		t.Errorf("tool result must not inline the raw fallback:\n%s", res)
 	}
 }
+
+func TestReadWithReaderMidTargetErrorKeepsOthers(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.txt", "c.txt"} {
+		content := "token-please-verify " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	s := newBlock1Server(t, []string{"a.txt", "b.txt", "c.txt"}, func(s *block1Server, w http.ResponseWriter, body []byte) {
+		calls++
+		sseWriteFrames(w, []string{contentChunk(fmt.Sprintf("digest-call-%d (lines 1-2)", calls))}, 100, 20, 0, 0.01)
+	})
+	oc := s.run(t, dir, nil)
+	if oc.code != ExitOK {
+		t.Fatalf("exit=%d, want ExitOK", oc.code)
+	}
+	if oc.readerCalls != 2 {
+		t.Errorf("reader calls = %d, want 2", oc.readerCalls)
+	}
+	res := oc.toolResult
+	for _, want := range []string{"## a.txt", "digest-call-1 (lines 1-2)", "## c.txt", "digest-call-2 (lines 1-2)", "## b.txt", `ERROR: could not read target "b.txt"`} {
+		if !strings.Contains(res, want) {
+			t.Errorf("tool result missing %q:\n%s", want, res)
+		}
+	}
+}

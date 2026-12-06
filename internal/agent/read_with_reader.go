@@ -94,11 +94,13 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 				continue
 			}
 			if readerSensitivePath.MatchString(target) {
-				return fmt.Sprintf("ERROR: target %q is a sensitive path — reader not called", target)
+				sections = append(sections, fmt.Sprintf("## %s\nERROR: target %q is a sensitive path — reader not called", target, target))
+				continue
 			}
 			content, err := a.Exec.ReadFile(ctx, target)
 			if err != nil {
-				return fmt.Sprintf("ERROR: could not read target %q: %v", target, err)
+				sections = append(sections, fmt.Sprintf("## %s\nERROR: could not read target %q: %v", target, target, err))
+				continue
 			}
 			targetRaw := "## file: " + target + "\n" + content
 			if len(targetRaw) > readerMaxInputChars {
@@ -106,7 +108,8 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 				continue
 			}
 			if readerSensitiveContent.MatchString(targetRaw) || traceScrubber.Scrub(targetRaw) != targetRaw {
-				return "ERROR: target content looks sensitive — reader not called"
+				sections = append(sections, fmt.Sprintf("## %s\nERROR: target content looks sensitive — reader not called", target))
+				continue
 			}
 			a.stateMu.RLock()
 			callsThisTurn := a.readerCallsThisTurn
