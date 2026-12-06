@@ -105,25 +105,6 @@ RUN /opt/rocm/core-10.2/bin/hipcc -O2 --offload-arch=gfx1100 -o /tmp/gpu-probe /
 FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 
-# v0.8.26: hipcc ships (amdclang + libclang + hipcc/hipconfig scripts) so
-# sessions can compile HIP code inside the sandbox. Put
-# /opt/rocm/core-10.2/bin on PATH so hipcc/hipconfig resolve.
-ENV PATH="/opt/rocm/core-10.2/bin:${PATH}"
-
-# v0.8.26: hipcc's static deps — the clang driver (amdclang), libclang, the
-# clang frontend wrapper, the hipcc script itself and hipconfig.
-# hipcc needs libstdc++ and linked glibc — all bookworm >= 2.36 (via apt
-# libs covered by the ABI gate below).
-COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/bin/amdclang /opt/rocm/core-10.2/lib/llvm/bin/amdclang
-COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/bin/clang /opt/rocm/core-10.2/lib/llvm/bin/clang
-COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/bin/clang++ /opt/rocm/core-10.2/lib/llvm/bin/clang++
-COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/bin/clang-20 /opt/rocm/core-10.2/lib/llvm/bin/clang-20
-COPY --from=rocm /opt/rocm/core-10.2/lib/llvm/lib/libclang.so.20.1 /opt/rocm/core-10.2/lib/llvm/lib/libclang.so.20.1
-COPY --from=rocm /opt/rocm/core-10.2/libexec/hipcc /opt/rocm/core-10.2/libexec/hipcc
-COPY --from=rocm /opt/rocm/core-10.2/libexec/hipcc.pl /opt/rocm/core-10.2/libexec/hipcc.pl
-COPY --from=rocm /opt/rocm/core-10.2/bin/hipcc /opt/rocm/core-10.2/bin/hipcc
-COPY --from=rocm /opt/rocm/core-10.2/bin/hipconfig /opt/rocm/core-10.2/bin/hipconfig
-
 # The measured runtime closure (Amendment B §"Scope"). Every file is
 # copied EXPLICITLY — there is no whole-directory COPY of /opt/rocm, so
 # the runtime set is an enumerated list the ABI/ldd gate can validate:
@@ -229,8 +210,7 @@ RUN set -eu; \
     echo "== scanning copied binaries for GLIBC / GLIBCXX requirements =="; \
     for f in $(find /opt/rocm/core-10.2/lib /opt/rocm/core-10.2/libexec \
                  -type f -name '*.so*') \
-             /opt/rocm/core-10.2/bin/rocminfo \
-             /opt/rocm/core-10.2/lib/llvm/bin/amdclang; do \
+             /opt/rocm/core-10.2/bin/rocminfo; do \
       objdump -T "$f" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sed 's/^/GLIBC=/'; \
       objdump -T "$f" 2>/dev/null | grep -oE 'GLIBCXX_[0-9.]+' | sed 's/GLIBCXX_//' | sed 's/^/GLIBCXX=/'; \
     done | sort -uV | tee /tmp/abi_scan.txt; \
@@ -277,5 +257,4 @@ RUN test -x /opt/rocm/core-10.2/bin/rocminfo \
     && test -e /opt/rocm/core-10.2/include/hip/hip_runtime.h \
     && test -e /opt/rocm/core-10.2/lib/librocm_smi64.so.1 \
     && test -e /opt/rocm/core-10.2/lib/libhiprtc-builtins.so.7 \
-    && test -x /opt/rocm/core-10.2/bin/hipcc && test -x /opt/rocm/core-10.2/bin/hipconfig \
     && { /opt/rocm/core-10.2/bin/rocminfo >/dev/null 2>&1 || true; }

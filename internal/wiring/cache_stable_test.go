@@ -164,12 +164,20 @@ func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
 		}
 	}
 
-	// The spill path must not be in the preamble.
-	if strings.Contains(msg0Run1, "toolcache/") {
-		t.Errorf("run1 messages[0] contains %q (spill path must not be in the preamble)", "toolcache/")
-	}
-	if strings.Contains(msg0Run2, "toolcache/") {
-		t.Errorf("run2 messages[0] contains %q (spill path must not be in the preamble)", "toolcache/")
+	// The repo-map outline path in the preamble must be the STABLE path
+	// (workspace+content hash), never a per-session random-suffix spill
+	// path: byte-identity across sessions is what the prompt-cache
+	// prefix depends on. A per-session path would contain this
+	// session's chatID under toolcache/<id>/, and the equality check
+	// below would catch it — but a direct rejection is clearer and
+	// fails even for a single run.
+	for i, msg := range []string{msg0Run1, msg0Run2} {
+		if strings.Contains(msg, "toolcache/") && !strings.Contains(msg, "repo-map-") {
+			t.Errorf("run%d messages[0] contains a non-stable toolcache path (spill path in preamble must be the stable repo-map path)", i+1)
+		}
+		if !strings.Contains(msg, "Full outline at: ") {
+			t.Errorf("run%d messages[0] missing the stable: %q — the repo-map reachability premise is vacuous", i+1, "Full outline at: ")
+		}
 	}
 
 	if msg0Run1 == msg0Run2 {

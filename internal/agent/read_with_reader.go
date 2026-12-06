@@ -117,7 +117,7 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 				// (the gate only records the "per_turn_cap" decision),
 				// so this "raw result below" wording is the newly
 				// introduced notice itself, with no raw text.
-				sections = append(sections, fmt.Sprintf("## %s\nreader per-turn call cap reached (%d); raw result below", target, maxCalls))
+				sections = append(sections, fmt.Sprintf("## %s\nreader per-turn call cap reached (%d); raw text not included below — read the file directly or narrow the targets", target, maxCalls))
 				continue
 			}
 			sections = append(sections, fmt.Sprintf("## %s\n%s", target, a.readWithReaderOne(ctx, readerModel, targetRaw, args.Question)))

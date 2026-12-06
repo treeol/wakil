@@ -5,9 +5,11 @@ import (
 	"testing"
 )
 
-// TestTmpdirUnderSessionHome verifies TMPDIR and CARGO_TARGET_DIR point at
-// the disk-backed session home (/home/user/tmp) rather than the 4g /tmp
-// tmpfs, and that the /tmp tmpfs flag itself is unchanged.
+// TestTmpdirUnderSessionHome verifies TMPDIR points at the disk-backed
+// session home (/home/user/tmp) rather than the 4g /tmp tmpfs, that
+// CARGO_TARGET_DIR is deliberately NOT redirected (addendum decision 3 —
+// the bind mount is shared across workspaces), that a user-set TMPDIR
+// wins, and that the /tmp tmpfs flag itself is unchanged.
 func TestTmpdirUnderSessionHome(t *testing.T) {
 	homeArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000)
 	// Compose the full docker run args the way NewDockerExecutor does, so the
@@ -15,10 +17,10 @@ func TestTmpdirUnderSessionHome(t *testing.T) {
 	args := append([]string{"run", "-d"}, dockerHardeningArgs(DockerOpts{})...)
 	args = append(args, homeArgs...)
 
-	// Assert TMPDIR / CARGO_TARGET_DIR appear as "-e <pair>" pairs.
+	// Assert TMPDIR appears as a "-e <pair>" pair; CARGO_TARGET_DIR
+	// must NOT appear (addendum decision 3).
 	wantEnv := []string{
 		"TMPDIR=/home/user/tmp",
-		"CARGO_TARGET_DIR=/home/user/tmp/cargo-target",
 	}
 	for _, want := range wantEnv {
 		found := false
@@ -31,6 +33,19 @@ func TestTmpdirUnderSessionHome(t *testing.T) {
 		if !found {
 			t.Errorf("missing -e %s pair\ngot: %s", want, strings.Join(args, " "))
 		}
+	}
+
+	// CARGO_TARGET_DIR must not be redirected (addendum decision 3).
+	if joined := strings.Join(args, " "); strings.Contains(joined, "CARGO_TARGET_DIR") {
+		t.Errorf("CARGO_TARGET_DIR must not be set\ngot: %s", joined)
+	}
+
+	// A user-set TMPDIR wins over the default (passed through).
+	t.Setenv("TMPDIR", "/custom/user-tmp")
+	userArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000)
+	joinedUser := strings.Join(userArgs, " ")
+	if !strings.Contains(joinedUser, "-e TMPDIR=/custom/user-tmp") {
+		t.Errorf("user-set TMPDIR must win\ngot: %s", joinedUser)
 	}
 
 	// The /tmp tmpfs (dockerHardeningArgs) is unchanged behavior.

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
 )
@@ -2527,7 +2528,7 @@ func (a *App) raterClient() *proxy.Client {
 		MaxTokens:         ep.MaxTokens,
 		CachePrompt:       ep.CachePrompt,
 		ChatID:            a.chatID(),
-		AuthHeader:        a.Cfg.AuthHeaderFor(ep),
+		AuthHeader:        config.EndpointCredentialHeader(ep),
 		NoMemoryWrite:     true,
 		HTTP:              a.Client.HTTP,
 		MaxRequestBytes:   a.Client.MaxRequestBytes,

@@ -1691,7 +1691,7 @@ func DefaultConfig() Config {
 		DockerPidsLimit:         512,
 		DockerStartTimeoutSec:   120,
 		DockerStopTimeoutSec:    30,
-		ShellTimeoutSec:         10,
+		ShellTimeoutSec:         0, // 600s default via EffectiveShellTimeoutSec; blocking shell tasks too long get auto-backgrounded with a main notice
 		KVRMaxEntries:           100000,
 		KVRSweepIntervalSecs:    30,
 		KVRSnapshotIntervalSecs: 300,
@@ -4027,8 +4027,13 @@ func validateRolesConfig(cfg *Config) error {
 	if r.MaxCallsPerTurn < 0 {
 		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
 	}
-	if r.MaxTokens != nil && *r.MaxTokens < 0 {
-		return fmt.Errorf("roles.reader.max_tokens must be >= 0 (got %d)", *r.MaxTokens)
+	if r.MaxTokens != nil && *r.MaxTokens <= 0 {
+		return fmt.Errorf("roles.reader.max_tokens must be > 0 (got %d)", *r.MaxTokens)
+	}
+	if r.Reasoning != nil {
+		if err := validateReasoningSpec("roles.reader.reasoning", *r.Reasoning); err != nil {
+			return err
+		}
 	}
 	for _, tool := range r.Tools {
 		if !ReaderToolSupported(tool) {
@@ -4054,8 +4059,13 @@ func validateRolesConfig(cfg *Config) error {
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
 		}
-		if w.MaxTokens != nil && *w.MaxTokens < 0 {
-			return fmt.Errorf("roles.writer.max_tokens must be >= 0 (got %d)", *w.MaxTokens)
+		if w.MaxTokens != nil && *w.MaxTokens <= 0 {
+			return fmt.Errorf("roles.writer.max_tokens must be > 0 (got %d)", *w.MaxTokens)
+		}
+		if w.Reasoning != nil {
+			if err := validateReasoningSpec("roles.writer.reasoning", *w.Reasoning); err != nil {
+				return err
+			}
 		}
 		*cfg.Roles.Writer = w
 	}
