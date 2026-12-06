@@ -72,3 +72,66 @@ func TestNamedEndpointCredentialNoGlobalFallback(t *testing.T) {
 		}
 	})
 }
+
+// TestRaterClientCredentialNoGlobalFallback pins the same v0.8.25 rule for
+// the context-prune rater: raterClient builds a named endpoint from its own
+// credential only (config.EndpointCredentialHeader) and never falls back to
+// the global api_key — except when the named endpoint IS the live main
+// target, which keeps AuthHeaderFor (the main fallback).
+func TestRaterClientCredentialNoGlobalFallback(t *testing.T) {
+	base := config.EndpointConfig{
+		Kind:    config.EndpointKindOpenAI,
+		BaseURL: "http://rater.example",
+		Model:   "m",
+	}
+
+	newApp := func(ep config.EndpointConfig) *App {
+		app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+		app.Cfg.APIKey = "global-test-value"
+		app.Client.AuthHeader = "Bearer global-test-value"
+		app.Cfg.ContextPruneRater = "rater-ep"
+		app.Cfg.Endpoints = map[string]config.EndpointConfig{"rater-ep": ep}
+		return app
+	}
+
+	t.Run("named endpoint without own credential gets no global fallback", func(t *testing.T) {
+		app := newApp(base)
+		client := app.raterClient()
+		if client == nil {
+			t.Fatal("raterClient returned nil")
+		}
+		if client.AuthHeader != "" {
+			t.Errorf("AuthHeader = %q, want \"\" (named rater must not inherit global api_key)", client.AuthHeader)
+		}
+	})
+
+	t.Run("named endpoint auth_header is used verbatim", func(t *testing.T) {
+		ep := base
+		ep.AuthHeader = "Bearer own"
+		app := newApp(ep)
+		client := app.raterClient()
+		if client == nil {
+			t.Fatal("raterClient returned nil")
+		}
+		if client.AuthHeader != "Bearer own" {
+			t.Errorf("AuthHeader = %q, want %q", client.AuthHeader, "Bearer own")
+		}
+	})
+
+	t.Run("named endpoint that is the live main target keeps main fallback", func(t *testing.T) {
+		app := newApp(base)
+		// Make "rater-ep" the live main target: the name matches
+		// Cfg.EndpointName, and its base URL and kind match the live
+		// client's (isMainRoleEndpoint).
+		app.Cfg.EndpointName = "rater-ep"
+		app.Client.BaseURL = "http://rater.example"
+		app.Client.Kind = config.EndpointKindOpenAI
+		client := app.raterClient()
+		if client == nil {
+			t.Fatal("raterClient returned nil")
+		}
+		if client.AuthHeader != "Bearer global-test-value" {
+			t.Errorf("AuthHeader = %q, want %q (live main target keeps AuthHeaderFor)", client.AuthHeader, "Bearer global-test-value")
+		}
+	})
+}
