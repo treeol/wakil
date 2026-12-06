@@ -10,10 +10,14 @@ import (
 	"github.com/treeol/wakil/internal/core/event"
 )
 
-// e2eReady waits for the input placeholder and the first session.
+// e2eReady waits for bootstrap, the input placeholder, and the first session.
 func e2eReady(t *testing.T, e *e2e) {
 	t.Helper()
-	e.waitScreen("type a task", 30*time.Second)
+	deadline := time.Now().Add(30 * time.Second)
+	// The loading model also renders the placeholder, before the first
+	// session is created and before it can accept Enter.
+	e.waitReady(time.Until(deadline))
+	e.waitScreen("type a task", time.Until(deadline))
 	e.waitKind(event.KindSessionCreated, 1, 10*time.Second)
 }
 
@@ -95,7 +99,7 @@ func TestE2EGrantThenSameToolNotAsked(t *testing.T) {
 			{e2eContentChunk("done")},
 		},
 	}
-	e := startE2E(t, e2eOpts{Turns: turns})
+	e := startE2E(t, e2eOpts{Turns: turns, bootDelay: 11 * time.Second})
 	e2eReady(t, e)
 
 	e.submit("alpha one")
