@@ -60,13 +60,15 @@ func newCutWriteApp(t *testing.T, srvURL, dir string, writerOn bool) *agent.App 
 }
 
 type cutWriteServer struct {
-	srv         *httptest.Server
-	mu          sync.Mutex
-	mainBodies  [][]byte
-	writerCalls int
-	mainStep    int
-	firstFrames []string
-	writerOn    bool
+	srv          *httptest.Server
+	mu           sync.Mutex
+	mainBodies   [][]byte
+	writerCalls  int
+	mainStep     int
+	firstFrames  []string
+	secondFrames []string
+	preRun       func(*agent.App)
+	writerOn     bool
 }
 
 func newCutWriteServer(t *testing.T, firstFrames []string) *cutWriteServer {
@@ -93,21 +95,34 @@ func newCutWriteServer(t *testing.T, firstFrames []string) *cutWriteServer {
 			sseWriteFrames(w, s.firstFrames, 100, 20, 0, 0.01)
 			return
 		}
+		if s.mainStep == 2 && s.secondFrames != nil {
+			sseWriteFrames(w, s.secondFrames, 100, 20, 0, 0.01)
+			return
+		}
 		sseWriteFrames(w, []string{contentChunk("ok"), `{"choices":[{"delta":{},"finish_reason":"stop"}]}`}, 100, 10, 0, 0.01)
 	}))
 	t.Cleanup(s.srv.Close)
 	return s
 }
 
-func (s *cutWriteServer) run(t *testing.T) (int, [][]byte, int) {
+func (s *cutWriteServer) runOut(t *testing.T) (int, [][]byte, int, string) {
 	t.Helper()
 	dir := t.TempDir()
 	app := newCutWriteApp(t, s.srv.URL, dir, s.writerOn)
+	if s.preRun != nil {
+		s.preRun(app)
+	}
 	var out strings.Builder
 	code := RunHeadlessApp(context.Background(), app, "write a thing", false, HeadlessOptions{Auto: true}, &out)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return code, s.mainBodies, s.writerCalls
+	return code, s.mainBodies, s.writerCalls, out.String()
+}
+
+func (s *cutWriteServer) run(t *testing.T) (int, [][]byte, int) {
+	t.Helper()
+	code, bodies, writerCalls, _ := s.runOut(t)
+	return code, bodies, writerCalls
 }
 
 func cutToolCallFrames(id, name string, argParts ...string) []string {
@@ -212,6 +227,55 @@ func TestCutWriteRecoveryWriterOff(t *testing.T) {
 	}
 	if strings.Contains(req2, cutWriteSplitSentence) {
 		t.Errorf("request 2 must not contain cut-write split sentence when writer is off:\n%s", req2)
+	}
+}
+
+// TestCutWriteSecondCutFatal: the recovery is one-shot — when the
+// continuation is cut a second time, the turn aborts with TokenLimitError
+// (exit ExitIncomplete, "token limit again" in the output) instead of
+// recovering again.
+func TestCutWriteSecondCutFatal(t *testing.T) {
+	frames := cutToolCallFrames("call_1", "write",
+		`{"spec":"a very long`, ` specification that never closes`)
+	s := newCutWriteServer(t, frames)
+	s.secondFrames = frames
+	code, _, _, out := s.runOut(t)
+	if code == ExitOK {
+		t.Fatalf("exit=ExitOK, want non-OK; out:\n%s", out)
+	}
+	if !strings.Contains(out, "token limit again") {
+		t.Errorf("output missing %q:\n%s", "token limit again", out)
+	}
+}
+
+// TestModelWriterOffRemovesWriterTools: /model writer off via preRun must
+// strip the writer tools (write, revise) from the captured request and leave
+// the direct edit tool (edit_file) advertised.
+func TestModelWriterOffRemovesWriterTools(t *testing.T) {
+	frames := []string{contentChunk("ok"), `{"choices":[{"delta":{},"finish_reason":"stop"}]}`}
+	s := newCutWriteServer(t, frames)
+	s.preRun = func(app *agent.App) {
+		handled, _, _ := agent.HandleTUICommand("/model writer off", app)
+		if !handled {
+			t.Error("/model writer off: handled = false, want true")
+		}
+	}
+	code, bodies, _ := s.run(t)
+	if code != ExitOK {
+		t.Fatalf("exit=%d, want ExitOK", code)
+	}
+	if len(bodies) < 1 {
+		t.Fatalf("main requests=%d, want >= 1", len(bodies))
+	}
+	req := string(bodies[0])
+	if strings.Contains(req, `"name":"write"`) {
+		t.Errorf("request must not contain write tool:\n%s", req)
+	}
+	if strings.Contains(req, `"name":"revise"`) {
+		t.Errorf("request must not contain revise tool:\n%s", req)
+	}
+	if !strings.Contains(req, `"name":"edit_file"`) {
+		t.Errorf("request missing edit_file tool:\n%s", req)
 	}
 }
 

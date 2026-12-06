@@ -24,6 +24,7 @@ import (
 	"github.com/treeol/wakil/internal/config"
 	wexec "github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
+	wtools "github.com/treeol/wakil/internal/tools"
 )
 
 // cacheStableReq captures the messages of a request body.
@@ -65,7 +66,6 @@ func newCacheStableServer(t *testing.T) *cacheStableServer {
 // leaks into the preamble.
 func runCacheStableSession(t *testing.T, srvURL, dir string) (int, strings.Builder) {
 	t.Helper()
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	cfg := config.DefaultConfig()
 	cfg.ExecMode = "direct"
 	cfg.WorkDir = dir
@@ -102,6 +102,11 @@ func runCacheStableSession(t *testing.T, srvURL, dir string) (int, strings.Build
 }
 
 func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
+	// Both runs share one data home, so the stable repo-map path is
+	// identical across them and differs only in chat ID.
+	shared := t.TempDir()
+	t.Setenv("WAKIL_SESSIONS_DIR", "")
+	t.Setenv("XDG_DATA_HOME", shared)
 	// Same workdir, same repo state for both runs.
 	dir := t.TempDir()
 	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
@@ -126,8 +131,8 @@ func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
 	body1 := s.firstBodies[0]
 	s.mu.Unlock()
 
-	// Run 2 — same dir, same repo state, fresh app (fresh chat ID, fresh
-	// XDG_DATA_HOME via runCacheStableSession's t.Setenv).
+	// Run 2 — same dir, same repo state, fresh app. The two runs share one
+	// data home and differ only in chat ID.
 	code2, out2 := runCacheStableSession(t, s.srv.URL, dir)
 	if code2 != ExitOK {
 		t.Fatalf("run2 exit=%d, want ExitOK; out:\n%s", code2, out2.String())
@@ -181,34 +186,53 @@ func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
 		}
 	}
 
-	if msg0Run1 == msg0Run2 {
+	if msg0Run1 != msg0Run2 {
+		// Show the diff: which line differs.
+		lines1 := strings.Split(msg0Run1, "\n")
+		lines2 := strings.Split(msg0Run2, "\n")
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "messages[0] differs between sessions (run1 %d lines, run2 %d lines)\n", len(lines1), len(lines2))
+		n := len(lines1)
+		if len(lines2) > n {
+			n = len(lines2)
+		}
+		for i := 0; i < n; i++ {
+			var l1, l2 string
+			if i < len(lines1) {
+				l1 = lines1[i]
+			} else {
+				l1 = "<missing>"
+			}
+			if i < len(lines2) {
+				l2 = lines2[i]
+			} else {
+				l2 = "<missing>"
+			}
+			if l1 != l2 {
+				fmt.Fprintf(&sb, "line %d differs:\n  run1: %q\n  run2: %q\n", i+1, l1, l2)
+			}
+		}
+		t.Errorf("%s", sb.String())
 		return
 	}
 
-	// Show the diff: which line differs.
-	lines1 := strings.Split(msg0Run1, "\n")
-	lines2 := strings.Split(msg0Run2, "\n")
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "messages[0] differs between sessions (run1 %d lines, run2 %d lines)\n", len(lines1), len(lines2))
-	n := len(lines1)
-	if len(lines2) > n {
-		n = len(lines2)
-	}
-	for i := 0; i < n; i++ {
-		var l1, l2 string
-		if i < len(lines1) {
-			l1 = lines1[i]
-		} else {
-			l1 = "<missing>"
-		}
-		if i < len(lines2) {
-			l2 = lines2[i]
-		} else {
-			l2 = "<missing>"
-		}
-		if l1 != l2 {
-			fmt.Fprintf(&sb, "line %d differs:\n  run1: %q\n  run2: %q\n", i+1, l1, l2)
+	// Read back the stable path from the second message to prove the first
+	// session's outline is reachable from the second session.
+	stablePath := ""
+	for _, line := range strings.Split(msg0Run2, "\n") {
+		if idx := strings.Index(line, "Full outline at: "); idx >= 0 {
+			stablePath = strings.TrimSpace(line[idx+len("Full outline at: "):])
+			break
 		}
 	}
-	t.Errorf("%s", sb.String())
+	if stablePath == "" {
+		t.Fatal("run2 messages[0] has no stable outline path line to read back")
+	}
+	readBack, err := wtools.ReadHostCacheFile(stablePath)
+	if err != nil {
+		t.Fatalf("ReadHostCacheFile(%q): %v", stablePath, err)
+	}
+	if readBack == "" {
+		t.Fatalf("ReadHostCacheFile(%q) returned empty content", stablePath)
+	}
 }
