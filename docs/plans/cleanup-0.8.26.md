@@ -614,3 +614,228 @@ to v0.8.25 except:
   provider_only unset = no provider field, exactly as today.
 - Everything else in this plan is TUI rendering, sandbox/env, tests, or
   docs — no wire changes.
+
+## Continuation (2026-12-06, fresh session)
+
+Verified against the code and git, not against the prior report. Base for all
+ranges below: `origin/master` = e33a78a8 (the PR #62 merge). The local `master`
+ref is stale at 5ed30e96 and must not be used as the range base; the
+host_verify 13-commit range is `e33a78a8..97116794`. Branch diff stat vs
+e33a78a8: 47 files changed, 2662 insertions(+), 110 deletions(-) (the
+99-file stat in the prior handover was against the stale local master and
+included v0.8.25 work).
+
+### Inventory
+
+| # | Scope item | Status | Commit / evidence | Test |
+|---|-----------|--------|-------------------|------|
+| 1a | `roles.<role>.max_tokens` (reader fallback 8192, writer inherits endpoint) | FIXED | 9b657da3 | `internal/agent/writer_block1_test.go`, `internal/wiring/read_with_reader_block1_test.go`, `internal/config/roles_test.go` |
+| 1b | `roles.<role>.reasoning` | FIXED — D1 accepted by review round 1 (keep nil); Valon's final confirmation in the close-out report | 9b657da3; `reader.go:378` `roleReasoning(a.Cfg.Roles.Reader.Reasoning)` — nil when unset, NOT effort "none" | wire-level tests in `read_with_reader_block1_test.go` |
+| 1c | raw fallback + one-line notice on length/empty; `ErrTokenLimitEmpty` sentinel; corrected hint (`TokenLimitHint`) | FIXED | 9b657da3; `client.go:50` sentinel wraps `ErrBackendFatal`; `read_with_reader.go:150-162` trigger table | `internal/proxy/block1_stream_test.go`, `read_with_reader_block1_test.go` |
+| 1d | one digest per file in `read_with_reader`; per-target fallback; per-turn cap notice | FIXED | 9b657da3 (`read_with_reader.go` +235) | multi-target cases in `read_with_reader_block1_test.go` |
+| 1e | A/B "reader returned empty output" same cause | MITIGATED — budget + raw fallback ship; live A/B confirmation pending (Valon's run) | plan Block 1 root cause: 1256 budget + provider-default reasoning; fixed by 1a/1c; provider-default reasoning stays (D1), so a reasoning-heavy model can still exhaust 8192 — the 1c fallback covers that case | same tests; live A/B re-run is Valon's |
+| 2a | `/model writer off` / `/model reader off` | NOT REPRODUCED (command path pinned) | 52dc745a added pin; toggle already worked in v0.8.25 (`commands.go`, `app.go` EffectiveReaderModel) | `internal/wiring/model_off_test.go` (asserts model=="" AND next request tool list has no writer tools) |
+| 2b | named subagents / prune raters no global `api_key` fallback | FIXED | 52dc745a (`subagent.go` named path → own-or-empty header, mirrors roles; addendum decision 1: no hard error) | `internal/agent/credb2_test.go` (global credential VALUE absent from every header, both paths) |
+| 2c | ab-roles.sh summary (rounding, alignment, failed-run reasons, subagent column, cost ratio all arms) | OPEN (O4) — formatter shipped, self-test assertion coverage unverified | 52dc745a + 974e6b02 + 97116794 | `scripts/ab-roles.sh --self-test` (fixture path, no live calls); OPEN item O4 verifies it actually asserts the summary format |
+| 3a | repo-map stable path, byte-identical messages[0] across sessions | FIXED | 7a7077e5 + b5f2308d (`repomap.go`, sha256[:16] stable path under toolcache root) | `internal/wiring/cache_stable_test.go`, `internal/agent/repomap_stable_path_test.go` |
+| 3b | `cache_write_tokens` read | FIXED | 7a7077e5 + 974e6b02 (`transport.go` Exec path too) | `internal/proxy` transport fixtures |
+| 3c | Mashūra cache markers + cached-token recording | FIXED | 7a7077e5 (`oracle.go` +90, ≤4 breakpoints, heuristic models only) | `internal/counsel/cache_marker_test.go` |
+| 3d | `provider_only` (off by default, never `provider.order`, ZDR coexists) | FIXED | 7a7077e5 + 974e6b02 (counsel builder too); merge independent of ZDR per addendum decision 7 | `internal/proxy/provider_only_test.go`, `internal/counsel/provider_test.go` |
+| 3e | style-guide/roles-hint prefix position | MOVED TO BACKLOG | `docs/backlog.md` 0.8.26 section, line 20 | proposal only, per scope |
+| 3f | `session_id` unchanged | FIXED (no change) | no diff touches SessionID plumbing | goldens |
+| 4a | notices on own line | NOT REPRODUCED | pre-existing `emitNotice` path (0.8.11 audit); backlog line 12 | `TestScreenAsyncNoticeOnOwnLine`, `TestScreenCostLineWhileToolOutputExpanded` (both pre-existing, passing) |
+| 4b | repeated collapse line | NOT REPRODUCED | `emitCollapseNotice` called once per collapse (3 sites); backlog line 13 | code-read note per addendum decision 12 |
+| 4c | lost Enter at startup | NOT REPRODUCED | backlog line 14; no code evidence in textarea/focus path | — |
+| 4d | `/auto` Mashūra prompt bug | NOT REPRODUCED | backlog line 15; `SuspendAuto` covers counsel calls by design | — |
+| 4e | copy over SSH | DOCUMENTED (pre-existing, deviation D3) | `docs/tui.md` Alt+T / clipboardMode section already in v0.8.25 master; branch CHANGELOG misattributes it to 0.8.26 — OPEN item O3 | — |
+| 5a | main ends turn after naming next step | MOVED TO BACKLOG | backlog line 21; `isIdle` (`idle_wake.go:119`) requires `asyncActive > 0`; no machine-readable trigger; no keyword guessing shipped | — |
+| 5b | shell timeout v0.8.25 semantics | FIXED | c1f10b14: DefaultConfig 10; `EffectiveShellTimeoutSec` 0→10, <0→blocking; LoadConfig probe normalizes explicit file 0→-1; CHANGELOG breaking entries removed; `ShellTimeoutSec = 1` test edits verified as v0.8.25 originals (untouched by branch) | `internal/config/shell_timeout_load_test.go`, `shell_timeout_test.go` |
+| 5c | Mashūra plan review sends section/diff not whole file | OPEN (O2) — backlog entry not yet written; not MOVED until it lands | no prior-review content tracking exists (`mashuraPlanSections` `mashura.go:891` reads whole sections; `workflow.HashPlanSection` is stale-detection only); `mashura__review` already accepts `paths`/`path_ranges`/`commit_range` | — |
+| 6a | TMPDIR disk-backed | PARTIAL — Docker only (D2); hisn keeps tmpfs by design; D2 accepted by review round 1 | c3033734 + b5f2308d: `-e TMPDIR=/home/user/tmp` (`exec.go:403`); hisn sessions keep hisn tmpfs (docs/gpu.md updated); CARGO_TARGET_DIR deliberately NOT redirected (addendum decision 3) | `internal/exec/tmpdir_test.go` |
+| 6b | hipcc/hipconfig + PATH in ROCm image | MOVED TO BACKLOG | reverted b5f2308d (shipped unproven); backlog line 10; Amendment B measured-closure design decision, needs docker build + closure measurement | build gate at close-out (no GPU run) |
+| 6c | 1.33 GB re-download per release | DOCUMENTED (cause by design) | `gpu_image.go` `rocmRootfsName` digest-binds-name (C2-B1 security fix); docs/gpu.md new explanation added by branch; cross-release reuse is a design decision, no code change | — |
+| 6d | old `wakil-rocm-*` removal documented | FIXED | docs/gpu.md cleanup section extended by branch (`hisn rootfs remove`, `docker rmi`, never `ls --prune`, no auto-delete) | docs-only |
+| 6e | tmpdir_test asserts the -e flag only, not container writability | OPEN (O5) | `internal/exec/tmpdir_test.go` checks args, not an actual container run | docker build gate at close-out covers existence; add O5 |
+| 7a | `TestStrugglePathThroughRealStartup` race | OPEN (O1) | backlog line 22 cites the WRONG test (`TestStrugglePathEndToEndAtEveryLevel`); the named test (`internal/wiring/startup_struggle_test.go:229`) untouched by branch, never run -race -count=20 here | failing-test-first if reproduced; stop rule: 20 clean runs + code-read note → NOT REPRODUCED |
+| 7b | `TestIntegrationOpenNetwork` handshake EOF | OPEN (O1) | `internal/sandbox/hisn/integration_test.go:2514`; skips without hisn locally; must run on .213 (Block B host) with -race -count=20; `cdpConnectAttempts` mitigation (`internal/browser/lifecycle.go:203`) already in v0.8.25 | same stop rule |
+| 7c | open PRs (#53, #63, Dependabot) | OPEN (post-release) | per plan Block 7.2: assessed after v0.8.26 tag; #63 superseded by this branch's merge of the same content — close at close-out with reason; #53 docs-only | — |
+| A | signing repair | OPEN (Block A below) | 3 of 13 unsigned: e002c631, c3033734, b5f2308d | proof commands below |
+| B | `TestCapturedShapes` | OPEN (Block B below) | local capture ran in the wrong place; evidence below | `WAKIL_HISN_REQUIRE=1 go test ./internal/sandbox/hisn/ -run TestCapturedShapes` |
+| C | writer spec too large | OPEN (Block C below) | main's output limit, not a tool cap; diagnosis below | real headless path, scripted fake backend |
+
+### Deviations from the continuation scope (explicit, for review)
+
+- D1 — reader reasoning default: scope says effort "none"; the branch ships
+  nil (provider default) per the plan's Mashūra round-1 revision (HTTP 400
+  risk on mandatory-reasoning models). The 8192 budget is the actual fix.
+  Decision requested in review round 1: keep nil (plan) or ship "none"
+  (scope wording). Recommendation: keep nil; record the scope wording as
+  superseded. Review round 1 (all three panelists): keep nil. The HTTP-400
+  rationale is plausible but NOT confirmed by a provider capture — recorded
+  as risk, not fact. Wire tests already pin the behavior:
+  TestReaderReasoningOptIn (reasoning key absent when unset),
+  TestReadWithReader_ReasoningOnlyEmptyFallsBack (reasoning-exhausted budget
+  falls back to raw), TestReaderRequest400StaysErrorLine.
+  roles.reader.reasoning is the documented opt-in for effort none. Scope
+  wording superseded pending Valon's confirmation in the final report.
+- D2 — CARGO_TARGET_DIR: scope item 6 asks to redirect it when unset;
+  addendum decision 3 dropped the redirect (shared bind mount would mix
+  artifacts across workspaces; cargo default ./target is already
+  disk-backed in the workspace). TMPDIR redirect ships for Docker only;
+  hisn keeps its own tmpfs (no hisn change allowed). Accepted by review
+  round 1 as PARTIAL, not FIXED.
+- D3 — copy-over-SSH docs: the Alt+T / clipboardMode documentation already
+  exists in v0.8.25 master. The branch CHANGELOG lists it under 0.8.26.
+  Fix the CHANGELOG attribution at close-out (O3); no new docs needed.
+
+### OPEN items — verified findings, failing test first, risks
+
+- O1 (7a/7b races): run the NAMED tests, not the ones the backlog cites.
+  `go test -race -count=20 ./internal/wiring/ -run TestStrugglePathThroughRealStartup`
+  locally; `TestIntegrationOpenNetwork` on .213 via the hisn integration
+  path (it skips without hisn). If reproduced: name the race from the
+  -race output, failing test first, fix, show 20 clean runs. If not:
+  NOT REPRODUCED with commands + code-read note (addendum decision 12),
+  and correct the backlog line 22 test name. Risk: 20×race runs are slow;
+  bounded to these two tests only. Run on the NEW signed branch after
+  Block A.
+- O2 (5c backlog entry): the plan says MOVED TO BACKLOG but no entry
+  exists. Add one entry to docs/backlog.md: proposal = store a hash/anchor
+  of previously-reviewed plan content alongside the review record
+  (`workflow.HashPlanSection` already exists for stale detection) and send
+  only the new section or a diff via the existing `path_ranges` /
+  `commit_range` briefing machinery. Design decision → not built.
+- O3 (CHANGELOG attribution): move the copy-over-SSH line out of the
+  0.8.26 entry (it documents v0.8.25 behavior). One-line docs fix at
+  close-out.
+- O4 (2c self-test coverage): verify `scripts/ab-roles.sh --self-test`
+  actually exercises the summary formatter against fixtures and asserts
+  rounding/alignment/failed-reason/subagent-column/cost-ratio. If it only
+  runs the arms without asserting the summary, add the fixture assertions
+  (script-only change, no live calls). Failing check first: run
+  `--self-test`, inspect what it asserts.
+- O5 (6a writability): tmpdir_test.go asserts the `-e TMPDIR=...` flag is
+  present, not that /home/user/tmp exists and is writable inside the
+  container. The close-out docker build gate plus one
+  `docker run --rm wakil-sandbox:ci sh -c 'test -w /home/user/tmp'` check
+  covers it (no GPU). If the dir is not created by the image, fix the
+  image or the exec entrypoint (small).
+
+### Block A — signing repair (first, no history rewrite)
+
+Cause (two lines): the three unsigned commits (e002c631 18:35:44,
+c3033734 18:35:50, b5f2308d 18:53:32) were created in a window where the
+session's commit path did not sign — commits before 17:58 and after 20:16
+in the same session carry the ED25519 signature; the exact session-config
+state during that window is not recoverable from git.
+
+Procedure (all on the new branch; old branch untouched):
+1. `git checkout -b fix/0.8.26-cleanup-signed e33a78a8` (origin/master, exact SHA).
+2. `git merge -S --no-ff 12c300af -m "docs: merge cache discovery into cleanup branch"` — merge by exact SHA (PR #63's branch ref may move) with --no-ff (a plain merge could fast-forward and skip the signed merge commit). 12c300af itself is already validly signed (verified %G? = G); -S signs the new merge commit only. Verified: 2d7b276a sat directly on the base with parents 5ed30e96 + 12c300af, and the range is linear above it — merge-first replay matches the original order.
+3. Cherry-pick ONE AT A TIME, in order, each with -S, running `git log -1 --show-signature` after each and stopping if unsigned: ddc2eb74, 5f64cabb, 9b657da3, 52dc745a, 7a7077e5, e002c631, c3033734, b5f2308d, c1f10b14, 974e6b02, 97116794. (A single multi-commit cherry-pick cannot check signatures between commits — round-1 finding.)
+4. Proof, pasted raw: (a) `git log --format='%h %G? %s' e33a78a8..HEAD` — every row G (visual --show-signature reading is not the gate; %G? is); (b) `git diff 97116794 HEAD` — empty (compare against the exact old head SHA, not the moving remote ref); (c) commit-set equivalence: `git log --format='%s' e33a78a8..HEAD` vs `git log --format='%s' e33a78a8..97116794` — same 13 subjects in the same order (empty tree diff alone does not prove no commit was dropped or duplicated).
+5. Old→new SHA map: after the replay, record `git log --format='%h %s' e33a78a8..HEAD` next to the old ids in the handover; every later reference (host_verify range, inventory) uses the NEW ids. host_verify at close-out runs on the NEW pushed head; remote_test.sh syncs the new branch. The old branch and PR #64 stay untouched until close-out, then #64 is closed with a pointer to the new PR.
+6. Final re-proof at close-out: re-run 4(a) and 4(b adjusted: diff vs 97116794 shows only the post-Block-A work) on the final HEAD before tagging — the Block A proof goes stale as B/C/O-items add commits.
+Risk: cherry-pick conflicts are not expected (linear replay verified); if one occurs, stop and report. Signing config verified present this session (commit.gpgsign=true, ssh format, allowedSigners working — local --show-signature reports Good).
+
+### Block B — TestCapturedShapes
+
+Local failure explained from evidence, not guessed: `.tmp/hisn-shapes/`
+here holds 8 files, all exit 125. `session-start.json` stderr:
+`hisn: session failed to start: this host cannot run hisn sessions:`;
+the rest are `E_NOT_FOUND` for session `wakil-capture-372390`. The
+script's line 75 then parses `exec-start-2.json` stdout (empty) with
+`json.loads` → JSONDecodeError. Conclusion so far: the local capture ran in the wrong place (this sandbox
+cannot start hisn sessions). Whether the branch changed the output shape
+is UNDETERMINED until the .213 capture runs — item stays OPEN.
+
+Procedure: run the capture the way the release run does —
+`bash scripts/remote_test.sh capture` (syncs the tree to the .213 run
+checkout under /home/valon/wakil/, uses the sha-checked pinned hisn,
+clears the local `.tmp/hisn-shapes` first, fetches the fixtures back).
+Then `WAKIL_HISN_REQUIRE=1 go test ./internal/sandbox/hisn/ -run TestCapturedShapes`.
+If the JSONDecodeError appears on .213 too: paste the raw text it failed
+to parse and decide from evidence (shape change → fix code; wrong
+place/order → fix procedure). Never fabricate the dir, never edit the test.
+Round-1 non-blocking noted for backlog: the capture script should fail
+fast on a session-start error instead of dying with JSONDecodeError at
+line 75.
+
+### Block C — writer spec too large (diagnosis)
+
+Verified from code: there is NO size cap on `spec` — `handleWrite`
+(`internal/agent/writer.go:285-303`) only rejects an empty spec. The limit
+hit is MAIN's own output budget: on `finish_reason=length` the proxy
+drops every tool call whose accumulated arguments are not a valid JSON
+object (`internal/proxy/client.go` ~1794-1806, `argsAreValidObject`) and
+returns `ErrTokenLimitPartial`; the turn loop
+(`internal/agent/turn_phases.go:412-446`) then either executes the
+surviving complete calls or appends the generic `continuationPrompt`
+("The token limit cut your previous answer short. Continue from exactly
+where you stopped…"). A cut-off `write` call vanishes silently — main is
+never told WHICH call was cut, so it improvises ("The spec was too big.
+Let me split it"). The exact error main receives is the generic
+continuation prompt, not a spec-size error; on a second cut it is
+`TokenLimitError` naming `endpoints.<name>.max_tokens`.
+
+Intended fix (per scope, main-output-limit branch): surface the cut call
+names through a typed error detail wrapping `ErrTokenLimitPartial`
+(preferred over a new Message field — round-1 finding: a new exported
+field risks wire/session serialization; if a Message field is used it must
+be `json:"-"` like Images, client.go:161, with a marshal test). Names ARE
+recoverable: the stream accumulator sets Function.Name from the first
+chunk independently of the argument fragments (client.go:1685-1689).
+Recovery behavior, byte-identity scoped:
+
+- no cut: untouched (existing goldens).
+- length cut, text only, no dropped calls: today's exact continuationPrompt,
+  byte-identical.
+- length cut, dropped NON-write call(s): today's exact continuationPrompt,
+  byte-identical (round-1: 'additive naming for all cuts' would break
+  byte-identity; naming is scoped to write).
+- length cut, dropped write call (writer registered): continuation prompt
+  gains one sentence naming write and instructing main to split the spec
+  into smaller write() calls. Keyed on the writer tool's registration
+  (writerActive), not the literal string; absent when /model writer off.
+- mixed turn (complete calls survive + write cut): surviving calls execute
+  as today; the split sentence rides the continuation prompt that follows
+  at the next iteration (pendingContinuation path) — no tool-result
+  adjacency change.
+- second cut: TokenLimitError as today.
+
+Cut names are model output: validate against the registered tool set and
+drop empty/truncated names before they reach a prompt.
+ErrTokenLimitEmpty interaction: main's length-with-no-content path stays
+fatal exactly as v0.8.25 (TestStreamLengthEmptyIsTokenLimitEmpty pins
+it); the recovery change touches only the ErrTokenLimitPartial branch.
+Mashūra diagnosis round BEFORE coding (procedure step 5) — this design is
+the input to it.
+
+Failing tests first (scripted fake backend, real headless path, like
+internal/wiring/writer_integration_test.go): (1) cut write args mid-spec +
+finish_reason=length → next request's continuation names write and
+instructs splitting (today: generic prompt); (2) mixed turn: one complete
+call + cut write → complete call executes AND split sentence present;
+(3) text-only cut → continuation byte-identical to today; (4) non-write
+cut → byte-identical; (5) writer off + cut call named write → no split
+sentence; (6) second cut → TokenLimitError unchanged.
+
+Risk: touching the shared recovery path affects every tool, not just
+write — the change must be additive (name the cut calls; keep the
+existing continue instruction for non-write cuts) and golden-pinned.
+
+### Round-1 review disposition (2026-12-06)
+
+BLOCKING findings folded in above: merge by SHA + --no-ff; per-commit
+signature checks; %G? proof + commit-set equivalence + exact-SHA diff;
+old→new SHA map and final re-proof; 2c/1e/5c/6a relabeled; Block B stays
+OPEN until .213; Block C typed-error design, scoped byte-identity,
+mixed-turn case, name validation, writer-off case, ErrTokenLimitEmpty
+interaction. D1/D2 accepted as recorded. Non-blocking, recorded not built:
+5b config save/reload round-trip check for the 0→-1 probe (add to O-list
+if a defect shows); 2b empty-header silent 401 is the documented addendum
+decision 1; b5f2308d mixes three concerns (historical, replayed as-is);
+3a content-stability beyond path-stability (cache_stable_test asserts
+messages[0] equality — covers it); capture-script fail-fast (backlog);
+approximate line refs in Block C replaced with the verified 1685-1689
+anchor. Round budget: 1/2 used on this section.
