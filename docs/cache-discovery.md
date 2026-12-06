@@ -124,8 +124,8 @@ Note: §4 loss-list numbers are independent of table row order; table cites §2 
 
 ## 5. Block 3 close-out (v0.8.26)
 
-- Repo map: the repo-map line carries a stable hashed path (workspace+outline hash), preamble byte-identical across sessions.
-- Usage: usage now reads `cache_write_tokens` too.
+- Repo map: the repo-map line carries a stable hashed path (workspace+outline hash), preamble byte-identical across sessions. The stable file is read via read_file/read_file_full (host intercept); read_raw stays chat-scoped (v0.8.25 confinement, unchanged).
+- Usage: usage now reads `cache_write_tokens` too (nested shape flagged via `CacheWriteInPrompt`; the subset leaves the input bucket in cost arithmetic only — `InputTok` stays the provider's prompt count for context tracking).
 - Mashūra: requests carry Anthropic cache markers for Anthropic-class models and `OracleUsage` records cached tokens (plumbed into the cost tracker via `RecordOracleCostFor`). Markers are sent on every Anthropic-class panel call (2 breakpoints: system + user); the cost effect on one-shot reviews is unmeasured — a cache write costs a write premium with no read when the prefix never repeats (see the measuring list below).
 - New optional endpoint setting `provider_only` (`provider.only`; `provider.order` never set) (main-path clients only; Mashūra panel calls do not carry it — see docs/configuration.md).
 

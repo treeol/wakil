@@ -207,12 +207,11 @@ CHANGELOG.md entry in close-out.
    Fix: in `resolveSubagentEndpointView` (named path) and `raterClient`,
    use the endpoint's own credential unless the endpoint is the live main
    target, in which case keep `AuthHeaderFor`. One-line change each; mirror
-   the roles rule exactly. Missing credential on a non-main named endpoint is
-   a clear error naming the endpoint ("endpoint <name>: no credential
-   configured (the global api_key is never substituted for named
-   endpoints)"), a CHANGELOG breaking entry, and a test for that message —
-   a config that relied on the substitution fails loudly at startup/plan
-   time, not as a 401.
+   the roles rule exactly. SUPERSEDED by addendum decision 1 (verified in
+   code): no hard error, no startup validation — own-or-empty header, never
+   the global `api_key`; keyless local endpoints keep working. A config that
+   relied on the substitution fails as a 401 with the CHANGELOG migration
+   note (set the endpoint's own credential), not at startup.
    Failing test first: named subagent endpoint with no credential of its own
    must not send the global `api_key` anywhere — the test asserts the global
    credential VALUE appears in no request header (not just
@@ -255,10 +254,14 @@ All verified at intake:
      via `IsToolCacheHostPath` (toolcap.go:155-163: the TOOL CACHE ROOT =
      `<base>/toolcache`, chatID-agnostic) before sandbox confinement, so a
      file directly under the toolcache root is already accepted — verified
-     in code. The read_raw handler (app.go:3917) likewise accepts host
-     cache paths. No allow-list change needed.
-   - Registration: append the archive-index entry with the stable path
-     (same as today, different path) so read_raw works from either session.
+     in code. CORRECTION (final review round 2): read_raw is NOT a route to
+     the stable file — its confinement is `OwnToolCachePath` (this session's
+     chat dir only, read_raw.go), unchanged from v0.8.25, and the stable
+     file lives outside every chat dir. read_file/read_file_full on the
+     printed path is the supported route from either session; no read_raw
+     allow-list change is made (widening it would weaken a gate).
+   - Registration: none needed — the stable path is printed in the preamble
+     and read_file's host intercept resolves it directly.
    - Write: `CreateTemp` in the same dir + `Rename` (atomic; concurrent
      sessions in the same workspace write the same bytes — the last rename
      wins with identical content). Session-end cleanup must not delete a
@@ -271,8 +274,9 @@ All verified at intake:
      commit with the rename visible in the diff (never a silent re-golden).
    Test: build two headless sessions in the same directory with a scripted
    fake backend (same repo state) and assert identical `messages[0]`; plus
-   read-back of the repo map from the second session (read_raw on the
-   stable path).
+   read-back of the stable path written by the first session (host-side
+   `ReadHostCacheFile` — the same reader read_file's host intercept uses;
+   read_raw is chat-scoped and not a route to the stable file).
 
 2. `usage.prompt_tokens_details.cache_write_tokens` is not read.
    `streamChunk.Usage.PromptTokensDetails` (client.go:424-426) has only
@@ -301,7 +305,10 @@ All verified at intake:
    re-read the same prefix, which is the TTL window. If Mashūra traffic
    were always one-shot with no shared prefix, the win would be nil but the
    cost would be a write premium with no read — the markers only pay when
-   the prefix repeats, which panel+multi-round calls guarantee.
+   the prefix repeats, which panel+multi-round calls make likely (NOT
+   guaranteed — different panel models share no cache, and a one-shot
+   review pays a write premium with no read; the cost effect is
+   unmeasured, see docs/cache-discovery.md).
    Cached-token accounting: add `CachedTok`/`CacheWriteTok` to
    `OracleUsage`, copy from `res.Usage` (oracle.go:852-860 currently drops
    them), and plumb to the cost tracker the same way
@@ -324,7 +331,11 @@ All verified at intake:
    and counsel's orReq is a separate builder — both get the same merge:
    provider_only is an endpoint-level setting, and a data-routing setting
    that Mashūra ignores would be the privacy gap flagged in review.
-   Ship both, in one commit. Detection of "OpenRouter request": the existing
+   Ship both, in one commit. SUPERSEDED at close-out (974e6b02): the
+   counsel pin was REMOVED — the panel transport targets OpenRouter
+   directly regardless of the configured endpoint, so an endpoint-scoped
+   pin would mis-scope panel models. provider_only ships main-path only,
+   documented in docs/configuration.md. Detection of "OpenRouter request": the existing
    host check (`IsOpenRouterHost` / `appAttributionHeaders` gate in the
    client, policy.go:120-124). Non-OpenRouter endpoints: `provider_only`
    is ignored (no field emitted). Dedicated test: ZDR on +
@@ -448,7 +459,12 @@ investigate — do not edit the golden to pass.
 1. `/tmp` in the session is a ~1.8 GB tmpfs and Rust builds fill it. Find
    hardcoded TMPDIR and /tmp paths in Wakil; point TMPDIR (and
    CARGO_TARGET_DIR if unset) at a disk-backed path under the session home.
-   Do not change hisn. Investigation anchors: hisn profile/tmpfs handling
+   Do not change hisn. SUPERSEDED IN PART by addendum decision 3 and D2:
+   the shipped fix is Docker-only (`-e TMPDIR=/home/user/tmp`, gated on
+   the tmp dir's creation — user/home/env args stay unconditional);
+   hisn keeps its own tmpfs; CARGO_TARGET_DIR is NOT redirected; host
+   (non-sandboxed) runs are NOT redirected. The hisn/host investigation
+   below is kept as the record of what was verified, not as shipped scope. Investigation anchors: hisn profile/tmpfs handling
    (internal/sandbox/hisn/policy.go:16-17, backend.go:77 TmpSizeMB/ShmSizeMB),
    run_shell env sanitization (internal/agent/readonly.go:762 keeps TMPDIR;
    internal/agent/readonly_exec_test.go:125 sets TMPDIR=<tempdir>),
@@ -605,8 +621,14 @@ the second one reads the base from cache.
 With all roles off and no new setting set, main's requests are byte-identical
 to v0.8.25 except:
 
-- Block 1: none for main (reader/writer clients only; `TokenLimitHint`
-  defaults to today's text; roles settings nil = today's behavior).
+- Block 1: no REQUEST-byte change for main (reader/writer clients only;
+  roles settings nil = today's behavior). Error-TEXT differences (not
+  request bytes): the length-with-no-content fatal now reads
+  "output limit reached with no content: model hit token limit …"
+  (ErrTokenLimitEmpty wraps ErrBackendFatal — errors.Is matches preserved),
+  and a cut tool call adds "(dropped incomplete tool call(s): …)" to the
+  partial-limit error and the write-specific recovery prompt (Block C).
+  All other error text and prompts are unchanged.
 - Block 3: (a) the Repo map line uses the stable hashed path under the
   toolcache root — the single intended messages[0] difference; goldens
   updated in this commit with the rename visible; (b) Mashūra requests to
@@ -638,9 +660,9 @@ included v0.8.25 work).
 | 2b | named subagents / prune raters no global `api_key` fallback | FIXED | 52dc745a (`subagent.go` named path → own-or-empty header, mirrors roles; addendum decision 1: no hard error) | `internal/agent/credb2_test.go` (global credential VALUE absent from every header, both paths); raterClient cases added (close-out) |
 | 2c | ab-roles.sh summary (rounding, alignment, failed-run reasons, subagent column, cost ratio all arms) | FIXED — O4 verified: --self-test passes and asserts summary content (cost ratio, per-role tokens, exact writer row, failed-run classes/reasons); formatter uses %.1f rounding and per-task subagent column | 52dc745a + 974e6b02 + 97116794 | `scripts/ab-roles.sh --self-test` (fixture path, no live calls); OPEN item O4 verifies it actually asserts the summary format |
 | 3a | repo-map stable path, byte-identical messages[0] across sessions | FIXED | 7a7077e5 + b5f2308d (`repomap.go`, sha256[:16] stable path under toolcache root) | `internal/wiring/cache_stable_test.go`, `internal/agent/repomap_stable_path_test.go` |
-| 3b | `cache_write_tokens` read | FIXED | 7a7077e5 + 974e6b02 (`transport.go` Exec path too) | `internal/proxy` transport fixtures; nested-fixture tests added; nested write tokens moved out of the input bucket (no double-bill, close-out) |
+| 3b | `cache_write_tokens` read | FIXED | 7a7077e5 + 974e6b02 (`transport.go` Exec path too); final review round 2 (6bc21cf7): InputTok stays the provider prompt count (context occupancy reads it), subset handling moved into ModelRateCost via CacheWriteInPrompt flag; additive v0.8.25 cost goldens unchanged | `internal/proxy` transport fixtures; nested-fixture tests; `config_test.go` TestModelRateCostCacheWriteInPrompt (10.3 in-prompt / 12.3 additive / 13.0 no-double-bill) |
 | 3c | Mashūra cache markers + cached-token recording | FIXED | 7a7077e5 (`oracle.go` +90, ≤4 breakpoints, heuristic models only); close-out: TokenDetail plumbed into RecordOracleCostFor (cost-tracker accounting, not only OracleUsage fields) | `internal/counsel/cache_marker_test.go`; breakpoint-bound test added (close-out); `internal/agent/cost_cache_test.go` TestRecordOracleCostRecordsCachedTokens (failed before the plumbing fix) |
-| 3d | `provider_only` (off by default, never `provider.order`, ZDR coexists) | FIXED (main-path builders; counsel pin REMOVED in 974e6b02 — panel transport hardcodes the OpenRouter URL, an endpoint pin would mis-scope panel models; documented) | 7a7077e5 + 974e6b02 (counsel builder too); merge independent of ZDR per addendum decision 7 | internal/proxy/provider_only_test.go (incl. ZDR coexistence matrix, close-out) |
+| 3d | `provider_only` (off by default, never `provider.order`, ZDR coexists) | FIXED (main-path builders; counsel pin REMOVED in 974e6b02 — panel transport hardcodes the OpenRouter URL, an endpoint pin would mis-scope panel models; documented) | 7a7077e5; 974e6b02 removed the counsel builder pin; merge independent of ZDR per addendum decision 7 | internal/proxy/provider_only_test.go (incl. ZDR coexistence matrix, close-out) |
 | 3e | style-guide/roles-hint prefix position | MOVED TO BACKLOG | `docs/backlog.md` 0.8.26 section, line 20 | proposal only, per scope |
 | 3f | `session_id` unchanged | FIXED (no change) | no diff touches SessionID plumbing | goldens |
 | 4a | notices on own line | NOT REPRODUCED | pre-existing `emitNotice` path (0.8.11 audit); backlog line 12 | `TestScreenAsyncNoticeOnOwnLine`, `TestScreenCostLineWhileToolOutputExpanded` (both pre-existing, passing) |
@@ -649,9 +671,9 @@ included v0.8.25 work).
 | 4d | `/auto` Mashūra prompt bug | NOT REPRODUCED | backlog line 15; `SuspendAuto` covers counsel calls by design | — |
 | 4e | copy over SSH | DOCUMENTED (pre-existing, deviation D3) | `docs/tui.md` Alt+T / clipboardMode section already in v0.8.25 master; branch CHANGELOG misattributes it to 0.8.26 — OPEN item O3 | — |
 | 5a | main ends turn after naming next step | MOVED TO BACKLOG | backlog line 21; `isIdle` (`idle_wake.go:119`) requires `asyncActive > 0`; no machine-readable trigger; no keyword guessing shipped | — |
-| 5b | shell timeout v0.8.25 semantics | FIXED | c1f10b14: DefaultConfig 10; `EffectiveShellTimeoutSec` 0→10, <0→blocking; LoadConfig probe normalizes explicit file 0→-1; CHANGELOG breaking entries removed; `ShellTimeoutSec = 1` test edits verified as v0.8.25 originals (untouched by branch) | `internal/config/shell_timeout_load_test.go`, `shell_timeout_test.go` |
+| 5b | shell timeout v0.8.25 semantics | FIXED | c1f10b14 restored DefaultConfig 10 + removed breaking entries; final review round 2 (8f3351f6) restored the IN-MEMORY meaning too: `EffectiveShellTimeoutSec` <=0→blocking (no 0→10 mapping), LoadConfig probe deleted, all seven branch-made `0→-1` test edits reverted (files byte-identical to v0.8.25); `ShellTimeoutSec = 1` edits verified as v0.8.25 originals | `internal/config/shell_timeout_load_test.go` (0 stays 0), `shell_timeout_test.go` |
 | 5c | Mashūra plan review sends section/diff not whole file | MOVED TO BACKLOG — entry added (this pass) | no prior-review content tracking exists (`mashuraPlanSections` `mashura.go:891` reads whole sections; `workflow.HashPlanSection` is stale-detection only); `mashura__review` already accepts `paths`/`path_ranges`/`commit_range` | — |
-| 6a | TMPDIR disk-backed | PARTIAL — Docker only (D2); hisn keeps tmpfs by design; D2 accepted by review round 1 | c3033734 + b5f2308d: `-e TMPDIR=/home/user/tmp` (`exec.go:403`); hisn sessions keep hisn tmpfs (docs/gpu.md updated); CARGO_TARGET_DIR deliberately NOT redirected (addendum decision 3) | `internal/exec/tmpdir_test.go` |
+| 6a | TMPDIR disk-backed | PARTIAL — Docker only (D2); hisn keeps tmpfs by design; D2 accepted by review round 1 | c3033734 + b5f2308d: `-e TMPDIR=/home/user/tmp`; final review round 2 (82651c17): tmpReady gates ONLY the TMPDIR pair — user/home/env args unconditional as v0.8.25; persistence/cleanup is a documented known issue + backlog; CARGO_TARGET_DIR deliberately NOT redirected (addendum decision 3) | `internal/exec/tmpdir_test.go` incl. TestTmpdirFallbackKeepsHomeArgs |
 | 6b | hipcc/hipconfig + PATH in ROCm image | MOVED TO BACKLOG | reverted b5f2308d (shipped unproven); backlog line 10; Amendment B measured-closure design decision, needs docker build + closure measurement | build gate at close-out (no GPU run) |
 | 6c | 1.33 GB re-download per release | DOCUMENTED (cause by design) | `gpu_image.go` `rocmRootfsName` digest-binds-name (C2-B1 security fix); docs/gpu.md new explanation added by branch; cross-release reuse is a design decision, no code change | — |
 | 6d | old `wakil-rocm-*` removal documented | FIXED | docs/gpu.md cleanup section extended by branch (`hisn rootfs remove`, `docker rmi`, never `ls --prune`, no auto-delete) | docs-only |

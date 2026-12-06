@@ -117,9 +117,8 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 			maxCalls := a.Cfg.EffectiveReaderMaxCallsPerTurn()
 			if callsThisTurn >= maxCalls {
 				// No existing reader cap notice exists in the codebase
-				// (the gate only records the "per_turn_cap" decision),
-				// so this "raw result below" wording is the newly
-				// introduced notice itself, with no raw text.
+				// (the gate only records the "per_turn_cap" decision);
+				// this notice is newly introduced and carries no raw text.
 				sections = append(sections, fmt.Sprintf("## %s\nreader per-turn call cap reached (%d); raw text not included below — read the file directly or narrow the targets", target, maxCalls))
 				continue
 			}

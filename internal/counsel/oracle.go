@@ -50,7 +50,8 @@ type OracleUsage struct {
 	CachedTokens int64
 
 	// CacheWriteTokens is the count of input tokens written to the provider's
-	// prompt cache (usage.cache_creation_input_tokens). 0 when the provider
+	// prompt cache (usage.cache_creation_input_tokens, or the nested
+	// prompt_tokens_details.cache_write_tokens fallback). 0 when the provider
 	// did not report it.
 	CacheWriteTokens int64
 
