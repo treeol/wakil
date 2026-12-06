@@ -126,7 +126,7 @@ func TestRecordInferenceCost_DirectOpenRouterEndpoint(t *testing.T) {
 
 	app := &App{
 		Cfg:       cfg,
-		Client:    &proxy.Client{Model: "anthropic/claude-opus-4-8"},
+		Client:    &proxy.Client{BaseURL: cfg.ActiveEndpoint().BaseURL, Model: "anthropic/claude-opus-4-8"},
 		costState: costState{Costs: proxy.NewCostTracker()},
 	}
 	app.Client.SetUsage(proxy.UsageStat{InputTok: 1_000_000, OutputTok: 0, Exact: true})

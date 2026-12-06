@@ -216,3 +216,137 @@ func TestReaderToolSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestRolesConfig_WriterMaxSteps(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","max_steps":7}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveWriterMaxSteps(); got != 7 {
+		t.Errorf("EffectiveWriterMaxSteps()=%d want 7", got)
+	}
+	cfg = Config{}
+	// DefaultConfig path: use DefaultConfig then unmarshal overwrite check
+	d := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x"}}}`), &d); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.EffectiveWriterMaxSteps(); got != 120 {
+		t.Errorf("default EffectiveWriterMaxSteps()=%d want 120", got)
+	}
+	_ = cfg
+	d2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","max_steps":-1}}}`), &d2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&d2); err == nil || !strings.Contains(err.Error(), "max_steps") {
+		t.Errorf("validateRolesConfig()=%v want error containing max_steps", err)
+	}
+	// Also direct DefaultConfig should give 120
+	if got := DefaultConfig().EffectiveWriterMaxSteps(); got != 120 {
+		t.Errorf("DefaultConfig EffectiveWriterMaxSteps()=%d want 120", got)
+	}
+}
+
+func TestRolesConfig_RoleEndpointBackend(t *testing.T) {
+	raw := `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"},"cloud":{"kind":"openai","base_url":"http://127.0.0.1:8","model":"m"}},"roles":{"reader":{"model":"r","endpoint":"local","backend":"ollama"},"writer":{"model":"w","endpoint":"cloud","backend":"openrouter"}}}`
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveReaderEndpoint(); got != "local" {
+		t.Errorf("EffectiveReaderEndpoint()=%q want %q", got, "local")
+	}
+	if got := cfg.EffectiveReaderBackend(); got != "ollama" {
+		t.Errorf("EffectiveReaderBackend()=%q want %q", got, "ollama")
+	}
+	if got := cfg.EffectiveWriterEndpoint(); got != "cloud" {
+		t.Errorf("EffectiveWriterEndpoint()=%q want %q", got, "cloud")
+	}
+	if got := cfg.EffectiveWriterBackend(); got != "openrouter" {
+		t.Errorf("EffectiveWriterBackend()=%q want %q", got, "openrouter")
+	}
+	d := DefaultConfig()
+	if got := d.EffectiveReaderEndpoint(); got != "" {
+		t.Errorf("default EffectiveReaderEndpoint()=%q want %q", got, "")
+	}
+	if got := d.EffectiveReaderBackend(); got != "" {
+		t.Errorf("default EffectiveReaderBackend()=%q want %q", got, "")
+	}
+	if got := d.EffectiveWriterEndpoint(); got != "" {
+		t.Errorf("default EffectiveWriterEndpoint()=%q want %q", got, "")
+	}
+	if got := d.EffectiveWriterBackend(); got != "" {
+		t.Errorf("default EffectiveWriterBackend()=%q want %q", got, "")
+	}
+}
+
+func TestRolesConfig_UnknownRoleEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"writer", `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"}},"roles":{"writer":{"model":"w","endpoint":"nope"}}}`},
+		{"reader", `{"endpoints":{"local":{"kind":"openai","base_url":"http://127.0.0.1:9","model":"m"}},"roles":{"reader":{"model":"r","endpoint":"nope"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateRolesConfig(&cfg); err == nil {
+				t.Fatalf("endpoint %q must be rejected", "nope")
+			} else if !strings.Contains(err.Error(), "nope") {
+				t.Errorf("error %v must mention %q", err, "nope")
+			}
+		})
+	}
+}
+
+func TestRolesConfig_WriterDirectEditMaxLines(t *testing.T) {
+	d := DefaultConfig()
+	if got := d.EffectiveWriterDirectEditMaxLines(); got != 20 {
+		t.Errorf("default = %d, want 20", got)
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","direct_edit_max_lines":0}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveWriterDirectEditMaxLines(); got != 0 {
+		t.Errorf("explicit 0 = %d, want 0 (no direct edits)", got)
+	}
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"writer":{"model":"x","direct_edit_max_lines":-2}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err == nil || !strings.Contains(err.Error(), "direct_edit_max_lines") {
+		t.Errorf("negative must be rejected naming direct_edit_max_lines, got %v", err)
+	}
+}
+
+func TestRolesConfig_ReaderTurnThresholdAndSubagents(t *testing.T) {
+	d := DefaultConfig()
+	if got := d.EffectiveReaderTurnThreshold(); got != 24000 {
+		t.Errorf("default turn threshold = %d, want 24000", got)
+	}
+	if !d.EffectiveReaderSubagents() {
+		t.Error("reader subagents must default to true")
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"reader":{"model":"r","turn_threshold_tokens":5000,"subagents":false}}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.EffectiveReaderTurnThreshold(); got != 5000 {
+		t.Errorf("turn threshold = %d, want 5000", got)
+	}
+	if cfg.EffectiveReaderSubagents() {
+		t.Error("subagents:false must be honored")
+	}
+	cfg2 := DefaultConfig()
+	if err := json.Unmarshal([]byte(`{"roles":{"reader":{"model":"r","turn_threshold_tokens":-1}}}`), &cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRolesConfig(&cfg2); err == nil || !strings.Contains(err.Error(), "turn_threshold_tokens") {
+		t.Errorf("negative turn threshold must be rejected, got %v", err)
+	}
+}

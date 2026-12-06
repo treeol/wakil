@@ -78,6 +78,16 @@ func WrapDetachedExecer(be Executor, db sandbox.DetachedBackend) Executor {
 	return &detachedExecutor{Executor: be, backend: db, root: root}
 }
 
+// NewPrivateWorkspace forwards independent sandbox creation without reusing
+// the detached session or its grants.
+func (w *detachedExecutor) NewPrivateWorkspace(ctx context.Context, dir, id string) (Executor, error) {
+	host, ok := w.Executor.(PrivateWorkspaceHost)
+	if !ok {
+		return nil, fmt.Errorf("executor does not support independent writer sandboxes")
+	}
+	return host.NewPrivateWorkspace(ctx, dir, id)
+}
+
 // cursor is the journal-cursor accessor the leaf DetachedBackend surface
 // does not carry; the hisn backend's JournalCursor method satisfies it.
 type journalCursorer interface {

@@ -200,6 +200,19 @@ func HeadlessDecision(app *agent.App, opts HeadlessOptions, req ApprovalRequest)
 	return headlessDecision(app, opts, req)
 }
 
+func withHeadlessBackgroundWriter(app *agent.App, opts HeadlessOptions) AdapterOption {
+	return func(c *adapterConfig) {
+		c.backgroundWriterConfirm = func(toolName, headline, detail string, readAction bool) bool {
+			_, allowed, decided := hostAutomaticApproval(app, toolName, headline, detail, readAction, func(string) {})
+			if decided {
+				return allowed
+			}
+			choice, _ := headlessDecision(app, opts, ApprovalRequest{ToolName: toolName, Headline: headline, Detail: detail, ReadAction: readAction})
+			return choice == agent.ChoiceApprove
+		}
+	}
+}
+
 func headlessDecision(app *agent.App, opts HeadlessOptions, req ApprovalRequest) (agent.ConfirmChoice, string) {
 	if pol := app.Policy(); pol != nil {
 		input := agent.BuildPolicyInput(req.ToolName, req.Detail, req.ReadAction)
@@ -464,7 +477,7 @@ func runSingleTask(ctx context.Context, app *agent.App, task string, opts Headle
 	defer app.StopAllAsyncOps()
 
 	// Build the host turn function with the shared resolver.
-	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)))
+	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)), withHeadlessBackgroundWriter(app, opts))
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
 		return ExitError, ""
@@ -619,7 +632,7 @@ func RunPlanLoop(ctx context.Context, app *agent.App, opts HeadlessOptions, out 
 // workflow terminal. outcome, when non-nil, receives the terminal outcome
 // string.
 func runPlanSession(ctx context.Context, app *agent.App, opts HeadlessOptions, out io.Writer, hw *HeadlessWriter, outcome *string) int {
-	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)), WithPlanAutoAdvance(opts.NoOracle))
+	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)), withHeadlessBackgroundWriter(app, opts), WithPlanAutoAdvance(opts.NoOracle))
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
 		return ExitError

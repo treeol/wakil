@@ -305,10 +305,11 @@ func (d *DockerExecutor) DeletePath(ctx context.Context, path string) error {
 }
 
 func (e *DirectExecutor) DeletePath(_ context.Context, path string) error {
-	if err := resolvedGuard(e.root, true, path); err != nil {
+	full := e.resolve(path)
+	if err := resolvedGuard(e.root, true, full); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil {
+	if err := os.Remove(full); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("%w: %s", ErrFileNotFound, path)
 		}

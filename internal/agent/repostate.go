@@ -38,9 +38,11 @@ type RepoState struct {
 	// active endpoint whatever it is, so these restore outside the
 	// endpointMatches guard like submodel.
 	ReaderModel    string `json:"reader_model,omitempty"`
+	ReaderEndpoint string `json:"reader_endpoint,omitempty"`
 	ReaderDisabled bool   `json:"reader_disabled,omitempty"`
 	// WriterModel / WriterDisabled persist the /model writer session override.
 	WriterModel    string `json:"writer_model,omitempty"`
+	WriterEndpoint string `json:"writer_endpoint,omitempty"`
 	WriterDisabled bool   `json:"writer_disabled,omitempty"`
 	RawTools       bool   `json:"raw_tools,omitempty"`
 	ContextMode    string `json:"context_mode,omitempty"`
@@ -409,6 +411,18 @@ func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	if st.WriterDisabled {
 		a.WriterDisabled = true
 		applied = append(applied, "writer=off")
+	}
+	if st.ReaderEndpoint != "" {
+		if _, err := a.Cfg.NormalizeEndpoint(st.ReaderEndpoint); err == nil {
+			a.ReaderEndpointOverride = st.ReaderEndpoint
+			applied = append(applied, "reader-endpoint="+st.ReaderEndpoint)
+		}
+	}
+	if st.WriterEndpoint != "" {
+		if _, err := a.Cfg.NormalizeEndpoint(st.WriterEndpoint); err == nil {
+			a.WriterEndpointOverride = st.WriterEndpoint
+			applied = append(applied, "writer-endpoint="+st.WriterEndpoint)
+		}
 	}
 
 	// MaxParallelSubagents: 0 = not persisted → keep the config default.

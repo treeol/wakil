@@ -181,6 +181,7 @@ func (a *App) runSubagentJobs(ctx context.Context, jobs []subagentJob, backend s
 					Result:       rendered,
 					Grounding:    r.Grounding,
 					CostRows:     r.CostRows,
+					ReaderCalls:  r.Summary.ReaderCalls,
 					FilesChanged: r.FilesChanged,
 					CtxSize:      r.CtxSize,
 					UsedBackend:  r.UsedBackend,
@@ -399,6 +400,7 @@ func (a *App) prepareSubagentBlock(block []proxy.ToolCall) ([]subagentJob, []str
 		}
 		return nil, out, backend, false, false
 	}
+	a.prepareSubagentReaderConsent()
 	return jobs, out, backend, len(jobs) > 0 && pureDiscovery, true
 }
 
@@ -459,6 +461,7 @@ func (a *App) finalizeSubagentBlock(jobs []subagentJob, results []subagentJobRes
 	for k, j := range jobs {
 		r := results[k]
 		subagentCostUSD := foldSubagentCost(a.Costs, r.CostRows)
+		a.addReaderCalls(r.Summary.ReaderCalls)
 		doneErr := subagentDoneErr(r.Summary)
 		a.sendEvent(SubagentDoneMsg{
 			ChatID:       j.ChatID,

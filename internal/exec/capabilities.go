@@ -38,6 +38,13 @@ type WorktreeHost interface {
 	NewWorktreeExecutor(dir string) (Executor, error)
 }
 
+// PrivateWorkspaceHost starts a separate executor on a caller-owned private
+// directory. It must not mount the parent workspace or inherit its grants.
+// The caller owns closing the returned executor before removing the directory.
+type PrivateWorkspaceHost interface {
+	NewPrivateWorkspace(context.Context, string, string) (Executor, error)
+}
+
 // ChatBinder is implemented by executors whose sandbox session belongs to a
 // chat. BindChat is called whenever the main conversation's chat ID changes
 // (new, resume, handoff); binding a different ID ends the previous chat's

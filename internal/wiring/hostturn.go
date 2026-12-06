@@ -75,7 +75,8 @@ type ApprovalResolver func(ctx context.Context, req ApprovalRequest) ApprovalRes
 
 // adapterConfig holds HostTurnFunc options.
 type adapterConfig struct {
-	resolver ApprovalResolver
+	resolver                ApprovalResolver
+	backgroundWriterConfirm agent.Confirmer
 	// asyncApproval enables the async approval path (7b2 D25). When true,
 	// the confirmer parks the session in awaiting_approval and blocks on
 	// RespondToApproval instead of using the inline resolver. The TUI session
@@ -332,6 +333,13 @@ func NewHostTurnHandle(app *agent.App, opts ...AdapterOption) (*HostTurnHandle, 
 		return nil, ErrAppInUse
 	}
 	appOwners[app] = ht
+	app.ConfirmBackgroundWriter = c.backgroundWriterConfirm
+	if app.ConfirmBackgroundWriter == nil {
+		app.ConfirmBackgroundWriter = func(toolName, headline, detail string, readAction bool) bool {
+			_, allowed, _ := hostAutomaticApproval(app, toolName, headline, detail, readAction, func(string) {})
+			return allowed
+		}
+	}
 	appOwnersMu.Unlock()
 
 	return &HostTurnHandle{Turn: ht.run, app: app, ht: ht}, nil
@@ -696,6 +704,71 @@ func (l *errorLatch) load() error {
 	return l.err
 }
 
+// hostAutomaticApproval is the noninteractive prefix of the host approval gate.
+// When undecided, only the owner turn may ask the resolver.
+func hostAutomaticApproval(app *agent.App, toolName, headline, detail string, readAction bool, notify func(string)) (string, bool, bool) {
+	// ── Policy evaluation (parity with tuiConfirmer) ──────────────────
+	// If a policy is active, evaluate it first. Policy allow behaves
+	// like AutoApprove — but SuspendAuto carve-outs (egress, destructive)
+	// still fire on top. Policy deny blocks the call. Policy ask falls
+	// through to the existing confirm path. This was missing from the
+	// hostConfirmer (Mashūra-found: the comment claimed "mirrors
+	// tuiConfirmer exactly" but the policy block was absent).
+	if pol := app.Policy(); pol != nil {
+		input := agent.BuildPolicyInput(toolName, detail, readAction)
+		result := pol.Evaluate(input)
+		switch result.Decision {
+		case policy.Deny:
+			notify("🚫 blocked by policy: " + result.Reason + " (rule: " + result.RuleName + ")")
+			return headline, false, true
+		case policy.Allow:
+			reason := agent.SuspendAuto(toolName, app, detail)
+			if reason == "" {
+				notify("⚡ policy allow: " + headline + "\n" + agent.Indent(detail))
+				return headline, true, true
+			}
+			// Auto suspended — the policy said allow, but a hard safety
+			// gate requires confirmation. Fall through to the prompt.
+			headline = "⚡ auto suspended: " + reason + " — " + headline
+		case policy.Ask:
+			// Policy says ask — fall through to AutoApprove / prompt.
+		}
+	}
+
+	// ── Session tool grants ───────────────────────────────────────────
+	// A grant the user recorded earlier with the `g` approval choice
+	// ("grant for this session") auto-approves the named tool without
+	// prompting again — same as the AutoApprove short-circuit below.
+	// Grants are consulted BEFORE any prompt is shown and before the
+	// ApprovalRequested event. A run_shell/run_background grant never
+	// covers a destructive command (GrantEligibleForCall), so a granted
+	// shell tool still prompts for destructive commands.
+	if app.HasGrant(toolName) && agent.GrantEligibleForCall(toolName, detail) {
+		notify("⚡ grant: " + headline + "\n" + agent.Indent(detail))
+		return headline, true, true
+	}
+
+	// ── AutoApprove short-circuit (parity with tuiConfirmer) ──────────
+	// When /auto is on and SuspendAuto does not carve out this tool,
+	// auto-approve without parking. No ApprovalRequested/ApprovalResolved
+	// — the call is auto-approved, not user-approved.
+	if app.Consent().AutoApprove {
+		reason := agent.SuspendAuto(toolName, app, detail)
+		if reason == "" {
+			// Emit the ⚡ auto note through the session-scoped EventSink
+			// (same path as tuiConfirmer's sendEvent — the adapter's
+			// EventSink projects SysNoteMsg to KindSessionNote).
+			notify("⚡ auto: " + headline + "\n" + agent.Indent(detail))
+			return headline, true, true
+		}
+		// Auto suspended — prefix the headline so the approval prompt
+		// states the cause (same convention as tuiConfirmer).
+		headline = "⚡ auto suspended: " + reason + " — " + headline
+	}
+
+	return headline, false, false
+}
+
 // newHostConfirmer is the D5/D25 approval shim: a context-aware agent.Confirmer
 // that evaluates policy (parity with tuiConfirmer), then emits
 // ApprovalRequested (durable) before resolving and ApprovalResolved (durable)
@@ -714,71 +787,11 @@ func (l *errorLatch) load() error {
 // approval is never silently half-committed.
 func newHostConfirmer(ctx context.Context, app *agent.App, in sessionhost.TurnInput, resolver ApprovalResolver, asyncApproval bool, emitErr *errorLatch, ht *hostTurn) agent.Confirmer {
 	return func(toolName, headline, detail string, readAction bool) bool {
-		// ── Policy evaluation (parity with tuiConfirmer) ──────────────────
-		// If a policy is active, evaluate it first. Policy allow behaves
-		// like AutoApprove — but SuspendAuto carve-outs (egress, destructive)
-		// still fire on top. Policy deny blocks the call. Policy ask falls
-		// through to the existing confirm path. This was missing from the
-		// hostConfirmer (Mashūra-found: the comment claimed "mirrors
-		// tuiConfirmer exactly" but the policy block was absent).
-		if pol := app.Policy(); pol != nil {
-			input := agent.BuildPolicyInput(toolName, detail, readAction)
-			result := pol.Evaluate(input)
-			switch result.Decision {
-			case policy.Deny:
-				app.SendEvent(agent.SysNoteMsg{
-					Text: "🚫 blocked by policy: " + result.Reason + " (rule: " + result.RuleName + ")",
-				})
-				return false
-			case policy.Allow:
-				reason := agent.SuspendAuto(toolName, app, detail)
-				if reason == "" {
-					app.SendEvent(agent.SysNoteMsg{
-						Text: "⚡ policy allow: " + headline + "\n" + agent.Indent(detail),
-					})
-					return true
-				}
-				// Auto suspended — the policy said allow, but a hard safety
-				// gate requires confirmation. Fall through to the prompt.
-				headline = "⚡ auto suspended: " + reason + " — " + headline
-			case policy.Ask:
-				// Policy says ask — fall through to AutoApprove / prompt.
-			}
-		}
-
-		// ── Session tool grants ───────────────────────────────────────────
-		// A grant the user recorded earlier with the `g` approval choice
-		// ("grant for this session") auto-approves the named tool without
-		// prompting again — same as the AutoApprove short-circuit below.
-		// Grants are consulted BEFORE any prompt is shown and before the
-		// ApprovalRequested event. A run_shell/run_background grant never
-		// covers a destructive command (GrantEligibleForCall), so a granted
-		// shell tool still prompts for destructive commands.
-		if app.HasGrant(toolName) && agent.GrantEligibleForCall(toolName, detail) {
-			app.SendEvent(agent.SysNoteMsg{
-				Text: "⚡ grant: " + headline + "\n" + agent.Indent(detail),
-			})
-			return true
-		}
-
-		// ── AutoApprove short-circuit (parity with tuiConfirmer) ──────────
-		// When /auto is on and SuspendAuto does not carve out this tool,
-		// auto-approve without parking. No ApprovalRequested/ApprovalResolved
-		// — the call is auto-approved, not user-approved.
-		if app.Consent().AutoApprove {
-			reason := agent.SuspendAuto(toolName, app, detail)
-			if reason == "" {
-				// Emit the ⚡ auto note through the session-scoped EventSink
-				// (same path as tuiConfirmer's sendEvent — the adapter's
-				// EventSink projects SysNoteMsg to KindSessionNote).
-				app.SendEvent(agent.SysNoteMsg{
-					Text: "⚡ auto: " + headline + "\n" + agent.Indent(detail),
-				})
-				return true
-			}
-			// Auto suspended — prefix the headline so the approval prompt
-			// states the cause (same convention as tuiConfirmer).
-			headline = "⚡ auto suspended: " + reason + " — " + headline
+		headline, allowed, decided := hostAutomaticApproval(app, toolName, headline, detail, readAction, func(text string) {
+			app.SendEvent(agent.SysNoteMsg{Text: text})
+		})
+		if decided {
+			return allowed
 		}
 
 		approvalID, err := id.NewApprovalID()

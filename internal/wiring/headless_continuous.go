@@ -109,7 +109,7 @@ func runContinuousTask(ctx context.Context, app *agent.App, task string, opts He
 	state.runCtx = runCtx
 	app.SetFinalizeGoal(state.recordProposal)
 
-	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)))
+	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)), withHeadlessBackgroundWriter(app, opts))
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
 		return ExitError

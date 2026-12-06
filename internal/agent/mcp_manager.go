@@ -974,10 +974,15 @@ func (a *App) toolsForTurn() []proxy.Tool {
 	if a.readerSchemaAdvertised() {
 		tools = withReaderTool(tools)
 	}
+	// read_with_reader is advertised only when the reader role is on
+	// (an explicit reader model), so reader-off sessions stay golden.
+	if a.EffectiveReaderModel() != "" && !a.IsSubagent {
+		tools = append(tools, readWithReaderToolDef())
+	}
 	// Writer role: when active on main, remove direct file-writing tools and
 	// expose write + revise. When unset/off, untouched (byte-identical golden).
 	if a.writerActive() {
-		tools = withWriterTools(tools)
+		tools = a.withWriterTools(tools)
 	}
 	return tools
 }

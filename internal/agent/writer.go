@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -38,9 +39,6 @@ import (
 )
 
 const (
-	// writerMaxToolIter caps tool-loop iterations within one writer round
-	// (write or revise) so a looping writer model cannot run forever.
-	writerMaxToolIter = 40
 	// writerCheckTimeout bounds each individual check command.
 	writerCheckTimeout = 120 * time.Second
 	// writerCheckTailBytes caps each check command's output tail returned raw
@@ -62,6 +60,7 @@ const (
 // writer role is on. Unset writer → never added (golden byte-identical).
 const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly. " +
 	"Use write(spec, files, checks) to request file changes and revise(notes) to request follow-up fixes on the active writer run. " +
+	"On supported independent sandboxes, use background:true with disjoint listed paths for parallel jobs, collect via wait_for_completion/check_pending, and revise a completed job by job_id. " +
 	"Do not write or overwrite workspace files via run_shell."
 
 const writerSystemPrompt = `You are the writer role for Wakil.
@@ -70,7 +69,7 @@ Your job is to implement the requested file changes accurately in the current wo
 Rules:
 - Read the listed files first so you understand existing code and conventions.
 - Make only the edits required by the spec. You may edit or create files under the workspace directory; prefer staying within the listed files, and mention clearly if you had to change any file outside them.
-- You may run build/test/format commands via run_shell if helpful while implementing, though the harness will run the formal checks after you finish.
+- The harness runs the listed checks after you finish — do not re-run them yourself; run a quick local command only when it helps you implement.
 - Never escape the workspace directory. Never print or commit secrets.
 - When finished, respond concisely with: what you changed, and anything you could not complete or had to adjust.`
 
@@ -115,9 +114,10 @@ func writerToolDefs() []proxy.Tool {
 			Name: "write",
 			Description: "Delegate file creation and edits to the writer model. " +
 				"Starts a fresh writer run in the same sandbox and workspace, runs any checks, " +
-				"and returns the raw unified diff, check exit codes + output tails, files changed outside the listed set, and the writer's note.",
+				"and returns the raw unified diff, check results, and writer note. With background:true, requires an independent sandbox and returns a job ID instead.",
 			Parameters: wtools.SchemaObj(map[string]interface{}{
-				"spec": wtools.StrProp("Detailed specification of what to produce/change and all constraints."),
+				"spec":       wtools.StrProp("Detailed specification of what to produce/change and all constraints."),
+				"background": map[string]interface{}{"type": "boolean", "description": "Queue an isolated job and reserve the listed files until it completes."},
 				"files": map[string]interface{}{
 					"type":        "array",
 					"items":       map[string]interface{}{"type": "string"},
@@ -136,18 +136,25 @@ func writerToolDefs() []proxy.Tool {
 				"Subject to the configured max_rounds cap (1 write + max_rounds-1 revisions). " +
 				"Returns the updated cumulative diff, check results, and writer note.",
 			Parameters: wtools.SchemaObj(map[string]interface{}{
-				"notes": wtools.StrProp("Specific changes, fixes, or failing check details for the writer to address."),
+				"notes":  wtools.StrProp("Specific changes, fixes, or failing check details for the writer to address."),
+				"job_id": wtools.StrProp("Optional ID of one successful background writer job to revise."),
 			}, "notes"),
 		}},
 	}
 }
 
 // withWriterTools swaps out main's direct file-writing tools and appends write
-// and revise. Never mutates the input slice.
-func withWriterTools(tools []proxy.Tool) []proxy.Tool {
+// and revise. Never mutates the input slice. edit_file stays available
+// when direct_edit_max_lines > 0 (small direct edits, gated in
+// handleEditFile).
+func (a *App) withWriterTools(tools []proxy.Tool) []proxy.Tool {
+	keepEdit := a.Cfg.EffectiveWriterDirectEditMaxLines() > 0
 	out := make([]proxy.Tool, 0, len(tools)+2)
 	for _, t := range tools {
 		if mainHiddenWhenWriterOn[t.Function.Name] {
+			if keepEdit && t.Function.Name == "edit_file" {
+				out = append(out, t)
+			}
 			continue
 		}
 		out = append(out, t)
@@ -170,7 +177,13 @@ type writerRun struct {
 	lastChecks  []writerCheckResult
 	lastOutside []string
 	lastChanged []string
+	lastIgnored []string
 	lastNote    string
+	// lastFileHashes records sha256 of each changed file as of the
+	// completed round (after checks), for diff-serve staleness checks.
+	lastFileHashes map[string]string
+	// diffServed marks files already answered from the diff once.
+	diffServed map[string]bool
 }
 
 type writerCheckResult struct {
@@ -229,6 +242,7 @@ func cleanupSnapshot(a *App, snap *workspaceSnapshot) {
 // in-flight handleWrite/handleRevise cannot resurrect a cleared session when
 // it finishes. Non-blocking with respect to writerMu (safe from UI commands).
 func (a *App) resetWriterRun() {
+	a.stopParallelWriters()
 	a.writerStateMu.Lock()
 	old := a.activeWriter
 	a.activeWriter = nil
@@ -277,9 +291,10 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: writer role is off — use direct edit tools or enable it with /model writer <model>"
 	}
 	var args struct {
-		Spec   string   `json:"spec"`
-		Files  []string `json:"files"`
-		Checks []string `json:"checks"`
+		Spec       string   `json:"spec"`
+		Files      []string `json:"files"`
+		Checks     []string `json:"checks"`
+		Background bool     `json:"background"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 		return fmt.Sprintf("ERROR: could not parse write arguments: %v", err)
@@ -291,11 +306,18 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: no workspace executor available"
 	}
 
+	if args.Background {
+		return a.startParallelWriter(ctx, writerModel, args.Spec, args.Files, args.Checks, "")
+	}
+
 	// Clean and deduplicate listed files.
 	listed := normalizeRelPaths(args.Files)
 
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
+	if a.hasParallelWriters() {
+		return "ERROR: a background writer holds workspace files; wait for its completion before starting a synchronous writer"
+	}
 
 	// Clear any prior active run immediately so a failed new write() never
 	// leaves an earlier run silently revisable; capture epoch after reset so
@@ -304,13 +326,19 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	startEpoch := a.currentWriterEpoch()
 
 	// External-backend egress consent check (same gate as subagents).
-	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy {
+	// Inherited endpoint: gate on the session backend. Named writer
+	// endpoint: gate on its explicit backend (below); a named endpoint
+	// without a backend is the proxy default and needs no consent.
+	if a.Client != nil && a.Client.Kind == config.EndpointKindIlmProxy && a.EffectiveWriterEndpoint() == "" {
 		a.stateMu.RLock()
 		selectedBackend := a.SelectedBackend
 		a.stateMu.RUnlock()
 		if !a.ensureSubagentConsent(selectedBackend) {
 			return "ERROR: writer call declined (external backend consent not granted)"
 		}
+	}
+	if !a.roleConsentOK("writer") {
+		return "ERROR: writer call declined (external backend consent not granted)"
 	}
 
 	maxRounds := a.Cfg.EffectiveWriterMaxRounds()
@@ -323,7 +351,11 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	runID := "writer-" + shortRandomHex(4)
-	child := a.buildWriterChild(ctx, writerModel, listed, runID)
+	view, backend, ok := a.writerEndpointSnapshot()
+	if !ok {
+		return "ERROR: writer call declined (external backend consent not granted)"
+	}
+	child := a.buildWriterChild(ctx, writerModel, listed, runID, view, backend)
 
 	// Announce writer activity to TUI (uses the existing subagent tab pipeline).
 	a.emitWriterStart(runID, "write: "+Truncate(strings.TrimSpace(args.Spec), 60), writerModel, child.Tools)
@@ -337,18 +369,19 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if roundErr != nil {
+		enriched := writerAbortError(a, child, baseSnap, roundErr, timeout, "ERROR: ")
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
 		a.emitWriterDone(runID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
-			return fmt.Sprintf("ERROR: writer failed (%v); WARNING: workspace rollback also failed (%v)", roundErr, restoreErr)
+			return strings.TrimSuffix(enriched, "; working tree restored to pre-call state") + fmt.Sprintf("; WARNING: workspace rollback also failed (%v)", restoreErr)
 		}
-		return fmt.Sprintf("ERROR: writer failed (%v); working tree restored to pre-call state", roundErr)
+		return enriched
 	}
 
 	// Verify writer produced either file edits or a note before running checks,
 	// failing closed if diffing itself errors.
-	preCheckDiff, _, preDiffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	preCheckDiff, _, _, preDiffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
 	if preDiffErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
@@ -373,7 +406,7 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 	// THEN compute the final cumulative diff so any formatting/codegen check
 	// changes are reflected in the returned diff and changed-file list.
 	checks := a.runWriterChecks(ctx, args.Checks, runID)
-	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
+	diff, changed, ignored, diffErr := diffWorkspaceFromSnapshot(ctx, a, baseSnap)
 	if diffErr != nil {
 		restoreErr := restoreWorkspaceSnapshotDetached(a, baseSnap)
 		cleanupSnapshot(a, baseSnap)
@@ -404,8 +437,10 @@ func (a *App) handleWrite(ctx context.Context, tc proxy.ToolCall) string {
 		lastChecks:  checks,
 		lastOutside: outside,
 		lastChanged: changed,
+		lastIgnored: ignored,
 		lastNote:    note,
 	}
+	a.snapshotWriterFileHashes(ctx, run)
 	if !a.installActiveWriter(run, startEpoch) {
 		cleanupSnapshot(a, baseSnap)
 	}
@@ -428,6 +463,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	var args struct {
 		Notes string `json:"notes"`
+		JobID string `json:"job_id"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 		return fmt.Sprintf("ERROR: could not parse revise arguments: %v", err)
@@ -435,9 +471,15 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	if strings.TrimSpace(args.Notes) == "" {
 		return "ERROR: notes is required"
 	}
+	if args.JobID != "" {
+		return a.startParallelWriter(ctx, writerModel, args.Notes, nil, nil, args.JobID)
+	}
 
 	a.writerMu.Lock()
 	defer a.writerMu.Unlock()
+	if a.hasParallelWriters() {
+		return "ERROR: a background writer holds workspace files; wait for its completion before starting a synchronous writer"
+	}
 
 	run, _ := a.getActiveWriter()
 	if run == nil || run.child == nil {
@@ -489,17 +531,18 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if roundErr != nil {
+		enriched := writerAbortError(a, run.child, preRoundSnap, roundErr, timeout, "ERROR: ")
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
 		a.emitWriterDone(revTabID, writerCost, nil, roundErr.Error())
 		if restoreErr != nil {
-			return fmt.Sprintf("ERROR: writer revise failed (%v); WARNING: workspace rollback also failed (%v)", roundErr, restoreErr)
+			return strings.TrimSuffix(enriched, "; working tree restored to pre-call state") + fmt.Sprintf("; WARNING: workspace rollback also failed (%v)", restoreErr)
 		}
-		return fmt.Sprintf("ERROR: writer revise failed (%v); working tree restored to pre-call state", roundErr)
+		return enriched
 	}
 
 	// Check empty result relative to preRoundSnap (fail closed on diff error).
-	roundDiff, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
+	roundDiff, _, _, roundDiffErr := diffWorkspaceFromSnapshot(ctx, a, preRoundSnap)
 	if roundDiffErr != nil {
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
@@ -523,7 +566,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	// Run checks FIRST, then compute cumulative diff so check side effects
 	// (e.g. gofmt -w) appear in the returned diff and changed-file list.
 	checks := a.runWriterChecks(ctx, run.checks, revTabID)
-	diff, changed, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
+	diff, changed, ignored, diffErr := diffWorkspaceFromSnapshot(ctx, a, run.baseSnap)
 	if diffErr != nil {
 		rollbackChildConv(run.child, prevConv)
 		restoreErr := restoreWorkspaceSnapshotDetached(a, preRoundSnap)
@@ -540,7 +583,9 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	run.lastChecks = checks
 	run.lastOutside = outside
 	run.lastChanged = changed
+	run.lastIgnored = ignored
 	run.lastNote = note
+	a.snapshotWriterFileHashes(ctx, run)
 
 	a.stateMu.Lock()
 	a.writerRevisions++
@@ -581,15 +626,51 @@ func rollbackChildConv(child *App, prevConv []proxy.Message) {
 	child.ToolCache = map[string]*toolDedupEntry{}
 }
 
+// writerEndpointSnapshot freezes the writer endpoint view and backend for a
+// writer call, checking named consent/auth without prompting. The view is
+// resolved from the effective writer endpoint name and the backend is derived
+// exactly as the writer builder derived it (explicit backend wins; a named
+// endpoint without a backend uses the proxy default; inherit keeps the session
+// backend for non-openai kinds). The frozen view is then checked with
+// roleEndpointConsent using the explicit configured backend and prompt=false,
+// and an explicit external backend must already have cached consent. Any
+// failure (unresolvable endpoint, missing named consent, missing external
+// backend consent) fails closed.
+func (a *App) writerEndpointSnapshot() (subagentEndpointView, string, bool) {
+	name := a.EffectiveWriterEndpoint()
+	configuredBackend := a.EffectiveWriterBackend()
+	view, ok := a.resolveRoleEndpointView(name)
+	if !ok {
+		return subagentEndpointView{}, "", false
+	}
+	backend := configuredBackend
+	if backend == "" && name == "" && view.kind != config.EndpointKindOpenAI {
+		backend = a.SelectedBackendLocked()
+	}
+	if !a.roleEndpointConsent("writer", name, configuredBackend, view, false) {
+		return subagentEndpointView{}, "", false
+	}
+	if configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
+		return subagentEndpointView{}, "", false
+	}
+	return view, backend, true
+}
+
 // buildWriterChild constructs a fresh bounded App for a writer run sharing the
 // parent's sandbox/executor and active endpoint, with the writer model, writer
 // cost category, strict AllowedTools, resolved writer context limit, and repo
-// AGENTS.md + style guides.
-func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string) *App {
+// AGENTS.md + style guides. Callers pass an already approved endpoint view.
+func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFiles []string, runID string, view subagentEndpointView, backend string) *App {
+	return a.buildWriterChildWithExecutor(ctx, writerModel, listedFiles, runID, a.Exec, a.writerConfirmer(), view, backend)
+}
+
+func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel string, listedFiles []string, runID string, executor exec.Executor, confirm Confirmer, view subagentEndpointView, backend string) *App {
 	cfg := config.DefaultConfig()
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
-	cfg.MaxToolIterations = writerMaxToolIter
+	cfg.MaxToolIterations = a.Cfg.EffectiveWriterMaxSteps()
+	// 0 disables the turn tool-output stub-abort for the writer (capToolCallResult only stubs when >0); the writer is bounded by MaxToolIterations, the round timeout, and the per-result ToolResultCap.
+	cfg.TurnToolBudget = 0
 	cfg.ToolResultCap = a.Cfg.ToolResultCap
 	cfg.ExecMode = a.Cfg.ExecMode
 	cfg.WorkDir = a.Cfg.WorkDir
@@ -601,21 +682,14 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 	// Writer never inherits reader or writer roles.
 	cfg.Roles = config.RolesConfig{}
 
-	// Resolve active endpoint view (inherit parent live endpoint) and apply
-	// writerModel as a local override on that view.
-	view, _ := a.resolveSubagentEndpointView("")
+	// Apply writerModel as a local override on the frozen view.
 	view.applyModelOverride(writerModel)
 
 	a.stateMu.RLock()
-	selectedBackend := a.SelectedBackend
 	parentReasoningEffort := a.ReasoningEffort
 	parentReasoningMaxTokens := a.ReasoningMaxTokens
 	a.stateMu.RUnlock()
 
-	backend := ""
-	if view.kind != config.EndpointKindOpenAI {
-		backend = selectedBackend
-	}
 	configuredModel := ""
 	if view.kind == config.EndpointKindOpenAI {
 		configuredModel = view.model
@@ -648,35 +722,28 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 
 	// Resolve the writer model's own context limit when it differs from main's
 	// model (cached via subagentLimitsCache so repeated rounds don't re-probe).
-	a.ensureSubagentLimitsCache()
-	sameModel := view.model == a.EffectiveModel()
-	writerCtxLimit := a.resolveChildCtxLimit(ctx, view, backend, sameModel)
-
-	cwd := a.Exec.Cwd()
-	childTools := wtools.WriterTools(cwd)
-
-	// Build writer prompt: writer instructions + repo AGENTS.md (if any).
-	sysPrompt := writerSystemPrompt
-	if agentsMD := loadAgentsMD(a.Exec.WorkspaceRoot(), a.Exec.WorkspaceRoot()); agentsMD != "" {
-		sysPrompt += "\n\n" + agentsMD
+	var writerCtxLimit ContextLimit
+	if executor != nil {
+		a.ensureSubagentLimitsCache()
+		sameModel := view.model == a.EffectiveModel()
+		writerCtxLimit = a.resolveChildCtxLimit(ctx, view, backend, sameModel)
+	} else if view.model == a.EffectiveModel() {
+		writerCtxLimit = a.ContextLimit()
 	}
-
-	writerConfirmer := a.writerConfirmer()
 
 	child := &App{
 		Cfg:                cfg,
 		Client:             client,
-		Exec:               a.Exec,
-		Tools:              childTools,
+		Exec:               nil,
 		AllowedTools:       writerAllowedToolNames,
-		Confirm:            writerConfirmer,
+		Confirm:            confirm,
 		Out:                subagentProgressOut(a, runID),
 		Session:            nil,
 		ToolCache:          map[string]*toolDedupEntry{},
 		IsSubagent:         true,
 		CostCategory:       proxy.CostCatWriter,
 		AgentPrefix:        runID,
-		AgentPrompt:        sysPrompt,
+		AgentPrompt:        writerSystemPrompt,
 		RetryDelay:         a.RetryDelay,
 		BackendList:        a.BackendList,
 		consentedBackends:  a.snapshotBackendConsent(),
@@ -734,8 +801,18 @@ func (a *App) buildWriterChild(ctx context.Context, writerModel string, listedFi
 		activeTabID = id
 		activeTabMu.Unlock()
 	}
-
+	if executor != nil {
+		attachWriterExecutor(child, executor)
+	}
 	return child
+}
+
+func attachWriterExecutor(child *App, executor exec.Executor) {
+	child.Exec = executor
+	child.Tools = wtools.WriterTools(executor.Cwd())
+	if agentsMD := loadAgentsMD(executor.WorkspaceRoot(), executor.WorkspaceRoot()); agentsMD != "" {
+		child.AgentPrompt += "\n\n" + agentsMD
+	}
 }
 
 // writerConfirmer delegates EVERY confirmation to the parent's confirmer
@@ -790,6 +867,132 @@ func (a *App) runWriterRound(ctx context.Context, child *App, prompt string, tim
 		return "", fmt.Errorf("writer stopped abnormally (%s)", cause)
 	}
 	return strings.TrimSpace(out.Text), nil
+}
+
+// writerRolledBackFiles lists files changed vs snap using a detached context, for abort error messages (must be called before restore).
+func writerRolledBackFiles(a *App, snap *workspaceSnapshot) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), writerRollbackTimeout)
+	defer cancel()
+	_, changed, _, err := diffWorkspaceFromSnapshot(ctx, a, snap)
+	if err != nil {
+		return nil
+	}
+	return changed
+}
+
+func joinOrNone(files []string) string {
+	if len(files) == 0 {
+		return "none"
+	}
+	return strings.Join(files, ", ")
+}
+
+func writerAbortError(a *App, child *App, snap *workspaceSnapshot, roundErr error, timeout time.Duration, prefix string) string {
+	files := writerRolledBackFiles(a, snap)
+	maxSteps := a.Cfg.EffectiveWriterMaxSteps()
+	steps := child.toolIterations
+	if strings.Contains(roundErr.Error(), "timed out") {
+		return fmt.Sprintf("%swriter failed (writer timed out after %s: limit %d steps (roles.writer.max_steps), used %d steps, files rolled back: %s); working tree restored to pre-call state", prefix, timeout, maxSteps, steps, joinOrNone(files))
+	}
+	cause := child.stopReason
+	if cause == "" {
+		cause = roundErr.Error()
+	}
+	return fmt.Sprintf("%swriter failed (writer stopped abnormally (%s): limit %d steps (roles.writer.max_steps), used %d steps, files written before abort were rolled back: %s); working tree restored to pre-call state", prefix, cause, maxSteps, steps, joinOrNone(files))
+}
+
+// snapshotWriterFileHashes records the post-round content hash of every
+// changed file so a later main read can be answered from the diff when
+// (and only when) the file is untouched since the write.
+func (a *App) snapshotWriterFileHashes(ctx context.Context, run *writerRun) {
+	run.lastFileHashes = map[string]string{}
+	run.diffServed = map[string]bool{}
+	for _, rel := range run.lastChanged {
+		content, err := a.Exec.ReadFile(ctx, rel)
+		if err != nil {
+			continue
+		}
+		sum := sha256.Sum256([]byte(content))
+		run.lastFileHashes[filepath.ToSlash(rel)] = hex.EncodeToString(sum[:])
+	}
+}
+
+// diffServedRead answers an unranged read of a writer-changed file from
+// the diff returned to main, once per file per write, when the file's
+// current hash still matches the post-write hash. Returns "" to fall
+// through to a real read.
+func (a *App) diffServedRead(ctx context.Context, canonical string) string {
+	run, _ := a.getActiveWriter()
+	if run == nil || run.lastDiff == "" || len(run.lastFileHashes) == 0 {
+		return ""
+	}
+	slashCanon := filepath.ToSlash(canonical)
+	var rel string
+	for k := range run.lastFileHashes {
+		if slashCanon == k || strings.HasSuffix(slashCanon, "/"+k) {
+			rel = k
+			break
+		}
+	}
+	if rel == "" || run.diffServed[rel] {
+		return ""
+	}
+	content, err := a.Exec.ReadFile(ctx, canonical)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(content))
+	if hex.EncodeToString(sum[:]) != run.lastFileHashes[rel] {
+		return ""
+	}
+	hunk := diffHunkFor(run.lastDiff, rel)
+	if hunk == "" {
+		return ""
+	}
+	run.diffServed[rel] = true
+	return fmt.Sprintf("[served from the writer diff for %s — file unchanged since the write; use read_file_full or a ranged read for the full current file]\n%s", rel, hunk)
+}
+
+// diffHunkFor returns the per-file section of a unified diff for rel, or
+// "" when the file has no unambiguous section.
+func diffHunkFor(diff, rel string) string {
+	lines := strings.Split(diff, "\n")
+	var cur strings.Builder
+	flush := func() string {
+		sec := cur.String()
+		cur.Reset()
+		if strings.Contains(sec, "+++ b/"+rel) || strings.Contains(sec, "+++ "+rel) {
+			return sec
+		}
+		return ""
+	}
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "diff --git ") || strings.HasPrefix(ln, "--- ") {
+			if out := flush(); out != "" {
+				return out
+			}
+		}
+		cur.WriteString(ln + "\n")
+	}
+	return flush()
+}
+
+// editChangedLines counts changed lines between old and new edit strings:
+// common prefix/suffix lines are stripped, the rest counts added+deleted
+// (replacing one line with one line counts 2).
+func editChangedLines(oldS, newS string) int {
+	oldLines := strings.Split(oldS, "\n")
+	newLines := strings.Split(newS, "\n")
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+	return (len(oldLines) - prefix - suffix) + (len(newLines) - prefix - suffix)
 }
 
 // foldWriterCost merges the child's CostTracker rows into the parent tracker
@@ -883,6 +1086,8 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 	if len(checks) == 0 {
 		return nil
 	}
+	checksCtx, cancel := context.WithTimeout(ctx, a.Cfg.EffectiveWriterTimeout())
+	defer cancel()
 	results := make([]writerCheckResult, 0, len(checks))
 	for _, cmd := range checks {
 		cmd = strings.TrimSpace(cmd)
@@ -920,31 +1125,7 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 			}
 		}
 
-		cctx, cancel := context.WithTimeout(ctx, writerCheckTimeout)
-		// Wrap the command so we always recover the real exit code cleanly
-		// across direct, docker, and hisn executors. Write the sentinel at the
-		// very end of output (RunShell keeps the tail when capping, so the
-		// trailing sentinel is preserved; if it is ever missing, we fail closed
-		// instead of reporting PASS).
-		sentinel := "__WAKIL_WRITER_EXIT_" + shortRandomHex(4) + "__"
-		userCmd := exec.UserCommand(cctx, a.Exec, cmd)
-		wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", userCmd, sentinel)
-		out, err := a.Exec.RunShell(cctx, wrapped)
-		timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
-		cancel()
-
-		exitCode, cleanOut := parseCheckExitCode(out, sentinel, err)
-		if timedOut {
-			exitCode = 124
-		}
-		tail := writerTailBytes(cleanOut, writerCheckTailBytes)
-		res := writerCheckResult{
-			Command:  cmd,
-			ExitCode: exitCode,
-			Passed:   !timedOut && exitCode == 0,
-			TimedOut: timedOut,
-			Tail:     tail,
-		}
+		res := executeWriterCheck(checksCtx, a.Exec, cmd, true)
 		results = append(results, res)
 
 		status := "PASS"
@@ -957,6 +1138,36 @@ func (a *App) runWriterChecks(ctx context.Context, checks []string, runID string
 		})
 	}
 	return results
+}
+
+func executeWriterCheck(ctx context.Context, executor exec.Executor, cmd string, capTail bool) writerCheckResult {
+	cctx, cancel := context.WithTimeout(ctx, writerCheckTimeout)
+	// Wrap the command so we always recover the real exit code cleanly
+	// across direct, docker, and hisn executors. Write the sentinel at the
+	// very end of output (RunShell keeps the tail when capping, so the
+	// trailing sentinel is preserved; if it is ever missing, we fail closed
+	// instead of reporting PASS).
+	sentinel := "__WAKIL_WRITER_EXIT_" + shortRandomHex(4) + "__"
+	userCmd := exec.UserCommand(cctx, executor, cmd)
+	wrapped := fmt.Sprintf("(%s) 2>&1; printf '\\n%s%%d\\n' $?", userCmd, sentinel)
+	out, err := executor.RunShell(cctx, wrapped)
+	timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded)
+	cancel()
+
+	exitCode, cleanOut := parseCheckExitCode(out, sentinel, err)
+	if timedOut {
+		exitCode = 124
+	}
+	if capTail {
+		cleanOut = writerTailBytes(cleanOut, writerCheckTailBytes)
+	}
+	return writerCheckResult{
+		Command:  cmd,
+		ExitCode: exitCode,
+		Passed:   !timedOut && exitCode == 0,
+		TimedOut: timedOut,
+		Tail:     cleanOut,
+	}
 }
 
 // parseCheckExitCode extracts the exit status from the trailing sentinel.
@@ -1028,7 +1239,7 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		fmt.Fprintf(&b, "writer round %d/%d complete (model: %s)\n\n", run.round, run.maxRounds, run.model)
 	}
 
-	b.WriteString("## Writer note\n")
+	b.WriteString("## Writer note (unverified — writer's own summary; files, checks and diff below are harness-measured)\n")
 	if strings.TrimSpace(run.lastNote) != "" {
 		b.WriteString(strings.TrimSpace(run.lastNote))
 		b.WriteString("\n\n")
@@ -1041,6 +1252,14 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString("(none)\n\n")
 	} else {
 		for _, f := range run.lastChanged {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(run.lastIgnored) > 0 {
+		b.WriteString("## Ignored artifacts (excluded from diff)\n")
+		for _, f := range run.lastIgnored {
 			fmt.Fprintf(&b, "- %s\n", f)
 		}
 		b.WriteString("\n")
@@ -1105,6 +1324,17 @@ func (a *App) formatWriterReturn(run *writerRun, capReached bool) string {
 		b.WriteString(fence + "\n")
 		if spillNote != "" {
 			b.WriteString(spillNote)
+		}
+	}
+	if len(run.lastChecks) > 0 {
+		allPassed := true
+		for _, c := range run.lastChecks {
+			if !c.Passed {
+				allPassed = false
+			}
+		}
+		if allPassed {
+			b.WriteString("\nAll checks passed. Review the diff above directly \u2014 do not re-read the changed files, do not re-run the checks, and do not start a subagent for the review; use revise only for a concrete defect.\n")
 		}
 	}
 	return b.String()
@@ -1291,9 +1521,9 @@ func captureGitTreeSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, er
 
 // diffWorkspaceFromSnapshot returns (unifiedDiff, changedRelPaths, err) between
 // snap and the current working tree.
-func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	if snap == nil {
-		return "", nil, errors.New("nil snapshot")
+		return "", nil, nil, errors.New("nil snapshot")
 	}
 	if snap.isGit {
 		return diffGitFromTree(ctx, a, snap)
@@ -1301,10 +1531,10 @@ func diffWorkspaceFromSnapshot(ctx context.Context, a *App, snap *workspaceSnaps
 	return diffFSFromSnapshot(ctx, a, snap)
 }
 
-func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	tmpIdx, cleanup, err := makeTempIndexPath(ctx, a)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	defer cleanup()
 
@@ -1314,14 +1544,14 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
 	)
 	if out, err := a.Exec.RunShell(ctx, stageCmd); err != nil {
-		return "", nil, fmt.Errorf("git add -A (diff): %w (%s)", err, strings.TrimSpace(out))
+		return "", nil, nil, fmt.Errorf("git add -A (diff): %w (%s)", err, strings.TrimSpace(out))
 	}
 
 	// Changed file names using -z written to a temp file and read in chunks so
 	// large file lists never hit ShellOutputCap.
 	changed, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "")
 	if err != nil {
-		return "", nil, fmt.Errorf("git diff --name-only -z: %w", err)
+		return "", nil, nil, fmt.Errorf("git diff --name-only -z: %w", err)
 	}
 	sort.Strings(changed)
 
@@ -1339,17 +1569,17 @@ func diffGitFromTree(ctx context.Context, a *App, snap *workspaceSnapshot) (stri
 		gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID), shellQuote(diffTmp),
 	)
 	if out, err := a.Exec.RunShell(ctx, diffCmd); err != nil {
-		return "", changed, fmt.Errorf("git diff: %w (%s)", err, strings.TrimSpace(out))
+		return "", changed, nil, fmt.Errorf("git diff: %w (%s)", err, strings.TrimSpace(out))
 	}
 	const maxReadDiff = 4 * 1024 * 1024
 	diffBytes, ok, rerr := readSandboxFileChunked(ctx, a, diffTmp, maxReadDiff)
 	if rerr != nil {
-		return "", changed, fmt.Errorf("read diff file: %w", rerr)
+		return "", changed, nil, fmt.Errorf("read diff file: %w", rerr)
 	}
 	if !ok {
-		return "", changed, errors.New("read diff file: missing temp diff file")
+		return "", changed, nil, errors.New("read diff file: missing temp diff file")
 	}
-	return string(diffBytes), changed, nil
+	return string(diffBytes), changed, nil, nil
 }
 
 // gitDiffNamesZ runs `git diff --cached --no-renames --name-only -z` (with an
@@ -1715,10 +1945,24 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 	return nil
 }
 
-func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, error) {
+// isBuildArtifact reports whether rel is a build artifact excluded from diffs.
+func isBuildArtifact(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "__pycache__" {
+			return true
+		}
+	}
+	base := rel
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		base = rel[i+1:]
+	}
+	return strings.HasSuffix(base, ".pyc") || strings.HasSuffix(base, ".pyo") || strings.HasSuffix(base, ".pyd")
+}
+
+func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (string, []string, []string, error) {
 	cur, err := captureFSWorkspaceSnapshot(ctx, a)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	all := map[string]bool{}
 	for k := range snap.files {
@@ -1734,6 +1978,7 @@ func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (s
 	sort.Strings(keys)
 
 	var changed []string
+	var ignored []string
 	var diffBuf strings.Builder
 	for _, rel := range keys {
 		oldB, hadOld := snap.files[rel]
@@ -1741,10 +1986,15 @@ func diffFSFromSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) (s
 		if hadOld && hadNew && bytes.Equal(oldB, newB) {
 			continue
 		}
+		if isBuildArtifact(rel) {
+			ignored = append(ignored, rel)
+			continue
+		}
 		changed = append(changed, rel)
 		diffBuf.WriteString(unifiedDiffBytes(rel, oldB, hadOld, newB, hadNew))
 	}
-	return diffBuf.String(), changed, nil
+	sort.Strings(ignored)
+	return diffBuf.String(), changed, ignored, nil
 }
 
 // unifiedDiffBytes produces a standard unified diff (with @@ hunk headers) for
