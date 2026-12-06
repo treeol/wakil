@@ -757,9 +757,14 @@ do_host_verify() {
   # force), then clone into the fresh run dir and assert the HEAD. The
   # run dir is created by this step (clone into a non-empty dir fails),
   # and the clone is removed at the end with the run dir.
-  git push "$HOST:$WAKIL_GIT_REPO" "$local_head:refs/heads/work-verify" "$base:refs/tags/$base" >/dev/null 2>&1 \
+  # Per-head verify branch: a signed replay has the same tree but new
+  # SHAs, so a fixed work-verify ref would reject the non-fast-forward
+  # push (and force-push is forbidden). Each head gets its own ref;
+  # stale refs in the testbed bare repo are harmless.
+  verify_ref="work-verify-$(printf '%s' "$local_head" | cut -c1-12)"
+  git push "$HOST:$WAKIL_GIT_REPO" "$local_head:refs/heads/$verify_ref" "$base:refs/tags/$base" >/dev/null 2>&1 \
     || die "do_host_verify: pushing $local_head + tag $base to $WAKIL_GIT_REPO failed"
-  $SSH "mkdir -p $WAKIL_RUNS_DIR; git clone --quiet --branch work-verify $WAKIL_GIT_REPO $RUN_CHECKOUT"
+  $SSH "mkdir -p $WAKIL_RUNS_DIR; git clone --quiet --branch $verify_ref $WAKIL_GIT_REPO $RUN_CHECKOUT"
   $SSH "chmod -R u+w $RUN_CHECKOUT 2>/dev/null; true"
   remote_head="$($SSH "git -C $RUN_CHECKOUT rev-parse HEAD" 2>/dev/null || true)"
   [ "$remote_head" = "$local_head" ] || die "do_host_verify: clone HEAD $remote_head != local HEAD $local_head (refusing to verify the wrong tree)"
