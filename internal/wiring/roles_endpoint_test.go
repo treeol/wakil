@@ -307,7 +307,7 @@ func TestRolesEndpoint_ReaderReachesOnlyItsOwnBackend(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	cfg := config.DefaultConfig()
 	cfg.ExecMode = "direct"
-	cfg.ShellTimeoutSec = 0
+	cfg.ShellTimeoutSec = -1
 	cfg.ToolResultCap = 8000
 	cfg.Endpoints = map[string]config.EndpointConfig{
 		"main":    {Kind: config.EndpointKindOpenAI, BaseURL: mainSrv.URL, Model: "main-model", AuthHeader: "Bearer MAINKEY"},
@@ -504,7 +504,7 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 				// the client already carries the main auth.
 				app.Cfg.APIKey = "dummy-api-key"
 				if role.model == "reader-model" {
-					app.Cfg.ShellTimeoutSec = 0
+					app.Cfg.ShellTimeoutSec = -1
 					app.Cfg.ToolResultCap = 8000
 					app.Cfg.Roles.Reader.Model = "reader-model"
 					app.Cfg.Roles.Reader.ThresholdTokens = 8000

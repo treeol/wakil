@@ -437,8 +437,8 @@ type Config struct {
 	// ShellTimeoutSec is the soft deadline in seconds after which a blocking
 	// run_shell command is auto-backgrounded. Under the deadline: blocking,
 	// full output, exit code (same as today). Over: returns "still running
-	// as bgN — poll read_process_log". 0 = always blocking (never auto-
-	// background, current behavior). Default: 10.
+	// as bgN — poll read_process_log". 0 = use default (600s); -1 = never
+	// auto-background (always blocking).
 	ShellTimeoutSec int `json:"shell_timeout_sec,omitempty"`
 
 	// kvr staging store (sandbox-local ephemeral KV).
@@ -4070,6 +4070,22 @@ func validateRolesConfig(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// EffectiveShellTimeoutSec resolves the soft auto-background deadline in
+// seconds: a positive value is itself; 0 (unset) means the 600s default
+// (a task with no given timeout still gets a deadline and, when hit, main
+// gets the "still running as bgN" pointer); -1 means none (always blocking,
+// the old "0" behavior). Negative values below -1 are treated as -1.
+func (c Config) EffectiveShellTimeoutSec() int {
+	switch {
+	case c.ShellTimeoutSec < 0:
+		return 0
+	case c.ShellTimeoutSec == 0:
+		return 600
+	default:
+		return c.ShellTimeoutSec
+	}
 }
 
 // EffectiveWriterModel returns the configured writer model, or "" when off.

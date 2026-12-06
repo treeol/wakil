@@ -120,9 +120,9 @@ func head(s string) string {
 }
 
 // Both shell paths: shell_timeout_sec > 0 (auto-background, the default) and
-// 0 (blocking RunShell).
+// -1 (blocking RunShell).
 func TestToolPathFake(t *testing.T) {
-	for _, sec := range []int{10, 0} {
+	for _, sec := range []int{10, -1} {
 		t.Run(fmt.Sprintf("shell_timeout_sec=%d", sec), func(t *testing.T) {
 			b, _ := openFake(t)
 			runToolPathCases(t, toolApp(t, b, sec))
@@ -132,7 +132,7 @@ func TestToolPathFake(t *testing.T) {
 
 // Real hisn, generated profile (the default path on a host with hisn >= 0.3.1).
 func TestIntegrationToolPath(t *testing.T) {
-	for _, sec := range []int{10, 0} {
+	for _, sec := range []int{10, -1} {
 		t.Run(fmt.Sprintf("shell_timeout_sec=%d", sec), func(t *testing.T) {
 			b, _, err := realProfileBackend(t, nil)
 			if err != nil {

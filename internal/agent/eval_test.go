@@ -134,7 +134,7 @@ func multiToolCallFrames(calls []struct{ ID, Name string }) []string {
 // unless SuspendAuto returns a reason, in which case decline.
 func newTestAppAuto(url string, executor exec.Executor) *App {
 	cfg := config.DefaultConfig()
-	cfg.ShellTimeoutSec = 0
+	cfg.ShellTimeoutSec = -1
 	app := &App{
 		Cfg:    cfg,
 		Client: newTestClient(url),
