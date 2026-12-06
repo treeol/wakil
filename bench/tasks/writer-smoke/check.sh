@@ -26,4 +26,11 @@ func TestBenchmarkStatsContract(t *testing.T) {
 }
 GO
 jq -n --arg path "$PWD/ab_contract_test.go" --arg test "$GC_TMP/stats_test.go" '{Replace:{($path):$test}}' > "$GC_TMP/overlay.json"
-gocheck_go test -count=1 -overlay "$GC_TMP/overlay.json" ./...
+# BENCH_GO_TEST_TIMEOUT: set by with_go_env (bench/lib/task-hooks.sh) to
+# below BENCH_CHECK_TIMEOUT — same source gocheck_run uses — so a hanging
+# test binary ends as a test failure, not a timed-out check.
+if [ -n "${BENCH_GO_TEST_TIMEOUT:-}" ]; then
+    gocheck_go test -count=1 -timeout="${BENCH_GO_TEST_TIMEOUT}s" -overlay "$GC_TMP/overlay.json" ./...
+else
+    gocheck_go test -count=1 -overlay "$GC_TMP/overlay.json" ./...
+fi
