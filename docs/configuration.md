@@ -173,7 +173,7 @@ honoured by any endpoint kind that sends the shared Chat-Completions wire
 body. `endpoints.<name>.provider_only` is an optional `[]string` of
 OpenRouter provider slugs: when set, it is sent as `provider.only` to
 restrict routing to those providers; when unset, no `provider` field is
-sent, and `provider.order` is never set. For `openai`-kind endpoints, `app_title`
+sent, and `provider.order` is never set. It applies to main, reader, writer, subagent, prune-rater and side-question requests; Mashūra panel calls do not carry it (the panel transport targets OpenRouter directly, so an endpoint-scoped pin would not be scoped to the panel's models). For `openai`-kind endpoints, `app_title`
 sets the OpenRouter `X-Title` attribution header; when unset, it defaults to
 `wakil` for openrouter.ai hosts and is omitted for any other host. Set to `""` to opt out.
 The `HTTP-Referer` and `X-OpenRouter-Categories` headers are always the
@@ -214,7 +214,7 @@ reference covering every section below.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `endpoints.<name>.provider_only` | *unset* | `[]string` of OpenRouter provider slugs; when set, sent as `provider.only` to restrict OpenRouter routing; unset = no `provider` field; `provider.order` is never set |
+| `endpoints.<name>.provider_only` | *unset* | `[]string` of OpenRouter provider slugs; when set, sent as `provider.only` to restrict OpenRouter routing; unset = no `provider` field; `provider.order` is never set; not sent on Mashūra panel calls |
 | `max_parallel_subagents` | `2` | Max concurrent `dispatch_subagent` workers per turn |
 | `subagent_endpoint` | `""` (inherit) | Named endpoint for subagents (`""`/`"inherit"` = follow parent) |
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |

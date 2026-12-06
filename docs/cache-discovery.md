@@ -126,7 +126,7 @@ Note: §4 loss-list numbers are independent of table row order; table cites §2 
 
 - Repo map: the repo-map line carries a stable hashed path (workspace+outline hash), preamble byte-identical across sessions.
 - Usage: usage now reads `cache_write_tokens` too.
-- Mashūra: requests carry Anthropic cache markers for Anthropic-class models and `OracleUsage` records cached tokens.
-- New optional endpoint setting `provider_only` (`provider.only`; `provider.order` never set).
+- Mashūra: requests carry Anthropic cache markers for Anthropic-class models and `OracleUsage` records cached tokens (plumbed into the cost tracker via `RecordOracleCostFor`). Markers are sent on every Anthropic-class panel call (2 breakpoints: system + user); the cost effect on one-shot reviews is unmeasured — a cache write costs a write premium with no read when the prefix never repeats (see the measuring list below).
+- New optional endpoint setting `provider_only` (`provider.only`; `provider.order` never set) (main-path clients only; Mashūra panel calls do not carry it — see docs/configuration.md).
 
 **What can only be answered by measuring:** diff two turn-1 request bodies under `WAKIL_DEBUG_REQUESTS` (`internal/agent/turn_phases.go:398-401`, `dumpDebugRequest`) to confirm byte-level diffs (repo-map path, digest, retrieval) and check whether `z-ai/glm-5.2` routes across multiple providers; whether Z.AI via OpenRouter shares prefix cache across sessions when `Conv[0]` byte-identical + same provider/key; real per-part token split of the ~19–22k prefix (no breakdown today, Q8); whether `provider.only` vs shared `session_id` avoids cold starts on `z-ai/glm-5.2`; actual cache behaviour of `meta/muse-ember` (**NOT STATED** in docs); whether Mashūra debate/check benefits from `cache_control` within 5m TTL.

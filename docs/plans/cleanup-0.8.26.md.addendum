@@ -3,6 +3,8 @@
 Round 2 verified these code facts and decided them. They override any
 conflicting wording in the main plan.
 
+**SUPERSEDED IN PART (v0.8.26 close-out):** Decision 2 (600s default / new -1 meaning) is superseded by the binding shell-timeout decision: unset=10s, explicit file 0→-1 (always blocking), implemented in c1f10b14. Decision 3's `$HOME/.tmpw` target is superseded by the Docker-only `/home/user/tmp` redirect (b5f2308d). Decision 7's counsel-builder provider_only is superseded by 974e6b02: counsel ProviderOnly was REMOVED (the panel transport hardcodes the OpenRouter URL, so an endpoint-scoped pin is not endpoint-scoped for panel models); provider_only applies to main/reader/writer/subagent/rater/side-question clients only. The Continuation section of the main plan is authoritative where they conflict.
+
 ## Decisions
 
 1. Block 2.2 — NO hard error, NO startup validation. Verified:

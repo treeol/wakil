@@ -1,7 +1,7 @@
 {
   "_comment": "Wakil config — copy to ~/.config/wakil/config.json and edit. Precedence: defaults < config file < env < flags. Every field below is OPTIONAL unless marked '(required)'; unset fields use the built-in defaults shown in internal/config/config.go DefaultConfig().",
 
-  "_comment_endpoints": "provider_only (optional list of OpenRouter provider slugs) restricts routing via provider.only; unset = no provider field; provider.order is never set.",
+  "_comment_endpoints": "provider_only (optional list of OpenRouter provider slugs) restricts routing via provider.only; unset = no provider field; provider.order is never set. Not sent on Mashura panel calls.",
 
   "endpoints": {
     "llama": {
