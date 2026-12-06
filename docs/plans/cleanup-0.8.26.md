@@ -868,3 +868,84 @@ decision 1; b5f2308d mixes three concerns (historical, replayed as-is);
 messages[0] equality — covers it); capture-script fail-fast (backlog);
 approximate line refs in Block C replaced with the verified 1685-1689
 anchor. Round budget: 1/2 used on this section.
+
+### Final review round 2 — dispositions and local gate results (2026-12-06)
+
+Round 2 of 2 (cap reached; no third round). Panel: claude-fable-latest,
+muse-wonder, gemini-4-neon. BLOCKING findings verified against code, then
+fixed on the signed branch:
+
+- B1 (shell timeout in-memory 0): CONFIRMED — EffectiveShellTimeoutSec
+  mapped 0→10 and seven test helpers had been changed 0→-1 on this
+  branch. Fixed in 8f3351f6: resolver <=0→0 (blocking), LoadConfig probe
+  deleted (json.Unmarshal over DefaultConfig already distinguishes
+  unset=10 from explicit 0), all seven test files reverted
+  byte-identical to v0.8.25. Load-level test failed before the fix
+  (ShellTimeoutSec = -1, want 0), passes after. No env/flag writers of
+  ShellTimeoutSec exist (grep verified).
+- B2 (InputTok subtraction): CONFIRMED — InputTok feeds ContextUsage
+  (ctxlimit.go:417) and lastExactInputTok (client.go:983,999): context
+  occupancy, compaction, calibration — not just billing. Fixed in
+  6bc21cf7: InputTok stays the provider's prompt_tokens in all three
+  parsers; shape carried via UsageStat.CacheWriteInPrompt /
+  TokenDetail.CacheWriteInPrompt; subset leaves the input bucket inside
+  ModelRateCost only. Flag false = additive v0.8.25 arithmetic —
+  existing goldens (12.3, delta 2.0) unchanged; new goldens 10.3
+  (in-prompt) and 13.0 (unconfigured no-double-bill).
+- B3 (TMPDIR fallback drops home args): CONFIRMED — sandboxHomeArgs
+  carries --user, the bind mount, HOME/GOPATH/CARGO_HOME/PATH; gating it
+  all on tmp-dir creation diverged from v0.8.25. Fixed in 82651c17:
+  tmpReady gates ONLY the -e TMPDIR pair; home args unconditional.
+  TestTmpdirFallbackKeepsHomeArgs pins the fallback shape. Persistence/
+  shared-dir growth: documented Known issue + backlog proposal
+  (per-session subdir with cleanup is a design decision).
+- Partly-fixed items closed in 65f0a6f1: model-off test gains a
+  writer-on positive control (write/revise advertised before the off
+  command); ab Per task table goes through align_table; Ratio prints
+  undefined for every arm when no main arm ran. --self-test green.
+- read_raw reachability (both panels): VERIFIED — read_raw confinement
+  is OwnToolCachePath (chat-scoped, unchanged from v0.8.25); the stable
+  repo-map file is reachable via read_file/read_file_full host intercept
+  only. Plan block 3.1 corrected (febf6432); no gate widened. The
+  cache_stable_test read-back uses ReadHostCacheFile — the same reader
+  the read_file host intercept uses; a full second-session tool-call
+  test was not added (the intercept path is pinned by existing
+  read_file host-cache tests).
+- Inexact claims corrected (febf6432): byte-identity list now names the
+  error-TEXT differences (ErrTokenLimitEmpty wrap, dropped-call suffix);
+  CHANGELOG recovery claim narrowed to prompts; plan bodies
+  2.2/3.3/3.4/6.1 marked superseded inline; cap-notice comment fixed;
+  OracleUsage.CacheWriteTokens doc names both shapes.
+- Non-blocking, recorded not built: provider_only inherit-view scoping
+  to role models (documented choice); reader budget 400 path
+  (documented); read_with_reader aggregate cost (per-turn cap bounds
+  it); silent 401 on missing named-endpoint credential (addendum
+  decision 1, CHANGELOG migration note); stable repo-map file
+  accumulation (backlog note added); detached negative-deadline guard
+  (backlog, pre-existing).
+
+Local gates on febf6432 (raw results):
+- gofmt -l . → empty; go vet ./... → clean; go build ./... → clean.
+- go test ./... -count=1 → all ok (SUITE-RC=0).
+- go test -race (agent/proxy/tui/wiring/config/counsel/exec) → all ok:
+  agent 286.7s, proxy 3.3s, tui 90.7s, wiring 25.7s, config 1.1s,
+  counsel 21.4s, exec 10.1s (RACE-RC=0).
+- scripts/check_config_docs.sh, check_go_version_pins.sh → pass.
+- golangci-lint: LOCAL BLOCKER — the installed binary is 2.11.1 built
+  with go1.26.1 and refuses go.mod's go 1.27.4 ("Go language version
+  used to build golangci-lint is lower than the targeted Go version").
+  Pre-existing environment limitation (go.mod unchanged by this branch;
+  v0.8.25 has the same go 1.27.4). The pinned v2.15.0 runs on CI and via
+  remote_test.sh ensure-lint on .213 — the lint gate is deferred to
+  those, NOT waived.
+- check_coverage.sh: agent 73.5 (floor 68.3) ok, tools 82.6 (59.3) ok,
+  proxy 84.0 (79.2) ok, counsel 91.2 (90.0) ok; exec 51.5 (floor 53.6)
+  BELOW — environment artifact: docker daemon down locally, so
+  live_docker_test.go skips. Baseline proof: v0.8.25 (e33a78a8) in a
+  clean worktree, same host → exec coverage 51.4% (also below floor).
+  The branch did not lower coverage (51.4→51.5); the floor is met on CI
+  where docker is up. Not waived — verified on CI/host_verify.
+- Docker build gate: daemon down locally — deferred to CI (docker-build
+  job) and the release workflow; O5 writability check rides the same
+  gate. No GPU run.
+- Signing: git log --format='%h %G?' e33a78a8..febf6432 → every row G.
