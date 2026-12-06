@@ -45,6 +45,24 @@ Two ways to enable the writer role:
 
 When enabled, the TUI status bar displays `writer:<model>`.
 
+## Token budgets (v0.8.26)
+
+Two optional per-role settings control how much output a writer call may
+produce and whether a reasoning/thinking budget is sent with it:
+
+- `roles.writer.max_tokens` — the writer's output budget (type `*int`;
+  unset = inherit). Precedence: `roles.writer.max_tokens` (when set) >
+  endpoint `max_tokens` (the view value). Unlike the reader, the writer has
+  no built-in fallback: with neither set, the writer keeps today's view
+  value (and the proxy's own fallback when the endpoint leaves it unset).
+- `roles.writer.reasoning` — the reasoning/thinking spec, same shape as
+  `mashura_roles.<name>.reasoning` (e.g. `"reasoning": {"effort": "medium",
+  "max_tokens": 4096}`). Unset (nil) = provider default: no reasoning
+  field is sent, which is today's behaviour.
+
+A role budget above the model context can 400 (some servers reject a
+request whose `max_tokens` exceeds the context window) — lower it.
+
 ## How main and the writer work together
 
 1. **Tool swap on main.** While the writer is on, main's direct file-writing

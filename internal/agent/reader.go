@@ -24,8 +24,8 @@ import (
 )
 
 // readerMaxDigestChars caps the digest the reader may return. The reader
-// client's MaxTokens is sized to (readerMaxDigestChars/4)+256 tokens so
-// the digest fits the budget; a digest that hits the budget ends with
+// client's MaxTokens budget is resolved via the precedence in
+// readerBuildClient; a digest that hits the budget ends with
 // finish_reason=length, which Stream reports as ErrTokenLimitPartial —
 // treated as a fallback here.
 const readerMaxDigestChars = 4000
@@ -254,7 +254,7 @@ func (a *App) readerEligible(toolName string, result toolResult) bool {
 //   - AuxModel = "" (never aux through the reader);
 //   - ChatID = a.chatID() + "-reader" (separate proxy-side state, same
 //     session scope);
-//   - MaxTokens sized so the digest fits readerMaxDigestChars.
+//   - MaxTokens resolved via the precedence in readerBuildClient.
 //   - The /submodel override is NOT applied: the resolver applies it
 //     internally, then we re-apply the reader model over the result via
 //     applyModelOverride semantics, so the reader's model is always
@@ -355,7 +355,17 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 		(configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
 		return nil
 	}
-	maxTok := readerMaxDigestChars/4 + 256
+	// Budget precedence (v0.8.26): roles.reader.max_tokens (when set) > the
+	// resolved endpoint view.maxTokens (when > 0) > built-in 8192. The old
+	// hardcoded 1256 ignored endpoints.or.max_tokens entirely, so a reasoning
+	// model spent the budget thinking and returned finish_reason=length.
+	maxTok := 8192
+	if view.maxTokens != nil && *view.maxTokens > 0 {
+		maxTok = *view.maxTokens
+	}
+	if a.Cfg.Roles.Reader.MaxTokens != nil {
+		maxTok = *a.Cfg.Roles.Reader.MaxTokens
+	}
 	return &proxy.Client{
 		BaseURL:           view.baseURL,
 		Model:             view.model,
@@ -364,6 +374,8 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 		Temperature:       view.temperature,
 		TopP:              view.topP,
 		MaxTokens:         &maxTok,
+		TokenLimitHint:    "roles.reader.max_tokens",
+		Reasoning:         roleReasoning(a.Cfg.Roles.Reader.Reasoning),
 		CachePrompt:       view.cachePrompt,
 		ToolChoice:        view.toolChoice,
 		CacheControl:      view.cacheControl,
@@ -380,6 +392,17 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 		Region:            a.EffectiveRegion(),
 		TrustedLocalHosts: a.Cfg.TrustedLocalHosts,
 	}
+}
+
+// roleReasoning maps a roles.<role>.reasoning spec to the proxy Reasoning
+// field. nil or a zero spec returns nil (the field is omitted from the
+// request — today's behavior, provider default applies). This helper is
+// used by both the reader and writer clients (same shape).
+func roleReasoning(spec *config.ReasoningSpec) *proxy.ReasoningConfig {
+	if spec == nil || spec.IsZero() {
+		return nil
+	}
+	return &proxy.ReasoningConfig{Effort: spec.Effort, MaxTokens: spec.MaxTokens}
 }
 
 const readerSystemPrompt = `You condense a tool result for an agent that will decide what to do next.

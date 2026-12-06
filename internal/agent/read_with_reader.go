@@ -87,7 +87,7 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 		}
 		raw = "## command: " + cmd + "\n" + out
 	} else {
-		var b strings.Builder
+		var sections []string
 		for _, target := range args.Targets {
 			target = strings.TrimSpace(target)
 			if target == "" {
@@ -100,12 +100,32 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 			if err != nil {
 				return fmt.Sprintf("ERROR: could not read target %q: %v", target, err)
 			}
-			fmt.Fprintf(&b, "## file: %s\n%s\n", target, content)
-			if b.Len() > readerMaxInputChars {
-				return fmt.Sprintf("ERROR: targets exceed the reader input limit (%d chars); the raw text was not sent — narrow the targets", readerMaxInputChars)
+			targetRaw := "## file: " + target + "\n" + content
+			if len(targetRaw) > readerMaxInputChars {
+				sections = append(sections, fmt.Sprintf("## %s\nERROR: target %q exceeds the reader input limit (%d chars); the raw text was not sent — narrow the targets", target, target, readerMaxInputChars))
+				continue
 			}
+			if readerSensitiveContent.MatchString(targetRaw) || traceScrubber.Scrub(targetRaw) != targetRaw {
+				return "ERROR: target content looks sensitive — reader not called"
+			}
+			a.stateMu.RLock()
+			callsThisTurn := a.readerCallsThisTurn
+			a.stateMu.RUnlock()
+			maxCalls := a.Cfg.EffectiveReaderMaxCallsPerTurn()
+			if callsThisTurn >= maxCalls {
+				// No existing reader cap notice exists in the codebase
+				// (the gate only records the "per_turn_cap" decision),
+				// so this "raw result below" wording is the newly
+				// introduced notice itself, with no raw text.
+				sections = append(sections, fmt.Sprintf("## %s\nreader per-turn call cap reached (%d); raw result below", target, maxCalls))
+				continue
+			}
+			sections = append(sections, fmt.Sprintf("## %s\n%s", target, a.readWithReaderOne(ctx, readerModel, targetRaw, args.Question)))
 		}
-		raw = b.String()
+		if len(sections) == 0 {
+			return "ERROR: no targets to read"
+		}
+		return strings.Join(sections, "\n\n")
 	}
 	if len(raw) > readerMaxInputChars {
 		return fmt.Sprintf("ERROR: input exceeds the reader input limit (%d chars); the raw text was not sent — narrow the targets", readerMaxInputChars)
@@ -113,10 +133,45 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 	if readerSensitiveContent.MatchString(raw) || traceScrubber.Scrub(raw) != raw {
 		return "ERROR: target content looks sensitive — reader not called"
 	}
+	return a.readWithReaderOne(ctx, readerModel, raw, args.Question)
+}
 
+// errReaderEmptyDigest marks a reader call that produced no digest text.
+// It is matched with errors.Is in readWithReaderOne's fallback trigger
+// table; callReaderDigest returns it bare, so no string matching is needed.
+var errReaderEmptyDigest = errors.New("empty digest")
+
+// readWithReaderOne runs one reader call over raw and renders the per-target
+// result: the digest plus spill ref on success, or the capped raw text with a
+// one-line "reader failed" notice on length/empty (v0.8.26 fallback). Other
+// errors stay as today's ERROR line.
+//
+// Fallback trigger table (all matched with errors.Is):
+//   - proxy.ErrTokenLimitPartial — "reader failed (digest hit the output limit); raw result below"
+//   - proxy.ErrTokenLimitEmpty — same output-limit notice (it wraps
+//     ErrBackendFatal, so it must be tested before any ErrBackendFatal check)
+//   - errReaderEmptyDigest — "reader failed (empty digest); raw result below"
+//
+// Every other error keeps today's ERROR line.
+func (a *App) readWithReaderOne(ctx context.Context, readerModel, raw, question string) string {
 	spillPath := wtools.SpillToCache(a.chatID(), "read_with_reader", raw)
-	digest, err := a.callReaderDigest(ctx, readerModel, raw, args.Question)
+	digest, err := a.callReaderDigest(ctx, readerModel, raw, question)
 	if err != nil {
+		if errors.Is(err, proxy.ErrTokenLimitPartial) || errors.Is(err, proxy.ErrTokenLimitEmpty) || errors.Is(err, errReaderEmptyDigest) {
+			notice := "reader failed (digest hit the output limit); raw result below"
+			if errors.Is(err, errReaderEmptyDigest) {
+				notice = "reader failed (empty digest); raw result below"
+			}
+			// There is no wtools.CapOrStub; CapToolResult is the
+			// helper App.CapOrStub delegates to (with the cap and
+			// chatID it adds), so use it directly here — a.CapOrStub
+			// would exempt read_with_reader and return raw uncapped.
+			capped := wtools.CapToolResult(raw, "read_with_reader", a.chatID(), a.Cfg.ToolResultCap)
+			if spillPath != "" {
+				return notice + "\n" + capped + "\n[full content at: " + spillPath + "]"
+			}
+			return notice + "\n" + capped
+		}
 		if spillPath != "" {
 			return fmt.Sprintf("ERROR: reader call failed (%v)\n[full content at: %s]", err, spillPath)
 		}
@@ -158,13 +213,16 @@ func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question s
 	a.RecordReaderInferenceCost(client, err)
 	if err != nil {
 		if errors.Is(err, proxy.ErrTokenLimitPartial) {
-			return "", errors.New("digest hit the output limit")
+			return "", fmt.Errorf("%w: digest hit the output limit", proxy.ErrTokenLimitPartial)
+		}
+		if errors.Is(err, proxy.ErrTokenLimitEmpty) {
+			return "", fmt.Errorf("%w: output limit reached with no content", proxy.ErrTokenLimitEmpty)
 		}
 		return "", err
 	}
 	digest := strings.TrimSpace(DerefStr(msg.Content))
 	if digest == "" {
-		return "", errors.New("empty digest")
+		return "", errReaderEmptyDigest
 	}
 	if len(digest) > readerMaxDigestChars*2 {
 		digest = digest[:readerMaxDigestChars*2]

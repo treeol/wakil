@@ -696,14 +696,23 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 	}
 
 	client := &proxy.Client{
-		BaseURL:           view.baseURL,
-		Model:             view.model,
-		Cwd:               a.Client.Cwd,
-		Kind:              view.kind,
-		ConfiguredModel:   configuredModel,
-		Temperature:       view.temperature,
-		TopP:              view.topP,
-		MaxTokens:         view.maxTokens,
+		BaseURL:         view.baseURL,
+		Model:           view.model,
+		Cwd:             a.Client.Cwd,
+		Kind:            view.kind,
+		ConfiguredModel: configuredModel,
+		Temperature:     view.temperature,
+		TopP:            view.topP,
+		MaxTokens: func() *int {
+			if a.Cfg.Roles.Writer != nil && a.Cfg.Roles.Writer.MaxTokens != nil {
+				return a.Cfg.Roles.Writer.MaxTokens
+			}
+			return view.maxTokens
+		}(),
+		// roles.writer.max_tokens (v0.8.26): when set, overrides the
+		// endpoint value; nil = today's view value.
+		TokenLimitHint:    "roles.writer.max_tokens",
+		Reasoning:         roleReasoning(a.writerReasoning()),
 		CachePrompt:       view.cachePrompt,
 		ToolChoice:        view.toolChoice,
 		CacheControl:      view.cacheControl,
@@ -805,6 +814,14 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 		attachWriterExecutor(child, executor)
 	}
 	return child
+}
+
+// writerReasoning returns the roles.writer.reasoning spec (nil when unset).
+func (a *App) writerReasoning() *config.ReasoningSpec {
+	if a.Cfg.Roles.Writer == nil {
+		return nil
+	}
+	return a.Cfg.Roles.Writer.Reasoning
 }
 
 func attachWriterExecutor(child *App, executor exec.Executor) {
