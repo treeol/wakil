@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.26] - 2026-12-07
+
+Cleanup pass. The reader and writer remain **off by default and experimental**.
+
+- Reader/writer token budgets: `roles.<role>.max_tokens` (reader default 8192, writer inherits the endpoint value) and `roles.<role>.reasoning` (unset = provider default; set explicit effort/`max_tokens` per role). The reader request no longer hardcodes 1256 output tokens with provider-default reasoning. Length or empty reader answers now fall back to raw text with a one-line notice; `read_with_reader` makes one digest call per target file. The length hint names `roles.reader.max_tokens`.
+- `roles.<role>.max_tokens` must be > 0 when set (validation error on 0; new key, no migration).
+- Prompt caching: the repo-map line in the first system message is stable across sessions in the same directory with unchanged repo state, so the prefix caches. `usage.prompt_tokens_details.cache_write_tokens` is read when the top-level field is absent (fallback, not additive); billed cost from `usage.cost` stays authoritative. Mashūra requests carry cache markers for Anthropic-class models (the same model-name heuristic main uses, but no endpoint `cache_control` opt-out; 2 breakpoints: system + user), and Mashūra cached/cache-write tokens are recorded in the cost tracker. Mashūra cache markers apply to every Anthropic-class panel call (cost effect on one-shot reviews unmeasured). Endpoint `provider_only` sets OpenRouter `provider.only`; unset means no `provider` field (as before). `provider.order` is never set. `provider_only` is not sent on Mashūra panel calls (the panel transport targets OpenRouter directly).
+- Roles leftovers: `/model writer off` and `/model reader off` (command-path pin test added; the switch itself was already in v0.8.25). Named subagents and prune raters on a named endpoint use only that endpoint's credentials. `scripts/ab-roles.sh` rounds percentages and seconds to one decimal with aligned columns, lists failed runs with their reason, shows a subagent column per task, and shows the cost ratio against main for every arm.
+- Sandbox: Docker sessions set `TMPDIR` under the disk-backed session home (`/home/user/tmp`) so Rust builds do not fill the 4g `/tmp` tmpfs. `CARGO_TARGET_DIR` is deliberately not redirected (shared bind mount would mix artifacts across workspaces). The ROCm `hipcc` change was reverted in review (unproven by build — see Known issues).
+- Writer recovery: when main's output token limit cuts a `write()` call mid-arguments, the recovery prompt now names the dropped call and instructs re-issuing one smaller write call (split large specs across sequential calls). All other token-limit recovery prompts are byte-identical to v0.8.25; the partial-limit error text gains a "(dropped incomplete tool call(s): …)" suffix when a call was cut.
+- TUI: copying text out over SSH is documented in `docs/tui.md` (pre-existing v0.8.25 `alt+t` terminal-selection mode and `clipboardMode`); no TUI behavior change in this release.
+
+### Breaking
+
+- Named subagent and prune-rater endpoints no longer fall back to the global `api_key`: an endpoint uses only its own credentials (the live main target keeps the main fallback).
+
+### Known issues
+
+- The ROCm image hipcc change was reverted in review: it shipped unproven (docker build needed). A build on a host with the daemon up is still needed.
+- Docker `TMPDIR` (`~/.wakil/sandbox-home/tmp` on the host) is disk-backed, shared across sessions/workspaces and not auto-cleaned — temp files persist and accumulate there. Remove stale files manually; a per-session subdir with cleanup is a design decision left to the backlog.
+
 ## [0.8.25] - 2026-12-06
 
 Roles follow-ups: the reader and writer remain **off by default and experimental**.

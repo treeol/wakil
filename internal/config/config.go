@@ -94,6 +94,10 @@ type EndpointConfig struct {
 	// are silently ignored if present in a config file (Go's default unmarshal
 	// behavior for unknown fields).
 	AppTitle *string `json:"app_title,omitempty"`
+	// ProviderOnly restricts OpenRouter routing to the listed provider
+	// slugs (sent as provider.only). Empty/unset = no provider field
+	// (OpenRouter sticky routing stays on). provider.order is never set.
+	ProviderOnly []string `json:"provider_only,omitempty"`
 }
 
 // OutputMode is the typed TUI verbosity mode. A named type (not a raw string)
@@ -265,6 +269,10 @@ type RoleConfig struct {
 	Subagents       *bool `json:"subagents,omitempty"`
 	TimeoutSeconds  int   `json:"timeout_seconds,omitempty"`
 	MaxCallsPerTurn int   `json:"max_calls_per_turn,omitempty"`
+
+	MaxTokens *int `json:"max_tokens,omitempty"`
+
+	Reasoning *ReasoningSpec `json:"reasoning,omitempty"`
 }
 
 // WriterRoleConfig configures the writer role. Model empty = off.
@@ -284,6 +292,12 @@ type WriterRoleConfig struct {
 	// changed-line limit. Larger edits and new files go through write.
 	DirectEditMaxLines *int `json:"direct_edit_max_lines,omitempty"`
 	TimeoutSeconds     int  `json:"timeout_seconds,omitempty"`
+	// MaxTokens overrides the endpoint token budget for writer calls when
+	// set; nil keeps the endpoint view value.
+	MaxTokens *int `json:"max_tokens,omitempty"`
+	// Reasoning is the writer's reasoning/thinking budget; nil = provider
+	// default (no reasoning field sent).
+	Reasoning *ReasoningSpec `json:"reasoning,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed so an
@@ -420,11 +434,15 @@ type Config struct {
 	DockerStopTimeoutSec int    `json:"docker_stop_timeout_sec,omitempty"`
 	SSHSigning           string `json:"ssh_signing,omitempty"` // SSH commit signing in the sandbox: "off" (default) | "auto" (detect from host git config) | path to a .pub key
 
-	// ShellTimeoutSec is the soft deadline in seconds after which a blocking
-	// run_shell command is auto-backgrounded. Under the deadline: blocking,
-	// full output, exit code (same as today). Over: returns "still running
-	// as bgN — poll read_process_log". 0 = always blocking (never auto-
-	// background, current behavior). Default: 10.
+	// ShellTimeoutSec is the detach threshold in seconds after which a
+	// blocking run_shell command is auto-backgrounded. Under the threshold:
+	// blocking, full output, exit code (same as today). Over: returns "still
+	// running as bgN — poll read_process_log". Unset = 10s (DefaultConfig);
+	// an explicit 0 in the file means never detach (always blocking),
+	// exactly as v0.8.25 — no load-time normalization; negative = never
+	// detach; positive = detach threshold in seconds.
+	// Separate from BgShellTimeoutSeconds below, which is the always-on
+	// watchdog on the detached path and independent of this detach threshold.
 	ShellTimeoutSec int `json:"shell_timeout_sec,omitempty"`
 
 	// kvr staging store (sandbox-local ephemeral KV).
@@ -1114,8 +1132,9 @@ func (c CostsConfig) InferenceCost(totalTok int64) (usd float64, priced bool) {
 // ExternalInferenceCost and CostTracker.Record with a single typed struct,
 // so new fields (e.g. CacheWriteTok) can be added without signature churn.
 type TokenDetail struct {
-	CachedTok     int64 // subset of InputTok served from the backend's prompt cache (cache reads)
-	CacheWriteTok int64 // tokens written to the cache this turn (cache_creation_input_tokens)
+	CachedTok          int64 // subset of InputTok served from the backend's prompt cache (cache reads)
+	CacheWriteTok      int64 // tokens written to the cache this turn (additive cache_creation_input_tokens, or nested prompt_tokens_details.cache_write_tokens when CacheWriteInPrompt)
+	CacheWriteInPrompt bool  // true when CacheWriteTok is a subset of InputTok (nested prompt_tokens_details.cache_write_tokens); false = additive (top-level cache_creation_input_tokens)
 }
 
 // ExternalInferenceCost returns the exact cost of one external inference call
@@ -1156,8 +1175,20 @@ func ModelRateCost(r ModelRate, inTok, outTok int64, detail TokenDetail) float64
 	if writeRate == 0 {
 		writeRate = r.InputUSDPer1M
 	}
+	// Cache writes come in two shapes: additive (top-level
+	// cache_creation_input_tokens, outside prompt_tokens) or nested in
+	// prompt_tokens_details — the latter are already inside inTok, so the
+	// write tokens must come out of the input bucket to avoid double-billing
+	// them at both the input and write rates.
+	base := inTok
+	if detail.CacheWriteInPrompt {
+		base -= detail.CacheWriteTok
+		if base < 0 {
+			base = 0
+		}
+	}
 	cached := detail.CachedTok
-	uncached := inTok - cached
+	uncached := base - cached
 	if uncached < 0 {
 		uncached = 0
 	}
@@ -1677,7 +1708,7 @@ func DefaultConfig() Config {
 		DockerPidsLimit:         512,
 		DockerStartTimeoutSec:   120,
 		DockerStopTimeoutSec:    30,
-		ShellTimeoutSec:         10,
+		ShellTimeoutSec:         10, // v0.8.25 shipped default: blocking shell tasks auto-background after 10s; detached path watchdog is separate (BgShellTimeoutSeconds, default 1h)
 		KVRMaxEntries:           100000,
 		KVRSweepIntervalSecs:    30,
 		KVRSnapshotIntervalSecs: 300,
@@ -4013,6 +4044,14 @@ func validateRolesConfig(cfg *Config) error {
 	if r.MaxCallsPerTurn < 0 {
 		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
 	}
+	if r.MaxTokens != nil && *r.MaxTokens <= 0 {
+		return fmt.Errorf("roles.reader.max_tokens must be > 0 (got %d)", *r.MaxTokens)
+	}
+	if r.Reasoning != nil {
+		if err := validateReasoningSpec("roles.reader.reasoning", *r.Reasoning); err != nil {
+			return err
+		}
+	}
 	for _, tool := range r.Tools {
 		if !ReaderToolSupported(tool) {
 			return fmt.Errorf("roles.reader.tools: unsupported tool %q", tool)
@@ -4037,6 +4076,14 @@ func validateRolesConfig(cfg *Config) error {
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
 		}
+		if w.MaxTokens != nil && *w.MaxTokens <= 0 {
+			return fmt.Errorf("roles.writer.max_tokens must be > 0 (got %d)", *w.MaxTokens)
+		}
+		if w.Reasoning != nil {
+			if err := validateReasoningSpec("roles.writer.reasoning", *w.Reasoning); err != nil {
+				return err
+			}
+		}
 		*cfg.Roles.Writer = w
 	}
 	if r.Endpoint != "" && r.Endpoint != "inherit" {
@@ -4050,6 +4097,22 @@ func validateRolesConfig(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// EffectiveShellTimeoutSec resolves the detach threshold in seconds: a
+// positive value is itself; 0 or negative means always blocking (v0.8.25
+// in-memory semantics — the shipped default 10 comes from DefaultConfig,
+// not from this resolver). This threshold is independent of the
+// always-on watchdog on the detached path (BgShellTimeoutSeconds /
+// bgShellTimeout in internal/agent/async_ops.go:671, 1h default, never
+// returns 0), which bounds the detached process itself once detached.
+func (c Config) EffectiveShellTimeoutSec() int {
+	switch {
+	case c.ShellTimeoutSec <= 0:
+		return 0
+	default:
+		return c.ShellTimeoutSec
+	}
 }
 
 // EffectiveWriterModel returns the configured writer model, or "" when off.

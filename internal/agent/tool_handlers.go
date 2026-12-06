@@ -73,10 +73,11 @@ func (a *App) handleRunShell(ctx context.Context, tc proxy.ToolCall) string {
 		}
 	}
 
-	// Auto-background path: if ShellTimeoutSec > 0, run with a soft deadline.
-	// Under the deadline: blocking, full output (same as today). Over: auto-
-	// background and return a pointer for read_process_log polling.
-	if a.Cfg.ShellTimeoutSec > 0 {
+	// Auto-background path: if the effective shell timeout is positive, run
+	// with a soft deadline. Under the deadline: blocking, full output (same
+	// as today). Over: auto-background and return a pointer for
+	// read_process_log polling.
+	if a.Cfg.EffectiveShellTimeoutSec() > 0 {
 		// Mark checkpoint for non-read-only commands — shell side effects
 		// cannot be captured by the file snapshot system.
 		if !readAction {
@@ -115,7 +116,7 @@ func (a *App) handleRunShell(ctx context.Context, tc proxy.ToolCall) string {
 var shellDeadlineHook func(bgID string)
 
 func (a *App) runShellWithDeadline(ctx context.Context, command string, readAction bool) string {
-	deadline := time.Duration(a.Cfg.ShellTimeoutSec) * time.Second
+	deadline := time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
 
 	// Reuse the existing bg machinery: log dir, registry, 5-proc limit.
 	a.bgMu.Lock()

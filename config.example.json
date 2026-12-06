@@ -1,6 +1,8 @@
 {
   "_comment": "Wakil config — copy to ~/.config/wakil/config.json and edit. Precedence: defaults < config file < env < flags. Every field below is OPTIONAL unless marked '(required)'; unset fields use the built-in defaults shown in internal/config/config.go DefaultConfig().",
 
+  "_comment_endpoints": "provider_only (optional list of OpenRouter provider slugs) restricts routing via provider.only; unset = no provider field; provider.order is never set. Not sent on Mashura panel calls.",
+
   "endpoints": {
     "llama": {
       "kind": "openai",
@@ -67,7 +69,7 @@
   "subagent_endpoint": "",
   "subagent_backend": "inherit",
 
-  "_comment_roles": "Per-role model bindings. roles.reader.model condenses large tool results above roles.reader.threshold_tokens (default 8000). roles.writer.model delegates all file writes/edits to a writer model via write/revise (max_rounds default 3, timeout_seconds default 300). Both are off by default (empty model = byte-identical behavior). Session overrides: /model reader <model>|off and /model writer <model>|off. See docs/configuration.md, docs/roles-reader.md, and docs/roles-writer.md.",
+  "_comment_roles": "Per-role model bindings. roles.reader.model condenses large tool results above roles.reader.threshold_tokens (default 8000). roles.writer.model delegates all file writes/edits to a writer model via write/revise (max_rounds default 3, timeout_seconds default 300). Both are off by default (empty model = byte-identical behavior). Session overrides: /model reader <model>|off and /model writer <model>|off. Optional per-role token budgets (v0.8.26) — roles.reader.max_tokens and roles.writer.max_tokens are both *int: OMIT them to inherit (the file never writes null for an unset *int; omission is the unset form, the same as endpoints.or.max_tokens and the other nullable keys). Precedence: roles override > endpoint max_tokens > built-in fallback 8192 (reader; writer has no built-in fallback and keeps the endpoint view value). roles.<role>.reasoning (same shape as mashura_roles.<name>.reasoning, e.g. {\"effort\": \"medium\", \"max_tokens\": 4096}) is likewise omitted when unset (nil = provider default, no reasoning field sent). A role budget above the model context can 400 — lower it. See docs/configuration.md, docs/roles-reader.md, and docs/roles-writer.md.",
 
   "roles": {
     "reader": {

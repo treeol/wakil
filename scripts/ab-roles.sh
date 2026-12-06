@@ -767,6 +767,62 @@ run_one() {
 }
 
 # --- summary -----------------------------------------------------------
+
+# align_table: re-emit a markdown pipe table read on stdin with each
+# cell padded to its column's widest cell (pure awk, buffered two-pass;
+# a separator row's cells become dashes filling the column width).
+# Hand-rolled because `column -t` is not everywhere. Numbers and cell
+# contents are unchanged — only padding changes. Input is the whole
+# table (header + separator + rows); non-table input passes through a
+# per-column framing only if it is pipe-shaped, so callers pipe tables
+# and nothing else.
+align_table() {
+    LC_ALL=C awk -F'|' '
+        function trim(s) {
+            sub(/^[ \t]+/, "", s)
+            sub(/[ \t]+$/, "", s)
+            return s
+        }
+        {
+            nrows++
+            ncols = NF - 2
+            if (ncols > maxcols) maxcols = ncols
+            is_sep = 1
+            for (i = 1; i <= ncols; i++) {
+                cell = trim($(i + 1))
+                cellarr[nrows SUBSEP i] = cell
+                if (cell !~ /^-+$/) is_sep = 0
+            }
+            if (ncols < 1) is_sep = 0
+            sep[nrows] = is_sep
+            if (!is_sep) {
+                for (i = 1; i <= ncols; i++) {
+                    len = length(cellarr[nrows SUBSEP i])
+                    if (len > width[i]) width[i] = len
+                }
+            }
+        }
+        END {
+            for (i = 1; i <= maxcols; i++) {
+                if (width[i] < 3) width[i] = 3
+            }
+            for (r = 1; r <= nrows; r++) {
+                printf "|"
+                for (i = 1; i <= maxcols; i++) {
+                    if (sep[r]) {
+                        dashes = ""
+                        for (k = 0; k < width[i]; k++) dashes = dashes "-"
+                        printf " %s |", dashes
+                    } else {
+                        printf " %-*s |", width[i], cellarr[r SUBSEP i]
+                    }
+                }
+                printf "\n"
+            }
+        }
+    '
+}
+
 write_summary() {
     _summary="$out_dir/summary.md"
     _runs="$AB_RUNS_JSONL"
@@ -800,27 +856,43 @@ write_summary() {
             })' "$_runs" > "$out_dir/.ab-groups.json" || exit 1
 
         printf '## Per arm\n\n'
-        printf '| arm | runs | pass rate | median cost (main / reader / total) | mean cost (main / reader / total) | subagent (median / mean) | mean read_raw calls | mean fallbacks | mean wall (s) |\n'
-        printf '|---|---|---|---|---|---|---|---|---|\n'
-        jq -r '
-            def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
-            def mean: if length == 0 then 0 else (add // 0) / length end;
-            .[] | [.arm, .n, (100 * .pass / .n), (.cost_main|med), (.cost_reader|med), (.cost_total|med),
-                    (.cost_main|mean), (.cost_reader|mean), (.cost_total|mean), (.cost_subagent|med), (.cost_subagent|mean),
-                    (.read_raw|mean), (.fallbacks|mean), (.wall|mean)] | @tsv
-        ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '{
-            printf "| %s | %s | %s%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
-        }'
+        {
+            printf '| arm | runs | pass rate | median cost (main / reader / total) | mean cost (main / reader / total) | subagent (median / mean) | mean read_raw calls | mean fallbacks | mean wall (s) |\n'
+            printf '|---|---|---|---|---|---|---|---|---|\n'
+            jq -r '
+                def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
+                def mean: if length == 0 then 0 else (add // 0) / length end;
+                .[] | [.arm, .n, (100 * .pass / .n), (.cost_main|med), (.cost_reader|med), (.cost_total|med),
+                        (.cost_main|mean), (.cost_reader|mean), (.cost_total|mean), (.cost_subagent|med), (.cost_subagent|mean),
+                        (.read_raw|mean), (.fallbacks|mean), (.wall|mean)] | @tsv
+            ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '{
+                printf "| %s | %s | %.1f%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %.1f |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+            }'
+        } | align_table
+
+        printf '\n## Failed runs\n\n'
+        _failed=$(jq -r 'select(.note != "ok" or .fail_reason) | select(.note != null or .fail_reason != null) | [(.arm // ""), (.task // ""), (.repeat // "" | tostring), (.note // ""), (.fail_reason // "")] | @tsv' "$_runs" || true)
+        if [ -z "$_failed" ]; then
+            printf 'None — every run completed.\n'
+        else
+            {
+                printf '| arm | task | repeat | class | fail reason |\n'
+                printf '|---|---|---|---|---|\n'
+                printf '%s\n' "$_failed" | LC_ALL=C awk -F '\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5 }'
+            } | align_table
+        fi
 
         printf '\n## Writer activity\n\n'
-        jq -r '
-            def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
-            .[] | [.arm, (.cost_writer|med), (.cost_writer|add / length), .writer_calls,
-                   .writer_revisions, .direct_edits, .background_writer_jobs] | @tsv
-        ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '
-            BEGIN { print "| arm | writer cost (median / mean) | writes | revisions | direct edits | background jobs |\n|---|---|---|---|---|---|" }
-            { printf "| %s | %.4f / %.4f | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7 }
-        '
+        {
+            jq -r '
+                def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
+                .[] | [.arm, (.cost_writer|med), (.cost_writer|add / length), .writer_calls,
+                       .writer_revisions, .direct_edits, .background_writer_jobs] | @tsv
+            ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '
+                BEGIN { print "| arm | writer cost (median / mean) | writes | revisions | direct edits | background jobs |\n|---|---|---|---|---|---|" }
+                { printf "| %s | %.4f / %.4f | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7 }
+            '
+        } | align_table
 
         printf '\n## Per task\n\n'
         jq -s '
@@ -828,16 +900,16 @@ write_summary() {
                 task: .[0].task, arm: .[0].arm, n: length,
                 pass: (map(select(.pass)) | length),
                 cost: ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort),
+                cost_sub: ([.[] | .cost_by_role.subagent // 0] | sort),
                 reader_calls: ([.[] | .reader_calls // 0] | add // 0)
             })' "$_runs" | jq -r '
             def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
             def mean: if length == 0 then 0 else (add // 0) / length end;
-            .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), .reader_calls] | @tsv
+            .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), (.cost_sub|med), .reader_calls] | @tsv
         ' | LC_ALL=C awk -F '\t' '
-            BEGIN { print "```text\ntask | arm | runs | pass | median cost | mean cost | reader_calls" }
-            { printf "%s | %s | %s | %s/%s | %.4f | %.4f | %s\n", $1,$2,$3,$4,$3,$5,$6,$7 }
-            END { print "```" }
-        '
+            BEGIN { print "| task | arm | runs | pass | median cost | mean cost | median subagent | reader_calls |\n|---|---|---|---|---|---|---|---|" }
+            { printf "| %s | %s | %s | %s/%s | %.4f | %.4f | %.4f | %s |\n", $1,$2,$3,$4,$3,$5,$6,$7,$8 }
+        ' | align_table
 
         # Per-role cached vs uncached input tokens (money truth: cached
         # input is priced below fresh; the reader's saving shows here).
@@ -857,16 +929,45 @@ write_summary() {
             END { print "```" }
         '
 
-        # Cost ratio reader/main and pass-rate difference.
-        _main=$(jq -s -r 'map(select(.arm=="main")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
-        _reader=$(jq -s -r 'map(select(.arm=="reader")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
-        _main_pass=$(jq -s -r 'map(select(.arm=="main")) | if length==0 then 0 else (map(select(.pass)) | length) / length * 100 end' "$_runs")
-        _reader_pass=$(jq -s -r 'map(select(.arm=="reader")) | if length==0 then 0 else (map(select(.pass)) | length) / length * 100 end' "$_runs")
-        _ratio=$(awk -v m="$_main" -v r="$_reader" 'BEGIN { if (m > 0) printf "%.3f", r / m; else print "(main median cost 0 — ratio undefined)" }')
-        _diff=$(awk -v a="$_reader_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
+        # Cost ratio and pass-rate difference per arm vs main: median
+        # total cost and median main cost are from .ab-groups.json
+        # (cost_main) — already computed into the .ab-groups.json; the
+        # writer rows need one-decimal pass rates. Division by zero
+        # (main median 0) prints "undefined" for that arm.
         printf '\n## Ratio\n\n'
-        printf -- '- Cost ratio (median reader / median main): %s\n' "$_ratio"
-        printf -- '- Pass-rate difference (reader − main, percentage points): %s\n' "$_diff"
+        _main_present=$(jq -r 'if any(.[]; .arm=="main") then "yes" else "no" end' "$out_dir/.ab-groups.json")
+        _main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
+        _main_pass=$(jq -r '(map(select(.arm=="main"))[0] // {}) | if .n == null or .n == 0 then 0 else (.pass / .n * 100) end' "$out_dir/.ab-groups.json")
+        _ratio_reader="undefined"; _ratio_writer="undefined"; _ratio_reader_writer="undefined"
+        _diff_reader="undefined"; _diff_writer="undefined"; _diff_reader_writer="undefined"
+        for _arm in reader writer reader+writer; do
+            _arm_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
+            _arm_present=$(jq -r --arg arm "$_arm" 'if any(.[]; .arm==$arm) then "yes" else "no" end' "$out_dir/.ab-groups.json")
+            _arm_pass=$(jq -r --arg arm "$_arm" 'map(select(.arm==$arm)) | if length==0 then 0 else (.[0].pass / .[0].n * 100) end' "$out_dir/.ab-groups.json")
+            # Ratio is median total cost arm / median total cost main.
+            # An arm not run in this invocation prints "undefined", never a
+            # fake 0.000 ratio or a misleading pass-rate difference. The
+            # pass-rate diff is computed whenever the arm is present, even
+            # when cost data is missing (zero-cost or local models).
+            if [ "$_arm_present" != "yes" ] || [ "$_main_present" != "yes" ]; then
+                _r="undefined"
+                _d="undefined"
+            else
+                _d=$(awk -v a="$_arm_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
+                if awk -v m="$_main_med" 'BEGIN { exit !(m > 0) }'; then
+                    _r=$(awk -v m="$_main_med" -v a="$_arm_med" 'BEGIN { printf "%.3f", a / m }')
+                else
+                    _r="undefined"
+                fi
+            fi
+            case "$_arm" in
+                reader) _ratio_reader="$_r"; _diff_reader="$_d" ;;
+                writer) _ratio_writer="$_r"; _diff_writer="$_d" ;;
+                reader+writer) _ratio_reader_writer="$_r"; _diff_reader_writer="$_d" ;;
+            esac
+        done
+        printf -- '- Cost ratio (arm / main, median total cost): reader %s · writer %s · reader+writer %s\n' "$_ratio_reader" "$_ratio_writer" "$_ratio_reader_writer"
+        printf -- '- Pass-rate difference (arm − main, pp): reader %s · writer %s · reader+writer %s\n' "$_diff_reader" "$_diff_writer" "$_diff_reader_writer"
 
         # Underpowered + never-fired flags.
         _nmain=$(jq -s '[.[] | select(.arm=="main")] | length' "$_runs")
@@ -1347,7 +1448,10 @@ CFGJSON
     done
     require_smoke_writer || exit 1
     write_summary || exit 1
-    grep -Fq '| writer | 0.0030 / 0.0030 | 2 | 1 | 1 | 2 |' "$out_dir/summary.md" || exit 1
+    # Writer activity is column-aligned (align_table), so the writer row
+    # is padded to the widest arm name; assert the cost/count sequence
+    # with padding-tolerant gaps instead of an exact unpadded row.
+    grep -Eq '^\| writer +\| 0\.0030 / 0\.0030 +\| 2 +\| 1 +\| 1 +\| 2 +\|' "$out_dir/summary.md" || exit 1
     # A real setup hook failure must reach the outer run loop as an error,
     # before the fake binary starts. Keep the failure fixture outside the repo.
     (

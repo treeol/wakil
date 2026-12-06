@@ -324,3 +324,47 @@ func TestParseChatChunkDeltaFallback(t *testing.T) {
 		t.Errorf("usage = %+v", res.Usage)
 	}
 }
+
+// TestParseChatChunkNestedCacheWriteTokens verifies the nested
+// prompt_tokens_details.cache_write_tokens fallback: it is used only when
+// the top-level cache_creation_input_tokens is absent. InputTok stays the
+// provider's prompt_tokens; the nested shape is carried via
+// CacheWriteInPrompt so subset handling lives in config.ModelRateCost.
+// The top-level Anthropic shape is additive, so when it is present it wins
+// and CacheWriteInPrompt stays false.
+func TestParseChatChunkNestedCacheWriteTokens(t *testing.T) {
+	raw := []byte(`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":100,"cache_write_tokens":200}}}`)
+	res, err := parseChatChunk(raw, http.StatusOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Usage.CacheWriteTok != 200 {
+		t.Errorf("CacheWriteTok = %d, want 200 (usage: %+v)", res.Usage.CacheWriteTok, res.Usage)
+	}
+	if res.Usage.InputTok != 1000 {
+		t.Errorf("InputTok = %d, want 1000 (provider prompt_tokens unchanged; usage: %+v)", res.Usage.InputTok, res.Usage)
+	}
+	if !res.Usage.CacheWriteInPrompt {
+		t.Errorf("CacheWriteInPrompt = false, want true (usage: %+v)", res.Usage)
+	}
+	if res.Usage.CachedTok != 100 {
+		t.Errorf("CachedTok = %d, want 100 (usage: %+v)", res.Usage.CachedTok, res.Usage)
+	}
+
+	// Top-level cache_creation_input_tokens wins over the nested value and
+	// stays additive: InputTok is not reduced and CacheWriteInPrompt is false.
+	raw = []byte(`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":100,"cache_write_tokens":200},"cache_creation_input_tokens":300}}`)
+	res, err = parseChatChunk(raw, http.StatusOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Usage.CacheWriteTok != 300 {
+		t.Errorf("CacheWriteTok = %d, want 300 (top-level wins; usage: %+v)", res.Usage.CacheWriteTok, res.Usage)
+	}
+	if res.Usage.InputTok != 1000 {
+		t.Errorf("InputTok = %d, want 1000 (Anthropic shape is additive; usage: %+v)", res.Usage.InputTok, res.Usage)
+	}
+	if res.Usage.CacheWriteInPrompt {
+		t.Errorf("CacheWriteInPrompt = true, want false (top-level wins; usage: %+v)", res.Usage)
+	}
+}

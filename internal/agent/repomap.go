@@ -31,7 +31,10 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -238,8 +241,39 @@ func isNoiseFile(name string) bool {
 	return false
 }
 
+// repoMapStablePath returns a stable toolcache path for a repo-map outline.
+// The name is derived from the workspace and a short hash of the outline
+// content, so the same repo state in the same directory always yields the
+// same path (unlike SpillToCache's random suffix, which would make
+// messages[0] differ per session and break the prompt-cache prefix).
+// Empty when the toolcache dir is unavailable.
+func repoMapStablePath(toolCacheDir string, exe fileLister, outline string) string {
+	if strings.TrimSpace(outline) == "" || toolCacheDir == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(repoMapWorkspace(exe) + "\x00" + outline))
+	return filepath.Join(toolCacheDir, fmt.Sprintf("repo-map-%x.txt", sum[:8]))
+}
+
+// repoMapToolCacheDir resolves the stable-spill directory for injectRepoMap.
+// wtools.ToolCacheRoot is the exported root; the stable file lives directly
+// under it (a chat-scoped dir would embed the per-session chatID and break
+// cache byte-identity). Empty when unavailable.
+func repoMapToolCacheDir() string {
+	return wtools.ToolCacheRoot()
+}
+
+// repoMapWorkspace returns the workspace string hashed into the stable path.
+// fileLister has no Cwd method, so prefer the Executor's Cwd when available.
+func repoMapWorkspace(exe fileLister) string {
+	if c, ok := exe.(interface{ Cwd() string }); ok {
+		return c.Cwd()
+	}
+	return ""
+}
+
 // injectRepoMap builds the repo map and injects a summary line into the
-// preamble parts. The full outline is spilled to cache.
+// preamble parts. The full outline is spilled to cache at a stable path.
 // Returns the summary line (or "" if no map could be built).
 func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 	result, err := BuildRepoMap(ctx, exe)
@@ -247,23 +281,44 @@ func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 		return ""
 	}
 
-	// Spill the full outline to cache so the agent can read_file it.
-	spillPath := wtools.SpillToCache(chatID, "repo_map", result.Outline)
-	if spillPath == "" {
-		// Fallback: just use the counts without a pointer.
-		line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
-			result.FileCount, result.DirCount, repoMapMaxDepth)
-		if result.Partial {
-			line += " (partial — some directories skipped)"
+	// Spill the full outline to a stable path (workspace+content hash, no
+	// chatID and no random suffix) and name that path in the preamble line.
+	// Unlike SpillToCache's per-chat random suffix, the stable path depends
+	// only on workspace and outline content, so the line stays byte-identical
+	// for two sessions started in the same directory with the same repo
+	// state (v0.8.26 Block 3) while the model can still reach the outline
+	// via read_file (served by the toolcache host intercept). Writing is
+	// best-effort and atomic via temp+rename: on failure the path is not
+	// advertised.
+	stablePath := repoMapStablePath(repoMapToolCacheDir(), exe, result.Outline)
+	if stablePath != "" {
+		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err != nil {
+			stablePath = ""
+		} else if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err != nil {
+			stablePath = ""
+		} else {
+			tmpName := tmp.Name()
+			if _, err := tmp.Write([]byte(result.Outline)); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			} else if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			} else if err := os.Rename(tmpName, stablePath); err != nil {
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			}
 		}
-		return line
 	}
 
-	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d). "+
-		"Full outline at: %s",
-		result.FileCount, result.DirCount, repoMapMaxDepth, spillPath)
+	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
+		result.FileCount, result.DirCount, repoMapMaxDepth)
 	if result.Partial {
 		line += " (partial — some directories skipped)"
+	}
+	if stablePath != "" {
+		line += " Full outline at: " + stablePath
 	}
 	return line
 }

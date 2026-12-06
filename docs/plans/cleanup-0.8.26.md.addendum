@@ -1,0 +1,124 @@
+# Addendum — Mashūra round 2 decisions (final round; 2/2 used)
+
+Round 2 verified these code facts and decided them. They override any
+conflicting wording in the main plan.
+
+**SUPERSEDED IN PART (v0.8.26 close-out):** Decision 2 (600s default / new -1 meaning) is superseded by the binding shell-timeout decision: unset=10s, explicit file 0→-1 (always blocking), implemented in c1f10b14. Decision 3's `$HOME/.tmpw` target is superseded by the Docker-only `/home/user/tmp` redirect (b5f2308d). Decision 7's counsel-builder provider_only is superseded by 974e6b02: counsel ProviderOnly was REMOVED (the panel transport hardcodes the OpenRouter URL, so an endpoint-scoped pin is not endpoint-scoped for panel models); provider_only applies to main/reader/writer/subagent/rater/side-question clients only. The Continuation section of the main plan is authoritative where they conflict.
+
+## Decisions
+
+1. Block 2.2 — NO hard error, NO startup validation. Verified:
+   `ownCredentialHeader` (internal/config/config.go:3009-3019) returns ""
+   when an endpoint has no credential of its own, and roles send exactly that
+   (resolveRoleEndpointView, internal/agent/role_endpoint.go:30-32, no error
+   path). Keyless local endpoints (llama.cpp, Ollama, vLLM) keep working with
+   an empty header. The fix mirrors roles exactly: own-or-empty header, never
+   the global `api_key`. The "fails loudly at startup" claim is withdrawn —
+   the resolvers are call-time. CHANGELOG gets a "Changed" entry (removed the
+   silent credential substitution) with the migration note: set the endpoint's
+   own credential (`api_key_env` or `auth_header`). Audit (done): `AuthHeaderFor`
+   callers are exactly the two named paths plus `c.AuthHeaderFor(c.Endpoint)`
+   (config.go:2927, the live endpoint itself) and `AuthHeaderFor(active)`
+   in `ResolveOpenRouterCredential` (config.go:3053, resolved active
+   endpoint). Counsel does not call `AuthHeaderFor` (oracle.go:787 uses a
+   caller-supplied apiKey). The leak class is fully covered. Test asserts the
+   global credential VALUE appears in no request header, for subagent and
+   prune-rater paths.
+
+2. Block 5.2 — uniform resolver, no production-only default. Semantics:
+   `ShellTimeoutSec` stays `int`; a single resolver `a.shellTimeout()` (in
+   internal/agent, next to tool_handlers.go:79's check) maps 0/unset → 600s,
+   <0 → no timeout, >0 → the value. The resolver is used uniformly (tests
+   exercise the real default; helpers pin blocking with -1). Acceptance test
+   on the resolver itself: 0 → 600, -1 → no timeout, 5 → 5s. Configuration
+   validation must accept negative values (check internal/config validation
+   during implementation; if it rejects negatives, fix there).
+   CHANGELOG Breaking entry: explicit `shell_timeout_sec: 0` previously meant
+   "no timeout"; it now applies the 600s default. Headless parity test: a
+   sleeping run_shell with no timeout detaches at the default and the async
+   envelope is delivered, exactly like an explicit small ShellTimeoutSec
+   today (no new headless semantics).
+
+3. Block 3.1 vs 6.1 retention — TMPDIR is NOT placed under the toolcache
+   root. Reason (verified): `IsToolCacheHostPath` (internal/tools/toolcap.go:155-163)
+   is accepted by read_file/read_raw host-side before sandbox confinement;
+   a shell-writable TMPDIR under that root would let a command drop files
+   that are later read back unconfined. TMPDIR goes to
+   `$HOME/.tmpw` (session HOME in persist mode only), created host-side
+   before exec. CARGO_TARGET_DIR redirect is DROPPED — cargo's default is
+   `./target` in the workspace; redirecting it would move artifacts and
+   share one target dir across workspaces. Path-length guard: keep the
+   redirect target short (a deep path can exceed the ~108-byte unix-socket
+   limit that the browser test listener uses). HOME=tmpfs case: there is no
+   disk-backed writable path under hisn's tmpfs home; no redirect (stay in
+   /tmp, hisn-owned) and docs note it. Do not change hisn.
+
+4. Block 1 per-target — kept as specified (the spec orders one reader call
+   and one digest per file for several targets). Under the per-turn cap,
+   targets k..N get the existing cap notice; that is listed as an intended
+   behavior difference in this addendum (not in the byte-identity list alone).
+   Add the all-success multi-target golden (digests, ordering, per-section
+   spill refs). Single-command calls unchanged.
+
+5. Block 1 sentinel — `ErrTokenLimitEmpty` wraps `ErrBackendFatal`
+   (`fmt.Errorf("...: %w", ErrBackendFatal)`), so every existing
+   `errors.Is(err, ErrBackendFatal)` match is preserved. Verified match
+   sites: internal/agent/resilience.go:86, internal/core/sessionhost/host.go:1207,
+   internal/wiring/hostturn.go:512 — all `errors.Is` (wrapping is safe).
+   callReaderDigest checks `ErrTokenLimitEmpty` BEFORE `ErrBackendFatal`.
+   Main-path test: finish_reason=length with no content behaves as v0.8.25
+   (fatal, non-retryable).
+
+6. Block 1 larger-budget 400 — no fuzzy fallback trigger. A context-overflow
+   400 lands as ErrBackendFatal → ERROR line (today's error behavior,
+   preserved). Docs note: `roles.reader.max_tokens` above the model context
+   can 400; lower it. Test pins the 400 → ERROR-line behavior so it is known,
+   not accidental.
+
+7. Block 3.4 — the merge point is NOT inside `withZDRFields` (verified:
+   policy.go:244 calls it ONLY when `in.ZDR == "on" || in.ZDR == "auto"`).
+   `provider_only` is applied independently in the OpenRouter branch of the
+   policy path (merging `only` into the provider object) AND in counsel's
+   orReq builder via the same endpoint setting. Test matrix: ZDR on/off ×
+   provider_only set/unset (assert `only` present iff set, `zdr` present iff
+   ZDR) for both builders, plus `withoutZDRFields` keeps `only` (it strips
+   only its two fields — verified policy.go:160+).
+
+8. Block 3.3 — markers stay (the user ordered them; tier-3 instruction beats
+   cost guidance), bounded: `computeCacheBreakpoints` ≤ 4 breakpoints,
+   stable-prefix rule only. Type adaptation: during implementation, check the
+   signature at internal/proxy/client.go:318-359; counsel's orMsg is a
+   different struct, so the reuse is a small adapter in internal/counsel over
+   (role, text) pairs or an exported helper — decided at implementation, the
+   ≤4 bound is the invariant. Breakpoint bound is asserted in a test (< = 4
+   markers on a multi-message request). The cost-tracker fallback is bounded:
+   if plumbing ToKenDetail breaks a golden, scope is OracleUsage fields +
+   panel display only, and the remainder is a named backlog entry. `orMsg`
+   is request-only (replies are decoded into a different type) — verify with
+   a grep during implementation; Content→any only affects request building.
+
+9. Block 6.2 — the verification command and the hipcc-closure measurement
+   move INTO the backlog proposal; neither runs in this pass. Gate 10 is a
+   plain build gate (both images build), with no size assertion (nothing in
+   this pass builds the tarball; the ≤1.33 GB bound belongs to the backlog
+   proposal if the closure ever ships). `BASE_IMAGE=wakil-sandbox:ci` is
+   accepted by Dockerfile.rocm's `ARG`/`FROM` locally (verified by reading
+   the ARG handling).
+
+10. Close-out gates — `go test ./...` (full) plus `go test -race` on all
+    touched packages: internal/config, internal/proxy, internal/agent,
+    internal/tools, internal/counsel, internal/tui, internal/wiring,
+    internal/exec, internal/browser, cmd/wakil, plus the ab-roles fixture
+    test, and the Dockerfile build gate.
+
+11. Block 2.1 test oracle — assert BOTH `EffectiveWriterModel()==""` after
+    the command AND the next outgoing request's tool list contains no
+    writer tools.
+
+12. Block 7.1 stop rule — NOT REPRODUCED additionally requires a code-read
+    note (bootstrap/handshake synchronization suspects named), per the task's
+    "find the race from the code".
+
+Round budget: plan review used 2/2 rounds. Remaining BLOCKING findings from
+round 2 that could not be resolved inside this pass are recorded in
+docs/backlog.md at close-out with the reason.

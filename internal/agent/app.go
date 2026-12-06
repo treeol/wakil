@@ -1935,8 +1935,9 @@ func (a *App) recordUsage(u proxy.UsageStat) {
 	}
 	usd, priced, conf, source := a.priceUsage(a.Client, u)
 	a.Costs.RecordCategorized(source, cat, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -1992,8 +1993,9 @@ func (a *App) RecordAuxInferenceCost(client *proxy.Client, sourceKey string, err
 		source = resolved
 	}
 	a.Costs.RecordCategorized(source, proxy.CostCatAux, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -2032,8 +2034,9 @@ func (a *App) RecordReaderInferenceCost(client *proxy.Client, err ...error) {
 	}
 	usd, priced, conf, source := a.priceUsage(c, u)
 	a.Costs.RecordCategorized(source, proxy.CostCatReader, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -2202,7 +2205,7 @@ func (a *App) DirectEditCount() int {
 // genuinely free OpenRouter model renders $0.00; the config path keeps
 // ExternalInferenceCost's zero-rate-means-unpriced golden behavior.
 func (a *App) externalInferenceCost(usedBackend, modelForCost string, u proxy.UsageStat) (float64, bool) {
-	detail := config.TokenDetail{CachedTok: u.CachedTok, CacheWriteTok: u.CacheWriteTok}
+	detail := config.TokenDetail{CachedTok: u.CachedTok, CacheWriteTok: u.CacheWriteTok, CacheWriteInPrompt: u.CacheWriteInPrompt}
 	configKey := usedBackend + "/" + modelForCost
 
 	// Config override always wins — the user's hand-typed rate is authoritative.
@@ -2259,7 +2262,8 @@ func (a *App) isOpenRouterRoute(usedBackend string) bool {
 // id, else the OpenRouter registry for an OpenRouter route, else the call is
 // recorded as unpriced: it counts in tokens and calls and in the "unpriced N"
 // figure, never as a silent $0. Every call is recorded, including zero-token
-// calls, so a failed or empty reply still shows up. nil tracker → no-op.
+// calls, so a failed or empty reply still shows up. Cached and cache-write
+// token counts are recorded for display alongside the call. nil tracker → no-op.
 func (a *App) RecordOracleCostFor(model string, u counsel.OracleUsage) {
 	key := model
 	if u.ServedModel != "" {
@@ -2269,7 +2273,7 @@ func (a *App) RecordOracleCostFor(model string, u counsel.OracleUsage) {
 	source := proxy.CostSourceMashuraPrefix + key
 	// Confidence stays exact for every Mashūra call, as before: the token
 	// counts are exact, and "billed" keeps counting these rows.
-	a.Costs.RecordCategorized(source, proxy.CostCatMashura, u.InputTokens, u.OutputTokens, usd, priced, proxy.ConfExact)
+	a.Costs.RecordCategorized(source, proxy.CostCatMashura, u.InputTokens, u.OutputTokens, usd, priced, proxy.ConfExact, config.TokenDetail{CachedTok: u.CachedTokens, CacheWriteTok: u.CacheWriteTokens})
 }
 
 // mashuraCostFor prices one panel call. It returns priced=false when neither a

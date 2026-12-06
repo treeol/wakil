@@ -42,6 +42,26 @@ var ErrBackendFatal = errors.New("backend fatal error")
 // same budget).
 var ErrTokenLimitPartial = errors.New("model hit token limit (finish_reason=length) — partial output kept; continue from where it stopped or raise max_tokens")
 
+// ErrTokenLimitEmpty reports finish_reason=length with NO content produced:
+// the entire budget was consumed without an answer. It wraps
+// ErrBackendFatal so existing errors.Is(err, ErrBackendFatal) handling
+// (resilience, sessionhost, hostturn) is preserved; matchers that need the
+// empty case must test ErrTokenLimitEmpty BEFORE ErrBackendFatal.
+var ErrTokenLimitEmpty = fmt.Errorf("%w: output limit reached with no content", ErrBackendFatal)
+
+// TokenLimitPartialError carries the names of tool calls dropped by the
+// length filter so the caller's recovery can name them. It wraps
+// ErrTokenLimitPartial; errors.Is matches both.
+type TokenLimitPartialError struct {
+	CutToolCalls []string
+}
+
+func (e *TokenLimitPartialError) Error() string {
+	return ErrTokenLimitPartial.Error() + " (dropped incomplete tool call(s): " + strings.Join(e.CutToolCalls, ", ") + ")"
+}
+
+func (e *TokenLimitPartialError) Unwrap() error { return ErrTokenLimitPartial }
+
 // PrivacyPolicyMarker is the ineligibility reason OpenRouter reports (inside a
 // 404 body) when the account's privacy settings exclude every provider of a
 // model, typically a free one whose provider may train on prompts.
@@ -422,7 +442,8 @@ type streamChunk struct {
 		// backend that never emits it (proxy, older servers) leaves CachedTok
 		// at zero rather than a decode error.
 		PromptTokensDetails *struct {
-			CachedTokens int64 `json:"cached_tokens"`
+			CachedTokens     int64 `json:"cached_tokens"`
+			CacheWriteTokens int64 `json:"cache_write_tokens"`
 		} `json:"prompt_tokens_details"`
 		// CacheCreationInputTokens is Anthropic's cache-write token count,
 		// surfaced by OpenRouter as a top-level usage field for Anthropic
@@ -448,12 +469,13 @@ type streamChunk struct {
 // when the proxy reported usage; false when counts were estimated from payload
 // length (which downgrades the cost confidence from modeled to approx).
 type UsageStat struct {
-	InputTok      int64
-	OutputTok     int64
-	ReasoningTok  int64
-	CachedTok     int64
-	CacheWriteTok int64
-	Exact         bool
+	InputTok           int64
+	OutputTok          int64
+	ReasoningTok       int64
+	CachedTok          int64
+	CacheWriteTok      int64
+	CacheWriteInPrompt bool // CacheWriteTok came from nested prompt_tokens_details.cache_write_tokens (subset of InputTok); false = additive top-level cache_creation_input_tokens
+	Exact              bool
 	// ProviderCostUSD is the provider-reported cost when the proxy/backend
 	// reports it (usage.cost). 0 / HasProviderCost=false = absent.
 	ProviderCostUSD float64
@@ -615,6 +637,10 @@ type Client struct {
 	Temperature *float64
 	TopP        *float64
 	MaxTokens   *int
+	// ProviderOnly restricts OpenRouter routing to the listed provider slugs (provider.only); empty = no provider field.
+	ProviderOnly []string
+	// TokenLimitHint overrides the endpoint-settings wording in the token-limit fatal hint when non-empty.
+	TokenLimitHint string
 
 	// Reasoning is the OpenRouter "reasoning" parameter for extended-thinking
 	// models. nil = omit from the request body (the model's default behavior
@@ -1204,6 +1230,10 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		return Message{}, err
 	}
 
+	type orProvider struct {
+		Only []string `json:"only,omitempty"`
+	}
+
 	type wireBody struct {
 		Model         string            `json:"model"`
 		Cwd           string            `json:"cwd"`
@@ -1220,6 +1250,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		Reasoning     *ReasoningConfig  `json:"reasoning,omitempty"`
 		SessionID     string            `json:"session_id,omitempty"`
 		Plugins       []orWirePlugin    `json:"plugins,omitempty"`
+		Provider      *orProvider       `json:"provider,omitempty"`
 	}
 
 	// MaxTokens: use the configured value if set; otherwise apply a default
@@ -1260,6 +1291,12 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		CachePrompt:   c.CachePrompt,
 		ToolChoice:    toolChoice,
 		Reasoning:     c.Reasoning,
+	}
+	// provider.only is an OpenRouter field: never send it to a
+	// non-OpenRouter host (strict OpenAI-compatible servers reject
+	// unknown fields).
+	if len(c.ProviderOnly) > 0 && isOpenRouterHost(c.BaseURL) {
+		body.Provider = &orProvider{Only: append([]string(nil), c.ProviderOnly...)}
 	}
 	if proxyShape {
 		metadata := map[string]string{}
@@ -1609,6 +1646,13 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 				usage.CachedTok = d.CachedTokens
 			}
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
+			if usage.CacheWriteTok == 0 {
+				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
+					usage.CacheWriteTok = d.CacheWriteTokens
+					// InputTok stays the provider's prompt count; subset handling lives in config.ModelRateCost via the flag; top-level Anthropic field stays additive.
+					usage.CacheWriteInPrompt = true
+				}
+			}
 			if chunk.Usage.Cost != nil {
 				usage.ProviderCostUSD = *chunk.Usage.Cost
 				usage.HasProviderCost = true
@@ -1718,8 +1762,12 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// did arrive (text, complete tool calls) is returned with
 	// ErrTokenLimitPartial so the caller can ask for a continuation.
 	if finishReason == "length" && content.Len() == 0 && len(order) == 0 {
-		return Message{}, fmt.Errorf("%w: model hit token limit (finish_reason=length) — increase max_tokens for this endpoint in config.json (endpoints.<name>.max_tokens); /model only changes the model name, not the token budget",
-			ErrBackendFatal)
+		hint := "increase max_tokens for this endpoint in config.json (endpoints.<name>.max_tokens)"
+		if c.TokenLimitHint != "" {
+			hint = "increase the token limit for this request (" + c.TokenLimitHint + ")"
+		}
+		return Message{}, fmt.Errorf("%w: model hit token limit (finish_reason=length) — %s; /model only changes the model name, not the token budget",
+			ErrTokenLimitEmpty, hint)
 	}
 
 	// Resolve usage: exact when the proxy reported a usage chunk, otherwise a
@@ -1761,6 +1809,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// complete calls and the text, drop every call whose arguments were
 	// cut, and return the partial message with ErrTokenLimitPartial. A cut
 	// tool call never survives this filter, so it is never executed.
+	// cutNames records tool calls dropped by the length filter below so
+	// the ErrTokenLimitPartial return can name them.
+	var cutNames []string
 	if finishReason == "length" {
 		kept := msg.ToolCalls[:0]
 		for _, tc := range msg.ToolCalls {
@@ -1769,6 +1820,8 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			// apart from a call whose arguments never started: drop it.
 			if strings.TrimSpace(tc.Function.Arguments) != "" && argsAreValidObject(tc.Function.Arguments) {
 				kept = append(kept, tc)
+			} else if tc.Function.Name != "" {
+				cutNames = append(cutNames, tc.Function.Name)
 			}
 		}
 		msg.ToolCalls = kept
@@ -1800,6 +1853,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// message with the marker so the caller can ask the model to continue
 	// from where it stopped.
 	if finishReason == "length" {
+		if len(cutNames) > 0 {
+			return msg, &TokenLimitPartialError{CutToolCalls: cutNames}
+		}
 		return msg, ErrTokenLimitPartial
 	}
 	return msg, nil

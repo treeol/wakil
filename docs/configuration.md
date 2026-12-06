@@ -170,7 +170,10 @@ by io.net — so tool calls fire. The documented values are the OpenAI string
 forms (`"auto"`, `"none"`, `"required"`); the field is not
 validated — an empty string is sent as-is, like any other value. It is
 honoured by any endpoint kind that sends the shared Chat-Completions wire
-body. For `openai`-kind endpoints, `app_title`
+body. `endpoints.<name>.provider_only` is an optional `[]string` of
+OpenRouter provider slugs: when set, it is sent as `provider.only` to
+restrict routing to those providers; when unset, no `provider` field is
+sent, and `provider.order` is never set. It applies to main, reader, writer, subagent, prune-rater and side-question requests; Mashūra panel calls do not carry it (the panel transport targets OpenRouter directly, so an endpoint-scoped pin would not be scoped to the panel's models). For `openai`-kind endpoints, `app_title`
 sets the OpenRouter `X-Title` attribution header; when unset, it defaults to
 `wakil` for openrouter.ai hosts and is omitted for any other host. Set to `""` to opt out.
 The `HTTP-Referer` and `X-OpenRouter-Categories` headers are always the
@@ -211,6 +214,7 @@ reference covering every section below.
 
 | Field | Default | Meaning |
 |---|---|---|
+| `endpoints.<name>.provider_only` | *unset* | `[]string` of OpenRouter provider slugs; when set, sent as `provider.only` to restrict OpenRouter routing; unset = no `provider` field; `provider.order` is never set; not sent on Mashūra panel calls |
 | `max_parallel_subagents` | `2` | Max concurrent `dispatch_subagent` workers per turn |
 | `subagent_endpoint` | `""` (inherit) | Named endpoint for subagents (`""`/`"inherit"` = follow parent) |
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |
@@ -219,12 +223,16 @@ reference covering every section below.
 | `roles.reader.turn_threshold_tokens` | `0` (→ `24000`) | Once one turn's eligible raw results total more than this (estimated tokens), further eligible results over 2000 tokens are condensed even if each is under `threshold_tokens` |
 | `roles.reader.subagents` | `true` | Whether the reader gate also applies to tool results inside subagents (costs stay under role `reader`) |
 | `roles.reader.tools` | `["run_shell", "read_file", "search_files"]` | Eligible result sources. An explicit list replaces the defaults; `[]` selects none. See [tool eligibility](roles-reader.md#tool-eligibility) for supported tools and exclusions. |
+| `roles.reader.max_tokens` | *unset* (inherit) | Reader output budget (v0.8.26); type `*int`, unset = inherit. Precedence: `roles.reader.max_tokens` (when set) > the resolved endpoint `max_tokens` (when > 0) > built-in fallback **8192**. A budget above the model context can 400 — lower it. See [Token budgets (v0.8.26)](roles-reader.md#token-budgets-v0826) |
+| `roles.reader.reasoning` | *unset* (nil) | Reader reasoning/thinking spec (v0.8.26), same shape as `mashura_roles.<name>.reasoning`: `{"effort": "none\|minimal\|low\|medium\|high\|xhigh\|max\|off", "max_tokens": N}`. Nil = provider default, no reasoning field sent. See [Token budgets (v0.8.26)](roles-reader.md#token-budgets-v0826) |
 | `roles.writer` | *unset* (off) | Writer role block; see [roles-writer.md](roles-writer.md). When `roles.writer.model` is set (or via `/model writer <model>`), main orchestrates and delegates all file edits through `write`/`revise`. Unset = off (byte-identical behavior) |
 | `roles.writer.model` | `""` (off) | Writer role model on the active endpoint. Session override: `/model writer <model>` \| `off` |
 | `roles.writer.max_rounds` | `0` (→ `3`) | Total rounds per `write` run (1 `write` + up to `max_rounds - 1` `revise` calls). `0` = default `3`; negative is a load-time error |
 | `roles.writer.max_steps` | `0` (→ `120`) | Max writer agent steps per round. `0` = default `120`; negative is a load-time error |
 | `roles.writer.max_parallel` | `0` (→ `3`) | Concurrent isolated background writer jobs. `0` = default `3`; negative is a load-time error |
 | `roles.writer.direct_edit_max_lines` | `20` | While the writer is on, main may edit_file directly up to this many changed lines per call; larger edits and new files go through `write`. `0` = no direct edits; negative is a load-time error |
+| `roles.writer.max_tokens` | *unset* (inherit) | Writer output budget (v0.8.26); type `*int`, unset = inherit. Precedence: `roles.writer.max_tokens` (when set) > the resolved endpoint `max_tokens` (the view value, with the proxy's own fallback when the endpoint leaves it unset). A budget above the model context can 400 — lower it. See [Token budgets (v0.8.26)](roles-writer.md#token-budgets-v0826) |
+| `roles.writer.reasoning` | *unset* (nil) | Writer reasoning/thinking spec (v0.8.26), same shape as `mashura_roles.<name>.reasoning`: `{"effort": "none\|minimal\|low\|medium\|high\|xhigh\|max\|off", "max_tokens": N}`. Nil = provider default, no reasoning field sent. See [Token budgets (v0.8.26)](roles-writer.md#token-budgets-v0826) |
 | `roles.reader.endpoint` | `""` (main endpoint) | Named endpoint for reader role (key in `endpoints` block) on which reader calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
 | `roles.reader.backend` | `""` | Backend within an ilm-proxy endpoint for reader role calls. `""` = no backend override |
 | `roles.writer.endpoint` | `""` (main endpoint) | Named endpoint for writer role (key in `endpoints` block) on which writer calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
@@ -325,6 +333,7 @@ reference covering every section below.
 | `subagents.budget.reserve` | `0` (→ 8) | Reserve % carved out of every class budget (work budget = hardMax × (class − reserve) / 100); every effective class % must be greater than it; `0` = use built-in default |
 | `stream_idle_timeout_seconds` | `0` (→ 120) | Max seconds between SSE bytes from the backend before the stream is declared stalled and retried; `0` = use built-in default |
 | `bg_shell_timeout_seconds` | `0` (→ 3600) | Watchdog timeout for `notify_on_exit` background shells (async ops); `0` = use built-in default |
+| `shell_timeout_sec` | `10` | Detach threshold in seconds after which a blocking `run_shell` command is auto-backgrounded and returns a "still running as bgN" pointer; unset = 10s (shipped default); an explicit `0` in the file means never auto-background (always blocking); a negative value also never auto-backgrounds; a positive value is its own threshold |
 | `hooks` | — | Lifecycle hooks block (pre_tool, post_tool, session_start, session_end, on_stop) — see [features](features.md#lifecycle-hooks) |
 | `verify` | — | Commands for `/verify` workflow verification (auto-detected from manifests if unset) |
 | `output_mode` | `"debug"` | TUI verbosity: `debug` shows all conversation items; `simple` hides transient diagnostics and the live reasoning body *(env `WAKIL_OUTPUT_MODE`, flag `--output-mode`)* |

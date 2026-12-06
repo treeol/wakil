@@ -41,6 +41,25 @@ func TestRecordOracleCostProviderWins(t *testing.T) {
 	}
 }
 
+func TestRecordOracleCostRecordsCachedTokens(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Costs = proxy.NewCostTracker()
+	app.RecordOracleCostFor("m", counsel.OracleUsage{
+		InputTokens: 1000, OutputTokens: 100, CachedTokens: 600, CacheWriteTokens: 400,
+		ProviderCostUSD: 0.07, HasProviderCost: true,
+	})
+	ct, rows := app.Costs.SnapshotDetail()
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1 (%+v)", len(rows), rows)
+	}
+	if rows[0].CachedTok != 600 || rows[0].CacheWriteTok != 400 {
+		t.Errorf("cached tokens = cached %d cache-write %d, want 600 and 400 (%+v)", rows[0].CachedTok, rows[0].CacheWriteTok, rows[0])
+	}
+	if ct.Mashura != 0.07 || ct.Provider != 0.07 {
+		t.Errorf("oracle cached-token cost = %+v, want mashura 0.07 and provider 0.07", ct)
+	}
+}
+
 // --- Part B5/B6: subagent fold categorised + session save/restore ---
 
 func TestFoldSubagentCostCategorised(t *testing.T) {

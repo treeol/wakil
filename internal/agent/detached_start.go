@@ -115,7 +115,7 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 	a.startDetachedReaper(de, entry, done, startedAt(entry))
 
 	// Wait for completion or the deadline (same shape as the legacy path).
-	deadline := time.Duration(a.Cfg.ShellTimeoutSec) * time.Second
+	deadline := time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
 	select {

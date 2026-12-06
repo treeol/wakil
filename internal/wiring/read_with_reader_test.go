@@ -1,8 +1,8 @@
 package wiring
 
 // Block 3: read_with_reader through the real headless path. Scripted main
-// is asked to read ten files "with the reader, without a subagent": it
-// must make exactly one read_with_reader call, no subagent dispatch, and
+// is asked to read ten files "with the reader, one digest per file up to the per-turn cap":
+// it must make exactly one read_with_reader call, no subagent dispatch, and
 // the digest's spill must resolve via read_raw.
 
 import (
@@ -53,7 +53,11 @@ func TestReadWithReader_TenFilesNoSubagent(t *testing.T) {
 		switch req.Model {
 		case "reader-model":
 			readerCalls++
-			sseWriteFrames(w, []string{contentChunk("f3.txt answer is token-3 (lines 12-13); all ten files have a token-N answer")}, 800, 40, 0, 0.02)
+			if strings.Contains(string(body), "f3.txt") {
+				sseWriteFrames(w, []string{contentChunk("f3.txt answer is token-3 (lines 12-13)")}, 800, 40, 0, 0.02)
+			} else {
+				sseWriteFrames(w, []string{contentChunk("digest (lines 1-2)")}, 800, 40, 0, 0.02)
+			}
 		default:
 			mainReqs = append(mainReqs, req)
 			mainStep++
@@ -79,7 +83,7 @@ func TestReadWithReader_TenFilesNoSubagent(t *testing.T) {
 				}
 				rest := res[start+len("[full content at: "):]
 				ref := rest[:strings.Index(rest, "]")]
-				sseWriteFrames(w, toolCallFrames("m2", "read_raw", fmt.Sprintf(`{"ref":%q,"start_line":12,"end_line":13}`, ref)), 100, 20, 0, 0.05)
+				sseWriteFrames(w, toolCallFrames("m2", "read_raw", fmt.Sprintf(`{"ref":%q,"start_line":2,"end_line":3}`, ref)), 100, 20, 0, 0.05)
 			default:
 				sseWriteFrames(w, []string{contentChunk("f3 holds token-3")}, 100, 10, 0, 0.05)
 			}
@@ -123,8 +127,8 @@ func TestReadWithReader_TenFilesNoSubagent(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("exit=%d; out:\n%s", code, out.String())
 	}
-	if readerCalls != 1 {
-		t.Errorf("reader calls = %d, want exactly 1", readerCalls)
+	if readerCalls != 8 {
+		t.Errorf("reader calls = %d, want exactly 8 (per-target, capped)", readerCalls)
 	}
 	if len(mainReqs) < 3 {
 		t.Fatalf("mainReqs=%d, want >= 3", len(mainReqs))
@@ -181,8 +185,8 @@ func TestReadWithReader_TenFilesNoSubagent(t *testing.T) {
 	if err := json.Unmarshal(rawRes, &res2); err != nil {
 		t.Fatal(err)
 	}
-	if res2.ReaderCalls == nil || *res2.ReaderCalls != 1 {
-		t.Errorf("reader_calls=%v want 1", res2.ReaderCalls)
+	if res2.ReaderCalls == nil || *res2.ReaderCalls != 8 {
+		t.Errorf("reader_calls=%v want 8", res2.ReaderCalls)
 	}
 	if res2.CostByRole[proxy.CostCatReader] <= 0 {
 		t.Errorf("reader cost not attributed: %v", res2.CostByRole)
