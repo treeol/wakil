@@ -8,8 +8,9 @@ import (
 // TestTmpdirUnderSessionHome verifies TMPDIR points at the disk-backed
 // session home (/home/user/tmp) rather than the 4g /tmp tmpfs, that
 // CARGO_TARGET_DIR is deliberately NOT redirected (addendum decision 3 —
-// the bind mount is shared across workspaces), that a user-set TMPDIR
-// wins, and that the /tmp tmpfs flag itself is unchanged.
+// CARGO_TARGET_DIR is deliberately NOT redirected (addendum decision 3 —
+// the bind mount is shared across workspaces), and a host-set TMPDIR is
+// NOT passed through (host paths do not exist inside the container).
 func TestTmpdirUnderSessionHome(t *testing.T) {
 	homeArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000)
 	// Compose the full docker run args the way NewDockerExecutor does, so the
@@ -40,12 +41,16 @@ func TestTmpdirUnderSessionHome(t *testing.T) {
 		t.Errorf("CARGO_TARGET_DIR must not be set\ngot: %s", joined)
 	}
 
-	// A user-set TMPDIR wins over the default (passed through).
-	t.Setenv("TMPDIR", "/custom/user-tmp")
-	userArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000)
-	joinedUser := strings.Join(userArgs, " ")
-	if !strings.Contains(joinedUser, "-e TMPDIR=/custom/user-tmp") {
-		t.Errorf("user-set TMPDIR must win\ngot: %s", joinedUser)
+	// A host-set TMPDIR must NOT leak into the container (host paths
+	// do not exist in-container); the disk-backed path always wins.
+	t.Setenv("TMPDIR", "/run/user/1000/host-only")
+	hostArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000)
+	joined := strings.Join(hostArgs, " ")
+	if strings.Contains(joined, "host-only") {
+		t.Errorf("host TMPDIR must not leak into the container args\ngot: %s", joined)
+	}
+	if !strings.Contains(joined, "-e TMPDIR=/home/user/tmp") {
+		t.Errorf("expected -e TMPDIR=/home/user/tmp\ngot: %s", joined)
 	}
 
 	// The /tmp tmpfs (dockerHardeningArgs) is unchanged behavior.

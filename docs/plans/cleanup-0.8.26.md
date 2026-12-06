@@ -424,30 +424,13 @@ investigate — do not edit the golden to pass.
    not shipped as keyword guessing. No "continue on text" test is written.
 
 2. Shell tasks started without a timeout that run long while doing nothing:
-   apply a default timeout where none is given and send main a notice when
-   it is hit. Verified at intake: `run_shell` blocks with no deadline when
-   `ShellTimeoutSec <= 0` (internal/agent/tool_handlers.go:76-118: the
-   deadline/detach path runs only when `ShellTimeoutSec > 0`). Background
-   tasks (`run_background`) are untouched.
-   Semantics decided: `ShellTimeoutSec` stays a plain int with a NEW opt-out:
-   unset/0 = default 600 seconds (10 minutes); negative = no timeout
-   (explicit opt-out, e.g. `-1`). This preserves the ability to disable the
-   timeout (old behaviour `<= 0` = forever) while making the default
-   bounded. The default applies at the production constructor/startup
-   (`a.Cfg.ShellTimeoutSec` resolved once in the presence of
-   `productionConfig` / startup), NOT at each call site, so test helpers
-   that set `ShellTimeoutSec = 0` expecting blocking behaviour
-   (internal/agent/testhelpers_test.go:210) pin the old behaviour
-   explicitly via the negative/explicit value. At detach: the existing
-   deadline path registers an async op and arms the watchdog + notifyOnExit
-   so main is told (tool_handlers.go:367-419) — the "notice" is the existing
-   async envelope, not new machinery. Headless one-shot mode: on detach the
-   run ends with the detached completion pending (same as today for an
-   explicit ShellTimeoutSec in headless); a test asserts a sleeping
-   run_shell with no timeout detaches at the default (using a tiny default
-   via config) and that the async envelope is delivered; run_background is
-   unchanged. Document the -1 opt-out and the 600s default in
-   docs/configuration.md.
+   ALREADY COVERED by the existing detached-path watchdog (`bgShellTimeout()`
+   in internal/agent/async_ops.go, 1h default). The prior attempt to add a
+   new idle limit (600s default / `-1` opt-out) was reverted and v0.8.25
+   semantics restored: unset → 10s (from `DefaultConfig`), explicit 0 →
+   always blocking, positive → detach threshold. The watchdog is a separate,
+   always-on mechanism that bounds the detached process itself; no new idle
+   limit is shipped. Commit: `fix: restore v0.8.25 shell detach semantics`.
 
 3. Mashūra plan review: when a plan file was reviewed before, send the new
    section or the diff, not the whole file. Investigation

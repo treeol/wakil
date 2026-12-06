@@ -10,22 +10,31 @@ import (
 )
 
 // TestProviderOnlyWire verifies Client.ProviderOnly is serialized as the
-// OpenRouter "provider":{"only":[...]} field, and omitted entirely when unset.
+// OpenRouter "provider":{"only":[...]} field only on an OpenRouter host, and
+// omitted entirely when unset or on a non-OpenRouter host.
 func TestProviderOnlyWire(t *testing.T) {
 	cases := []struct {
 		name         string
 		providerOnly []string
+		openRouter   bool
 		want         string
 		wantAbsent   bool
 	}{
 		{
-			name:         "provider only set",
+			name:         "provider only set on OpenRouter host",
 			providerOnly: []string{"deepseek", "z-ai"},
+			openRouter:   true,
 			want:         `"provider":{"only":["deepseek","z-ai"]}`,
+		},
+		{
+			name:         "provider only set on non-OpenRouter host is omitted",
+			providerOnly: []string{"deepseek", "z-ai"},
+			wantAbsent:   true,
 		},
 		{
 			name:         "provider only unset",
 			providerOnly: nil,
+			openRouter:   true,
 			wantAbsent:   true,
 		},
 	}
@@ -42,11 +51,20 @@ func TestProviderOnlyWire(t *testing.T) {
 			}))
 			defer srv.Close()
 
+			baseURL := srv.URL
+			httpClient := srv.Client()
+			if tc.openRouter {
+				baseURL = "https://openrouter.ai/api"
+				httpClient = &http.Client{Transport: &captureTransport{srvURL: srv.URL, base: http.DefaultTransport}}
+			}
+
 			c := &Client{
-				BaseURL:      srv.URL,
-				Model:        "m",
-				HTTP:         srv.Client(),
-				ProviderOnly: tc.providerOnly,
+				BaseURL:         baseURL,
+				Kind:            KindOpenAI,
+				ConfiguredModel: "m",
+				Model:           "m",
+				HTTP:            httpClient,
+				ProviderOnly:    tc.providerOnly,
 			}
 			msg, err := c.Stream(t.Context(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
 			if err != nil {

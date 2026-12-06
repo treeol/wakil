@@ -194,11 +194,12 @@ for (A). A shipped in 0.8.21.
   {"sandbox": {"hisn": {"tmp_size_mb": 8192}}}
   ```
   The tmpfs counts against the session's memory limit (`limits.memory`),
-  so keep it within the session budget. In Docker mode, `TMPDIR` and
-  `CARGO_TARGET_DIR` now point at a disk-backed dir under the session home
+  so keep it within the session budget. In Docker mode, `TMPDIR` now
+  points at a disk-backed dir under the session home
   (`/home/user/tmp`) instead of the `/tmp` tmpfs (v0.8.26), so Rust builds
-  no longer hit the 4g tmpfs cap there; hisn sessions still use the hisn
-  tmpfs (raise `tmp_size_mb`).
+  no longer hit the 4g tmpfs cap there (`CARGO_TARGET_DIR` is deliberately
+  not redirected — the bind mount is shared across workspaces); hisn
+  sessions still use the hisn tmpfs (raise `tmp_size_mb`).
 - **Unused `wakil-rocm-*` rootfs entries.** After an upgrade, old
   `wakil-rocm-<digest>` entries remain in the hisn rootfs store. They are
   never auto-deleted; to remove them, run `hisn rootfs remove <name>`

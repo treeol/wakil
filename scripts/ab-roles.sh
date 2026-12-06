@@ -876,18 +876,12 @@ write_summary() {
         printf '\n## Ratio\n\n'
         _main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
         _main_pass=$(jq -r '(map(select(.arm=="main"))[0] // {}) | if .n == null or .n == 0 then 0 else (.pass / .n * 100) end' "$out_dir/.ab-groups.json")
-        _main_main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_main == null then 0 else (.cost_main|med) end' "$out_dir/.ab-groups.json")
         _ratio_reader="undefined"; _ratio_writer="undefined"; _ratio_reader_writer="undefined"
         _diff_reader="undefined"; _diff_writer="undefined"; _diff_reader_writer="undefined"
         for _arm in reader writer reader+writer; do
             _arm_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
-            _arm_main_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_main == null then 0 else (.cost_main|med) end' "$out_dir/.ab-groups.json")
             _arm_pass=$(jq -r --arg arm "$_arm" 'map(select(.arm==$arm)) | if length==0 then 0 else (.[0].pass / .[0].n * 100) end' "$out_dir/.ab-groups.json")
             # Ratio is median total cost arm / median total cost main.
-            # The denominator here is the main arm's median total cost
-            # (_main_med); _main_main_med is the main arm's median main
-            # cost, carried for the same loop shape (spec: main cost per
-            # arm is cost_main in .ab-groups.json).
             if awk -v m="$_main_med" 'BEGIN { exit !(m > 0) }'; then
                 _r=$(awk -v m="$_main_med" -v a="$_arm_med" 'BEGIN { printf "%.3f", a / m }')
             else

@@ -2517,6 +2517,13 @@ func (a *App) raterClient() *proxy.Client {
 		fmt.Fprintf(a.Out, Yellow("⚠ prune rater endpoint %q: %v — falling back to main\n"), name, err)
 		return a.Client
 	}
+	// Named rater endpoints use only their own credentials — except when
+	// the named endpoint IS the live main target, which keeps the main
+	// fallback (mirrors the subagent rule and the CHANGELOG).
+	authHeader := config.EndpointCredentialHeader(ep)
+	if a.isMainRoleEndpoint(name, ep) {
+		authHeader = a.Cfg.AuthHeaderFor(ep)
+	}
 	return &proxy.Client{
 		BaseURL:           strings.TrimRight(ep.BaseURL, "/"),
 		Model:             ep.Model,
@@ -2528,13 +2535,14 @@ func (a *App) raterClient() *proxy.Client {
 		MaxTokens:         ep.MaxTokens,
 		CachePrompt:       ep.CachePrompt,
 		ChatID:            a.chatID(),
-		AuthHeader:        config.EndpointCredentialHeader(ep),
+		AuthHeader:        authHeader,
 		NoMemoryWrite:     true,
 		HTTP:              a.Client.HTTP,
 		MaxRequestBytes:   a.Client.MaxRequestBytes,
 		StreamIdleTimeout: a.Client.StreamIdleTimeout,
 		ZDR:               a.EffectiveZDR(),
 		Region:            a.EffectiveRegion(),
+		ProviderOnly:      ep.ProviderOnly,
 		TrustedLocalHosts: a.Cfg.TrustedLocalHosts,
 	}
 }

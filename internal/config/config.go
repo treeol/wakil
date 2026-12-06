@@ -434,11 +434,15 @@ type Config struct {
 	DockerStopTimeoutSec int    `json:"docker_stop_timeout_sec,omitempty"`
 	SSHSigning           string `json:"ssh_signing,omitempty"` // SSH commit signing in the sandbox: "off" (default) | "auto" (detect from host git config) | path to a .pub key
 
-	// ShellTimeoutSec is the soft deadline in seconds after which a blocking
-	// run_shell command is auto-backgrounded. Under the deadline: blocking,
-	// full output, exit code (same as today). Over: returns "still running
-	// as bgN — poll read_process_log". 0 = use default (600s); -1 = never
-	// auto-background (always blocking).
+	// ShellTimeoutSec is the detach threshold in seconds after which a
+	// blocking run_shell command is auto-backgrounded. Under the threshold:
+	// blocking, full output, exit code (same as today). Over: returns "still
+	// running as bgN — poll read_process_log". Unset = 10s (shipped v0.8.25
+	// default); an explicit 0 in the file is normalized to -1 at load time
+	// so it means "never detach, always blocking" exactly as v0.8.25;
+	// negative = never detach; positive = detach threshold in seconds.
+	// Separate from BgShellTimeoutSeconds below, which is the always-on
+	// watchdog on the detached path and independent of this detach threshold.
 	ShellTimeoutSec int `json:"shell_timeout_sec,omitempty"`
 
 	// kvr staging store (sandbox-local ephemeral KV).
@@ -1691,7 +1695,7 @@ func DefaultConfig() Config {
 		DockerPidsLimit:         512,
 		DockerStartTimeoutSec:   120,
 		DockerStopTimeoutSec:    30,
-		ShellTimeoutSec:         0, // 600s default via EffectiveShellTimeoutSec; blocking shell tasks too long get auto-backgrounded with a main notice
+		ShellTimeoutSec:         10, // v0.8.25 shipped default: blocking shell tasks auto-background after 10s; detached path watchdog is separate (BgShellTimeoutSeconds, default 1h)
 		KVRMaxEntries:           100000,
 		KVRSweepIntervalSecs:    30,
 		KVRSnapshotIntervalSecs: 300,
@@ -2169,6 +2173,7 @@ func LoadConfig(argv []string) (Config, error) {
 			var probe struct {
 				OracleEndpoint       string `json:"oracle_endpoint"`
 				OracleTimeoutSeconds *int   `json:"oracle_timeout_seconds"`
+				ShellTimeoutSec      *int   `json:"shell_timeout_sec"`
 				GoogleAPIKey         string `json:"google_api_key"`
 				GoogleCX             string `json:"google_cx"`
 				CorrectionCapture    *bool  `json:"correction_capture"`
@@ -2201,6 +2206,9 @@ func LoadConfig(argv []string) (Config, error) {
 				// means the same via the canonical alias merge below.
 				if probe.OracleTimeoutSeconds != nil && *probe.OracleTimeoutSeconds == 0 {
 					cfg.OracleTimeoutExplicitZero = true
+				}
+				if probe.ShellTimeoutSec != nil && *probe.ShellTimeoutSec == 0 {
+					cfg.ShellTimeoutSec = -1
 				}
 			}
 		}
@@ -4082,17 +4090,20 @@ func validateRolesConfig(cfg *Config) error {
 	return nil
 }
 
-// EffectiveShellTimeoutSec resolves the soft auto-background deadline in
-// seconds: a positive value is itself; 0 (unset) means the 600s default
-// (a task with no given timeout still gets a deadline and, when hit, main
-// gets the "still running as bgN" pointer); -1 means none (always blocking,
-// the old "0" behavior). Negative values below -1 are treated as -1.
+// EffectiveShellTimeoutSec resolves the detach threshold in seconds: a
+// positive value is itself; 0 (unset) resolves to the shipped 10s default
+// (identical to v0.8.25's DefaultConfig 10s detach) — the user-visible
+// "still running as bgN" pointer threshold; -1 means none (always blocking);
+// values below -1 are treated as -1. This threshold is independent of the
+// always-on watchdog on the detached path (BgShellTimeoutSeconds /
+// bgShellTimeout in internal/agent/async_ops.go:671, 1h default, never
+// returns 0), which bounds the detached process itself once detached.
 func (c Config) EffectiveShellTimeoutSec() int {
 	switch {
 	case c.ShellTimeoutSec < 0:
 		return 0
 	case c.ShellTimeoutSec == 0:
-		return 600
+		return 10
 	default:
 		return c.ShellTimeoutSec
 	}
