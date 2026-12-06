@@ -636,7 +636,7 @@ included v0.8.25 work).
 | 1e | A/B "reader returned empty output" same cause | MITIGATED — budget + raw fallback ship; live A/B confirmation pending (Valon's run) | plan Block 1 root cause: 1256 budget + provider-default reasoning; fixed by 1a/1c; provider-default reasoning stays (D1), so a reasoning-heavy model can still exhaust 8192 — the 1c fallback covers that case | same tests; live A/B re-run is Valon's |
 | 2a | `/model writer off` / `/model reader off` | NOT REPRODUCED (command path pinned) | 52dc745a added pin; toggle already worked in v0.8.25 (`commands.go`, `app.go` EffectiveReaderModel) | `internal/wiring/model_off_test.go` (asserts model=="" AND next request tool list has no writer tools) |
 | 2b | named subagents / prune raters no global `api_key` fallback | FIXED | 52dc745a (`subagent.go` named path → own-or-empty header, mirrors roles; addendum decision 1: no hard error) | `internal/agent/credb2_test.go` (global credential VALUE absent from every header, both paths) |
-| 2c | ab-roles.sh summary (rounding, alignment, failed-run reasons, subagent column, cost ratio all arms) | OPEN (O4) — formatter shipped, self-test assertion coverage unverified | 52dc745a + 974e6b02 + 97116794 | `scripts/ab-roles.sh --self-test` (fixture path, no live calls); OPEN item O4 verifies it actually asserts the summary format |
+| 2c | ab-roles.sh summary (rounding, alignment, failed-run reasons, subagent column, cost ratio all arms) | FIXED — O4 verified: --self-test passes and asserts summary content (cost ratio, per-role tokens, exact writer row, failed-run classes/reasons); formatter uses %.1f rounding and per-task subagent column | 52dc745a + 974e6b02 + 97116794 | `scripts/ab-roles.sh --self-test` (fixture path, no live calls); OPEN item O4 verifies it actually asserts the summary format |
 | 3a | repo-map stable path, byte-identical messages[0] across sessions | FIXED | 7a7077e5 + b5f2308d (`repomap.go`, sha256[:16] stable path under toolcache root) | `internal/wiring/cache_stable_test.go`, `internal/agent/repomap_stable_path_test.go` |
 | 3b | `cache_write_tokens` read | FIXED | 7a7077e5 + 974e6b02 (`transport.go` Exec path too) | `internal/proxy` transport fixtures |
 | 3c | Mashūra cache markers + cached-token recording | FIXED | 7a7077e5 (`oracle.go` +90, ≤4 breakpoints, heuristic models only) | `internal/counsel/cache_marker_test.go` |
@@ -650,18 +650,18 @@ included v0.8.25 work).
 | 4e | copy over SSH | DOCUMENTED (pre-existing, deviation D3) | `docs/tui.md` Alt+T / clipboardMode section already in v0.8.25 master; branch CHANGELOG misattributes it to 0.8.26 — OPEN item O3 | — |
 | 5a | main ends turn after naming next step | MOVED TO BACKLOG | backlog line 21; `isIdle` (`idle_wake.go:119`) requires `asyncActive > 0`; no machine-readable trigger; no keyword guessing shipped | — |
 | 5b | shell timeout v0.8.25 semantics | FIXED | c1f10b14: DefaultConfig 10; `EffectiveShellTimeoutSec` 0→10, <0→blocking; LoadConfig probe normalizes explicit file 0→-1; CHANGELOG breaking entries removed; `ShellTimeoutSec = 1` test edits verified as v0.8.25 originals (untouched by branch) | `internal/config/shell_timeout_load_test.go`, `shell_timeout_test.go` |
-| 5c | Mashūra plan review sends section/diff not whole file | OPEN (O2) — backlog entry not yet written; not MOVED until it lands | no prior-review content tracking exists (`mashuraPlanSections` `mashura.go:891` reads whole sections; `workflow.HashPlanSection` is stale-detection only); `mashura__review` already accepts `paths`/`path_ranges`/`commit_range` | — |
+| 5c | Mashūra plan review sends section/diff not whole file | MOVED TO BACKLOG — entry added (this pass) | no prior-review content tracking exists (`mashuraPlanSections` `mashura.go:891` reads whole sections; `workflow.HashPlanSection` is stale-detection only); `mashura__review` already accepts `paths`/`path_ranges`/`commit_range` | — |
 | 6a | TMPDIR disk-backed | PARTIAL — Docker only (D2); hisn keeps tmpfs by design; D2 accepted by review round 1 | c3033734 + b5f2308d: `-e TMPDIR=/home/user/tmp` (`exec.go:403`); hisn sessions keep hisn tmpfs (docs/gpu.md updated); CARGO_TARGET_DIR deliberately NOT redirected (addendum decision 3) | `internal/exec/tmpdir_test.go` |
 | 6b | hipcc/hipconfig + PATH in ROCm image | MOVED TO BACKLOG | reverted b5f2308d (shipped unproven); backlog line 10; Amendment B measured-closure design decision, needs docker build + closure measurement | build gate at close-out (no GPU run) |
 | 6c | 1.33 GB re-download per release | DOCUMENTED (cause by design) | `gpu_image.go` `rocmRootfsName` digest-binds-name (C2-B1 security fix); docs/gpu.md new explanation added by branch; cross-release reuse is a design decision, no code change | — |
 | 6d | old `wakil-rocm-*` removal documented | FIXED | docs/gpu.md cleanup section extended by branch (`hisn rootfs remove`, `docker rmi`, never `ls --prune`, no auto-delete) | docs-only |
 | 6e | tmpdir_test asserts the -e flag only, not container writability | OPEN (O5) | `internal/exec/tmpdir_test.go` checks args, not an actual container run | docker build gate at close-out covers existence; add O5 |
-| 7a | `TestStrugglePathThroughRealStartup` race | OPEN (O1) | backlog line 22 cites the WRONG test (`TestStrugglePathEndToEndAtEveryLevel`); the named test (`internal/wiring/startup_struggle_test.go:229`) untouched by branch, never run -race -count=20 here | failing-test-first if reproduced; stop rule: 20 clean runs + code-read note → NOT REPRODUCED |
-| 7b | `TestIntegrationOpenNetwork` handshake EOF | OPEN (O1) | `internal/sandbox/hisn/integration_test.go:2514`; skips without hisn locally; must run on .213 (Block B host) with -race -count=20; `cdpConnectAttempts` mitigation (`internal/browser/lifecycle.go:203`) already in v0.8.25 | same stop rule |
+| 7a | `TestStrugglePathThroughRealStartup` race | NOT REPRODUCED — -race -count=20 ok 21.350s (local); code-read note in backlog | backlog line 22 cites the WRONG test (`TestStrugglePathEndToEndAtEveryLevel`); the named test (`internal/wiring/startup_struggle_test.go:229`) untouched by branch, never run -race -count=20 here | failing-test-first if reproduced; stop rule: 20 clean runs + code-read note → NOT REPRODUCED |
+| 7b | `TestIntegrationOpenNetwork` handshake EOF | NOT REPRODUCED — -race -count=20 ok 83.315s on .213 (remote rc=0); cdpConnectAttempts mitigation pre-existing | `internal/sandbox/hisn/integration_test.go:2514`; skips without hisn locally; must run on .213 (Block B host) with -race -count=20; `cdpConnectAttempts` mitigation (`internal/browser/lifecycle.go:203`) already in v0.8.25 | same stop rule |
 | 7c | open PRs (#53, #63, Dependabot) | OPEN (post-release) | per plan Block 7.2: assessed after v0.8.26 tag; #63 superseded by this branch's merge of the same content — close at close-out with reason; #53 docs-only | — |
-| A | signing repair | OPEN (Block A below) | 3 of 13 unsigned: e002c631, c3033734, b5f2308d | proof commands below |
-| B | `TestCapturedShapes` | OPEN (Block B below) | local capture ran in the wrong place; evidence below | `WAKIL_HISN_REQUIRE=1 go test ./internal/sandbox/hisn/ -run TestCapturedShapes` |
-| C | writer spec too large | OPEN (Block C below) | main's output limit, not a tool cap; diagnosis below | real headless path, scripted fake backend |
+| A | signing repair | FIXED — new branch fix/0.8.26-cleanup-signed; all 14 commits G; diff vs 97116794 empty before post-A work; SHA map below | 3 of 13 unsigned: e002c631, c3033734, b5f2308d | proof commands below |
+| B | `TestCapturedShapes` | FIXED — .213 capture via remote_test.sh capture: 17 shapes, session-start exit 0; TestCapturedShapes PASS under WAKIL_HISN_REQUIRE=1 | local capture ran in the wrong place; evidence below | `WAKIL_HISN_REQUIRE=1 go test ./internal/sandbox/hisn/ -run TestCapturedShapes` |
+| C | writer spec too large | FIXED — 0d38496b; TokenLimitPartialError + cut-write split prompt; 5 headless tests (naming test failed before fix) | main's output limit, not a tool cap; diagnosis below | real headless path, scripted fake backend |
 
 ### Deviations from the continuation scope (explicit, for review)
 
@@ -738,6 +738,9 @@ Procedure (all on the new branch; old branch untouched):
 6. Final re-proof at close-out: re-run 4(a) and 4(b adjusted: diff vs 97116794 shows only the post-Block-A work) on the final HEAD before tagging — the Block A proof goes stale as B/C/O-items add commits.
 Risk: cherry-pick conflicts are not expected (linear replay verified); if one occurs, stop and report. Signing config verified present this session (commit.gpgsign=true, ssh format, allowedSigners working — local --show-signature reports Good).
 
+Result (2026-12-06): executed as specified. Old→new SHA map (base e33a78a8):
+12c300af→12c300af (via merge), 2d7b276a→2a260e47, ddc2eb74→3c0d990b, 5f64cabb→d1d2a15e, 9b657da3→54c800c5, 52dc745a→8a20dca0, 7a7077e5→5e59d887, e002c631→e8a6a761, c3033734→6c57e2e3, b5f2308d→30db922e, c1f10b14→c033c7b0, 974e6b02→8aae0f19, 97116794→8bcc2eae. Proof: all %G? = G; `git diff 97116794 8bcc2eae` empty; 13/13 subjects identical. Plan commit 8c254193→308eb744; Block C commit 0d38496b on the new branch.
+
 ### Block B — TestCapturedShapes
 
 Local failure explained from evidence, not guessed: `.tmp/hisn-shapes/`
@@ -760,6 +763,8 @@ place/order → fix procedure). Never fabricate the dir, never edit the test.
 Round-1 non-blocking noted for backlog: the capture script should fail
 fast on a session-start error instead of dying with JSONDecodeError at
 line 75.
+
+Result (2026-12-06): `bash scripts/remote_test.sh capture` on .213 → 17 shapes, session-start exit 0 (`wakil-capture-786641 - ready`). `WAKIL_HISN_REQUIRE=1 go test ./internal/sandbox/hisn/ -run TestCapturedShapes -count=1 -v` → PASS. No output-shape change by the branch; the local JSONDecodeError was the wrong-place run. No code fix needed.
 
 ### Block C — writer spec too large (diagnosis)
 
@@ -823,6 +828,8 @@ sentence; (6) second cut → TokenLimitError unchanged.
 Risk: touching the shared recovery path affects every tool, not just
 write — the change must be additive (name the cut calls; keep the
 existing continue instruction for non-write cuts) and golden-pinned.
+
+Result (2026-12-06): diagnosis round ran (3 panelists); BLOCKING gaps folded into the design before coding: !forceFinish guard, pendingCutWrite loop state consumed with pendingContinuation (re-checks forceFinish and writerActive at consumption), neutral not-executed wording (a cut write may have been starved by other output, not its own spec), one-smaller-call-per-response instruction (parallel split calls would hit the same limit), typed error instead of a Message field, exact-name validation. Verified: no `==` comparisons against ErrTokenLimitPartial anywhere; Stream has no intermediate re-wrap layer; the no-text all-cut case still reaches recovery (the integrity check only fires on lost names/invalid args of KEPT calls). Commit 0d38496b: proxy TokenLimitPartialError{CutToolCalls}, agent cutWriteSplitPrompt + cutWriteRecovery + pendingCutWrite. Tests: TestCutWriteRecoveryNamesWrite (failed before fix), MixedTurn, WriterOff, NonWriteByteIdentical, TextOnlyByteIdentical — all PASS; internal/proxy + internal/agent suites green (176s agent wall-clock pre-existing). Accepted limitation (round-2 finding): the one-shot recovery means a second cut still aborts with TokenLimitError; the split instruction minimizes but cannot eliminate that risk — recorded, not redesigned (size rule).
 
 ### Round-1 review disposition (2026-12-06)
 
