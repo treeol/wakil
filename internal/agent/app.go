@@ -2259,7 +2259,8 @@ func (a *App) isOpenRouterRoute(usedBackend string) bool {
 // id, else the OpenRouter registry for an OpenRouter route, else the call is
 // recorded as unpriced: it counts in tokens and calls and in the "unpriced N"
 // figure, never as a silent $0. Every call is recorded, including zero-token
-// calls, so a failed or empty reply still shows up. nil tracker → no-op.
+// calls, so a failed or empty reply still shows up. Cached and cache-write
+// token counts are recorded for display alongside the call. nil tracker → no-op.
 func (a *App) RecordOracleCostFor(model string, u counsel.OracleUsage) {
 	key := model
 	if u.ServedModel != "" {
@@ -2269,7 +2270,7 @@ func (a *App) RecordOracleCostFor(model string, u counsel.OracleUsage) {
 	source := proxy.CostSourceMashuraPrefix + key
 	// Confidence stays exact for every Mashūra call, as before: the token
 	// counts are exact, and "billed" keeps counting these rows.
-	a.Costs.RecordCategorized(source, proxy.CostCatMashura, u.InputTokens, u.OutputTokens, usd, priced, proxy.ConfExact)
+	a.Costs.RecordCategorized(source, proxy.CostCatMashura, u.InputTokens, u.OutputTokens, usd, priced, proxy.ConfExact, config.TokenDetail{CachedTok: u.CachedTokens, CacheWriteTok: u.CacheWriteTokens})
 }
 
 // mashuraCostFor prices one panel call. It returns priced=false when neither a
