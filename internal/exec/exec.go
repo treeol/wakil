@@ -846,10 +846,12 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if hostHome, err := os.UserHomeDir(); err == nil {
 			sandboxHome := filepath.Join(hostHome, ".wakil", "sandbox-home")
 			if os.MkdirAll(sandboxHome, 0o700) == nil {
-				// Disk-backed TMPDIR (sandboxHomeArgs sets TMPDIR=/home/user/tmp);
-				// errors ignored like the sandboxHome MkdirAll above.
-				_ = os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700)
-				args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid())...)
+				// Disk-backed TMPDIR (sandboxHomeArgs sets TMPDIR=/home/user/tmp).
+				// On failure skip the redirect entirely (v0.8.25 behavior)
+				// rather than point TMPDIR at a missing directory.
+				if os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700) == nil {
+					args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid())...)
+				}
 			}
 		}
 	}
