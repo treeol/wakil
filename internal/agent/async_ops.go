@@ -129,6 +129,7 @@ type asyncSubagentResult struct {
 	UsedBackend  string
 	Err          string // error text if the child failed; "" on success
 	Notice       string // harness notice (off-task twice / unsplittable partial); printed at drain on the main goroutine
+	ReaderCalls  int    // reader calls made inside this subagent (Block 5)
 }
 
 // asyncOp tracks one in-flight or terminal async operation.
@@ -1123,6 +1124,7 @@ func (a *App) commitAsyncCost(op *asyncOp) {
 			// safe from the worker like RecordOracleCostFor above. The returned
 			// total is unused here — accounting only.
 			foldSubagentCost(a.Costs, s.CostRows)
+			a.addReaderCalls(s.ReaderCalls)
 		}
 	}
 }
@@ -1548,6 +1550,7 @@ func (a *App) StopAllAsyncOps() {
 		ops = append(ops, o)
 	}
 	a.asyncMu.Unlock()
+	a.stopParallelWriters()
 	if len(ops) == 0 {
 		return
 	}

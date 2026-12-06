@@ -40,6 +40,12 @@ type InfoSnapshot struct {
 	// WriterModel is the effective writer-role model; empty means the writer
 	// is off. The status line renders a "writer:<model>" segment.
 	WriterModel string
+	// ReaderEndpoint / WriterEndpoint are the effective role endpoint
+	// names ("" = main endpoint); the status line renders
+	// "reader:<endpoint>:<model>" when set.
+	ReaderEndpoint string
+	WriterEndpoint string
+	RunningWriters []string // Active job IDs and their reserved files.
 
 	// Prompt / config bits the panel displays.
 	PromptNote  string   // agent prompt note (file the system prompt came from)

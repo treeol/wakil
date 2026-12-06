@@ -20,6 +20,8 @@ import (
 
 // BackendOptions configures NewBackendExecutor.
 type BackendOptions struct {
+	// PrivateWorkspace creates an independent, already bound executor.
+	PrivateWorkspace func(context.Context, string, string) (Executor, error)
 	// Label names the backend in Describe ("hisn").
 	Label string
 	// GrantableRW are the prefixes under which rw grants outside the workspace
@@ -101,6 +103,13 @@ func NewBackendExecutor(b sandbox.Backend, opts BackendOptions) *BackendExecutor
 		},
 		root: b.AgentRoot(),
 	}
+}
+
+func (e *BackendExecutor) NewPrivateWorkspace(ctx context.Context, dir, id string) (Executor, error) {
+	if e.child || e.opts.PrivateWorkspace == nil {
+		return nil, errors.New("executor does not support independent writer sandboxes")
+	}
+	return e.opts.PrivateWorkspace(ctx, dir, id)
 }
 
 // ---- lifecycle ----

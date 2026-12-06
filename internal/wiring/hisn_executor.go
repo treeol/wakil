@@ -2,6 +2,7 @@ package wiring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	osexec "os/exec"
@@ -159,6 +160,7 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	h := cfg.Sandbox.Hisn
 	be := exec.NewBackendExecutor(b, exec.BackendOptions{
 		Label:              "hisn",
+		PrivateWorkspace:   privateHisnWorkspaceForParent(opts, b.NetworkMode),
 		GrantableRW:        h.GrantableRW,
 		SigningEnforced:    signingKey != "",
 		SigningKey:         signingKey,
@@ -184,6 +186,39 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 		return exec.WrapDetachedExecer(be, b), nil
 	}
 	return be, nil
+}
+
+// privateHisnWorkspaceForParent creates a fresh sandbox with no inherited
+// mounts, services or credentials. Refuse restrictions we cannot preserve.
+func privateHisnWorkspaceForParent(opts hisn.Options, networkMode func() string) func(context.Context, string, string) (exec.Executor, error) {
+	return func(ctx context.Context, workspace, id string) (exec.Executor, error) {
+		switch {
+		case opts.SigningKey != "":
+			return nil, fmt.Errorf("background writer sandbox cannot preserve signing enforcement")
+		case opts.Surface.Profile != "":
+			return nil, fmt.Errorf("background writer sandbox cannot preserve a named profile")
+		case len(opts.Surface.Mask) != 0:
+			// A workspace-relative mask would also need to keep masked bytes
+			// out of the host-side checkout copy, not just the child mount.
+			return nil, fmt.Errorf("background writer sandbox cannot preserve masked paths")
+		}
+		state := filepath.Join(filepath.Dir(workspace), "sandbox-state")
+		b, err := hisn.Open(ctx, hisn.Options{
+			Binary: opts.Binary, MinVersion: opts.MinVersion, Network: networkMode(), HostCwd: workspace,
+			StateDir: state, HomeRoot: filepath.Join(filepath.Dir(workspace), "sandbox-home"),
+			Home: hisn.HomeTmpfs, SkipReconcile: true,
+			Rootfs: opts.Rootfs, TmpSizeMB: opts.TmpSizeMB, ShmSizeMB: opts.ShmSizeMB,
+			Surface: hisn.Surface{Rootfs: opts.Surface.Rootfs, Limits: opts.Surface.Limits},
+		})
+		if err != nil {
+			return nil, err
+		}
+		e := exec.NewBackendExecutor(b, exec.BackendOptions{Label: "hisn"})
+		if err := e.BindChat(ctx, id); err != nil {
+			return nil, errors.Join(err, e.Close())
+		}
+		return e, nil
+	}
 }
 
 // hisnStateDir is Wakil's per-user state root (same resolution as the other

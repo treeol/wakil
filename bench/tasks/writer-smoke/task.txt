@@ -1,0 +1,1 @@
+Implement package stats in the root of this Go module. Put Sum([]int) int in sum.go and Mean([]int) float64 in mean.go. Mean must use Sum and return zero for empty input. Add tests in stats_test.go, including a fractional mean and empty input. Run go test ./... before finishing. Use the writer if available.

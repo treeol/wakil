@@ -110,6 +110,9 @@ type SubagentSummary struct {
 	// Notice is the user-visible one-liner the CALLER prints on the main
 	// goroutine (workers never write a.Out).
 	Notice string `json:"-"`
+	// ReaderCalls counts reader calls made inside this subagent (Block
+	// 5); folded into the parent's reader counter at the join point.
+	ReaderCalls int `json:"-"`
 	// RemainingScope is what the child says is still unexamined (its own
 	// words), or the raw tail of an unparseable forced final turn. Capped at
 	// subagentRemainingScopeCap bytes.
@@ -1508,6 +1511,21 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 	cfg.Costs = a.Cfg.Costs
 	cfg.ExternalBackends = a.Cfg.ExternalBackends
 
+	// Block 5: the reader gate also applies inside subagents by default.
+	// Copy the reader block (writer stays cleared on the fresh config);
+	// session overrides win so a /model reader change reaches children.
+	if a.Cfg.EffectiveReaderSubagents() && a.EffectiveReaderModel() != "" {
+		cfg.Roles.Reader = a.Cfg.Roles.Reader
+		cfg.Roles.Reader.Model = a.EffectiveReaderModel()
+		if ep := a.EffectiveReaderEndpoint(); ep != "" {
+			cfg.Roles.Reader.Endpoint = ep
+			cfg.Endpoints = a.Cfg.Endpoints // Immutable after startup.
+		}
+		if be := a.EffectiveReaderBackend(); be != "" {
+			cfg.Roles.Reader.Backend = be
+		}
+	}
+
 	if progressOut == nil {
 		progressOut = io.Discard
 	}
@@ -1744,6 +1762,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 	if err != nil {
 		_, costRows := sub.Costs.Snapshot()
 		errSummary := SubagentSummary{
+			ReaderCalls: sub.ReaderCallCount(),
 			Objective:   task,
 			Status:      "incomplete",
 			StopReason:  "error",
@@ -1889,6 +1908,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 	}
 	applyResult(&summary, files, class)
 
+	summary.ReaderCalls = sub.ReaderCallCount()
 	// Snapshot AFTER the retry Send (if any) so a retry's RecordInferenceCost
 	// call is included — the child's Costs tracker accumulates across both
 	// Send calls in this function, and this is the single point the caller's

@@ -227,6 +227,37 @@ func ShellCmdFromDetail(detail string) string {
 // response message. All messages are returned as Cmds — never via EventSink —
 // because this function is called from within Update, and calling Send from
 // inside the event loop risks a deadlock.
+// splitRoleEndpointModel splits "<endpoint>:<model>" only when the prefix
+// before the first colon is a configured endpoint name; otherwise the whole
+// string is the model (model ids may contain colons, e.g. qwen2.5-coder:32b).
+func splitRoleEndpointModel(cfg config.Config, s string) (string, string) {
+	if i := strings.Index(s, ":"); i > 0 {
+		if _, ok := cfg.Endpoints[s[:i]]; ok {
+			return s[:i], s[i+1:]
+		}
+	}
+	return "", s
+}
+
+// rolePriceNote returns " (unpriced)" when the role's endpoint is a local
+// openai-kind endpoint with no configured inference price.
+func rolePriceNote(a *App, endpoint string) string {
+	kind := ""
+	if endpoint != "" {
+		if ep, err := a.Cfg.NormalizeEndpoint(endpoint); err == nil {
+			kind = ep.Kind
+		}
+	} else {
+		kind = a.Cfg.ActiveEndpoint().Kind
+	}
+	if kind == config.EndpointKindOpenAI {
+		if _, priced := a.Cfg.Costs.InferenceCost(1000); !priced {
+			return " (unpriced)"
+		}
+	}
+	return ""
+}
+
 func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 	line = strings.TrimSpace(line)
 	if !strings.HasPrefix(line, "/") {
@@ -923,19 +954,38 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					// carries the cleared override so off survives a
 					// restart (RepoState restore applies ReaderDisabled).
 					app.SetReaderModelOverride("")
+					app.SetReaderEndpointOverride("", "")
 					app.SetReaderDisabled(true)
 					app.saveRepoState(func(s *RepoState) {
 						s.ReaderModel = ""
+						s.ReaderEndpoint = ""
 						s.ReaderDisabled = true
 					})
 					return true, false, note("reader: off")
 				}
-				app.SetReaderModelOverride(name)
+				ep, model := splitRoleEndpointModel(app.Cfg, name)
+				if model == "" {
+					return true, false, note("reader: model required")
+				}
+				if ep != "" {
+					if _, err := app.Cfg.NormalizeEndpoint(ep); err != nil {
+						return true, false, note(fmt.Sprintf("reader endpoint %q: %v \u2014 not set", ep, err))
+					}
+					app.SetReaderEndpointOverride(ep, app.EffectiveReaderBackend())
+				}
+				app.SetReaderModelOverride(model)
 				app.saveRepoState(func(s *RepoState) {
-					s.ReaderModel = name
+					s.ReaderModel = model
+					if ep != "" {
+						s.ReaderEndpoint = ep
+					}
 					s.ReaderDisabled = false
 				})
-				return true, false, note("reader: set to " + name)
+				disp := model
+				if ep != "" {
+					disp = ep + ":" + model
+				}
+				return true, false, note("reader: set to " + disp)
 			}
 			cur := app.EffectiveReaderModel()
 			if cur == "" {
@@ -951,21 +1001,40 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				name := fields[2]
 				if name == "off" {
 					app.SetWriterModelOverride("")
+					app.SetWriterEndpointOverride("", "")
 					app.SetWriterDisabled(true)
 					app.resetWriterRun()
 					app.saveRepoState(func(s *RepoState) {
 						s.WriterModel = ""
+						s.WriterEndpoint = ""
 						s.WriterDisabled = true
 					})
 					return true, false, note("writer: off")
 				}
-				app.SetWriterModelOverride(name)
+				ep, model := splitRoleEndpointModel(app.Cfg, name)
+				if model == "" {
+					return true, false, note("writer: model required")
+				}
+				if ep != "" {
+					if _, err := app.Cfg.NormalizeEndpoint(ep); err != nil {
+						return true, false, note(fmt.Sprintf("writer endpoint %q: %v \u2014 not set", ep, err))
+					}
+					app.SetWriterEndpointOverride(ep, app.EffectiveWriterBackend())
+				}
+				app.SetWriterModelOverride(model)
 				app.resetWriterRun()
 				app.saveRepoState(func(s *RepoState) {
-					s.WriterModel = name
+					s.WriterModel = model
+					if ep != "" {
+						s.WriterEndpoint = ep
+					}
 					s.WriterDisabled = false
 				})
-				return true, false, note("writer: set to " + name)
+				disp := model
+				if ep != "" {
+					disp = ep + ":" + model
+				}
+				return true, false, note("writer: set to " + disp)
 			}
 			cur := app.EffectiveWriterModel()
 			if cur == "" {
@@ -1012,10 +1081,20 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		reader := app.EffectiveReaderModel()
 		if reader == "" {
 			reader = "off"
+		} else {
+			if ep := app.EffectiveReaderEndpoint(); ep != "" {
+				reader = ep + ":" + reader
+			}
+			reader += rolePriceNote(app, app.EffectiveReaderEndpoint())
 		}
 		writer := app.EffectiveWriterModel()
 		if writer == "" {
 			writer = "off"
+		} else {
+			if ep := app.EffectiveWriterEndpoint(); ep != "" {
+				writer = ep + ":" + writer
+			}
+			writer += rolePriceNote(app, app.EffectiveWriterEndpoint())
 		}
 		return true, false, note("model: " + cur + "\nreader: " + reader + "\nwriter: " + writer)
 

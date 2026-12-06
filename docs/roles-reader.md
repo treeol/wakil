@@ -157,12 +157,26 @@ shape is stable for the writer release. Plain `/model` lists
 
 ## Intended cost control
 
-The A/B harness (`scripts/ab-roles.sh`, this release) measures the reader
-against main over `bench/tasks/` — that data is the real verdict on
-whether the reader saves money. The intended production reader model is
-the cheapest one that keeps pass rates flat; the writer role is the
-follow-up that cuts the other direction (write via a cheap model, review
-via the strong one).
+The A/B harness (`scripts/ab-roles.sh`) compares `main`, `reader`, `writer`,
+and `reader+writer` over `bench/tasks/`. All four arms run by default;
+`--arm` selects one for a non-smoke run. `--reader-model` and `--writer-model`
+override the configured role models, and `--reader-endpoint` and
+`--writer-endpoint` select named endpoints for those roles. Main uses the
+configured default endpoint; `--main-model` can override its model.
+
+A role endpoint that names a distinct endpoint (not the configured
+default endpoint) requires egress consent in headless mode: Wakil's
+`wakil run` declines that run without `--allow-external`. The harness
+mirrors that gate at preflight, on the effective (per-arm, generated)
+role endpoints. This includes configured readers/writers, the
+`--reader-endpoint`/`--writer-endpoint` overrides, and `--smoke` runs.
+A selected arm whose effective roles use such an endpoint fails
+preflight before any model work unless the user explicitly opts in with
+`--allow-external`. An empty role endpoint, or one equal to the default
+endpoint, is the main target and needs no opt-in. The harness never
+adds `--allow-external` on its own; with the opt-in it forwards the flag
+verbatim to `wakil run` for every run, and without it the flag is never
+passed.
 
 A/B runs require `hisn` on `PATH`. Each run gets a fresh workspace and Wakil's
 stock hisn profile, with signing off and without the user's sandbox overrides.
@@ -174,21 +188,28 @@ check runner. A setup failure stops the harness before model launch; a check
 that cannot run is a harness error, not a failed model answer. `--self-test`
 runs the real smoke fixture setup and check with a fake Wakil binary.
 
-`--smoke` runs both arms on two tasks: `reader-smoke` (`run_shell`) and
-`reader-file-smoke` (`read_file`). Both request `read_raw` after a digest.
+`--smoke` runs all four arms on `reader-smoke` (`run_shell`),
+`reader-file-smoke` (`read_file`), and `writer-smoke` (a multi-file Go package).
+Both reader tasks request `read_raw` after a digest. The writer smoke must
+pass its check and record a writer call in each writer-enabled arm.
 The harness sizes both fixtures against the configured threshold and fails
 with `reader never fired` if either task has no recorded reader call. By
 default it queries the selected Wakil binary's `config reader-threshold`;
 `--reader-threshold` explicitly overrides that value.
 `runs.jsonl` includes the per-run `roles` settings (not the endpoint config)
 and a short `fail_reason` for unsuccessful runs. The judge's output is retained
-in `logs/<task>-<arm>-<repeat>.check.log`. The summary shows subagent cost
+in `logs/<task>-<arm>-<repeat>.check.log`. Rows include writer calls, revisions,
+successful main `edit_file` calls made with the writer on (`direct_edits`), and
+admitted background writer jobs. The summary shows writer and subagent costs
 separately and displays USD costs to four decimal places.
 
-The active endpoint's `auth_header`, if set, stays in the private per-run
-config. Otherwise the harness passes its `api_key_env` variable (or the legacy
-`WAKIL_API_KEY` / `ILM_API_KEY` pair if no variable is named). It looks first in
+The selected endpoints' `auth_header` values, if set, stay in the private
+per-run config. Otherwise the harness passes their `api_key_env` variables
+(or the legacy `WAKIL_API_KEY` / `ILM_API_KEY` pair for main if it has no named
+variable). It looks first in
 the exported environment, then in `.env` beside the source config, then in
 `.env` in the directory where you invoked the harness. The harness reads only
 literal assignments for those variables: it does not source the file or expand
-shell syntax. Unrelated variables are not forwarded.
+shell syntax. Unrelated variables are not forwarded. When a global main
+credential is present, the harness refuses to launch if a distinct role
+endpoint would fall back to it.

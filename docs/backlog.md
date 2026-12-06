@@ -5,6 +5,16 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.25
+
+- Reader: empty output fell back to the raw result in 2 of 4 reported live smoke calls; investigate why those calls returned no output.
+- Writer: a live `/model writer off` reportedly left main without direct write/edit tools; four scripted cases pass and the live issue has not been reproduced. `docs/plans/roles-followups-handover.md:71`.
+- A/B summary: round numbers consistently, don't flag “reader never fired” on writer-only tasks, and show comparable cost ratios for all role arms. `scripts/ab-roles.sh` received no external review for v0.8.25.
+- Deferred — Block 7: measure the fixed base context per request and identify potential reductions. `docs/plans/roles-followups.md:129`.
+- Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub; Wakil has no commit path outside hisn; workaround not possible, cause still open. `docs/plans/roles-followups.md:132`.
+
+- Security (present in released versions): named subagent endpoints and named context-prune raters still use `AuthHeaderFor`, which can send the global `api_key` to a different host when the endpoint lacks its own credential (`internal/agent/subagent.go:1122`, `internal/agent/prune.go:2530`, `internal/config/config.go:2936`). Resolve these separately. Mashūra's non-active OpenRouter endpoints already use endpoint-only credentials; only an active OpenRouter endpoint can use the main fallback (`ResolveOpenRouterCredential`).
+
 ## 0.8.24
 
 - Cost: report the fixed base context per request in tokens (system prompt + tool definitions) in `runs.jsonl`/`summary.md`. Measured on the 2026-12-05 rubin smoke the per-request floor dominates: both arms spend ~$0.06 for ~95–117k input tokens because every request resends the base context (reader does not reduce it; it only replaces the tool-result payload). Per-role cached/uncached input tokens (a170689e) let the next check show what the reader really saves in money. Also worth measuring: base context is resent per request — caching policy per provider determines how much of the bill is avoidable.

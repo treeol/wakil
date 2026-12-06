@@ -105,7 +105,10 @@ type App struct {
 	// saveMu → stateMu → convMu. Only acquired in SaveSession (no deadlock).
 	saveMu  sync.Mutex
 	Confirm Confirmer
-	Out     io.Writer // assistant text + status sink
+	// ConfirmBackgroundWriter is a noninteractive decision function supplied
+	// by the session adapter. It must not prompt or consult Confirm.
+	ConfirmBackgroundWriter Confirmer
+	Out                     io.Writer // assistant text + status sink
 
 	// saveFailedWarned deduplicates SaveSession's failure warning: persistence
 	// is best-effort (a write failure must never interrupt a turn), but a
@@ -178,6 +181,10 @@ type App struct {
 	// IsSubagent marks dispatch_subagent child Apps. Distinct from ToolCache,
 	// which exists for deduplication and is not a reliable presence signal.
 	IsSubagent bool
+
+	// toolIterations counts completed tool-loop iterations in the current
+	// streamTurn run (writer steps used). Set at each loop top as iter+1.
+	toolIterations int
 
 	// AgentPrefix is the staging key prefix for this agent ("main" or "sub-<id>").
 	// The staging tool layer unconditionally prepends this to the agent-supplied
@@ -625,6 +632,22 @@ type App struct {
 	// non-empty it wins over Cfg.Roles.Reader.Model. Empty = config value.
 	ReaderModelOverride string
 
+	// ReaderEndpointOverride / ReaderBackendOverride are the session-scoped
+	// reader endpoint/backend overrides (Block 2 wiring). When non-empty
+	// each wins over the corresponding roles.reader config value.
+	ReaderEndpointOverride string
+	ReaderBackendOverride  string
+
+	// WriterEndpointOverride / WriterBackendOverride mirror the reader
+	// overrides for the writer role.
+	WriterEndpointOverride string
+	WriterBackendOverride  string
+
+	// readerConsentDeclined latches a declined external-backend consent
+	// prompt for the reader so it is not re-prompted every call. Guarded
+	// by stateMu; cleared by SetReaderEndpointOverride.
+	readerConsentDeclined bool
+
 	// ReaderDisabled is the session-scoped reader kill switch set by
 	// /model reader off. It wins over both the override and the config
 	// until /model reader <model> re-enables. Persisted in RepoState.
@@ -653,13 +676,16 @@ type App struct {
 	// activeWriter pointer + writerEpoch counter so UI commands (/model writer
 	// off, /new, /resume) never block waiting for a long round and an in-flight
 	// round cannot resurrect a cleared session.
-	writerCalls     int
-	writerRevisions int
-	writerMu        sync.Mutex
-	writerStateMu   sync.Mutex
-	writerEpoch     uint64
-	activeWriter    *writerRun
-	writerTabSetter func(string)
+	backgroundWriterJobs int
+	writerCalls          int
+	writerRevisions      int
+	directEdits          int
+	writerMu             sync.Mutex
+	writerStateMu        sync.Mutex
+	writerEpoch          uint64
+	activeWriter         *writerRun
+	writerTabSetter      func(string)
+	parallelWriters      parallelWriterState
 
 	// Reader role counters (Block 2 surfaces). All guarded by stateMu and
 	// surfaced in headless ResultJSON. readerFallbackStreak drives the
@@ -674,6 +700,9 @@ type App struct {
 	readerDigestBytes    int64
 	readRawCalls         int
 	readerCallsThisTurn  int
+	// readerTurnRawTokens accumulates estimated tokens of eligible raw
+	// tool results this turn (Block 5 turn threshold).
+	readerTurnRawTokens int64
 	// readerDecision records the gate outcome of the last eligibility
 	// check ("fired" or the rejection reason: "subagent", "disabled",
 	// "no_model", "per_turn_cap", "budget", "tool_not_enabled",
@@ -1838,7 +1867,7 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 	// would otherwise fall to the legacy local-compute aggregate. Detect the
 	// endpoint host and treat it as the external "openrouter" backend so it
 	// prices as external inference (real provider tokens × real provider rate).
-	directOR := usedBackend == "" && isOpenRouterHost(a.Cfg.ActiveEndpoint().BaseURL)
+	directOR := usedBackend == "" && isOpenRouterHost(client.BaseURL)
 	if directOR {
 		usedBackend = "openrouter"
 		isExternal = true
@@ -2083,12 +2112,87 @@ func (a *App) SetWriterDisabled(off bool) {
 	a.stateMu.Unlock()
 }
 
+// EffectiveReaderEndpoint returns the reader's endpoint: the session
+// override if set, else roles.reader.endpoint from config, else "" (inherit).
+func (a *App) EffectiveReaderEndpoint() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.ReaderEndpointOverride != "" {
+		return a.ReaderEndpointOverride
+	}
+	return a.Cfg.EffectiveReaderEndpoint()
+}
+
+// EffectiveReaderBackend returns the reader's backend: the session override
+// if set, else roles.reader.backend from config, else "".
+func (a *App) EffectiveReaderBackend() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.ReaderBackendOverride != "" {
+		return a.ReaderBackendOverride
+	}
+	return a.Cfg.EffectiveReaderBackend()
+}
+
+// EffectiveWriterEndpoint returns the writer's endpoint: the session
+// override if set, else roles.writer.endpoint from config, else "" (inherit).
+func (a *App) EffectiveWriterEndpoint() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.WriterEndpointOverride != "" {
+		return a.WriterEndpointOverride
+	}
+	return a.Cfg.EffectiveWriterEndpoint()
+}
+
+// EffectiveWriterBackend returns the writer's backend: the session override
+// if set, else roles.writer.backend from config, else "".
+func (a *App) EffectiveWriterBackend() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.WriterBackendOverride != "" {
+		return a.WriterBackendOverride
+	}
+	return a.Cfg.EffectiveWriterBackend()
+}
+
+// SetReaderEndpointOverride sets the session reader endpoint/backend
+// overrides and resets the breaker latch, failure streak, and any latched
+// consent decline (a fresh endpoint starts clean). It does not clear
+// ReaderDisabled.
+func (a *App) SetReaderEndpointOverride(endpoint, backend string) {
+	a.stateMu.Lock()
+	a.ReaderEndpointOverride = endpoint
+	a.ReaderBackendOverride = backend
+	a.readerLatched = false
+	a.readerFallbackStreak = 0
+	a.readerConsentDeclined = false
+	a.stateMu.Unlock()
+}
+
+// SetWriterEndpointOverride sets the session writer endpoint/backend
+// overrides and clears the writer disabled flag.
+func (a *App) SetWriterEndpointOverride(endpoint, backend string) {
+	a.stateMu.Lock()
+	a.WriterEndpointOverride = endpoint
+	a.WriterBackendOverride = backend
+	a.WriterDisabled = false
+	a.stateMu.Unlock()
+}
+
 // WriterCallCounts returns the session's cumulative write and revise call
 // counts (both 0 when the writer never fired).
 func (a *App) WriterCallCounts() (calls, revisions int) {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
 	return a.writerCalls, a.writerRevisions
+}
+
+// DirectEditCount returns main's successful edit_file calls made with the writer active.
+func (a *App) DirectEditCount() int {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return a.directEdits
 }
 
 // externalInferenceCost resolves the cost of one external-inference call with
@@ -2688,7 +2792,7 @@ func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res tool
 	// check_pending serves async results — most often full mashūra
 	// answers — so it shares the mashūra exemption; capping it would defeat the
 	// "retrieve the full result on demand" contract.
-	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
+	if wtools.IsMashuraTool(toolName) || wtools.IsSubagentResult(toolName) || isWriterResultTool(toolName) || toolName == "read_with_reader" || toolName == "check_pending" || toolName == "wait_for_completion" || toolName == "collapse_context" || toolName == "load_module" {
 		return result
 	}
 	if a.Cfg.TurnToolBudget > 0 && turnToolBytesSoFar >= a.Cfg.TurnToolBudget {
@@ -2715,7 +2819,17 @@ func (a *App) capToolCallResult(ctx context.Context, tc proxy.ToolCall, res tool
 	// session state; when it returns false we fall through to the exact
 	// CapToolResult call below — byte-identical to pre-0.8.24. The reader
 	// never blocks the turn beyond its timeout and never fails it.
-	if a.readerEligibleCall(tc, res) {
+	// The result that crosses the turn threshold counts toward it but does
+	// not trigger it. Only subsequent eligible results use the lower limit.
+	eligible := a.readerEligibleCall(tc, res)
+	if a.EffectiveReaderModel() != "" && res.ok && a.Cfg.Roles.Reader.ReaderToolEnabled(toolName) &&
+		len(result) <= readerMaxInputChars && !readerFailureShape(result) &&
+		!readerSensitiveContent.MatchString(result) && traceScrubber.Scrub(result) == result {
+		a.stateMu.Lock()
+		a.readerTurnRawTokens += proxy.ApproxTokens(len(result))
+		a.stateMu.Unlock()
+	}
+	if eligible {
 		if text, ok := a.tryReader(ctx, tc, res); ok {
 			return text
 		}
@@ -3749,6 +3863,15 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	tc = tc2
 	name := tc.Function.Name
 
+	if paths, mutation := writerManagedMutation(name, tc.Function.Arguments); mutation {
+		s := &a.parallelWriters
+		s.mutation.Lock()
+		defer s.mutation.Unlock()
+		if msg := a.writerMutationConflict(ctx, paths); msg != "" {
+			return errResult(msg)
+		}
+	}
+
 	// Hard dispatch allowlist (e.g. writer child): reject any tool not
 	// explicitly allowed even if the model hallucinates its name.
 	if a.AllowedTools != nil && !a.AllowedTools[name] {
@@ -3758,7 +3881,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	// Writer role active on main: block direct file-writing tools (including
 	// via call_tool / edit-extras / apply_skill_template) and direct main to
 	// write/revise instead.
-	if a.writerActive() && mainHiddenWhenWriterOn[name] {
+	if a.writerActive() && mainHiddenWhenWriterOn[name] &&
+		!(name == "edit_file" && a.Cfg.EffectiveWriterDirectEditMaxLines() > 0) {
 		return errResult(fmt.Sprintf("ERROR: %s is disabled while the writer role is active — use write(spec, files, checks) or revise(notes)", name))
 	}
 
@@ -3792,6 +3916,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleReadFile(ctx, tc))
 	case "read_raw":
 		return stringToToolResult(a.handleReadRaw(tc))
+	case "read_with_reader":
+		return stringToToolResult(a.handleReadWithReader(ctx, tc))
 	case "write":
 		return stringToToolResult(a.handleWrite(ctx, tc))
 	case "revise":
@@ -4251,6 +4377,24 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if count > 1 && !args.ReplaceAll {
 		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
 	}
+	// Direct-edit gate (Block 4): while the writer role is on, main may
+	// edit directly only up to direct_edit_max_lines changed lines per
+	// call; larger edits go through write.
+	writerActive := a.writerActive()
+	if writerActive {
+		limit := a.Cfg.EffectiveWriterDirectEditMaxLines()
+		if limit <= 0 {
+			return "ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks)"
+		}
+		changed := editChangedLines(args.OldString, args.NewString)
+		if args.ReplaceAll {
+			changed *= count
+		}
+		if changed > limit {
+			return fmt.Sprintf("ERROR: edit changes %d lines, over the direct-edit limit of %d (roles.writer.direct_edit_max_lines) — use write(spec, files, checks) for larger edits", changed, limit)
+		}
+	}
+
 	var updated string
 	if args.ReplaceAll {
 		updated = strings.ReplaceAll(cur, args.OldString, args.NewString)
@@ -4274,6 +4418,11 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		a.LSP.NotifyChange(ctx, canonical)
 	}
 	a.recordFileChanged(canonical)
+	if writerActive {
+		a.stateMu.Lock()
+		a.directEdits++
+		a.stateMu.Unlock()
+	}
 	n := 1
 	if args.ReplaceAll {
 		n = count

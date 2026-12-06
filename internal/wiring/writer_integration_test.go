@@ -22,9 +22,10 @@ import (
 
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/core"
+	"github.com/treeol/wakil/internal/core/sessionhost"
 	wexec "github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
-	wtools "github.com/treeol/wakil/internal/tools"
 )
 
 type capturedReq struct {
@@ -169,6 +170,7 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 		defer mu.Unlock()
 		switch req.Model {
 		case "writer-model":
+			checkRoleHeaders(t, "write/revise", []roleHeaderCapture{captureRoleHeaders(r.Header)}, "Bearer fixture-writer")
 			writerReqs = append(writerReqs, req)
 			writerStep++
 			switch writerStep {
@@ -210,13 +212,18 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 	defer srv.Close()
 
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.APIKey = "fixture-global"
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{"writer-ep": {
+		Kind: config.EndpointKindOpenAI, BaseURL: strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), Model: "writer-model", AuthHeader: "Bearer fixture-writer",
+	}}
+	app.Cfg.Roles.Writer.Endpoint = "writer-ep"
 	// Also enable the reader with a tiny threshold to prove write/revise bypass the reader.
 	app.Cfg.Roles.Reader.Model = "reader-model"
 	app.Cfg.Roles.Reader.ThresholdTokens = 10
 
 	resultPath := filepath.Join(t.TempDir(), "result.json")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "Update hello.txt", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	code := RunHeadlessApp(context.Background(), app, "Update hello.txt", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("RunHeadlessApp exit=%d, want ExitOK; out:\n%s", code, out.String())
 	}
@@ -226,7 +233,7 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 		t.Fatalf("expected >= 3 main requests, got %d", len(mainReqs))
 	}
 	mainTools := mainReqs[0].toolNames()
-	for _, forbidden := range []string{"write_file", "edit_file", "write_binary_file", "delete_file", "move_file", "apply_skill_template"} {
+	for _, forbidden := range []string{"write_file", "write_binary_file", "delete_file", "move_file", "apply_skill_template"} {
 		if mainTools[forbidden] {
 			t.Errorf("main tool list must NOT include %q when writer is on", forbidden)
 		}
@@ -234,9 +241,16 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 	if !mainTools["write"] || !mainTools["revise"] {
 		t.Errorf("main tool list must include write and revise; got %v", mainTools)
 	}
+	// Block 4: at the default direct_edit_max_lines (20), edit_file stays.
+	if !mainTools["edit_file"] {
+		t.Errorf("main tool list must include edit_file at the default direct-edit limit; got %v", mainTools)
+	}
 
 	// 2. First write return reached main RAW with diff, outside-listed-files notice, and raw failing check output.
 	writeRet := lastToolResultText(mainReqs[1])
+	if strings.Contains(writeRet, "queued as op-") || app.BackgroundWriterJobs() != 0 {
+		t.Errorf("write without background must run synchronously: jobs=%d, result=%q", app.BackgroundWriterJobs(), writeRet)
+	}
 	for _, want := range []string{
 		"RAW_CHECK_FAILURE_MARKER_42",
 		"extra.txt",
@@ -577,51 +591,114 @@ func TestWriterIntegration_ExcludedToolsBlocked(t *testing.T) {
 	}
 }
 
-// TestWriterIntegration_OffRestoresMainWriteTools proves that /model writer off
-// immediately restores main's direct write/edit tools on the next turn.
+// TestWriterIntegration_OffRestoresMainWriteTools checks the very next main
+// request without replacing either the App or the headless host session.
 func TestWriterIntegration_OffRestoresMainWriteTools(t *testing.T) {
-	dir := initTempGitRepo(t)
-	var mu sync.Mutex
-	var mainReqs []capturedReq
-	step := 0
+	for _, scenario := range []string{"idle", "main_in_flight", "writer_in_flight", "after_writer_failure"} {
+		t.Run(scenario, func(t *testing.T) { testWriterOffRestoresTools(t, scenario) })
+	}
+}
 
+func testWriterOffRestoresTools(t *testing.T, scenario string) {
+	dir := initTempGitRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var requests []capturedReq
+	paused := make(chan struct{}, 1)
+	release := make(chan struct{})
+	pause := func(r *http.Request) {
+		select {
+		case paused <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		case <-r.Context().Done():
+		}
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
 		var req capturedReq
-		_ = json.Unmarshal(body, &req)
-		mu.Lock()
-		mainReqs = append(mainReqs, req)
-		step++
-		s := step
-		mu.Unlock()
-		if s == 2 {
-			// With writer off, main writes hello.txt directly using write_file!
-			sseWriteFrames(w, toolCallFrames("m_direct", "write_file", `{"path":"hello.txt","content":"direct write\n"}`), 100, 20, 0, 0.01)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid test request", http.StatusBadRequest)
 			return
 		}
-		sseWriteFrames(w, []string{contentChunk("ok")}, 100, 20, 0, 0.01)
+		if req.Model == "writer-model" {
+			if scenario == "writer_in_flight" {
+				pause(r)
+			}
+			http.Error(w, "scripted writer failure", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, req)
+		step := len(requests)
+		mu.Unlock()
+		var frames []string
+		switch {
+		case step == 1 && scenario == "main_in_flight":
+			pause(r)
+			frames = toolCallFrames("m_read", "read_file", `{"path":"hello.txt"}`)
+		case step == 1 && (scenario == "writer_in_flight" || scenario == "after_writer_failure"):
+			frames = toolCallFrames("m_write", "write", `{"spec":"change hello.txt","files":["hello.txt"]}`)
+		case step == 2 && scenario != "after_writer_failure", step == 3 && scenario == "after_writer_failure":
+			frames = toolCallFrames("m_direct", "write_file", `{"path":"hello.txt","content":"direct write\n"}`)
+		default:
+			frames = []string{contentChunk("ok")}
+		}
+		sseWriteFrames(w, frames, 100, 20, 0, 0.01)
 	}))
 	defer srv.Close()
+	// Cancel before closing the server even on an assertion failure while paused.
+	defer cancel()
 
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
-	var out strings.Builder
-	// Turn 1 with writer on: main has write/revise, no write_file.
-	code := RunHeadlessApp(context.Background(), app, "turn 1", false, HeadlessOptions{Auto: true}, &out)
-	if code != ExitOK {
-		t.Fatalf("turn 1 exit=%d", code)
+	noDirectEdits := 0
+	app.Cfg.Roles.Writer.DirectEditMaxLines = &noDirectEdits
+	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, HeadlessOptions{Auto: true})))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t1Tools := mainReqs[0].toolNames()
-	if t1Tools["write_file"] || !t1Tools["write"] {
-		t.Fatalf("turn 1 tools wrong with writer on: write_file=%v write=%v", t1Tools["write_file"], t1Tools["write"])
+	h := sessionhost.New(turnFn)
+	defer h.Close(ctx)
+	principal := core.EmbeddedPrincipal()
+	sess, err := h.CreateSession(ctx, principal, core.CreateSessionRequest{Workspace: "wsp_local", Title: "headless"})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Turn writer off via /model writer off on the same app (verified immediately),
-	// and drive Turn 2 through the real headless path on a fresh host attachment
-	// with writer disabled via /model writer off.
+	sub, err := h.Subscribe(ctx, principal, sess.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	submit := func(text string) {
+		t.Helper()
+		if _, err := h.SubmitInput(ctx, principal, core.SubmitInputRequest{SessionID: sess.ID, Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finish := func() {
+		t.Helper()
+		if code, msg := consumeTurnEvents(ctx, sub, NewHeadlessWriter(io.Discard)); code != ExitOK {
+			t.Fatalf("exit %d: %s", code, msg)
+		}
+	}
+	submit("turn 1")
+	inFlight := scenario == "main_in_flight" || scenario == "writer_in_flight"
+	if inFlight {
+		select {
+		case <-paused:
+		case <-ctx.Done():
+			t.Fatal("scripted backend did not reach the in-flight barrier")
+		}
+	} else {
+		finish()
+	}
 	handled, _, cmd := agent.HandleTUICommand("/model writer off", app)
 	if !handled {
 		t.Fatal("/model writer off not handled")
@@ -629,37 +706,40 @@ func TestWriterIntegration_OffRestoresMainWriteTools(t *testing.T) {
 	if cmd != nil {
 		_ = cmd()
 	}
-	if got := app.EffectiveWriterModel(); got != "" {
-		t.Fatalf("EffectiveWriterModel after /model writer off = %q, want empty", got)
+	if app.EffectiveWriterModel() != "" {
+		t.Fatal("writer remained enabled")
 	}
+	close(release)
+	if !inFlight {
+		submit("turn 2")
+	}
+	finish()
 
-	app2 := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
-	handled, _, cmd = agent.HandleTUICommand("/model writer off", app2)
-	if !handled {
-		t.Fatal("/model writer off not handled on app2")
+	mu.Lock()
+	defer mu.Unlock()
+	next := 1
+	if scenario == "after_writer_failure" {
+		next = 2
 	}
-	if cmd != nil {
-		_ = cmd()
+	if len(requests) <= next {
+		t.Fatalf("captured %d main requests, need %d", len(requests), next+1)
 	}
-
-	// Turn 2 with writer off: main gets write_file back and writes directly.
-	code = RunHeadlessApp(context.Background(), app2, "turn 2", false, HeadlessOptions{Auto: true}, &out)
-	if code != ExitOK {
-		t.Fatalf("turn 2 exit=%d; out:\n%s", code, out.String())
+	before, after := requests[0].toolNames(), requests[next].toolNames()
+	if before["write_file"] || before["edit_file"] || !before["write"] {
+		t.Errorf("wrong tools before writer off: %v", before)
 	}
-	t2Tools := mainReqs[1].toolNames()
-	if !t2Tools["write_file"] || !t2Tools["edit_file"] || t2Tools["write"] || t2Tools["revise"] {
-		t.Fatalf("turn 2 tools wrong after /model writer off: write_file=%v edit_file=%v write=%v revise=%v",
-			t2Tools["write_file"], t2Tools["edit_file"], t2Tools["write"], t2Tools["revise"])
+	if !after["write_file"] || !after["edit_file"] || after["write"] || after["revise"] {
+		t.Errorf("wrong tools on first request after writer off: %v", after)
+	}
+	if scenario == "writer_in_flight" || scenario == "after_writer_failure" {
+		if result := lastToolResultText(requests[1]); !strings.Contains(result, "writer failed") {
+			t.Errorf("expected failed writer result, got %q", result)
+		}
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || string(got) != "direct write\n" {
+		t.Errorf("direct write did not land: %q, %v", got, err)
 	}
-	if string(got) != "direct write\n" {
-		t.Errorf("hello.txt = %q, want %q", string(got), "direct write\n")
-	}
-	_ = wtools.IsEditTool
 }
 
 // TestWriterIntegration_NonGitRollbackAndDiff proves the non-git fallback
@@ -1019,6 +1099,7 @@ func TestWriterIntegration_ExhaustedWriterRollsBack(t *testing.T) {
 	defer srv.Close()
 
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.Roles.Writer.MaxSteps = 40
 	var out strings.Builder
 	code := RunHeadlessApp(context.Background(), app, "loop test", false, HeadlessOptions{Auto: true}, &out)
 	if code != ExitOK {
@@ -1263,5 +1344,388 @@ func TestWriterIntegration_CheckRunsBeforeFinalDiff(t *testing.T) {
 	ret := lastToolResultText(mainReqs[1])
 	if !strings.Contains(ret, "+FORMATTED_BY_CHECK") {
 		t.Errorf("final diff must reflect post-check file contents, got:\n%s", ret)
+	}
+}
+
+func TestWriterIntegration_MaxStepsErrorNamesLimit(t *testing.T) {
+	dir := initTempGitRepo(t)
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	step := 0
+	mainStep := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		if req.Model == "writer-model" {
+			step++
+			frames := toolCallFrames(fmt.Sprintf("w%d", step), "read_file", `{"path":"hello.txt"}`)
+			sseWriteFrames(w, frames, 100, 10, 0, 0.001)
+			return
+		}
+		mu.Lock()
+		mainReqs = append(mainReqs, req)
+		mu.Unlock()
+		mainStep++
+		if mainStep == 1 {
+			frames := toolCallFrames("m1", "write", `{"spec":"loop","files":["hello.txt"]}`)
+			sseWriteFrames(w, frames, 100, 10, 0, 0.01)
+			return
+		}
+		sseWriteFrames(w, []string{contentChunk("done")}, 100, 10, 0, 0.01)
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.Roles.Writer.MaxSteps = 2
+
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "loop task", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("code = %v, want ExitOK; out=%s", code, out.String())
+	}
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs = %d, want at least 2", len(mainReqs))
+	}
+	res := lastToolResultText(mainReqs[1])
+	for _, want := range []string{"limit 2 steps", "rolled back", "working tree restored"} {
+		if !strings.Contains(res, want) {
+			t.Errorf("tool result %q missing %q", res, want)
+		}
+	}
+	data, err := os.ReadFile(dir + "/hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "hello world\n" {
+		t.Errorf("hello.txt = %q, want %q", string(data), "hello world\n")
+	}
+}
+
+func TestWriterIntegration_TenFileJobSucceeds(t *testing.T) {
+	dir := initTempGitRepo(t)
+	var quoted []string
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		quoted = append(quoted, fmt.Sprintf("%q", name))
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", 5000)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	ws := 0
+	mainStep := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Model {
+		case "writer-model":
+			ws++
+			switch {
+			case ws <= 10:
+				frames := toolCallFrames(fmt.Sprintf("w%d", ws), "read_file", fmt.Sprintf(`{"path":"f%d.txt"}`, ws-1))
+				sseWriteFrames(w, frames, 100, 10, 0, 0.001)
+			case ws <= 20:
+				idx := ws - 11
+				frames := toolCallFrames(fmt.Sprintf("w%d", ws), "write_file", fmt.Sprintf(`{"path":"f%d.txt","content":"new %d\n"}`, idx, idx))
+				sseWriteFrames(w, frames, 100, 10, 0, 0.001)
+			default:
+				sseWriteFrames(w, []string{contentChunk("all done")}, 100, 10, 0, 0.001)
+			}
+		default:
+			mainReqs = append(mainReqs, req)
+			mainStep++
+			switch mainStep {
+			case 1:
+				args := fmt.Sprintf(`{"spec":"edit all files","files":[%s]}`, strings.Join(quoted, ","))
+				sseWriteFrames(w, toolCallFrames("m1", "write", args), 100, 10, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 10, 0, 0.01)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "edit ten files", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("RunHeadlessApp exit=%d, want ExitOK; out:\n%s", code, out.String())
+	}
+
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf("new %d\n", i); string(data) != want {
+			t.Errorf("%s = %q, want %q", name, string(data), want)
+		}
+	}
+
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs = %d, want at least 2", len(mainReqs))
+	}
+	res := lastToolResultText(mainReqs[1])
+	if !strings.Contains(res, "writer round") {
+		t.Errorf("write() return missing %q:\n%s", "writer round", res)
+	}
+	if strings.Contains(res, "ERROR") {
+		t.Errorf("write() return contains ERROR:\n%s", res)
+	}
+}
+
+func TestWriterIntegration_NonGitArtifactsExcluded(t *testing.T) {
+	dir := t.TempDir()
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"real.txt","content":"real content\n"}`), 100, 20, 0, 0.01)
+			case 2:
+				sseWriteFrames(w, toolCallFrames("w2", "write_file", `{"path":"__pycache__/x.pyc","content":"PYC_MARKER"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"make files","files":["real.txt"]}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "make files", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs=%d, want >= 2", len(mainReqs))
+	}
+	res := lastToolResultText(mainReqs[1])
+	if !strings.Contains(res, "real.txt") {
+		t.Errorf("write() return missing real.txt:\n%s", res)
+	}
+	if !strings.Contains(res, "Ignored artifacts") {
+		t.Errorf("write() return missing Ignored artifacts:\n%s", res)
+	}
+	if !strings.Contains(res, "__pycache__/x.pyc") {
+		t.Errorf("write() return missing __pycache__/x.pyc:\n%s", res)
+	}
+	if strings.Contains(res, "PYC_MARKER") {
+		t.Errorf("write() return should not contain PYC_MARKER:\n%s", res)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "real.txt")); err != nil {
+		t.Fatal(err)
+	} else if string(got) != "real content\n" {
+		t.Errorf("real.txt = %q, want %q", string(got), "real content\n")
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "__pycache__", "x.pyc")); err != nil {
+		t.Fatal(err)
+	} else if string(got) != "PYC_MARKER" {
+		t.Errorf("__pycache__/x.pyc = %q, want %q", string(got), "PYC_MARKER")
+	}
+}
+
+func TestWriterIntegration_FailedWriterArtifactRolledBack(t *testing.T) {
+	dir := t.TempDir()
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"__pycache__/x.pyc","content":"PYC_MARKER"}`), 100, 20, 0, 0.01)
+			default:
+				http.Error(w, "writer backend exploded", http.StatusInternalServerError)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"make pyc","files":["__pycache__/x.pyc"]}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "make pyc", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "__pycache__", "x.pyc")); !os.IsNotExist(err) {
+		t.Errorf("__pycache__/x.pyc must be removed on rollback, stat err=%v", err)
+	}
+}
+
+func TestWriterIntegration_NoteUnverifiedLabel(t *testing.T) {
+	dir := initTempGitRepo(t)
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			switch writerStep {
+			case 1:
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"fixed\n"}`), 100, 20, 0, 0.01)
+			default:
+				sseWriteFrames(w, []string{contentChunk("Updated hello.")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		switch mainStep {
+		case 1:
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"fix","files":["hello.txt"]}`), 100, 20, 0, 0.01)
+		default:
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	var out strings.Builder
+	code := RunHeadlessApp(context.Background(), app, "fix", false, HeadlessOptions{Auto: true}, &out)
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs=%d, want >= 2", len(mainReqs))
+	}
+	res := lastToolResultText(mainReqs[1])
+	if !strings.Contains(res, "Writer note (unverified") {
+		t.Errorf("write() return missing %q:\n%s", "Writer note (unverified", res)
+	}
+}
+
+func TestWriterIntegration_ChecksBoundedByTimeout(t *testing.T) {
+	dir := initTempGitRepo(t)
+
+	var mu sync.Mutex
+	var mainReqs []capturedReq
+	writerStep := 0
+	mainStep := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req capturedReq
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		if req.Model == "writer-model" {
+			writerStep++
+			if writerStep == 1 {
+				sseWriteFrames(w, toolCallFrames("w1", "write_file", `{"path":"hello.txt","content":"fixed\n"}`), 100, 20, 0, 0.01)
+			} else {
+				sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+			}
+			return
+		}
+		mainReqs = append(mainReqs, req)
+		mainStep++
+		if mainStep == 1 {
+			sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"fix","files":["hello.txt"],"checks":["sleep 5"]}`), 100, 20, 0, 0.01)
+		} else {
+			sseWriteFrames(w, []string{contentChunk("done")}, 100, 20, 0, 0.01)
+		}
+	}))
+	defer srv.Close()
+
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.Roles.Writer.TimeoutSeconds = 1
+
+	var out strings.Builder
+	start := time.Now()
+	code := RunHeadlessApp(context.Background(), app, "fix", false, HeadlessOptions{Auto: true}, &out)
+	elapsed := time.Since(start)
+	if elapsed >= 25*time.Second {
+		t.Errorf("checks not bounded by timeout: elapsed %v, want < 25s", elapsed)
+	}
+	if code != ExitOK {
+		t.Fatalf("exit=%d; out:\n%s", code, out.String())
+	}
+	if len(mainReqs) < 2 {
+		t.Fatalf("mainReqs=%d, want >= 2", len(mainReqs))
+	}
+	res := lastToolResultText(mainReqs[1])
+	if !strings.Contains(res, "FAIL") {
+		t.Errorf("write() return missing %q:\n%s", "FAIL", res)
 	}
 }

@@ -216,10 +216,19 @@ reference covering every section below.
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |
 | `roles.reader.model` | `""` (off) | Reader role model (0.8.24): when set, large tool results above `roles.reader.threshold_tokens` are condensed by this model (on the active endpoint) before reaching the main model. Session override: `/model reader <model>` \| `off`. Per-role cost split in the session cost display |
 | `roles.reader.threshold_tokens` | `0` (→ `8000`) | Reader trigger in estimated tokens (~4 bytes/token), independent of `tool_result_cap`. `0` = use the default; a threshold without a model stays off. Negative is a load-time error |
+| `roles.reader.turn_threshold_tokens` | `0` (→ `24000`) | Once one turn's eligible raw results total more than this (estimated tokens), further eligible results over 2000 tokens are condensed even if each is under `threshold_tokens` |
+| `roles.reader.subagents` | `true` | Whether the reader gate also applies to tool results inside subagents (costs stay under role `reader`) |
 | `roles.reader.tools` | `["run_shell", "read_file", "search_files"]` | Eligible result sources. An explicit list replaces the defaults; `[]` selects none. See [tool eligibility](roles-reader.md#tool-eligibility) for supported tools and exclusions. |
 | `roles.writer` | *unset* (off) | Writer role block; see [roles-writer.md](roles-writer.md). When `roles.writer.model` is set (or via `/model writer <model>`), main orchestrates and delegates all file edits through `write`/`revise`. Unset = off (byte-identical behavior) |
 | `roles.writer.model` | `""` (off) | Writer role model on the active endpoint. Session override: `/model writer <model>` \| `off` |
 | `roles.writer.max_rounds` | `0` (→ `3`) | Total rounds per `write` run (1 `write` + up to `max_rounds - 1` `revise` calls). `0` = default `3`; negative is a load-time error |
+| `roles.writer.max_steps` | `0` (→ `120`) | Max writer agent steps per round. `0` = default `120`; negative is a load-time error |
+| `roles.writer.max_parallel` | `0` (→ `3`) | Concurrent isolated background writer jobs. `0` = default `3`; negative is a load-time error |
+| `roles.writer.direct_edit_max_lines` | `20` | While the writer is on, main may edit_file directly up to this many changed lines per call; larger edits and new files go through `write`. `0` = no direct edits; negative is a load-time error |
+| `roles.reader.endpoint` | `""` (main endpoint) | Named endpoint for reader role (key in `endpoints` block) on which reader calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
+| `roles.reader.backend` | `""` | Backend within an ilm-proxy endpoint for reader role calls. `""` = no backend override |
+| `roles.writer.endpoint` | `""` (main endpoint) | Named endpoint for writer role (key in `endpoints` block) on which writer calls run. `""` = use the main endpoint; an unknown name is a load-time error. A distinct named endpoint uses only its own `auth_header` or `api_key_env`, and requires egress consent (`--allow-external` in headless mode) even without a backend selector |
+| `roles.writer.backend` | `""` | Backend within an ilm-proxy endpoint for writer role calls. `""` = no backend override |
 | `roles.writer.timeout_seconds` | `0` (→ `300`) | Per-round wall-clock timeout in seconds for writer calls. `0` = default `300`; negative is a load-time error |
 | `costs` | — | Per-source pricing block (inference, mashura, search, external backends) |
 | `mashura_panels` | — | Named counsel model panels |

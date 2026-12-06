@@ -208,6 +208,7 @@ const DefaultReaderThresholdTokens = 8000
 const (
 	DefaultWriterMaxRounds      = 3
 	DefaultWriterTimeoutSeconds = 300
+	DefaultWriterMaxSteps       = 120
 )
 
 // ReaderToolSupported reports whether a tool can be selected for condensation.
@@ -252,18 +253,37 @@ func (r RoleConfig) EffectiveReaderTools() []string {
 type RoleConfig struct {
 	Tools           []string `json:"tools,omitzero"`
 	Model           string   `json:"model,omitempty"`
+	Endpoint        string   `json:"endpoint,omitempty"`
+	Backend         string   `json:"backend,omitempty"`
 	ThresholdTokens int      `json:"threshold_tokens,omitempty"`
-	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
-	MaxCallsPerTurn int      `json:"max_calls_per_turn,omitempty"`
+	// TurnThresholdTokens: once a turn's eligible raw results exceed
+	// this many estimated tokens in total, further eligible results
+	// over 2000 tokens are condensed even when each is under
+	// ThresholdTokens. 0 = default 24000.
+	TurnThresholdTokens int `json:"turn_threshold_tokens,omitempty"`
+	// Subagents enables the reader gate inside subagents (nil = true).
+	Subagents       *bool `json:"subagents,omitempty"`
+	TimeoutSeconds  int   `json:"timeout_seconds,omitempty"`
+	MaxCallsPerTurn int   `json:"max_calls_per_turn,omitempty"`
 }
 
 // WriterRoleConfig configures the writer role. Model empty = off.
 // MaxRounds (default 3) bounds one write plus up to MaxRounds-1 revise calls.
 // TimeoutSeconds (default 300) bounds one writer model round.
 type WriterRoleConfig struct {
-	Model          string `json:"model,omitempty"`
-	MaxRounds      int    `json:"max_rounds,omitempty"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	Backend   string `json:"backend,omitempty"`
+	MaxRounds int    `json:"max_rounds,omitempty"`
+	// MaxSteps (default 120) caps writer agent steps per round.
+	MaxSteps int `json:"max_steps,omitempty"`
+	// MaxParallel (default 3) caps concurrent background writer jobs.
+	MaxParallel int `json:"max_parallel,omitempty"`
+	// DirectEditMaxLines bounds main's direct edit_file edits while the
+	// writer is on: nil = default 20, 0 = no direct edits, >0 = per-call
+	// changed-line limit. Larger edits and new files go through write.
+	DirectEditMaxLines *int `json:"direct_edit_max_lines,omitempty"`
+	TimeoutSeconds     int  `json:"timeout_seconds,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed so an
@@ -2998,6 +3018,14 @@ func ownCredentialHeader(ep EndpointConfig) string {
 	return ""
 }
 
+// EndpointCredentialHeader is the exported form of ownCredentialHeader: the
+// Authorization value an endpoint carries on its own, never falling back to
+// the legacy global api_key. Callers resolving a non-main endpoint use it so
+// the main route's credential does not leak to a different target.
+func EndpointCredentialHeader(ep EndpointConfig) string {
+	return ownCredentialHeader(ep)
+}
+
 // ResolveOpenRouterCredential is the single credential resolver for OpenRouter
 // requests made by Mashūra (and its availability/fallback checks). Order:
 //  1. Active endpoint, if its base_url is an OpenRouter host. Uses AuthHeaderFor
@@ -3976,6 +4004,9 @@ func validateRolesConfig(cfg *Config) error {
 	if r.ThresholdTokens < 0 {
 		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
 	}
+	if r.TurnThresholdTokens < 0 {
+		return fmt.Errorf("roles.reader.turn_threshold_tokens must be >= 0 (got %d)", r.TurnThresholdTokens)
+	}
 	if r.TimeoutSeconds < 0 {
 		return fmt.Errorf("roles.reader.timeout_seconds must be >= 0 (got %d)", r.TimeoutSeconds)
 	}
@@ -3994,10 +4025,29 @@ func validateRolesConfig(cfg *Config) error {
 		if w.MaxRounds < 0 {
 			return fmt.Errorf("roles.writer.max_rounds must be >= 0 (got %d)", w.MaxRounds)
 		}
+		if w.MaxSteps < 0 {
+			return fmt.Errorf("roles.writer.max_steps must be >= 0 (got %d)", w.MaxSteps)
+		}
+		if w.MaxParallel < 0 {
+			return fmt.Errorf("roles.writer.max_parallel must be >= 0 (got %d)", w.MaxParallel)
+		}
+		if w.DirectEditMaxLines != nil && *w.DirectEditMaxLines < 0 {
+			return fmt.Errorf("roles.writer.direct_edit_max_lines must be >= 0 (got %d)", *w.DirectEditMaxLines)
+		}
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
 		}
 		*cfg.Roles.Writer = w
+	}
+	if r.Endpoint != "" && r.Endpoint != "inherit" {
+		if _, ok := cfg.Endpoints[r.Endpoint]; !ok {
+			return fmt.Errorf("roles.reader.endpoint %q not found in endpoints block", r.Endpoint)
+		}
+	}
+	if cfg.Roles.Writer != nil && cfg.Roles.Writer.Endpoint != "" && cfg.Roles.Writer.Endpoint != "inherit" {
+		if _, ok := cfg.Endpoints[cfg.Roles.Writer.Endpoint]; !ok {
+			return fmt.Errorf("roles.writer.endpoint %q not found in endpoints block", cfg.Roles.Writer.Endpoint)
+		}
 	}
 	return nil
 }
@@ -4019,6 +4069,54 @@ func (c Config) EffectiveWriterMaxRounds() int {
 	return c.Roles.Writer.MaxRounds
 }
 
+// EffectiveWriterMaxParallel returns the background job cap (3 when unset).
+func (c Config) EffectiveWriterMaxParallel() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxParallel <= 0 {
+		return 3
+	}
+	return c.Roles.Writer.MaxParallel
+}
+
+// EffectiveWriterMaxSteps returns the writer's step cap, applying the
+// default (120) when unset (0).
+func (c Config) EffectiveWriterMaxSteps() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.MaxSteps <= 0 {
+		return DefaultWriterMaxSteps
+	}
+	return c.Roles.Writer.MaxSteps
+}
+
+// EffectiveReaderEndpoint returns the reader's named endpoint, or "" if unset.
+func (c Config) EffectiveReaderEndpoint() string { return c.Roles.Reader.Endpoint }
+
+// EffectiveReaderBackend returns the reader's backend, or "" if unset.
+func (c Config) EffectiveReaderBackend() string { return c.Roles.Reader.Backend }
+
+// EffectiveWriterEndpoint returns the writer's named endpoint, or "" if unset/nil writer.
+func (c Config) EffectiveWriterEndpoint() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Endpoint
+}
+
+// EffectiveWriterBackend returns the writer's backend, or "" if unset/nil writer.
+func (c Config) EffectiveWriterBackend() string {
+	if c.Roles.Writer == nil {
+		return ""
+	}
+	return c.Roles.Writer.Backend
+}
+
+// EffectiveWriterDirectEditMaxLines returns main's direct-edit line
+// limit while the writer is on: 20 when unset (nil), else the value.
+func (c Config) EffectiveWriterDirectEditMaxLines() int {
+	if c.Roles.Writer == nil || c.Roles.Writer.DirectEditMaxLines == nil {
+		return 20
+	}
+	return *c.Roles.Writer.DirectEditMaxLines
+}
+
 // EffectiveWriterTimeout returns the writer's per-round timeout, applying the
 // default (300s) when unset (0).
 func (c Config) EffectiveWriterTimeout() time.Duration {
@@ -4035,6 +4133,24 @@ func (c Config) EffectiveReaderThreshold() int {
 		return DefaultReaderThresholdTokens
 	}
 	return c.Roles.Reader.ThresholdTokens
+}
+
+// EffectiveReaderTurnThreshold returns the per-turn accumulation
+// threshold in tokens, applying the 24000 default when unset (0).
+func (c Config) EffectiveReaderTurnThreshold() int {
+	if c.Roles.Reader.TurnThresholdTokens <= 0 {
+		return 24000
+	}
+	return c.Roles.Reader.TurnThresholdTokens
+}
+
+// EffectiveReaderSubagents reports whether the reader gate applies
+// inside subagents (default true).
+func (c Config) EffectiveReaderSubagents() bool {
+	if c.Roles.Reader.Subagents == nil {
+		return true
+	}
+	return *c.Roles.Reader.Subagents
 }
 
 // EffectiveReaderTimeout returns the reader's per-call timeout, applying

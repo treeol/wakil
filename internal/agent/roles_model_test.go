@@ -270,3 +270,68 @@ func ioForRolesTest() discardW { return discardW{} }
 type discardW struct{}
 
 func (discardW) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestModelWriter_EndpointModelParsing(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{
+		"cloud": {Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:9", Model: "m"},
+	}
+	handled, res := runModelCmd(t, "/model writer cloud:writer-x", app)
+	if !handled || !strings.Contains(res, "cloud:writer-x") {
+		t.Fatalf("handled=%v res=%q", handled, res)
+	}
+	if got := app.EffectiveWriterEndpoint(); got != "cloud" {
+		t.Errorf("EffectiveWriterEndpoint = %q, want cloud", got)
+	}
+	if got := app.EffectiveWriterModel(); got != "writer-x" {
+		t.Errorf("EffectiveWriterModel = %q, want writer-x", got)
+	}
+	// Plain model keeps the role endpoint.
+	_, res = runModelCmd(t, "/model writer writer-y", app)
+	if !strings.Contains(res, "writer-y") {
+		t.Errorf("res=%q", res)
+	}
+	if got := app.EffectiveWriterEndpoint(); got != "cloud" {
+		t.Errorf("plain <model> must keep endpoint, got %q", got)
+	}
+	// Colon model ids are not split when prefix is not an endpoint.
+	_, _ = runModelCmd(t, "/model writer qwen2.5-coder:32b", app)
+	if got := app.EffectiveWriterModel(); got != "qwen2.5-coder:32b" {
+		t.Errorf("colon model must stay whole, got %q", got)
+	}
+	if got := app.EffectiveWriterEndpoint(); got != "cloud" {
+		t.Errorf("endpoint changed on colon model: %q", got)
+	}
+	// Listing names endpoint and model.
+	_, res = runModelCmd(t, "/model", app)
+	if !strings.Contains(res, "writer: cloud:qwen2.5-coder:32b") {
+		t.Errorf("listing missing writer endpoint:model: %q", res)
+	}
+	// Off clears endpoint too.
+	_, _ = runModelCmd(t, "/model writer off", app)
+	if got := app.EffectiveWriterEndpoint(); got != "" {
+		t.Errorf("off must clear endpoint, got %q", got)
+	}
+}
+
+func TestModelReader_EndpointModelParsing(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{
+		"local": {Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:9", Model: "m"},
+	}
+	_, res := runModelCmd(t, "/model reader local:cheap-x", app)
+	if !strings.Contains(res, "local:cheap-x") {
+		t.Errorf("res=%q", res)
+	}
+	if app.EffectiveReaderEndpoint() != "local" || app.EffectiveReaderModel() != "cheap-x" {
+		t.Errorf("reader ep/model = %q/%q", app.EffectiveReaderEndpoint(), app.EffectiveReaderModel())
+	}
+	_, res = runModelCmd(t, "/model", app)
+	if !strings.Contains(res, "reader: local:cheap-x") {
+		t.Errorf("listing missing reader endpoint:model: %q", res)
+	}
+	// Local openai endpoint with no prices is marked unpriced.
+	if !strings.Contains(res, "unpriced") {
+		t.Errorf("listing must mark unpriced local endpoint: %q", res)
+	}
+}

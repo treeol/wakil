@@ -503,6 +503,12 @@ func applyPatch(ctx context.Context, a *App, patch string) (applied bool, confli
 		return true, false, ""
 	}
 
+	s := &a.parallelWriters
+	s.mutation.Lock()
+	defer s.mutation.Unlock()
+	if msg := a.writerMutationConflict(ctx, patchFilePaths(patch)); msg != "" {
+		return false, true, msg
+	}
 	repoRoot := a.Exec.WorkspaceRoot()
 
 	// The user's sandbox configuration is never changed by an agent, and a

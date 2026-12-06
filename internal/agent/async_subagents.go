@@ -267,6 +267,7 @@ func (a *App) queueAsyncDiscoveryBlock(block []proxy.ToolCall, jobs []subagentJo
 				Result:       rendered,
 				Grounding:    r.Grounding,
 				CostRows:     r.CostRows,
+				ReaderCalls:  r.Summary.ReaderCalls,
 				FilesChanged: r.FilesChanged,
 				CtxSize:      r.CtxSize,
 				UsedBackend:  r.UsedBackend,
