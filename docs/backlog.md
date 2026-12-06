@@ -5,6 +5,15 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.26 Block 4 verdicts
+
+- **ROCm image hipcc/hipconfig + PATH — NOT PROVEN (v0.8.26).** Dockerfile.rocm now ships hipcc (amdclang + libclang + hipcc/hipconfig scripts) with `/opt/rocm/core-10.2/bin` on PATH, covered by the ABI gate and the sanity RUN. The proof by building the image could not run on this host: the docker daemon is down here (`failed to connect to the docker API at unix:///var/run/docker.sock`), and the pinned rocm source is a ~22 GB pull. Needs one build on a host with the daemon up, then `docker run --rm <image> ls /opt/rocm/core-10.2/bin` to list hipcc/hipconfig.
+- Notices in other text — NOT REPRODUCED (v0.8.26). The async-results notice and the Mashūra panel cost line both go through the session-note path on their own line; pinned by `TestScreenAsyncNoticeOnOwnLine` (`internal/tui/async_notice_screen_test.go`) and `TestScreenCostLineWhileToolOutputExpanded` (`internal/tui/async_notice_screen_0811_test.go`), both passing.
+- Same mid-turn collapse line repeated — NOT REPRODUCED (v0.8.26). `emitCollapseNotice` (`internal/agent/collapse.go`) is called once per collapse (three emit sites, one per collapse); no emitter duplicates. The live duplication needs a live session to reproduce and was not seen in code.
+- Lost Enter at startup — NOT REPRODUCED (v0.8.26). No code evidence found in the textarea/focus path.
+- /auto Mashūra prompt bug — NOT REPRODUCED (v0.8.26). Documented behavior: Mashūra calls are NOT suspended under /auto (`SuspendAuto`, `internal/agent/commands.go`) — opting into /auto covers counsel calls the same way headless --auto does; the ⚡ auto note announces the panel before the call. No contradiction found.
+- Copying text out over SSH — CAUSE FOUND (v0.8.26). Mouse cell-motion reporting is on (`cmd/wakil/main.go`: `tea.WithMouseCellMotion`), so the app captures the mouse and the terminal cannot select on its own. Fix: `alt+t` toggles terminal-selection mode (`nativeSel`, `tea.DisableMouse` in `tui_copy.go`) so the terminal's native click-drag selection works; OSC 52 also works (`clipboardMode` config: auto/native/osc52).
+
 ## 0.8.26
 
 - Style guides and the roles hint are inserted as the second message (style) and mid-session (roles hint), changing the prefix mid-session. Do not change here; a proposal is needed to stabilise the prefix (options: move both into messages[0] verbatim, or re-insert only at session start; measure hit-rate impact first). `docs/plans/cleanup-0.8.26.md:335`.

@@ -380,6 +380,10 @@ const systemPath = "/usr/local/go/bin:/usr/local/go-workspace/bin" +
 //
 // Docker's tmpfs option parser defaults to noexec; `exec` is explicit so
 // go install / cargo install binaries are actually executable (H5).
+//
+// TMPDIR points at a disk-backed dir under the bind mount so Rust builds
+// filling /tmp don't hit the 4g /tmp tmpfs cap (dockerHardeningArgs);
+// CARGO_TARGET_DIR keeps cargo build artifacts on disk too.
 func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
 	return []string{
 		"--user", fmt.Sprintf("%d:%d", uid, gid),
@@ -392,6 +396,8 @@ func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
 		"-e", "GOPATH=/home/user/go",
 		"-e", "CARGO_HOME=/home/user/.cargo",
 		"-e", "PATH=/home/user/go/bin:/home/user/.cargo/bin:" + systemPath,
+		"-e", "TMPDIR=/home/user/tmp",
+		"-e", "CARGO_TARGET_DIR=/home/user/tmp/cargo-target",
 	}
 }
 
@@ -837,6 +843,9 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if hostHome, err := os.UserHomeDir(); err == nil {
 			sandboxHome := filepath.Join(hostHome, ".wakil", "sandbox-home")
 			if os.MkdirAll(sandboxHome, 0o700) == nil {
+				// Disk-backed TMPDIR (sandboxHomeArgs sets TMPDIR=/home/user/tmp);
+				// errors ignored like the sandboxHome MkdirAll above.
+				_ = os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700)
 				args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid())...)
 			}
 		}
