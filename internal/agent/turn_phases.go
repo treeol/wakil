@@ -49,6 +49,11 @@ func subagentBudgetMessage(itersRemaining, budgetLeft, totalBudget int) string {
 // with the kept text already in Conv.
 const continuationPrompt = "The token limit cut your previous answer short. Continue from exactly where you stopped, without repeating what you already wrote."
 
+// cutWriteSplitPrompt replaces the generic continuation when the length
+// filter dropped a write() call: the truncated call was discarded, so main
+// must re-issue smaller calls instead of continuing the JSON stream.
+const cutWriteSplitPrompt = "Your write tool call was cut off by the output token limit and was NOT executed. Re-issue it as ONE smaller write call in your next response; if the spec is large, split it across sequential write calls (one per response)."
+
 // TokenLimitError is returned when the continuation also ends at the token
 // limit. It names the endpoint, the model, the current max_tokens value and
 // how to raise it — one line, so the user knows what to change.
@@ -82,6 +87,22 @@ func (a *App) tokenLimitError() *TokenLimitError {
 		}
 	}
 	return tle
+}
+
+// cutWriteRecovery reports whether the token-limit error dropped a write()
+// call while the writer role is registered. Names are model output; only an
+// exact "write" match with the writer active counts.
+func (a *App) cutWriteRecovery(err error) bool {
+	var tle *proxy.TokenLimitPartialError
+	if !errors.As(err, &tle) || !a.writerActive() {
+		return false
+	}
+	for _, n := range tle.CutToolCalls {
+		if n == "write" {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareTurn resets per-turn state and applies model/backend selection at
@@ -244,6 +265,9 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	// they run through the normal tool path first, and the continuation prompt
 	// is appended at the top of the next iteration, after their results.
 	pendingContinuation := false
+	// pendingCutWrite is set when the cut that kept complete calls also
+	// dropped a write() call; consumed together with pendingContinuation.
+	pendingCutWrite := false
 	// Path-confinement circuit breaker state (see confinementBreakerThreshold):
 	// confinementFailures counts ConfinePath rejections per distinct path across
 	// the whole turn; confinementPaths preserves first-seen order for the honest
@@ -372,11 +396,17 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		// Rating pass: once per model request (reset before each request build).
 		if pendingContinuation {
 			pendingContinuation = false
+			cutWrite := pendingCutWrite
+			pendingCutWrite = false
 			// The kept calls have run and their results are in Conv; now ask
 			// the model to continue. A forced finish already carries its own
 			// final-answer prompt, so no continuation is added then.
 			if !forceFinish {
-				a.appendConv(proxy.Message{Role: "user", Content: StrPtr(continuationPrompt)})
+				prompt := continuationPrompt
+				if cutWrite && a.writerActive() {
+					prompt = cutWriteSplitPrompt
+				}
+				a.appendConv(proxy.Message{Role: "user", Content: StrPtr(prompt)})
 			}
 		}
 		a.raterPassResetForRequest(len(a.Conv))
@@ -411,6 +441,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			// normal appendConv path, so the saved session holds it.
 			if errors.Is(err, proxy.ErrTokenLimitPartial) && !tokenLimitRecovered {
 				tokenLimitRecovered = true
+				cutWrite := !forceFinish && a.cutWriteRecovery(err)
 				if len(msg.ToolCalls) > 0 && !forceFinish {
 					// Complete calls survived the cut. Treat the partial
 					// message as a normal tool-calling answer: the code below
@@ -420,6 +451,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 					// Without this the next request would carry tool_calls
 					// with no results, which real backends reject.
 					pendingContinuation = true
+					pendingCutWrite = cutWrite
 					err = nil
 				} else {
 					a.RecordInferenceCost() // main inference for this iteration
@@ -433,7 +465,11 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 						a.stripPrevFromMessage(&msg)
 						a.appendConv(msg)
 					}
-					a.appendConv(proxy.Message{Role: "user", Content: StrPtr(continuationPrompt)})
+					prompt := continuationPrompt
+					if cutWrite {
+						prompt = cutWriteSplitPrompt
+					}
+					a.appendConv(proxy.Message{Role: "user", Content: StrPtr(prompt)})
 					continue
 				}
 			} else if errors.Is(err, proxy.ErrTokenLimitPartial) && tokenLimitRecovered {

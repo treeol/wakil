@@ -49,6 +49,19 @@ var ErrTokenLimitPartial = errors.New("model hit token limit (finish_reason=leng
 // empty case must test ErrTokenLimitEmpty BEFORE ErrBackendFatal.
 var ErrTokenLimitEmpty = fmt.Errorf("%w: output limit reached with no content", ErrBackendFatal)
 
+// TokenLimitPartialError carries the names of tool calls dropped by the
+// length filter so the caller's recovery can name them. It wraps
+// ErrTokenLimitPartial; errors.Is matches both.
+type TokenLimitPartialError struct {
+	CutToolCalls []string
+}
+
+func (e *TokenLimitPartialError) Error() string {
+	return ErrTokenLimitPartial.Error() + " (dropped incomplete tool call(s): " + strings.Join(e.CutToolCalls, ", ") + ")"
+}
+
+func (e *TokenLimitPartialError) Unwrap() error { return ErrTokenLimitPartial }
+
 // PrivacyPolicyMarker is the ineligibility reason OpenRouter reports (inside a
 // 404 body) when the account's privacy settings exclude every provider of a
 // model, typically a free one whose provider may train on prompts.
@@ -1793,6 +1806,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// complete calls and the text, drop every call whose arguments were
 	// cut, and return the partial message with ErrTokenLimitPartial. A cut
 	// tool call never survives this filter, so it is never executed.
+	// cutNames records tool calls dropped by the length filter below so
+	// the ErrTokenLimitPartial return can name them.
+	var cutNames []string
 	if finishReason == "length" {
 		kept := msg.ToolCalls[:0]
 		for _, tc := range msg.ToolCalls {
@@ -1801,6 +1817,8 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			// apart from a call whose arguments never started: drop it.
 			if strings.TrimSpace(tc.Function.Arguments) != "" && argsAreValidObject(tc.Function.Arguments) {
 				kept = append(kept, tc)
+			} else if tc.Function.Name != "" {
+				cutNames = append(cutNames, tc.Function.Name)
 			}
 		}
 		msg.ToolCalls = kept
@@ -1832,6 +1850,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// message with the marker so the caller can ask the model to continue
 	// from where it stopped.
 	if finishReason == "length" {
+		if len(cutNames) > 0 {
+			return msg, &TokenLimitPartialError{CutToolCalls: cutNames}
+		}
 		return msg, ErrTokenLimitPartial
 	}
 	return msg, nil
