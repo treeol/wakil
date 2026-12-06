@@ -132,6 +132,7 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		ToolChoice:        ep.ToolChoice,
 		CacheControl:      ep.CacheControl,
 		AppTitle:          ep.AppTitle,
+		ProviderOnly:      ep.ProviderOnly,
 		ChatID:            agent.NewChatID(),
 		AuthHeader:        cfg.AuthHeader(),
 		HTTP:              newHTTPClient(),

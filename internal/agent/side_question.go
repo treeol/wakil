@@ -94,6 +94,7 @@ func (a *App) cloneClientForSideQuestion() *proxy.Client {
 		ToolChoice:        a.Client.ToolChoice,
 		CacheControl:      a.Client.CacheControl,
 		AppTitle:          a.Client.AppTitle,
+		ProviderOnly:      a.Client.ProviderOnly,
 		NoMemoryWrite:     true,
 		MaxRequestBytes:   a.Client.MaxRequestBytes,
 		StreamIdleTimeout: a.Client.StreamIdleTimeout,

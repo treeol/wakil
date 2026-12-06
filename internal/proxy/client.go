@@ -429,7 +429,8 @@ type streamChunk struct {
 		// backend that never emits it (proxy, older servers) leaves CachedTok
 		// at zero rather than a decode error.
 		PromptTokensDetails *struct {
-			CachedTokens int64 `json:"cached_tokens"`
+			CachedTokens     int64 `json:"cached_tokens"`
+			CacheWriteTokens int64 `json:"cache_write_tokens"`
 		} `json:"prompt_tokens_details"`
 		// CacheCreationInputTokens is Anthropic's cache-write token count,
 		// surfaced by OpenRouter as a top-level usage field for Anthropic
@@ -622,6 +623,8 @@ type Client struct {
 	Temperature *float64
 	TopP        *float64
 	MaxTokens   *int
+	// ProviderOnly restricts OpenRouter routing to the listed provider slugs (provider.only); empty = no provider field.
+	ProviderOnly []string
 	// TokenLimitHint overrides the endpoint-settings wording in the token-limit fatal hint when non-empty.
 	TokenLimitHint string
 
@@ -1213,6 +1216,10 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		return Message{}, err
 	}
 
+	type orProvider struct {
+		Only []string `json:"only,omitempty"`
+	}
+
 	type wireBody struct {
 		Model         string            `json:"model"`
 		Cwd           string            `json:"cwd"`
@@ -1229,6 +1236,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		Reasoning     *ReasoningConfig  `json:"reasoning,omitempty"`
 		SessionID     string            `json:"session_id,omitempty"`
 		Plugins       []orWirePlugin    `json:"plugins,omitempty"`
+		Provider      *orProvider       `json:"provider,omitempty"`
 	}
 
 	// MaxTokens: use the configured value if set; otherwise apply a default
@@ -1269,6 +1277,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		CachePrompt:   c.CachePrompt,
 		ToolChoice:    toolChoice,
 		Reasoning:     c.Reasoning,
+	}
+	if len(c.ProviderOnly) > 0 {
+		body.Provider = &orProvider{Only: append([]string(nil), c.ProviderOnly...)}
 	}
 	if proxyShape {
 		metadata := map[string]string{}
@@ -1618,6 +1629,11 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 				usage.CachedTok = d.CachedTokens
 			}
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
+			if usage.CacheWriteTok == 0 {
+				if d := chunk.Usage.PromptTokensDetails; d != nil {
+					usage.CacheWriteTok = d.CacheWriteTokens
+				}
+			}
 			if chunk.Usage.Cost != nil {
 				usage.ProviderCostUSD = *chunk.Usage.Cost
 				usage.HasProviderCost = true

@@ -971,6 +971,7 @@ type subagentEndpointView struct {
 	toolChoice      *string
 	cacheControl    *bool
 	appTitle        *string
+	providerOnly    []string
 }
 
 // applyModelOverride patches in a /submodel or per-dispatch model override,
@@ -1094,6 +1095,7 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 			toolChoice:      a.Client.ToolChoice,
 			cacheControl:    a.Client.CacheControl,
 			appTitle:        a.Client.AppTitle,
+			providerOnly:    a.Client.ProviderOnly,
 		}
 		modelOverride := a.SubagentModelOverride
 		a.stateMu.RUnlock()
@@ -1127,6 +1129,7 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 		toolChoice:      ep.ToolChoice,
 		cacheControl:    ep.CacheControl,
 		appTitle:        ep.AppTitle,
+		providerOnly:    ep.ProviderOnly,
 	}
 	v.applyModelOverride(modelOverride)
 	return v, false
@@ -1452,6 +1455,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 		ToolChoice:        view.toolChoice,
 		CacheControl:      view.cacheControl,
 		AppTitle:          view.appTitle,
+		ProviderOnly:      view.providerOnly,
 		ChatID:            subChatID,
 		AuthHeader:        view.authHeader,
 		NoMemoryWrite:     true,

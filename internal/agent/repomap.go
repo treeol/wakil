@@ -247,21 +247,17 @@ func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 		return ""
 	}
 
-	// Spill the full outline to cache so the agent can read_file it.
-	spillPath := wtools.SpillToCache(chatID, "repo_map", result.Outline)
-	if spillPath == "" {
-		// Fallback: just use the counts without a pointer.
-		line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
-			result.FileCount, result.DirCount, repoMapMaxDepth)
-		if result.Partial {
-			line += " (partial — some directories skipped)"
-		}
-		return line
-	}
+	// Spill the full outline to cache so /repomap or a collapse archive
+	// can reach it. The spill path is deliberately NOT part of the
+	// preamble line: SpillToCache names files with a random suffix under
+	// the per-chat dir, so embedding the path would make the first system
+	// message differ per session and break the prompt-cache prefix. The
+	// line stays byte-identical for two sessions started in the same
+	// directory with the same repo state (v0.8.26 Block 3).
+	_ = wtools.SpillToCache(chatID, "repo_map", result.Outline)
 
-	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d). "+
-		"Full outline at: %s",
-		result.FileCount, result.DirCount, repoMapMaxDepth, spillPath)
+	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
+		result.FileCount, result.DirCount, repoMapMaxDepth)
 	if result.Partial {
 		line += " (partial — some directories skipped)"
 	}

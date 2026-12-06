@@ -44,6 +44,16 @@ type OracleUsage struct {
 	// requests consumed. 0 when server tools are not used or not reported.
 	WebSearchRequests int64
 
+	// CachedTokens is the count of input tokens served from the provider's
+	// prompt cache (usage.prompt_tokens_details.cached_tokens). 0 when the
+	// provider did not report it.
+	CachedTokens int64
+
+	// CacheWriteTokens is the count of input tokens written to the provider's
+	// prompt cache (usage.cache_creation_input_tokens). 0 when the provider
+	// did not report it.
+	CacheWriteTokens int64
+
 	// FinishReason is the provider's stop signal for the call (Anthropic
 	// stop_reason / OpenRouter finish_reason: "end_turn"/"stop" = complete,
 	// "max_tokens"/"length" = cut off). Empty when the call failed before a
@@ -62,16 +72,18 @@ type OracleUsage struct {
 	ServedModel string
 }
 
-// addUsage returns u with b added in full: tokens, reasoning and web-search
-// counts, and the provider-reported cost. Every place that folds one call's
-// usage into another's must use this; copying only the token fields drops the
-// provider dollars, which is how a review round lost its cost. The served model
-// keeps the latest non-empty value.
+// addUsage returns u with b added in full: tokens, reasoning, web-search and
+// cache counts, and the provider-reported cost. Every place that folds one
+// call's usage into another's must use this; copying only the token fields
+// drops the provider dollars, which is how a review round lost its cost. The
+// served model keeps the latest non-empty value.
 func addUsage(u, b OracleUsage) OracleUsage {
 	u.InputTokens += b.InputTokens
 	u.OutputTokens += b.OutputTokens
 	u.ReasoningTokens += b.ReasoningTokens
 	u.WebSearchRequests += b.WebSearchRequests
+	u.CachedTokens += b.CachedTokens
+	u.CacheWriteTokens += b.CacheWriteTokens
 	return addProviderCost(u, b)
 }
 
@@ -484,6 +496,8 @@ func runDebate(ctx context.Context, models []string, question, briefing string, 
 			totalUsage.OutputTokens += res.Usage.OutputTokens
 			totalUsage.ReasoningTokens += res.Usage.ReasoningTokens
 			totalUsage.WebSearchRequests += res.Usage.WebSearchRequests
+			totalUsage.CachedTokens += res.Usage.CachedTokens
+			totalUsage.CacheWriteTokens += res.Usage.CacheWriteTokens
 			res.Usage = addProviderCost(totalUsage, res.Usage)
 			r2Results[s.index] = res
 		})
@@ -574,13 +588,21 @@ func callOpenRouter(ctx context.Context, model, apiKey, question, briefing, appe
 		}
 	}
 
+	msgs := []orMsg{
+		{Role: "system", Content: oracleSystemPrompt},
+		{Role: "user", Content: userContent},
+	}
+	if anthropicCacheOn(model) {
+		msgs = []orMsg{
+			{Role: "system", Content: cacheMarked(oracleSystemPrompt)},
+			{Role: "user", Content: cacheMarked(userContent)},
+		}
+	}
+
 	req := orReq{
-		Model:     model,
-		MaxTokens: maxTokens,
-		Messages: []orMsg{
-			{Role: "system", Content: oracleSystemPrompt},
-			{Role: "user", Content: userContent},
-		},
+		Model:         model,
+		MaxTokens:     maxTokens,
+		Messages:      msgs,
 		Reasoning:     reasoning,
 		Stream:        true,
 		StreamOptions: &orStreamOptions{IncludeUsage: true},
@@ -651,7 +673,33 @@ type orServerTool struct {
 
 type orMsg struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
+}
+
+// anthropicCacheOn mirrors proxy's anthropicCacheHeuristic for the counsel
+// path: explicit cache markers on OpenRouter requests for Anthropic-class
+// models. proxy's helper is unexported; this keeps the same rule in one
+// place per package.
+func anthropicCacheOn(model string) bool {
+	lower := strings.ToLower(model)
+	return strings.Contains(lower, "anthropic/claude") || strings.HasPrefix(lower, "claude-")
+}
+
+// cacheMarked builds the content-parts form of a message with an ephemeral
+// cache_control breakpoint (OpenRouter routes Anthropic cache markers
+// through the OpenAI content-parts shape).
+func cacheMarked(text string) []orContentPart {
+	return []orContentPart{{Type: "text", Text: text, CacheControl: &orCacheControl{Type: "ephemeral"}}}
+}
+
+type orCacheControl struct {
+	Type string `json:"type"`
+}
+
+type orContentPart struct {
+	Type         string          `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	CacheControl *orCacheControl `json:"cache_control,omitempty"`
 }
 
 // orResp is the relevant subset of the OpenAI chat completions response.
@@ -822,13 +870,15 @@ func orChat(ctx context.Context, req orReq, apiKey, label string, ccfg PanelCall
 		// Preserve partial usage from the stream even on error — the
 		// provider bills for tokens already generated before the failure.
 		partial := OracleUsage{
-			InputTokens:     res.Usage.InputTok,
-			OutputTokens:    res.Usage.OutputTok,
-			ReasoningTokens: res.Usage.ReasoningTok,
-			FinishReason:    res.FinishReason,
-			ProviderCostUSD: res.Usage.ProviderCostUSD,
-			HasProviderCost: res.Usage.HasProviderCost,
-			ServedModel:     res.Usage.ServedModel,
+			InputTokens:      res.Usage.InputTok,
+			OutputTokens:     res.Usage.OutputTok,
+			ReasoningTokens:  res.Usage.ReasoningTok,
+			CachedTokens:     res.Usage.CachedTok,
+			CacheWriteTokens: res.Usage.CacheWriteTok,
+			FinishReason:     res.FinishReason,
+			ProviderCostUSD:  res.Usage.ProviderCostUSD,
+			HasProviderCost:  res.Usage.HasProviderCost,
+			ServedModel:      res.Usage.ServedModel,
 		}
 		var hsErr *proxy.HTTPStatusError
 		if errors.As(err, &hsErr) {
@@ -854,6 +904,8 @@ func orChat(ctx context.Context, req orReq, apiKey, label string, ccfg PanelCall
 	usage.OutputTokens = res.Usage.OutputTok
 	usage.ReasoningTokens = res.Usage.ReasoningTok
 	usage.WebSearchRequests = res.Usage.WebSearchRequests
+	usage.CachedTokens = res.Usage.CachedTok
+	usage.CacheWriteTokens = res.Usage.CacheWriteTok
 	usage.FinishReason = res.FinishReason
 	usage.ProviderCostUSD = res.Usage.ProviderCostUSD
 	usage.HasProviderCost = res.Usage.HasProviderCost

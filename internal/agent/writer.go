@@ -717,6 +717,7 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 		ToolChoice:        view.toolChoice,
 		CacheControl:      view.cacheControl,
 		AppTitle:          view.appTitle,
+		ProviderOnly:      view.providerOnly,
 		ChatID:            a.chatID() + "-" + runID,
 		AuthHeader:        view.authHeader,
 		NoMemoryWrite:     true,
