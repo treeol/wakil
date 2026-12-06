@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.25] - 2026-12-06
+
+Roles follow-ups: the reader and writer remain **off by default and experimental**.
+
+- Reader and writer can each use their own endpoint (for example, `/model writer <endpoint>:<model>`). Main is told which roles are active and can request condensation with `read_with_reader`.
+- With the writer on, main can make small direct edits within `roles.writer.direct_edit_max_lines`. `roles.writer.max_steps` defaults to 120 and reports a clear error when exhausted. Ignored build artifacts are kept out of returned writer diffs.
+- The reader can trigger on cumulative per-turn tool output via `roles.reader.turn_threshold_tokens` and can run inside subagents.
+- Background writers run in isolated sandboxes, with concurrency bounded by `roles.writer.max_parallel`. Only checked, successful changes are applied to the main workspace.
+- `scripts/ab-roles.sh` compares four arms: main, reader, writer, and reader+writer.
+
+### Known issues
+
+- The reader sometimes returns empty output and falls back to the raw result (reported in 2 of 4 calls in the live smoke run).
+- A live session reportedly lost main's direct write/edit tools after `/model writer off`; the issue has not been reproduced in four scripted cases.
+- The A/B summary can show unrounded numbers, flag “reader never fired” on a writer-only task, and show a cost-ratio line only for the reader arm.
+
 ## [0.8.24] - 2026-12-05
 
 Model roles: per-role model bindings for cost optimization. This release
