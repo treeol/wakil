@@ -809,8 +809,18 @@ write_summary() {
                     (.cost_main|mean), (.cost_reader|mean), (.cost_total|mean), (.cost_subagent|med), (.cost_subagent|mean),
                     (.read_raw|mean), (.fallbacks|mean), (.wall|mean)] | @tsv
         ' "$out_dir/.ab-groups.json" | LC_ALL=C awk -F '\t' '{
-            printf "| %s | %s | %s%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+            printf "| %s | %s | %.1f%% | %.4f / %.4f / %.4f | %.4f / %.4f / %.4f | %.4f / %.4f | %s | %s | %.1f |\n", $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
         }'
+
+        printf '\n## Failed runs\n\n'
+        _failed=$(jq -r 'select(.note != "ok" or .fail_reason) | select(.note != null or .fail_reason != null) | [(.arm // ""), (.task // ""), (.repeat // "" | tostring), (.note // ""), (.fail_reason // "")] | @tsv' "$_runs" || true)
+        if [ -z "$_failed" ]; then
+            printf 'None — every run completed.\n'
+        else
+            printf '| arm | task | repeat | class | fail reason |\n'
+            printf '|---|---|---|---|---|\n'
+            printf '%s\n' "$_failed" | LC_ALL=C awk -F '\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5 }'
+        fi
 
         printf '\n## Writer activity\n\n'
         jq -r '
@@ -828,14 +838,15 @@ write_summary() {
                 task: .[0].task, arm: .[0].arm, n: length,
                 pass: (map(select(.pass)) | length),
                 cost: ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort),
+                cost_sub: ([.[] | .cost_by_role.subagent // 0] | sort),
                 reader_calls: ([.[] | .reader_calls // 0] | add // 0)
             })' "$_runs" | jq -r '
             def med: if length == 0 then 0 elif length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end;
             def mean: if length == 0 then 0 else (add // 0) / length end;
-            .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), .reader_calls] | @tsv
+            .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), (.cost_sub|med), .reader_calls] | @tsv
         ' | LC_ALL=C awk -F '\t' '
-            BEGIN { print "```text\ntask | arm | runs | pass | median cost | mean cost | reader_calls" }
-            { printf "%s | %s | %s | %s/%s | %.4f | %.4f | %s\n", $1,$2,$3,$4,$3,$5,$6,$7 }
+            BEGIN { print "```text\ntask | arm | runs | pass | median cost | mean cost | median subagent | reader_calls" }
+            { printf "%s | %s | %s | %s/%s | %.4f | %.4f | %.4f | %s\n", $1,$2,$3,$4,$3,$5,$6,$7,$8 }
             END { print "```" }
         '
 
@@ -857,16 +868,40 @@ write_summary() {
             END { print "```" }
         '
 
-        # Cost ratio reader/main and pass-rate difference.
-        _main=$(jq -s -r 'map(select(.arm=="main")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
-        _reader=$(jq -s -r 'map(select(.arm=="reader")) | if length==0 then 0 else ([.[] | ((.cost_by_role // {}) | to_entries | map(.value) | add // 0)] | sort | (if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end)) end' "$_runs")
-        _main_pass=$(jq -s -r 'map(select(.arm=="main")) | if length==0 then 0 else (map(select(.pass)) | length) / length * 100 end' "$_runs")
-        _reader_pass=$(jq -s -r 'map(select(.arm=="reader")) | if length==0 then 0 else (map(select(.pass)) | length) / length * 100 end' "$_runs")
-        _ratio=$(awk -v m="$_main" -v r="$_reader" 'BEGIN { if (m > 0) printf "%.3f", r / m; else print "(main median cost 0 — ratio undefined)" }')
-        _diff=$(awk -v a="$_reader_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
+        # Cost ratio and pass-rate difference per arm vs main: median
+        # total cost and median main cost are from .ab-groups.json
+        # (cost_main) — already computed into the .ab-groups.json; the
+        # writer rows need one-decimal pass rates. Division by zero
+        # (main median 0) prints "undefined" for that arm.
         printf '\n## Ratio\n\n'
-        printf -- '- Cost ratio (median reader / median main): %s\n' "$_ratio"
-        printf -- '- Pass-rate difference (reader − main, percentage points): %s\n' "$_diff"
+        _main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
+        _main_pass=$(jq -r '(map(select(.arm=="main"))[0] // {}) | if .n == null or .n == 0 then 0 else (.pass / .n * 100) end' "$out_dir/.ab-groups.json")
+        _main_main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_main == null then 0 else (.cost_main|med) end' "$out_dir/.ab-groups.json")
+        _ratio_reader="undefined"; _ratio_writer="undefined"; _ratio_reader_writer="undefined"
+        _diff_reader="undefined"; _diff_writer="undefined"; _diff_reader_writer="undefined"
+        for _arm in reader writer reader+writer; do
+            _arm_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
+            _arm_main_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_main == null then 0 else (.cost_main|med) end' "$out_dir/.ab-groups.json")
+            _arm_pass=$(jq -r --arg arm "$_arm" 'map(select(.arm==$arm)) | if length==0 then 0 else (.[0].pass / .[0].n * 100) end' "$out_dir/.ab-groups.json")
+            # Ratio is median total cost arm / median total cost main.
+            # The denominator here is the main arm's median total cost
+            # (_main_med); _main_main_med is the main arm's median main
+            # cost, carried for the same loop shape (spec: main cost per
+            # arm is cost_main in .ab-groups.json).
+            if awk -v m="$_main_med" 'BEGIN { exit !(m > 0) }'; then
+                _r=$(awk -v m="$_main_med" -v a="$_arm_med" 'BEGIN { printf "%.3f", a / m }')
+            else
+                _r="undefined"
+            fi
+            _d=$(awk -v a="$_arm_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
+            case "$_arm" in
+                reader) _ratio_reader="$_r"; _diff_reader="$_d" ;;
+                writer) _ratio_writer="$_r"; _diff_writer="$_d" ;;
+                reader+writer) _ratio_reader_writer="$_r"; _diff_reader_writer="$_d" ;;
+            esac
+        done
+        printf -- '- Cost ratio (arm / main, median total cost): reader %s · writer %s · reader+writer %s\n' "$_ratio_reader" "$_ratio_writer" "$_ratio_reader_writer"
+        printf -- '- Pass-rate difference (arm − main, pp): reader %s · writer %s · reader+writer %s\n' "$_diff_reader" "$_diff_writer" "$_diff_reader_writer"
 
         # Underpowered + never-fired flags.
         _nmain=$(jq -s '[.[] | select(.arm=="main")] | length' "$_runs")
