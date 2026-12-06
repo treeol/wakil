@@ -2,9 +2,10 @@ package wiring
 
 // cache_stable_test.go — v0.8.26 Block 3: two headless sessions started in
 // the same directory with the same repo state must produce a
-// byte-identical first system message. The repo-map line carries no
-// per-session spill path (injectRepoMap never embeds the spill path in the
-// preamble), so messages[0] is session-independent.
+// byte-identical first system message. The repo-map line carries only a
+// stable hashed outline path (injectRepoMap derives it from workspace +
+// outline content — no per-session chatID or random suffix), so
+// messages[0] is session-independent for the same repo state.
 
 import (
 	"context"

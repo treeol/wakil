@@ -383,15 +383,12 @@ const systemPath = "/usr/local/go/bin:/usr/local/go-workspace/bin" +
 //
 // TMPDIR points at a disk-backed dir under the bind mount so Rust builds
 // filling /tmp don't hit the 4g /tmp tmpfs cap (dockerHardeningArgs).
-// A user-set TMPDIR wins (passed through, not overridden).
-// CARGO_TARGET_DIR is deliberately NOT redirected: the bind mount is
-// shared across workspaces, so a shared cargo target dir would mix
-// artifacts between projects (addendum decision 3).
+// A host TMPDIR is deliberately NOT passed through: host paths do not
+// exist inside the container. CARGO_TARGET_DIR is deliberately NOT
+// redirected: the bind mount is shared across workspaces, so a shared
+// cargo target dir would mix artifacts between projects (addendum
+// decision 3).
 func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
-	tmpdir := "/home/user/tmp"
-	if v := os.Getenv("TMPDIR"); v != "" {
-		tmpdir = v // user-set TMPDIR wins
-	}
 	return []string{
 		"--user", fmt.Sprintf("%d:%d", uid, gid),
 		"-v", sandboxHome + ":/home/user:z",
@@ -403,7 +400,7 @@ func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
 		"-e", "GOPATH=/home/user/go",
 		"-e", "CARGO_HOME=/home/user/.cargo",
 		"-e", "PATH=/home/user/go/bin:/home/user/.cargo/bin:" + systemPath,
-		"-e", "TMPDIR=" + tmpdir,
+		"-e", "TMPDIR=/home/user/tmp",
 	}
 }
 

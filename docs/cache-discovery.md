@@ -114,7 +114,7 @@ Local llama.cpp ([llama.cpp README](https://github.com/ggml-org/llama.cpp/blob/m
 **Not cache-hit-rate issues:** (6) accounting gap — `prompt_tokens_details.cache_write_tokens` ignored in `streamChunk` (`internal/proxy/client.go:424-431`), affects local fallback cost/display only; (7) Mashūra `cache_control` absence (`internal/counsel/oracle.go:577-587`) — only relevant to explicit-caching Mashūra models (Claude), not GLM which caches automatically.
 | Change | Supporting Finding | Size | Expected Effect |
 |---|---|---|---|
-| Stable spill path for repo map across sessions in same dir, or move mutable path out of prefix — DONE: repo-map line no longer carries the spill path, preamble byte-identical across sessions | Q4 `internal/agent/repomap.go:244-269`; `internal/tools/toolcap.go:378-417`; `internal/wiring/bootstrap.go:263` | Medium | Prefix stable across sessions, better cross-session hit chance |
+| Stable spill path for repo map across sessions in same dir, or move mutable path out of prefix — DONE: repo-map line carries a stable hashed path (workspace+outline hash, no chatID/random suffix), preamble byte-identical across sessions | Q4 `internal/agent/repomap.go:244-269`; `internal/tools/toolcap.go:378-417`; `internal/wiring/bootstrap.go:263` | Medium | Prefix stable across sessions, better cross-session hit chance |
 | Stable workspace-scoped `session_id` (or shared-prefix group key) instead of fresh UUID | Q1 `internal/proxy/client.go:1281-1284`; `internal/agent/app.go:1057-1065` | Small–Medium | Consistent sticky routing and Z.AI affinity across back-to-back sessions |
 | Optional `provider.only` pinning for OpenRouter endpoints — DONE: new optional endpoint setting `provider_only` (`provider.only`; `provider.order` never set) | Q2 `internal/proxy/policy.go:133-156` | Small | Single provider across sessions, avoids dispersion cold starts |
 | Freeze/move memory digest, style guides, roles hint out of early prefix or make digest deterministic | Q4 `internal/agent/app.go:2502-2558`; Q6 `internal/agent/styleguides.go:447-479` | Medium | Fewer turn-1 and mid-session prefix breaks |
@@ -124,7 +124,7 @@ Note: §4 loss-list numbers are independent of table row order; table cites §2 
 
 ## 5. Block 3 close-out (v0.8.26)
 
-- Repo map: the repo-map line no longer carries the spill path (preamble byte-identical across sessions).
+- Repo map: the repo-map line carries a stable hashed path (workspace+outline hash), preamble byte-identical across sessions.
 - Usage: usage now reads `cache_write_tokens` too.
 - Mashūra: requests carry Anthropic cache markers for Anthropic-class models and `OracleUsage` records cached tokens.
 - New optional endpoint setting `provider_only` (`provider.only`; `provider.order` never set).

@@ -20,6 +20,7 @@ cited plan.
 - Style guides and the roles hint are inserted as the second message (style) and mid-session (roles hint), changing the prefix mid-session. Do not change here; a proposal is needed to stabilise the prefix (options: move both into messages[0] verbatim, or re-insert only at session start; measure hit-rate impact first). `docs/plans/cleanup-0.8.26.md:335`.
 - Main ends its turn although it has named the next step and nothing is wrong — auto-continue did not fire. Investigate why the auto-continue path did not trigger (small fix only; no new supervisor logic). `docs/plans/cleanup-0.8.26.md:409`.
 - Block 7 races — NOT REPRODUCED (v0.8.26). `TestStrugglePathEndToEndAtEveryLevel` (`internal/agent/mashura_levels_test.go`) passes deterministically under `-count=1` with a scripted fake backend; no race in code was found. `TestIntegrationOpenNetwork` (`internal/sandbox/hisn/integration_test.go`) skips without hisn here; the referenced accept-then-EOF handshake was already mitigated by the bounded `cdpConnectAttempts` retry in `internal/browser/lifecycle.go:203`.
+- Agent test suite wall-clock: `internal/agent` takes ~177 s even on v0.8.25 (unchanged by this pass). It passes; the slowness is pre-existing (many auto-bg tests each await the real 10 s detach). Do not raise gate timeouts to compensate; speedups are a separate optimisation.
 
 ## 0.8.25
 

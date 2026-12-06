@@ -288,12 +288,28 @@ func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 	// for two sessions started in the same directory with the same repo
 	// state (v0.8.26 Block 3) while the model can still reach the outline
 	// via read_file (served by the toolcache host intercept). Writing is
-	// best-effort: on failure the path is still named but read_file will
-	// simply report the file missing.
+	// best-effort and atomic via temp+rename: on failure the path is not
+	// advertised.
 	stablePath := repoMapStablePath(repoMapToolCacheDir(), exe, result.Outline)
 	if stablePath != "" {
-		_ = os.MkdirAll(filepath.Dir(stablePath), 0o700)
-		_ = os.WriteFile(stablePath, []byte(result.Outline), 0o600)
+		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err != nil {
+			stablePath = ""
+		} else if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err != nil {
+			stablePath = ""
+		} else {
+			tmpName := tmp.Name()
+			if _, err := tmp.Write([]byte(result.Outline)); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			} else if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			} else if err := os.Rename(tmpName, stablePath); err != nil {
+				_ = os.Remove(tmpName)
+				stablePath = ""
+			}
+		}
 	}
 
 	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",

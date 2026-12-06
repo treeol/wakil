@@ -11,16 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Cleanup pass. The reader and writer remain **off by default and experimental**.
 
-- Reader/writer token budgets: `roles.<role>.max_tokens` (reader default 8192, writer inherits the endpoint value) and `roles.<role>.reasoning` (reader default effort `none`). The reader request no longer hardcodes 1256 output tokens with provider-default reasoning. Length or empty reader answers now fall back to raw text with a one-line notice; `read_with_reader` makes one digest call per target file. The length hint names `roles.reader.max_tokens`.
+- Reader/writer token budgets: `roles.<role>.max_tokens` (reader default 8192, writer inherits the endpoint value) and `roles.<role>.reasoning` (unset = provider default; set explicit effort/`max_tokens` per role). The reader request no longer hardcodes 1256 output tokens with provider-default reasoning. Length or empty reader answers now fall back to raw text with a one-line notice; `read_with_reader` makes one digest call per target file. The length hint names `roles.reader.max_tokens`.
 - Prompt caching: the repo-map line in the first system message is stable across sessions in the same directory with unchanged repo state, so the prefix caches. `usage.prompt_tokens_details.cache_write_tokens` is counted in addition to the top-level field; billed cost from `usage.cost` stays authoritative. Mashūra requests carry cache markers with the same heuristic main uses, and Mashūra cached tokens are recorded. Endpoint `provider_only` sets OpenRouter `provider.only`; unset means no `provider` field (as before). `provider.order` is never set.
 - Roles leftovers: `/model writer off` and `/model reader off` now switch the role off in the TUI command path. Named subagents and prune raters on a named endpoint use only that endpoint's credentials. `scripts/ab-roles.sh` rounds percentages and seconds to one decimal with aligned columns, lists failed runs with their reason, shows a subagent column per task, and shows the cost ratio against main for every arm.
-- Session behaviour: `shell_timeout_sec` unset now means a 600s soft deadline (was: never auto-background); `-1` opts out to always blocking. Mashūra plan review sends the diff of a previously-reviewed plan, not the whole file.
-- Sandbox: Docker sessions set `TMPDIR` and `CARGO_TARGET_DIR` under the disk-backed session home (`/home/user/tmp`) so Rust builds do not fill the 4g `/tmp` tmpfs. The ROCm image ships `hipcc`/`hipconfig` with `/opt/rocm/core-10.2/bin` on PATH.
+- Sandbox: Docker sessions set `TMPDIR` under the disk-backed session home (`/home/user/tmp`) so Rust builds do not fill the 4g `/tmp` tmpfs. `CARGO_TARGET_DIR` is deliberately not redirected (shared bind mount would mix artifacts across workspaces). The ROCm `hipcc` change was reverted in review (unproven by build — see Known issues).
 - TUI: `alt+t` toggles terminal-selection mode so text can be selected over SSH (`tea.DisableMouse`); OSC 52 also works via `clipboardMode` (auto/native/osc52).
 
 ### Breaking
 
-- `shell_timeout_sec`: unset (or `0`) now means a 600s soft deadline — a blocking `run_shell` that runs past it is auto-backgrounded and main gets the "still running as bgN" pointer. `-1` opts out (always blocking).
 - Named subagent and prune-rater endpoints no longer fall back to the global `api_key`: an endpoint uses only its own credentials (the live main target keeps the main fallback).
 - `roles.<role>.max_tokens: 0` is now a validation error (must be > 0).
 
