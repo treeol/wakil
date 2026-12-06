@@ -907,10 +907,9 @@ write_summary() {
             def mean: if length == 0 then 0 else (add // 0) / length end;
             .[] | [.task, .arm, .n, .pass, (.cost|med), (.cost|mean), (.cost_sub|med), .reader_calls] | @tsv
         ' | LC_ALL=C awk -F '\t' '
-            BEGIN { print "```text\ntask | arm | runs | pass | median cost | mean cost | median subagent | reader_calls" }
-            { printf "%s | %s | %s | %s/%s | %.4f | %.4f | %.4f | %s\n", $1,$2,$3,$4,$3,$5,$6,$7,$8 }
-            END { print "```" }
-        '
+            BEGIN { print "| task | arm | runs | pass | median cost | mean cost | median subagent | reader_calls |\n|---|---|---|---|---|---|---|---|" }
+            { printf "| %s | %s | %s | %s/%s | %.4f | %.4f | %.4f | %s |\n", $1,$2,$3,$4,$3,$5,$6,$7,$8 }
+        ' | align_table
 
         # Per-role cached vs uncached input tokens (money truth: cached
         # input is priced below fresh; the reader's saving shows here).
@@ -936,6 +935,7 @@ write_summary() {
         # writer rows need one-decimal pass rates. Division by zero
         # (main median 0) prints "undefined" for that arm.
         printf '\n## Ratio\n\n'
+        _main_present=$(jq -r 'if any(.[]; .arm=="main") then "yes" else "no" end' "$out_dir/.ab-groups.json")
         _main_med=$(jq -r 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm=="main"))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
         _main_pass=$(jq -r '(map(select(.arm=="main"))[0] // {}) | if .n == null or .n == 0 then 0 else (.pass / .n * 100) end' "$out_dir/.ab-groups.json")
         _ratio_reader="undefined"; _ratio_writer="undefined"; _ratio_reader_writer="undefined"
@@ -949,7 +949,7 @@ write_summary() {
             # fake 0.000 ratio or a misleading pass-rate difference. The
             # pass-rate diff is computed whenever the arm is present, even
             # when cost data is missing (zero-cost or local models).
-            if [ "$_arm_present" != "yes" ]; then
+            if [ "$_arm_present" != "yes" ] || [ "$_main_present" != "yes" ]; then
                 _r="undefined"
                 _d="undefined"
             else

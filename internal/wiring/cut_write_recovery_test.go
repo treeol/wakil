@@ -253,6 +253,18 @@ func TestCutWriteSecondCutFatal(t *testing.T) {
 // the direct edit tool (edit_file) advertised.
 func TestModelWriterOffRemovesWriterTools(t *testing.T) {
 	frames := []string{contentChunk("ok"), `{"choices":[{"delta":{},"finish_reason":"stop"}]}`}
+	// Positive control: with the writer on and no command, the request
+	// must advertise write and revise — the off assertions below are
+	// otherwise vacuous.
+	ctrl := newCutWriteServer(t, frames)
+	ctrlCode, ctrlBodies, _ := ctrl.run(t)
+	if ctrlCode != ExitOK || len(ctrlBodies) < 1 {
+		t.Fatalf("control: exit=%d requests=%d, want ExitOK and >= 1", ctrlCode, len(ctrlBodies))
+	}
+	ctrlReq := string(ctrlBodies[0])
+	if !strings.Contains(ctrlReq, `"name":"write"`) || !strings.Contains(ctrlReq, `"name":"revise"`) {
+		t.Fatalf("control: writer-on request must advertise write and revise:\n%s", ctrlReq)
+	}
 	s := newCutWriteServer(t, frames)
 	s.preRun = func(app *agent.App) {
 		handled, _, _ := agent.HandleTUICommand("/model writer off", app)
