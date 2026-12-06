@@ -69,7 +69,7 @@ func (fakeExec) ContainerName() string                           { return "" }
 
 func fakeApp(url string) *agent.App {
 	cfg := config.DefaultConfig()
-	cfg.ShellTimeoutSec = 0
+	cfg.ShellTimeoutSec = -1
 	return &agent.App{
 		Cfg:     cfg,
 		Client:  &proxy.Client{BaseURL: url, Model: "ilm", ChatID: "test", HTTP: http.DefaultClient},
