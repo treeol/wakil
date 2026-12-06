@@ -302,14 +302,8 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			if usage.CacheWriteTok == 0 {
 				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
 					usage.CacheWriteTok = d.CacheWriteTokens
-					// Nested cache_write_tokens are a subset of prompt_tokens (OpenAI
-					// shape); move them out of the input bucket so ModelRateCost does
-					// not bill them twice. Top-level cache_creation_input_tokens
-					// (Anthropic) is separate and stays additive.
-					usage.InputTok -= d.CacheWriteTokens
-					if usage.InputTok < 0 {
-						usage.InputTok = 0
-					}
+					// InputTok stays the provider's prompt count; subset handling lives in config.ModelRateCost via the flag; top-level Anthropic field stays additive.
+					usage.CacheWriteInPrompt = true
 				}
 			}
 			if chunk.Usage.ServerToolUse != nil {
@@ -515,14 +509,8 @@ func parseChatChunk(data []byte, status int) (ChatResult, error) {
 		if res.Usage.CacheWriteTok == 0 {
 			if d := body.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
 				res.Usage.CacheWriteTok = d.CacheWriteTokens
-				// Nested cache_write_tokens are a subset of prompt_tokens (OpenAI
-				// shape); move them out of the input bucket so ModelRateCost does
-				// not bill them twice. Top-level cache_creation_input_tokens
-				// (Anthropic) is separate and stays additive.
-				res.Usage.InputTok -= d.CacheWriteTokens
-				if res.Usage.InputTok < 0 {
-					res.Usage.InputTok = 0
-				}
+				// InputTok stays the provider's prompt count; subset handling lives in config.ModelRateCost via the flag; top-level Anthropic field stays additive.
+				res.Usage.CacheWriteInPrompt = true
 			}
 		}
 		if body.Usage.ServerToolUse != nil {

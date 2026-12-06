@@ -469,12 +469,13 @@ type streamChunk struct {
 // when the proxy reported usage; false when counts were estimated from payload
 // length (which downgrades the cost confidence from modeled to approx).
 type UsageStat struct {
-	InputTok      int64
-	OutputTok     int64
-	ReasoningTok  int64
-	CachedTok     int64
-	CacheWriteTok int64
-	Exact         bool
+	InputTok           int64
+	OutputTok          int64
+	ReasoningTok       int64
+	CachedTok          int64
+	CacheWriteTok      int64
+	CacheWriteInPrompt bool // CacheWriteTok came from nested prompt_tokens_details.cache_write_tokens (subset of InputTok); false = additive top-level cache_creation_input_tokens
+	Exact              bool
 	// ProviderCostUSD is the provider-reported cost when the proxy/backend
 	// reports it (usage.cost). 0 / HasProviderCost=false = absent.
 	ProviderCostUSD float64
@@ -1648,14 +1649,8 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			if usage.CacheWriteTok == 0 {
 				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
 					usage.CacheWriteTok = d.CacheWriteTokens
-					// Nested cache_write_tokens are a subset of prompt_tokens (OpenAI
-					// shape); move them out of the input bucket so ModelRateCost does
-					// not bill them twice. Top-level cache_creation_input_tokens
-					// (Anthropic) is separate and stays additive.
-					usage.InputTok -= d.CacheWriteTokens
-					if usage.InputTok < 0 {
-						usage.InputTok = 0
-					}
+					// InputTok stays the provider's prompt count; subset handling lives in config.ModelRateCost via the flag; top-level Anthropic field stays additive.
+					usage.CacheWriteInPrompt = true
 				}
 			}
 			if chunk.Usage.Cost != nil {

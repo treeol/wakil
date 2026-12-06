@@ -1132,8 +1132,9 @@ func (c CostsConfig) InferenceCost(totalTok int64) (usd float64, priced bool) {
 // ExternalInferenceCost and CostTracker.Record with a single typed struct,
 // so new fields (e.g. CacheWriteTok) can be added without signature churn.
 type TokenDetail struct {
-	CachedTok     int64 // subset of InputTok served from the backend's prompt cache (cache reads)
-	CacheWriteTok int64 // tokens written to the cache this turn (cache_creation_input_tokens)
+	CachedTok          int64 // subset of InputTok served from the backend's prompt cache (cache reads)
+	CacheWriteTok      int64 // tokens written to the cache this turn (additive cache_creation_input_tokens, or nested prompt_tokens_details.cache_write_tokens when CacheWriteInPrompt)
+	CacheWriteInPrompt bool  // true when CacheWriteTok is a subset of InputTok (nested prompt_tokens_details.cache_write_tokens); false = additive (top-level cache_creation_input_tokens)
 }
 
 // ExternalInferenceCost returns the exact cost of one external inference call
@@ -1174,8 +1175,20 @@ func ModelRateCost(r ModelRate, inTok, outTok int64, detail TokenDetail) float64
 	if writeRate == 0 {
 		writeRate = r.InputUSDPer1M
 	}
+	// Cache writes come in two shapes: additive (top-level
+	// cache_creation_input_tokens, outside prompt_tokens) or nested in
+	// prompt_tokens_details — the latter are already inside inTok, so the
+	// write tokens must come out of the input bucket to avoid double-billing
+	// them at both the input and write rates.
+	base := inTok
+	if detail.CacheWriteInPrompt {
+		base -= detail.CacheWriteTok
+		if base < 0 {
+			base = 0
+		}
+	}
 	cached := detail.CachedTok
-	uncached := inTok - cached
+	uncached := base - cached
 	if uncached < 0 {
 		uncached = 0
 	}

@@ -1935,8 +1935,9 @@ func (a *App) recordUsage(u proxy.UsageStat) {
 	}
 	usd, priced, conf, source := a.priceUsage(a.Client, u)
 	a.Costs.RecordCategorized(source, cat, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -1992,8 +1993,9 @@ func (a *App) RecordAuxInferenceCost(client *proxy.Client, sourceKey string, err
 		source = resolved
 	}
 	a.Costs.RecordCategorized(source, proxy.CostCatAux, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -2032,8 +2034,9 @@ func (a *App) RecordReaderInferenceCost(client *proxy.Client, err ...error) {
 	}
 	usd, priced, conf, source := a.priceUsage(c, u)
 	a.Costs.RecordCategorized(source, proxy.CostCatReader, u.InputTok, u.OutputTok, usd, priced, conf, config.TokenDetail{
-		CachedTok:     u.CachedTok,
-		CacheWriteTok: u.CacheWriteTok,
+		CachedTok:          u.CachedTok,
+		CacheWriteTok:      u.CacheWriteTok,
+		CacheWriteInPrompt: u.CacheWriteInPrompt,
 	})
 }
 
@@ -2202,7 +2205,7 @@ func (a *App) DirectEditCount() int {
 // genuinely free OpenRouter model renders $0.00; the config path keeps
 // ExternalInferenceCost's zero-rate-means-unpriced golden behavior.
 func (a *App) externalInferenceCost(usedBackend, modelForCost string, u proxy.UsageStat) (float64, bool) {
-	detail := config.TokenDetail{CachedTok: u.CachedTok, CacheWriteTok: u.CacheWriteTok}
+	detail := config.TokenDetail{CachedTok: u.CachedTok, CacheWriteTok: u.CacheWriteTok, CacheWriteInPrompt: u.CacheWriteInPrompt}
 	configKey := usedBackend + "/" + modelForCost
 
 	// Config override always wins — the user's hand-typed rate is authoritative.

@@ -254,6 +254,34 @@ func TestExternalInferenceCostCacheWriteUnsetDefaultsToInputRate(t *testing.T) {
 	}
 }
 
+// TestModelRateCostCacheWriteInPrompt verifies the two cache-write shapes:
+// CacheWriteInPrompt=true means CacheWriteTok is a subset of InputTok
+// (nested prompt_tokens_details.cache_write_tokens) and is subtracted from
+// the input bucket before billing; false means additive (top-level
+// cache_creation_input_tokens), priced on top of InputTok.
+func TestModelRateCostCacheWriteInPrompt(t *testing.T) {
+	rate := ModelRate{InputUSDPer1M: 10, OutputUSDPer1M: 30, CachedInputUSDPer1M: 2, CacheWriteUSDPer1M: 12.5}
+	// In-prompt: base = 1M - 200k write = 800k; 400k uncached*10 + 400k
+	// cached*2 + 200k write*12.5 + 100k out*30 = 4 + 0.8 + 2.5 + 3 = 10.3
+	if usd := ModelRateCost(rate, 1_000_000, 100_000, TokenDetail{CachedTok: 400_000, CacheWriteTok: 200_000, CacheWriteInPrompt: true}); usd != 10.3 {
+		t.Errorf("in-prompt usd = %v, want 10.3", usd)
+	}
+	// Additive (today's golden): 600k uncached*10 + 400k cached*2 +
+	// 200k write*12.5 + 100k out*30 = 6 + 0.8 + 2.5 + 3 = 12.3
+	if usd := ModelRateCost(rate, 1_000_000, 100_000, TokenDetail{CachedTok: 400_000, CacheWriteTok: 200_000}); usd != 12.3 {
+		t.Errorf("additive usd = %v, want 12.3", usd)
+	}
+	// No cache rates configured: in-prompt writes must not double-bill —
+	// identical to the TokenDetail{} baseline (1M*10 + 100k*30 = 13).
+	plain := ModelRate{InputUSDPer1M: 10, OutputUSDPer1M: 30}
+	if usd := ModelRateCost(plain, 1_000_000, 100_000, TokenDetail{CacheWriteTok: 200_000, CacheWriteInPrompt: true}); usd != 13.0 {
+		t.Errorf("unconfigured usd = %v, want 13.0", usd)
+	}
+	if base := ModelRateCost(plain, 1_000_000, 100_000, TokenDetail{}); base != 13.0 {
+		t.Errorf("baseline usd = %v, want 13.0", base)
+	}
+}
+
 func TestSearchCost(t *testing.T) {
 	var c CostsConfig
 	if _, priced := c.SearchCost(); priced {
