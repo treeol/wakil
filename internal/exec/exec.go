@@ -388,8 +388,8 @@ const systemPath = "/usr/local/go/bin:/usr/local/go-workspace/bin" +
 // redirected: the bind mount is shared across workspaces, so a shared
 // cargo target dir would mix artifacts between projects (addendum
 // decision 3).
-func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
-	return []string{
+func sandboxHomeArgs(sandboxHome string, uid, gid int, tmpReady bool) []string {
+	args := []string{
 		"--user", fmt.Sprintf("%d:%d", uid, gid),
 		"-v", sandboxHome + ":/home/user:z",
 		// H3: tmpfs overlay shadows the persistent bind mount at the
@@ -400,8 +400,14 @@ func sandboxHomeArgs(sandboxHome string, uid, gid int) []string {
 		"-e", "GOPATH=/home/user/go",
 		"-e", "CARGO_HOME=/home/user/.cargo",
 		"-e", "PATH=/home/user/go/bin:/home/user/.cargo/bin:" + systemPath,
-		"-e", "TMPDIR=/home/user/tmp",
 	}
+	// TMPDIR is emitted only when the disk-backed tmp dir was created; on
+	// failure the container /tmp tmpfs remains the fallback and every other
+	// home arg stays (v0.8.25 shape).
+	if tmpReady {
+		args = append(args, "-e", "TMPDIR=/home/user/tmp")
+	}
+	return args
 }
 
 // defaultDockerTmpfsSize is the /tmp tmpfs size used when DockerTmpfsSize is
@@ -846,12 +852,11 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if hostHome, err := os.UserHomeDir(); err == nil {
 			sandboxHome := filepath.Join(hostHome, ".wakil", "sandbox-home")
 			if os.MkdirAll(sandboxHome, 0o700) == nil {
-				// Disk-backed TMPDIR (sandboxHomeArgs sets TMPDIR=/home/user/tmp).
-				// On failure skip the redirect entirely (v0.8.25 behavior)
-				// rather than point TMPDIR at a missing directory.
-				if os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700) == nil {
-					args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid())...)
-				}
+				// The home mount/user/env are unconditional as in v0.8.25;
+				// only the TMPDIR redirect is skipped when its dir cannot
+				// be created (container /tmp tmpfs remains the fallback).
+				tmpReady := os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700) == nil
+				args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid(), tmpReady)...)
 			}
 		}
 	}
