@@ -137,11 +137,12 @@ func TestOpenRouterRequestShape(t *testing.T) {
 	if req.Messages[1].Role != "user" {
 		t.Errorf("messages[1].role = %q, want 'user'", req.Messages[1].Role)
 	}
-	if !strings.Contains(req.Messages[1].Content, "question text?") {
-		t.Errorf("user message missing question; got: %q", req.Messages[1].Content)
+	userContent, _ := req.Messages[1].Content.(string)
+	if !strings.Contains(userContent, "question text?") {
+		t.Errorf("user message missing question; got: %q", userContent)
 	}
-	if !strings.Contains(req.Messages[1].Content, "some context") {
-		t.Errorf("user message missing context; got: %q", req.Messages[1].Content)
+	if !strings.Contains(userContent, "some context") {
+		t.Errorf("user message missing context; got: %q", userContent)
 	}
 }
 

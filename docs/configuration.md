@@ -170,7 +170,10 @@ by io.net — so tool calls fire. The documented values are the OpenAI string
 forms (`"auto"`, `"none"`, `"required"`); the field is not
 validated — an empty string is sent as-is, like any other value. It is
 honoured by any endpoint kind that sends the shared Chat-Completions wire
-body. For `openai`-kind endpoints, `app_title`
+body. `endpoints.<name>.provider_only` is an optional `[]string` of
+OpenRouter provider slugs: when set, it is sent as `provider.only` to
+restrict routing to those providers; when unset, no `provider` field is
+sent, and `provider.order` is never set. For `openai`-kind endpoints, `app_title`
 sets the OpenRouter `X-Title` attribution header; when unset, it defaults to
 `wakil` for openrouter.ai hosts and is omitted for any other host. Set to `""` to opt out.
 The `HTTP-Referer` and `X-OpenRouter-Categories` headers are always the
@@ -211,6 +214,7 @@ reference covering every section below.
 
 | Field | Default | Meaning |
 |---|---|---|
+| `endpoints.<name>.provider_only` | *unset* | `[]string` of OpenRouter provider slugs; when set, sent as `provider.only` to restrict OpenRouter routing; unset = no `provider` field; `provider.order` is never set |
 | `max_parallel_subagents` | `2` | Max concurrent `dispatch_subagent` workers per turn |
 | `subagent_endpoint` | `""` (inherit) | Named endpoint for subagents (`""`/`"inherit"` = follow parent) |
 | `subagent_backend` | `"inherit"` | Backend for subagents (`"inherit"`/`"default"`/`"<name>"`) |

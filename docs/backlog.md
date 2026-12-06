@@ -5,6 +5,11 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## 0.8.26
+
+- Style guides and the roles hint are inserted as the second message (style) and mid-session (roles hint), changing the prefix mid-session. Do not change here; a proposal is needed to stabilise the prefix (options: move both into messages[0] verbatim, or re-insert only at session start; measure hit-rate impact first). `docs/plans/cleanup-0.8.26.md:335`.
+- Main ends its turn although it has named the next step and nothing is wrong — auto-continue did not fire. Investigate why the auto-continue path did not trigger (small fix only; no new supervisor logic). `docs/plans/cleanup-0.8.26.md:409`.
+
 ## 0.8.25
 
 - Reader: empty output fell back to the raw result in 2 of 4 reported live smoke calls; investigate why those calls returned no output.

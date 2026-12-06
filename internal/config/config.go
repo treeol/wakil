@@ -94,6 +94,10 @@ type EndpointConfig struct {
 	// are silently ignored if present in a config file (Go's default unmarshal
 	// behavior for unknown fields).
 	AppTitle *string `json:"app_title,omitempty"`
+	// ProviderOnly restricts OpenRouter routing to the listed provider
+	// slugs (sent as provider.only). Empty/unset = no provider field
+	// (OpenRouter sticky routing stays on). provider.order is never set.
+	ProviderOnly []string `json:"provider_only,omitempty"`
 }
 
 // OutputMode is the typed TUI verbosity mode. A named type (not a raw string)
