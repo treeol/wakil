@@ -1646,8 +1646,16 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			}
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
 			if usage.CacheWriteTok == 0 {
-				if d := chunk.Usage.PromptTokensDetails; d != nil {
+				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
 					usage.CacheWriteTok = d.CacheWriteTokens
+					// Nested cache_write_tokens are a subset of prompt_tokens (OpenAI
+					// shape); move them out of the input bucket so ModelRateCost does
+					// not bill them twice. Top-level cache_creation_input_tokens
+					// (Anthropic) is separate and stays additive.
+					usage.InputTok -= d.CacheWriteTokens
+					if usage.InputTok < 0 {
+						usage.InputTok = 0
+					}
 				}
 			}
 			if chunk.Usage.Cost != nil {
