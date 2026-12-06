@@ -7,7 +7,9 @@ package wiring
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/core/event"
 	wexec "github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
 )
@@ -411,6 +414,7 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 	}{
 		{name: "writer", model: "writer-model", content: "writer content", prompt: "edit hello"},
 		{name: "reader", model: "reader-model", content: "record 160 holds meadow-4721 (lines 160-160)", prompt: "cat evidence.txt and find the code"},
+		{name: "reader-explicit", model: "reader-model", content: "record 160 holds meadow-4721 (lines 160-160)", prompt: "inspect evidence.txt"},
 	}
 	scenarios := []struct {
 		name string
@@ -429,7 +433,7 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 			t.Run(role.name+"/"+sc.name, func(t *testing.T) {
 				dir := initTempGitRepo(t)
 				roleAuth := "Bearer WRITERKEY"
-				if role.name == "reader" {
+				if role.model == "reader-model" {
 					roleAuth = "Bearer READERKEY"
 				}
 				wantNamedAuth := ""
@@ -475,11 +479,14 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 					mainStep++
 					step := mainStep
 					mu.Unlock()
-					if step == 1 {
-						if role.name == "reader" {
-							sseWriteFrames(w, toolCallFrames("m1", "run_shell", `{"command":"cat evidence.txt"}`), 100, 10, 0, 0.05)
+					if step == 1 || (sc.deny && step == 2) {
+						id := fmt.Sprintf("m%d", step)
+						if role.name == "reader-explicit" {
+							sseWriteFrames(w, toolCallFrames(id, "read_with_reader", `{"targets":["hello.txt"],"question":"summarize"}`), 100, 10, 0, 0.05)
+						} else if role.model == "reader-model" {
+							sseWriteFrames(w, toolCallFrames(id, "run_shell", `{"command":"cat evidence.txt"}`), 100, 10, 0, 0.05)
 						} else {
-							sseWriteFrames(w, toolCallFrames("m1", "write", `{"spec":"edit hello","files":["hello.txt"]}`), 100, 10, 0, 0.05)
+							sseWriteFrames(w, toolCallFrames(id, "write", `{"spec":"edit hello","files":["hello.txt"]}`), 100, 10, 0, 0.05)
 						}
 						return
 					}
@@ -496,16 +503,18 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 				// A dummy fallback key must never leak into role calls;
 				// the client already carries the main auth.
 				app.Cfg.APIKey = "dummy-api-key"
-				if role.name == "reader" {
+				if role.model == "reader-model" {
 					app.Cfg.ShellTimeoutSec = 0
 					app.Cfg.ToolResultCap = 8000
 					app.Cfg.Roles.Reader.Model = "reader-model"
 					app.Cfg.Roles.Reader.ThresholdTokens = 8000
-					app.Exec = &rolesFakeExec{shellResult: rolesSmokePayload()}
+					if role.name != "reader-explicit" {
+						app.Exec = &rolesFakeExec{shellResult: rolesSmokePayload()}
+					}
 				}
 				switch sc.mode {
 				case "named":
-					if role.name == "reader" {
+					if role.model == "reader-model" {
 						app.Cfg.Endpoints["read-ep"] = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: roleURL, Model: "reader-model", AuthHeader: wantNamedAuth}
 						app.Cfg.Roles.Reader.Endpoint = "read-ep"
 					} else {
@@ -517,13 +526,13 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 				case "alias":
 					// Named alias of the current endpoint: legacy
 					// fallback to main auth, no separate-host prompt.
-					if role.name == "reader" {
+					if role.model == "reader-model" {
 						app.Cfg.Roles.Reader.Endpoint = "main"
 					} else {
 						app.Cfg.Roles.Writer.Endpoint = "main"
 					}
 				default: // inherit
-					if role.name == "reader" {
+					if role.model == "reader-model" {
 						app.Cfg.Roles.Reader.Endpoint = ""
 					} else {
 						app.Cfg.Roles.Writer.Endpoint = ""
@@ -546,6 +555,42 @@ func TestRolesEndpoint_RoleAuthAndExternalBackendConsent(t *testing.T) {
 					}
 					if len(roleCapsCopy) != 0 || len(mainRoleCapsCopy) != 0 {
 						t.Errorf("neither backend may receive the role request when external egress is denied")
+					}
+					db, err := sql.Open("sqlite", agent.SessionHostDBPath(app.SessionWorkspace()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					rows, err := db.Query(`SELECT payload FROM events WHERE kind = ?`, event.KindApprovalRequested)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					var count int
+					for rows.Next() {
+						var payload []byte
+						if err := rows.Scan(&payload); err != nil {
+							t.Fatal(err)
+						}
+						var ar event.ApprovalRequested
+						if err := json.Unmarshal(payload, &ar); err != nil {
+							t.Fatal(err)
+						}
+						if ar.ToolName == "external_backend" {
+							count++
+							if !strings.Contains(ar.Headline, roleURL) {
+								t.Errorf("approval headline %q must include role URL %q", ar.Headline, roleURL)
+							}
+						}
+					}
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					if count != 1 {
+						t.Errorf("want exactly one external_backend approval, got %d", count)
+					}
+					if got := strings.Count(out.String(), "start a new session"); got != 1 {
+						t.Errorf("want exactly one start-a-new-session notice, got %d; out:\n%s", got, out.String())
 					}
 					return
 				}

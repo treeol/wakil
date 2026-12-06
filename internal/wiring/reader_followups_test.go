@@ -86,6 +86,12 @@ func TestReaderFollowup_UsesPriorTurnVolume(t *testing.T) {
 }
 
 func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
+	t.Run("allowed", func(t *testing.T) { testSubagentNamedReader(t, true) })
+	t.Run("denied", func(t *testing.T) { testSubagentNamedReader(t, false) })
+}
+
+func testSubagentNamedReader(t *testing.T, allow bool) {
+	t.Helper()
 	dir := t.TempDir()
 	readerFixture(t, dir, "big.txt", 650)
 	var readerCalls, wrongRoute, mainStep, subStep atomic.Int32
@@ -101,11 +107,7 @@ func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
 		sseWriteFrames(w, []string{contentChunk("named reader digest (lines 1-2)")}, 10000, 20, 0, 0.02)
 	}))
 	defer reader.Close()
-	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		req, ok := readFollowupRequest(t, w, r)
-		if !ok {
-			return
-		}
+	serveSub := func(w http.ResponseWriter, req capturedReq) {
 		if req.Model != "sub-model" {
 			wrongRoute.Add(1)
 			sseWriteFrames(w, []string{contentChunk("wrong endpoint")}, 100, 20, 0, 0.02)
@@ -115,15 +117,22 @@ func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
 			sseWriteFrames(w, toolCallFrames("s1", "read_file", `{"path":"big.txt"}`), 100, 20, 0, 0.03)
 			return
 		}
-		if !strings.Contains(lastToolResultText(req), "named reader digest") {
-			t.Error("subagent did not receive the named reader endpoint's digest")
+		want := "named reader digest"
+		if !allow {
+			want = strings.Repeat("a", 59)
+		}
+		if !strings.Contains(lastToolResultText(req), want) {
+			t.Error("subagent did not receive expected digest or raw fallback")
 		}
 		sseWriteFrames(w, []string{contentChunk(`{"objective":"inspect big.txt","findings":[{"summary":"inspected","location":"big.txt:1","kind":"fact","weight":"high"}]}`)}, 100, 20, 0, 0.03)
-	}))
-	defer sub.Close()
+	}
 	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req, ok := readFollowupRequest(t, w, r)
 		if !ok {
+			return
+		}
+		if req.Model == "sub-model" {
+			serveSub(w, req)
 			return
 		}
 		if req.Model != "main-model" {
@@ -145,8 +154,7 @@ func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
 	defer main.Close()
 	app := roleEndpointApp(t, main.URL, main.URL, dir, false)
 	app.Cfg.Roles.Writer = nil
-	app.Cfg.SubagentEndpoint = "sub"
-	app.Cfg.Endpoints["sub"] = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: sub.URL, Model: "sub-model"}
+	app.SubagentModelOverride = "sub-model"
 	app.Cfg.Endpoints["reader"] = config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: reader.URL, Model: "reader-model"}
 	app.Cfg.Roles.Reader.Model = "reader-model"
 	app.Cfg.Roles.Reader.Endpoint = "reader"
@@ -154,7 +162,14 @@ func TestReaderFollowup_SubagentUsesNamedReaderEndpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var out strings.Builder
-	if code := RunHeadlessApp(ctx, app, "delegate inspection", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out); code != ExitOK {
+	code := RunHeadlessApp(ctx, app, "delegate inspection", false, HeadlessOptions{Auto: true, AllowExternal: allow, ResultJSON: resultPath}, &out)
+	if !allow {
+		if code != ExitDeclined || readerCalls.Load() != 0 || subStep.Load() < 2 || wrongRoute.Load() != 0 {
+			t.Fatalf("denied reader: exit=%d reader requests=%d subagent requests=%d wrong route=%d: %s", code, readerCalls.Load(), subStep.Load(), wrongRoute.Load(), &out)
+		}
+		return
+	}
+	if code != ExitOK {
 		t.Fatalf("headless exit %d: %s", code, &out)
 	}
 	if got := readerCalls.Load(); got != 1 {

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/treeol/wakil/internal/config"
@@ -56,13 +57,28 @@ func (a *App) roleEndpointConsent(role, name, backend string, view subagentEndpo
 		return true
 	}
 	key := fmt.Sprintf("%q|%q|%q|%q", role, name, view.baseURL, backend)
-	if a.hasBackendConsent(key) {
-		return true
+	a.consentMu.Lock()
+	granted, decided := a.consentedBackends[key]
+	a.consentMu.Unlock()
+	if decided {
+		return granted
 	}
 	if !prompt || a.IsSubagent || a.Confirm == nil {
 		return false
 	}
-	if !a.Confirm("external_backend", "Send "+role+" context to endpoint "+name+"?", fmt.Sprintf("The %s role will send context to endpoint %q.", role, name), false) {
+	target, err := url.Parse(view.baseURL)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return false
+	}
+	destination := target.Scheme + "://" + target.Host
+	if !a.Confirm("external_backend", fmt.Sprintf("Send %s context to endpoint %s (%s)?", role, name, destination), fmt.Sprintf("The %s role will send context to endpoint %q at %s.", role, name, destination), false) {
+		a.consentMu.Lock()
+		if a.consentedBackends == nil {
+			a.consentedBackends = make(map[string]bool)
+		}
+		a.consentedBackends[key] = false
+		a.consentMu.Unlock()
+		a.emitNotice(fmt.Sprintf("%s endpoint %q declined for this session; start a new session to re-enable it.", role, name))
 		return false
 	}
 	a.grantBackendConsent(key)

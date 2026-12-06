@@ -170,6 +170,7 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 		defer mu.Unlock()
 		switch req.Model {
 		case "writer-model":
+			checkRoleHeaders(t, "write/revise", []roleHeaderCapture{captureRoleHeaders(r.Header)}, "Bearer fixture-writer")
 			writerReqs = append(writerReqs, req)
 			writerStep++
 			switch writerStep {
@@ -211,13 +212,18 @@ func TestWriterIntegration_WriteReviseChecksAndCosts(t *testing.T) {
 	defer srv.Close()
 
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.APIKey = "fixture-global"
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{"writer-ep": {
+		Kind: config.EndpointKindOpenAI, BaseURL: strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), Model: "writer-model", AuthHeader: "Bearer fixture-writer",
+	}}
+	app.Cfg.Roles.Writer.Endpoint = "writer-ep"
 	// Also enable the reader with a tiny threshold to prove write/revise bypass the reader.
 	app.Cfg.Roles.Reader.Model = "reader-model"
 	app.Cfg.Roles.Reader.ThresholdTokens = 10
 
 	resultPath := filepath.Join(t.TempDir(), "result.json")
 	var out strings.Builder
-	code := RunHeadlessApp(context.Background(), app, "Update hello.txt", false, HeadlessOptions{Auto: true, ResultJSON: resultPath}, &out)
+	code := RunHeadlessApp(context.Background(), app, "Update hello.txt", false, HeadlessOptions{Auto: true, AllowExternal: true, ResultJSON: resultPath}, &out)
 	if code != ExitOK {
 		t.Fatalf("RunHeadlessApp exit=%d, want ExitOK; out:\n%s", code, out.String())
 	}

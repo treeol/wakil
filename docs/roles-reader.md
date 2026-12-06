@@ -164,6 +164,20 @@ override the configured role models, and `--reader-endpoint` and
 `--writer-endpoint` select named endpoints for those roles. Main uses the
 configured default endpoint; `--main-model` can override its model.
 
+A role endpoint that names a distinct endpoint (not the configured
+default endpoint) requires egress consent in headless mode: Wakil's
+`wakil run` declines that run without `--allow-external`. The harness
+mirrors that gate at preflight, on the effective (per-arm, generated)
+role endpoints. This includes configured readers/writers, the
+`--reader-endpoint`/`--writer-endpoint` overrides, and `--smoke` runs.
+A selected arm whose effective roles use such an endpoint fails
+preflight before any model work unless the user explicitly opts in with
+`--allow-external`. An empty role endpoint, or one equal to the default
+endpoint, is the main target and needs no opt-in. The harness never
+adds `--allow-external` on its own; with the opt-in it forwards the flag
+verbatim to `wakil run` for every run, and without it the flag is never
+passed.
+
 A/B runs require `hisn` on `PATH`. Each run gets a fresh workspace and Wakil's
 stock hisn profile, with signing off and without the user's sandbox overrides.
 The harness never asks for or records sandbox approval. If hisn refuses an

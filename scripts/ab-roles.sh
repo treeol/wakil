@@ -10,12 +10,15 @@
 #                       [--reader-endpoint NAME] [--writer-endpoint NAME]
 #                       [--repeats N] [--tasks a,b,...] [--arm main|reader|writer|reader+writer]
 #                       [--timeout SECONDS] [--wakil PATH] [--out DIR]
-#                       [--smoke] [--self-test]
+#                       [--allow-external] [--smoke] [--self-test]
 #
 # --budget is REQUIRED (no default): a run that would breach it is never
 # started. Spent is the sum of REAL recorded costs only (a run with no
 # cost data adds 0, never the remaining budget). --smoke: both reader
 # fixtures and the writer fixture, one repeat across all four arms.
+# --allow-external: explicit opt-in to forwarding --allow-external to
+# `wakil run` (named non-default role endpoints require it; see the
+# preflight gate below). Never forwarded without it.
 # --self-test: the whole script against
 # a fake wakil binary (no keys, no models).
 #
@@ -36,7 +39,7 @@ usage: $prog --budget <USD> [--main-model M] [--reader-model M] [--writer-model 
              [--reader-endpoint NAME] [--writer-endpoint NAME]
              [--repeats N] [--tasks a,b,...] [--arm main|reader|writer|reader+writer]
              [--timeout SECONDS] [--wakil PATH] [--out DIR]
-             [--smoke] [--self-test]
+             [--allow-external] [--smoke] [--self-test]
 USAGE
     exit 2
 }
@@ -70,6 +73,7 @@ arm_filter=""
 timeout_sec=600
 wakil_bin="wakil"
 out_dir=""
+allow_external=0
 smoke=0
 self_test=0
 reader_threshold=0
@@ -92,6 +96,7 @@ while [ $# -gt 0 ]; do
         --timeout) shift; [ $# -gt 0 ] || usage; timeout_sec="$1" ;;
         --wakil) shift; [ $# -gt 0 ] || usage; wakil_bin="$1" ;;
         --out) shift; [ $# -gt 0 ] || usage; out_dir="$1" ;;
+        --allow-external) allow_external=1 ;;
         --smoke) smoke=1 ;;
         --self-test) self_test=1 ;;
         --arm=*) arm_filter=${1#--arm=} ;;
@@ -454,6 +459,39 @@ resolve_reader_threshold() {
     esac
 }
 
+# --- named-endpoint external opt-in ------------------------------------
+# A named role endpoint other than the default endpoint requires egress
+# consent in the product (headless: --allow-external). The harness refuses
+# to start any selected arm whose effective roles use such an endpoint
+# unless the user opted in with --allow-external. "Effective" mirrors the
+# product: a role endpoint that is empty or equal to the default is the
+# main target (no consent); any other name is external, even when it
+# happens to alias the same URL as the default.
+#
+# named_external_roles <generated-config> — lists reader/writer (one per
+# line) whose effective endpoint is a distinct named endpoint. Reads only
+# the generated (whitelist) config, never the user config or credentials.
+named_external_roles() {
+    jq -r '
+        .default_endpoint as $default
+        | [ ["reader", (.roles.reader.endpoint // "")],
+            ["writer", (.roles.writer.endpoint // "")] ]
+        | .[] | select(.[1] != "" and .[1] != $default) | .[0]
+    ' "$1"
+}
+
+# preflight_external <generated-config> <arm> — fail the run (no model
+# work) when the arm's effective roles use a distinct named endpoint
+# without --allow-external. Returns 1 with a clear diagnostic.
+preflight_external() {
+    [ "$allow_external" -eq 1 ] && return 0
+    _ext_roles=$(named_external_roles "$1") || return 1
+    if [ -n "$_ext_roles" ]; then
+        echo "$prog: preflight: arm $2 uses named non-default role endpoint(s) ($(printf '%s' "$_ext_roles" | tr '\n' ' ')) which require --allow-external; re-run with --allow-external to opt in (no model work was started)" >&2
+        return 1
+    fi
+}
+
 # --- fresh workspace --------------------------------------------------
 # Each run gets its own mktemp -d, populated bench-style: cp -R repo/,
 # then setup.sh if present with a per-run key dir (never copy solution/).
@@ -501,6 +539,9 @@ run_one() {
     _cfg="$AB_CFG_TMP/${_task}-${_arm}-${_repeat}.json"
     generate_config "$_cfg" "$_arm" "$AB_BASE_JSON" || return 1
     require_hisn "$_cfg" || return 1
+    # Named non-default role endpoints need --allow-external; refuse the
+    # run before any model work when the user did not opt in.
+    preflight_external "$_cfg" "$_arm" || return 1
     # Keep only the non-secret role settings actually passed to this run.
     _main=$(jq -er '.endpoints[.default_endpoint].model // "ilm"' "$_cfg") || return 1
     _roles=$(jq -ce '.roles | {reader: (.reader | {model, endpoint, threshold_tokens, timeout_seconds, max_calls_per_turn, tools}), writer: (.writer | {model, endpoint})}' "$_cfg") || return 1
@@ -531,11 +572,22 @@ run_one() {
     # timeout-capped. Task text is the FINAL ARG, never stdin.
     # The child gets a clean environment and only this arm's endpoint
     # credential variables. Its config and environment both pin hisn.
+    # --allow-external is forwarded only with the user's --allow-external
+    # opt-in (preflight_external already proved the effective named
+    # endpoints need it; otherwise it is never passed). The flag is a
+    # single quoted argv element, never word-split from a variable.
     _run_rc=0
-    launch_wakil "$_cfg" "$_work" \
-        timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --no-memory --no-oracle \
-        --result-json "$_result_json" --budget "$_remaining" \
-        "$_task_text" >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
+    if [ "$allow_external" -eq 1 ]; then
+        launch_wakil "$_cfg" "$_work" \
+            timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --allow-external --no-memory --no-oracle \
+            --result-json "$_result_json" --budget "$_remaining" \
+            "$_task_text" >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
+    else
+        launch_wakil "$_cfg" "$_work" \
+            timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --no-memory --no-oracle \
+            --result-json "$_result_json" --budget "$_remaining" \
+            "$_task_text" >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
+    fi
     _wall=$(($(date +%s) - _start))
 
     # --- classify the run -------------------------------------------
@@ -972,6 +1024,10 @@ FAKEEOF
     # set -u budget: the fake spends a known amount per run.
     budget_usd="1"
     reader_model=""
+    # The fixture writer endpoint is a distinct named endpoint, so the
+    # bulk runs below opt in explicitly (as a user would); the
+    # --allow-external cases at the end toggle it off/on themselves.
+    allow_external=1
     wakil_bin="$FAKE_BIN_DIR/wakil"
     (reader_threshold=0; resolve_reader_threshold && [ "$reader_threshold" = 8123 ]) || exit 1
     resolve_reader_threshold || exit 1
@@ -1326,6 +1382,74 @@ CFGJSON
         printf '%s\n' '{"task":"reader-file-smoke","arm":"reader","reader_calls":1}' >> "$AB_RUNS_JSONL"
         require_smoke_reader
     ) || exit 1
+
+    # --- named-endpoint --allow-external opt-in (offline) -------------
+    # Uses only the fake binary and fixture configs: no live calls and
+    # no real credential/config reads. The fixture user config's writer
+    # endpoint ("other" vs default "llama") is the effective named
+    # endpoint; the reader endpoint ("llama") equals the default and
+    # needs no opt-in, and the main arm has no role endpoint at all.
+    # The smoke fixture's arm loop arms the gate and the argv check on
+    # real run_one calls (all in subshells, so a global restore cannot
+    # silently re-enable the flag for the other cases).
+    #   * run_one without the opt-in on a named-endpoint arm fails
+    #     before the fake binary runs (argv untouched, no run row).
+    #   * preflight_external rejects that arm and names the opt-in.
+    #   * a reader arm whose effective endpoint is the default passes
+    #     the gate without the opt-in and the flag is not forwarded.
+    #   * with the opt-in the flag reaches the fake binary as one
+    #     argv element.
+    (
+        allow_external=0
+        reader_endpoint=llama writer_endpoint=other
+        reader_model=reader-test writer_model=writer-test
+        _ext_cfg="$AB_CFG_TMP/ext-guard.json"
+        generate_config "$_ext_cfg" reader+writer "$AB_BASE_JSON" || exit 1
+        printf '0\n' > "$spent_file"; printf '0\n' > "$launch_fail_file"
+        set_fake 0 0 0.01 0
+        : > "$FAKE_ARGV_FILE"
+        _runs_before=$(wc -l < "$AB_RUNS_JSONL" | tr -d ' ')
+        if run_one "add-flag" reader+writer 21 2>"$FAKE_BIN_DIR/ext-run.txt"; then
+            echo "$prog --self-test: FAIL: run with named endpoint must be rejected without --allow-external" >&2
+            exit 1
+        fi
+        grep -q -- '--allow-external' "$FAKE_BIN_DIR/ext-run.txt" \
+            || { echo "$prog --self-test: FAIL: run diagnostic must name --allow-external" >&2; exit 1; }
+        [ ! -s "$FAKE_ARGV_FILE" ] || { echo "$prog --self-test: FAIL: fake binary ran despite preflight rejection" >&2; exit 1; }
+        _runs_after=$(wc -l < "$AB_RUNS_JSONL" | tr -d ' ')
+        [ "$_runs_before" = "$_runs_after" ] \
+            || { echo "$prog --self-test: FAIL: rejected run must not record a run row" >&2; exit 1; }
+        if preflight_external "$_ext_cfg" reader+writer 2>"$FAKE_BIN_DIR/ext-guard.txt"; then
+            echo "$prog --self-test: FAIL: preflight must reject named endpoint without --allow-external" >&2
+            exit 1
+        fi
+        grep -q -- '--allow-external' "$FAKE_BIN_DIR/ext-guard.txt" \
+            || { echo "$prog --self-test: FAIL: preflight diagnostic must name --allow-external" >&2; exit 1; }
+        # The gate is per-arm and configuration-based: an arm with no
+        # effective named endpoint must still pass it.
+        generate_config "$_ext_cfg" main "$AB_BASE_JSON" || exit 1
+        preflight_external "$_ext_cfg" main || { echo "$prog --self-test: FAIL: main arm must not need --allow-external" >&2; exit 1; }
+        # A reader arm on the default endpoint passes without the
+        # opt-in, and the flag is not forwarded.
+        reader_endpoint=llama writer_endpoint=other
+        set_fake 0 0 0.01 0
+        : > "$FAKE_ARGV_FILE"
+        run_one "add-flag" reader 22 || exit 1
+        if grep -q -- '--allow-external' "$FAKE_ARGV_FILE"; then
+            echo "$prog --self-test: FAIL: --allow-external forwarded without the opt-in" >&2
+            exit 1
+        fi
+        # With the opt-in the flag reaches the fake binary as one
+        # argv element (the fake records its argv, so this asserts
+        # forwarding, not config alone).
+        allow_external=1
+        reader_endpoint=llama writer_endpoint=other
+        set_fake 0 0 0.01 0
+        : > "$FAKE_ARGV_FILE"
+        run_one "add-flag" reader+writer 21 || exit 1
+        grep -q -- '--allow-external' "$FAKE_ARGV_FILE" \
+            || { echo "$prog --self-test: FAIL: --allow-external not forwarded to fake binary" >&2; exit 1; }
+    ) || exit 1
     echo "$prog --self-test: ok"
     exit 0
 fi
@@ -1376,13 +1500,18 @@ if [ "$self_test" -eq 0 ]; then
     echo "$prog: preflight: config: $USER_CFG"
     echo "$prog: preflight: main model: ${main_model:-<from config>}  reader model: ${reader_model:-<from config>}  writer model: ${writer_model:-<from config>}"
     resolve_reader_threshold || exit 1
-    # Validate every selected arm before starting a model run.
+    # Validate every selected arm before starting a model run. The
+    # named-endpoint opt-in check runs per arm on the same generated
+    # config, so a selected arm with effective named endpoints fails
+    # here — before prepare/resolve model work — without --allow-external.
     _probe_cfg="$AB_CFG_TMP/preflight.json"
     for _probe_arm in $ARM_ORDER; do
         if [ "$smoke" -eq 0 ] && [ -n "$arm_filter" ] && [ "$arm_filter" != "$_probe_arm" ]; then
             continue
         fi
-        generate_config "$_probe_cfg" "$_probe_arm" "$AB_BASE_JSON" && require_hisn "$_probe_cfg" || exit 1
+        generate_config "$_probe_cfg" "$_probe_arm" "$AB_BASE_JSON" \
+            && require_hisn "$_probe_cfg" \
+            && preflight_external "$_probe_cfg" "$_probe_arm" || exit 1
     done
     echo "$prog: preflight: sandbox backend: hisn (default profile; signing off)"
     rm -f "$_probe_cfg"

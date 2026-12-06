@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/exec"
 )
 
@@ -36,6 +37,7 @@ func TestParallelWriterHeadlessDisjointJobs(t *testing.T) {
 		}
 		var frames []string
 		if req.Model == "writer-model" {
+			checkRoleHeaders(t, "background writer", []roleHeaderCapture{captureRoleHeaders(r.Header)}, "")
 			last := req.Messages[len(req.Messages)-1]
 			if last.Role == "tool" {
 				frames = []string{contentChunk("done")}
@@ -81,12 +83,17 @@ func TestParallelWriterHeadlessDisjointJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Cfg.APIKey = "fixture-global"
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{"writer-ep": {
+		Kind: config.EndpointKindOpenAI, BaseURL: strings.Replace(srv.URL, "127.0.0.1", "localhost", 1), Model: "writer-model",
+	}}
+	app.Cfg.Roles.Writer.Endpoint = "writer-ep"
 	var activeChecks, totalChecks atomic.Int32
 	app.Exec = checkTrackingWriterHost{app.Exec, &activeChecks, &totalChecks}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out strings.Builder
-	if code := RunHeadlessApp(ctx, app, "test disjoint jobs", false, HeadlessOptions{Auto: true}, &out); code != ExitOK {
+	if code := RunHeadlessApp(ctx, app, "test disjoint jobs", false, HeadlessOptions{Auto: true, AllowExternal: true}, &out); code != ExitOK {
 		t.Fatalf("headless exit %d:\n%s", code, out.String())
 	}
 	close(results)
