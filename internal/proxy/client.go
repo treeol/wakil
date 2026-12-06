@@ -42,6 +42,13 @@ var ErrBackendFatal = errors.New("backend fatal error")
 // same budget).
 var ErrTokenLimitPartial = errors.New("model hit token limit (finish_reason=length) — partial output kept; continue from where it stopped or raise max_tokens")
 
+// ErrTokenLimitEmpty reports finish_reason=length with NO content produced:
+// the entire budget was consumed without an answer. It wraps
+// ErrBackendFatal so existing errors.Is(err, ErrBackendFatal) handling
+// (resilience, sessionhost, hostturn) is preserved; matchers that need the
+// empty case must test ErrTokenLimitEmpty BEFORE ErrBackendFatal.
+var ErrTokenLimitEmpty = fmt.Errorf("%w: output limit reached with no content", ErrBackendFatal)
+
 // PrivacyPolicyMarker is the ineligibility reason OpenRouter reports (inside a
 // 404 body) when the account's privacy settings exclude every provider of a
 // model, typically a free one whose provider may train on prompts.
@@ -615,6 +622,8 @@ type Client struct {
 	Temperature *float64
 	TopP        *float64
 	MaxTokens   *int
+	// TokenLimitHint overrides the endpoint-settings wording in the token-limit fatal hint when non-empty.
+	TokenLimitHint string
 
 	// Reasoning is the OpenRouter "reasoning" parameter for extended-thinking
 	// models. nil = omit from the request body (the model's default behavior
@@ -1718,8 +1727,12 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// did arrive (text, complete tool calls) is returned with
 	// ErrTokenLimitPartial so the caller can ask for a continuation.
 	if finishReason == "length" && content.Len() == 0 && len(order) == 0 {
-		return Message{}, fmt.Errorf("%w: model hit token limit (finish_reason=length) — increase max_tokens for this endpoint in config.json (endpoints.<name>.max_tokens); /model only changes the model name, not the token budget",
-			ErrBackendFatal)
+		hint := "increase max_tokens for this endpoint in config.json (endpoints.<name>.max_tokens)"
+		if c.TokenLimitHint != "" {
+			hint = "increase the token limit for this request (" + c.TokenLimitHint + ")"
+		}
+		return Message{}, fmt.Errorf("%w: model hit token limit (finish_reason=length) — %s; /model only changes the model name, not the token budget",
+			ErrTokenLimitEmpty, hint)
 	}
 
 	// Resolve usage: exact when the proxy reported a usage chunk, otherwise a

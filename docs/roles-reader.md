@@ -33,6 +33,25 @@ mechanism as main. The default is **8,000 estimated tokens** (about 32 KB
 at four bytes per token), independent of the tool-result cap. Under-threshold
 results, including narrow `read_file` windows, follow the existing cap rules.
 
+## Token budgets (v0.8.26)
+
+Two optional per-role settings control how much output the reader call may
+produce and whether a reasoning/thinking budget is sent with it:
+
+- `roles.reader.max_tokens` — the reader's output budget (type `*int`;
+  unset = inherit). Precedence: `roles.reader.max_tokens` (when set) >
+  endpoint `max_tokens` (when > 0) > built-in fallback **8192**. With no
+  role override and no endpoint `max_tokens`, the reader gets 8192 tokens —
+  headroom for the ~1000-token (4000-char) digest cap plus thinking on
+  reasoning models.
+- `roles.reader.reasoning` — the reasoning/thinking spec, same shape as
+  `mashura_roles.<name>.reasoning` (e.g. `"reasoning": {"effort": "medium",
+  "max_tokens": 4096}`). Unset (nil) = provider default: no reasoning
+  field is sent, which is today's behaviour.
+
+A role budget above the model context can 400 (some servers reject a
+request whose `max_tokens` exceeds the context window) — lower it.
+
 ## Tool eligibility
 
 `roles.reader.tools` defaults to `["run_shell", "read_file", "search_files"]`.

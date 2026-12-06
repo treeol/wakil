@@ -265,6 +265,10 @@ type RoleConfig struct {
 	Subagents       *bool `json:"subagents,omitempty"`
 	TimeoutSeconds  int   `json:"timeout_seconds,omitempty"`
 	MaxCallsPerTurn int   `json:"max_calls_per_turn,omitempty"`
+
+	MaxTokens *int `json:"max_tokens,omitempty"`
+
+	Reasoning *ReasoningSpec `json:"reasoning,omitempty"`
 }
 
 // WriterRoleConfig configures the writer role. Model empty = off.
@@ -284,6 +288,12 @@ type WriterRoleConfig struct {
 	// changed-line limit. Larger edits and new files go through write.
 	DirectEditMaxLines *int `json:"direct_edit_max_lines,omitempty"`
 	TimeoutSeconds     int  `json:"timeout_seconds,omitempty"`
+	// MaxTokens overrides the endpoint token budget for writer calls when
+	// set; nil keeps the endpoint view value.
+	MaxTokens *int `json:"max_tokens,omitempty"`
+	// Reasoning is the writer's reasoning/thinking budget; nil = provider
+	// default (no reasoning field sent).
+	Reasoning *ReasoningSpec `json:"reasoning,omitempty"`
 }
 
 // RolesConfig holds the per-role bindings. Writer is pointer-typed so an
@@ -4013,6 +4023,9 @@ func validateRolesConfig(cfg *Config) error {
 	if r.MaxCallsPerTurn < 0 {
 		return fmt.Errorf("roles.reader.max_calls_per_turn must be >= 0 (got %d)", r.MaxCallsPerTurn)
 	}
+	if r.MaxTokens != nil && *r.MaxTokens < 0 {
+		return fmt.Errorf("roles.reader.max_tokens must be >= 0 (got %d)", *r.MaxTokens)
+	}
 	for _, tool := range r.Tools {
 		if !ReaderToolSupported(tool) {
 			return fmt.Errorf("roles.reader.tools: unsupported tool %q", tool)
@@ -4036,6 +4049,9 @@ func validateRolesConfig(cfg *Config) error {
 		}
 		if w.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.writer.timeout_seconds must be >= 0 (got %d)", w.TimeoutSeconds)
+		}
+		if w.MaxTokens != nil && *w.MaxTokens < 0 {
+			return fmt.Errorf("roles.writer.max_tokens must be >= 0 (got %d)", *w.MaxTokens)
 		}
 		*cfg.Roles.Writer = w
 	}
