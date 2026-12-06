@@ -880,14 +880,21 @@ write_summary() {
         _diff_reader="undefined"; _diff_writer="undefined"; _diff_reader_writer="undefined"
         for _arm in reader writer reader+writer; do
             _arm_med=$(jq -r --arg arm "$_arm" 'def med: if length % 2 == 1 then .[length/2 | floor] else ((.[length/2 - 1] + .[length/2]) / 2) end; (map(select(.arm==$arm))[0] // {}) | if .cost_total == null then 0 else (.cost_total|med) end' "$out_dir/.ab-groups.json")
+            _arm_present=$(jq -r --arg arm "$_arm" 'if any(.[]; .arm==$arm) then "yes" else "no" end' "$out_dir/.ab-groups.json")
             _arm_pass=$(jq -r --arg arm "$_arm" 'map(select(.arm==$arm)) | if length==0 then 0 else (.[0].pass / .[0].n * 100) end' "$out_dir/.ab-groups.json")
             # Ratio is median total cost arm / median total cost main.
-            if awk -v m="$_main_med" 'BEGIN { exit !(m > 0) }'; then
+            # An arm not run in this invocation prints "undefined", never a
+            # fake 0.000 ratio or a misleading pass-rate difference.
+            if [ "$_arm_present" != "yes" ]; then
+                _r="undefined"
+                _d="undefined"
+            elif awk -v m="$_main_med" 'BEGIN { exit !(m > 0) }'; then
                 _r=$(awk -v m="$_main_med" -v a="$_arm_med" 'BEGIN { printf "%.3f", a / m }')
+                _d=$(awk -v a="$_arm_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
             else
                 _r="undefined"
+                _d="undefined"
             fi
-            _d=$(awk -v a="$_arm_pass" -v b="$_main_pass" 'BEGIN { printf "%+.1f", a - b }')
             case "$_arm" in
                 reader) _ratio_reader="$_r"; _diff_reader="$_d" ;;
                 writer) _ratio_writer="$_r"; _diff_writer="$_d" ;;

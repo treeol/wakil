@@ -180,11 +180,6 @@ type PanelCallConfig struct {
 	// the briefing block and OpenRouter session_id. Set by RunPanel only for
 	// debate mode; all other modes leave it false.
 	UseCache bool
-
-	// ProviderOnly restricts OpenRouter routing to the listed providers
-	// (endpoint provider_only). Empty = no provider field, as before
-	// v0.8.26. The caller fills it from the resolved endpoint config.
-	ProviderOnly []string
 }
 
 // PanelMemberEventKind discriminates async-job progress events.
@@ -619,10 +614,6 @@ func callOpenRouter(ctx context.Context, model, apiKey, question, briefing, appe
 			req.SessionID = ccfg.OperationID + "/" + model
 		}
 	}
-	if len(ccfg.ProviderOnly) > 0 {
-		req.Provider = &orProvider{Only: append([]string(nil), ccfg.ProviderOnly...)}
-	}
-
 	// Wire server-side tools when configured. OpenRouter executes these
 	// server-side; the model decides when to call them.
 	if len(ccfg.ServerTools) > 0 {
@@ -664,16 +655,6 @@ type orReq struct {
 	// SessionID gives OpenRouter session affinity for debate R1/R2 caching.
 	// Set only in debate (UseCache); omitted otherwise.
 	SessionID string `json:"session_id,omitempty"`
-	// Provider restricts OpenRouter routing to the listed providers
-	// (provider_only). nil = omit entirely (as before v0.8.26). The
-	// provider field is OpenRouter-only; counsel only calls the
-	// OpenRouter path, so no host gating is needed here.
-	Provider *orProvider `json:"provider,omitempty"`
-}
-
-// orProvider is the OpenRouter provider-routing field.
-type orProvider struct {
-	Only []string `json:"only,omitempty"`
 }
 
 // orStreamOptions controls what extra data is included in the SSE stream.
