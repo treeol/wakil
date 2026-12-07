@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
@@ -80,7 +81,20 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 		if !IsReadOnlyShell(cmd) {
 			return "ERROR: command is not read-only — read_with_reader only runs read-only commands"
 		}
-		synth := proxy.ToolCall{Function: proxy.FunctionCall{Name: "run_shell", Arguments: fmt.Sprintf(`{"command":%q}`, cmd)}}
+		a.stateMu.RLock()
+		callsThisTurn := a.readerCallsThisTurn
+		a.stateMu.RUnlock()
+		maxCalls := a.Cfg.EffectiveReaderMaxCallsPerTurn()
+		if callsThisTurn >= maxCalls {
+			return fmt.Sprintf("reader per-turn call cap reached (%d); raw text not included — read the file directly or narrow the targets", maxCalls)
+		}
+		synthArgs, err := json.Marshal(struct {
+			Command string `json:"command"`
+		}{cmd})
+		if err != nil {
+			return fmt.Sprintf("ERROR: could not build shell arguments: %v", err)
+		}
+		synth := proxy.ToolCall{Function: proxy.FunctionCall{Name: "run_shell", Arguments: string(synthArgs)}}
 		out := a.handleRunShell(ctx, synth)
 		if strings.HasPrefix(out, "ERROR:") || strings.HasPrefix(out, "[declined") {
 			return "ERROR: command failed: " + out
@@ -227,7 +241,17 @@ func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question s
 		return "", errReaderEmptyDigest
 	}
 	if len(digest) > readerMaxDigestChars*2 {
-		digest = digest[:readerMaxDigestChars*2]
+		// Truncate on a rune boundary so we never split a multi-byte
+		// UTF-8 sequence. utf8.DecodeRuneInString returns RuneError for
+		// an incomplete sequence at the cut point, so we step back until
+		// the slice is valid. Leave room for the truncation notice so the
+		// total stays within the cap.
+		const truncNotice = "\n[... truncated]"
+		cut := readerMaxDigestChars*2 - len(truncNotice)
+		for cut > 0 && !utf8.ValidString(digest[:cut]) {
+			cut--
+		}
+		digest = digest[:cut] + truncNotice
 	}
 	a.stateMu.Lock()
 	a.readerRawBytes += int64(len(raw))

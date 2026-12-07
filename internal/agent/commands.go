@@ -937,13 +937,16 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// (0.8.24). The reader scope is parsed here (not as a top-level
 		// command) because /model already owns the model surface; plain
 		// /model lists main + reader + writer lines.
-		if len(fields) >= 2 && fields[1] == "reader" {
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "reader") {
 			// /model reader [<model>|off] — set, show, or disable the
 			// session reader-role model. The reader runs on the active
 			// endpoint; the override is session-scoped and persisted in
 			// RepoState like /model. No server-side validation: a bad name
 			// surfaces as a reader fallback at runtime, honestly.
 			if len(fields) >= 3 {
+				if len(fields) > 3 {
+					return true, false, note("usage: /model reader <model|off>")
+				}
 				name := fields[2]
 				if name == "off" {
 					// "off" clears the session override AND disables the
@@ -993,11 +996,14 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			}
 			return true, false, note("reader: " + cur)
 		}
-		if len(fields) >= 2 && fields[1] == "writer" {
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "writer") {
 			// /model writer [<model>|off] — set, show, or disable the
 			// session writer-role model. Runs on the active endpoint;
 			// persisted in RepoState like /model reader.
 			if len(fields) >= 3 {
+				if len(fields) > 3 {
+					return true, false, note("usage: /model writer <model|off>")
+				}
 				name := fields[2]
 				if name == "off" {
 					app.SetWriterModelOverride("")
