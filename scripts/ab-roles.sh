@@ -315,9 +315,9 @@ require_hisn() {
 # Like env -i, launch with a new environment, not a filtered copy. Build it
 # in-process so credential values never appear in the command arguments.
 launch_wakil() {
-    _launch_cfg=$1 _launch_work=$2
-    shift 2
-    python3 -I - "$_launch_cfg" "$_launch_work" "$AB_CFG_TMP" "$USER_CFG" "$PWD" "$@" <<'PY'
+    _launch_cfg=$1 _launch_work=$2 _launch_home=$3
+    shift 3
+    python3 -I - "$_launch_cfg" "$_launch_work" "$_launch_home" "$USER_CFG" "$PWD" "$@" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -576,14 +576,16 @@ run_one() {
     # opt-in (preflight_external already proved the effective named
     # endpoints need it; otherwise it is never passed). The flag is a
     # single quoted argv element, never word-split from a variable.
+    _run_home="$_work/.ab-home"
+    mkdir -p "$_run_home" || return 1
     _run_rc=0
     if [ "$allow_external" -eq 1 ]; then
-        launch_wakil "$_cfg" "$_work" \
+        launch_wakil "$_cfg" "$_work" "$_run_home" \
             timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --allow-external --no-memory --no-oracle \
             --result-json "$_result_json" --budget "$_remaining" \
             "$_task_text" >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
     else
-        launch_wakil "$_cfg" "$_work" \
+        launch_wakil "$_cfg" "$_work" "$_run_home" \
             timeout -k 10 "$timeout_sec" "$wakil_bin" run --auto --allow-destructive --no-memory --no-oracle \
             --result-json "$_result_json" --budget "$_remaining" \
             "$_task_text" >"$_work/.ab-run.out" 2>&1 || _run_rc=$?
@@ -618,7 +620,7 @@ run_one() {
     # papered over with an ack.
     _class="ok"
     _failed=0
-    if [ "$_run_rc" -eq 124 ]; then
+    if [ "$_run_rc" -eq 124 ] || [ "$_run_rc" -eq 137 ]; then
         _class="timeout_no_result"
     elif [ "$_run_rc" -ne 0 ]; then
         if [ ! -f "$_result_json" ] || grep -q 'executor error:' "$_work/.ab-run.out"; then
@@ -1090,6 +1092,7 @@ case "$result" in
 esac
 # argv record path is also compiled in (env -i strips FAKE_ARGV_FILE).
 printf '%s\n' "$*" > "$FAKE_ARGV_FILE_PLACEHOLDER" 2>/dev/null || true
+printf '%s\n' "$HOME" >> "$FAKE_HOME_FILE_PLACEHOLDER" 2>/dev/null || true
 if [ -n "$_err" ]; then printf '%s\n' "$_err" >&2; fi
 if [ "$_noread" != "1" ] && [ -n "$result" ]; then
     if [ -n "$_reader_model" ]; then _decision="fired"; else _decision="no_model"; fi
@@ -1112,9 +1115,11 @@ FAKEEOF
     FAKE_BEHAVIOR="$FAKE_BIN_DIR/behavior.txt"
     FAKE_ARGV_FILE="$FAKE_BIN_DIR/argv.txt"
     : > "$FAKE_ARGV_FILE"
+    FAKE_HOME_FILE="$FAKE_BIN_DIR/home.txt"
+    : > "$FAKE_HOME_FILE"
     printf 'exit=0\nno_result=0\ncost_main=0.01\ncost_reader=0\n' > "$FAKE_BEHAVIOR"
     # Compile the two paths into the generated fake (env -i strips env).
-    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g; s|\$TASKS_DIR_PLACEHOLDER|$AB_TASKS_DIR|g" "$FAKE_BIN_DIR/wakil")
+    _expanded=$(sed "s|\$FAKE_BEHAVIOR_FILE_PLACEHOLDER|$FAKE_BEHAVIOR|g; s|\$FAKE_ARGV_FILE_PLACEHOLDER|$FAKE_ARGV_FILE|g; s|\$FAKE_HOME_FILE_PLACEHOLDER|$FAKE_HOME_FILE|g; s|\$TASKS_DIR_PLACEHOLDER|$AB_TASKS_DIR|g" "$FAKE_BIN_DIR/wakil")
     printf '%s' "$_expanded" > "$FAKE_BIN_DIR/wakil"
     # set_fake <exit> <no_result> <cost_main> <cost_reader> [err]
     set_fake() {
@@ -1177,7 +1182,7 @@ CFGJSON
         _guard_base=$(printf '%s' "$AB_BASE_JSON" | jq 'del(.endpoints.other.api_key_env, .endpoints.llama.api_key_env)')
         _guard_cfg="$AB_CFG_TMP/credential-guard.json"
         generate_config "$_guard_cfg" writer "$_guard_base" || exit 1
-        if launch_wakil "$_guard_cfg" "$AB_WORK_TMP" sh -c 'exit 0' 2>"$FAKE_BIN_DIR/credential-guard.txt" ||
+        if launch_wakil "$_guard_cfg" "$AB_WORK_TMP" "$AB_CFG_TMP" sh -c 'exit 0' 2>"$FAKE_BIN_DIR/credential-guard.txt" ||
             ! grep -q 'cannot inherit the main credential' "$FAKE_BIN_DIR/credential-guard.txt"; then
             echo "$prog --self-test: FAIL: distinct role endpoint can inherit main credential" >&2
             exit 1
@@ -1359,6 +1364,39 @@ CFGJSON
         echo "$prog --self-test: FAIL: both launch failures must leave logs (found $_logcount)" >&2
         exit 1
     fi
+    # F4: exit 137 (SIGKILL after grace) is classified as timeout_no_result,
+    # same as exit 124 (timeout's own exit). The timeout -k flag sends SIGKILL
+    # after the grace period; the killed process exits 137 (128+9).
+    printf '0\n' > "$spent_file"
+    printf '0\n' > "$launch_fail_file"
+    set_fake 137 1 0.01 0
+    run_one "add-flag" main 7 || true
+    if ! grep -q '"repeat":7.*"note":"timeout_no_result"' "$AB_RUNS_JSONL"; then
+        echo "$prog --self-test: FAIL: exit 137 must be classified as timeout_no_result" >&2
+        exit 1
+    fi
+    # F5: each run gets its own private HOME (sessions, repo-state, skills
+    # DB) under the run directory, not the shared AB_CFG_TMP.
+    printf '0\n' > "$spent_file"
+    printf '0\n' > "$launch_fail_file"
+    : > "$FAKE_HOME_FILE"
+    set_fake 0 0 0.01 0
+    run_one "add-flag" main 8 || true
+    run_one "add-flag" reader 8 || true
+    _home_lines=$(wc -l < "$FAKE_HOME_FILE" | tr -d ' ')
+    if [ "$_home_lines" -ne 2 ]; then
+        echo "$prog --self-test: FAIL: expected 2 HOME records, got $_home_lines" >&2
+        exit 1
+    fi
+    _home1=$(head -n 1 "$FAKE_HOME_FILE")
+    _home2=$(tail -n 1 "$FAKE_HOME_FILE")
+    if [ "$_home1" = "$_home2" ] || [ -z "$_home1" ] || [ -z "$_home2" ]; then
+        echo "$prog --self-test: FAIL: per-run HOME must differ (got '$_home1' and '$_home2')" >&2
+        exit 1
+    fi
+    # Verify each HOME is under its run workspace (not the shared AB_CFG_TMP).
+    case "$_home1" in */.ab-home) ;; *) echo "$prog --self-test: FAIL: HOME must be under the run dir ($_home1)" >&2; exit 1 ;; esac
+    case "$_home2" in */.ab-home) ;; *) echo "$prog --self-test: FAIL: HOME must be under the run dir ($_home2)" >&2; exit 1 ;; esac
     # Run the actual default smoke fixture through setup, fake inference,
     # and the real judge. The fake supplies the known-good answer only.
     reset_launch_fail
