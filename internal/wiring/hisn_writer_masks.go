@@ -2,6 +2,7 @@ package wiring
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +46,20 @@ func privateHisnWorkspaceMasks(opts hisn.Options) ([]string, error) {
 	if canonicalRoot != filepath.Clean(opts.HostCwd) {
 		return nil, errors.New("masked workspace root is not canonical")
 	}
+	// The private profile has no inherited RO/RW mounts, grants or persistent
+	// home. Its only explicit bind is the fresh private checkout, not this root.
+	// Bound default sources conservatively as whole trees: hisn v0.6.7
+	// mounts the toolchain recursively and binds individual entries under /etc.
+	binds := []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/opt", "/nix", "/etc"}
+	for _, bind := range binds {
+		resolved, err := filepath.EvalSymlinks(bind)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("background writer cannot resolve host bind %s", bind)
+		}
+		if overlapsHisnBind(canonicalRoot, bind) || (err == nil && overlapsHisnBind(canonicalRoot, resolved)) {
+			return nil, fmt.Errorf("background writer cannot isolate masked workspace from host bind %s", bind)
+		}
+	}
 	hostCwd := canonicalRoot
 	relative := make([]string, 0, len(masks))
 	for _, m := range masks {
@@ -71,6 +86,12 @@ func privateHisnWorkspaceMasks(opts hisn.Options) ([]string, error) {
 		relative = append(relative, rel)
 	}
 	return relative, nil
+}
+
+// overlapsHisnBind also rejects a workspace containing a bind source: a
+// masked file or subtree inside that workspace could overlap the source.
+func overlapsHisnBind(root, bind string) bool {
+	return root == bind || isInsideDir(root, bind) || isInsideDir(bind, root)
 }
 
 // validateMaskPathMetadata rejects symlinks and nonsafe types on every

@@ -127,9 +127,12 @@ can create its own entry under a masked name in the private sandbox, but that
 entry cannot be applied to the live workspace. Masked copies require Linux
 safe path resolution (`openat2`) and the default root filesystem. If Wakil
 cannot obtain a workspace-bound plan that supplies both the copy exclusions
-and the private sandbox, it refuses the call before queueing. Use the
-foreground writer explicitly if the configuration is unsupported; there is no
-automatic fallback.
+and the private sandbox, it refuses the call before queueing. It also refuses
+masked workspaces that overlap the default host toolchain or `/etc` mounts,
+including resolved paths. Use the foreground writer explicitly if background
+writing is unsupported; there is no automatic fallback. See the [hisn mask
+follow-ups](backlog.md#background-writers) for the main session's separate
+mount policy.
 
 Checks require normal shell authorization before the job is started, and run
 one job at a time on a fresh candidate. A background writer cannot prompt for

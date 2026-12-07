@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/treeol/wakil/internal/exec"
+	"github.com/treeol/wakil/internal/sandbox/hisn"
 )
 
 // legacyFactoryHost has the legacy factory but no mask accessor or planner.
@@ -26,8 +28,42 @@ func (h legacyFactoryHost) NewPrivateWorkspace(ctx context.Context, dir, id stri
 	return h.newPrivate(ctx, dir, id)
 }
 
+type maskedBindTestHost struct {
+	legacyFactoryHost
+	mask string
+}
+
+func (h maskedBindTestHost) PlanPrivateWorkspace() (*exec.PrivateWorkspacePlan, error) {
+	root := h.WorkspaceRoot()
+	masks, err := privateHisnWorkspaceMasks(hisn.Options{HostCwd: root, Surface: hisn.Surface{Mask: []string{h.mask}}})
+	if err != nil {
+		return nil, err
+	}
+	return exec.NewPrivateWorkspacePlan(root, masks, h.NewPrivateWorkspace)
+}
+
 func TestParallelWriterRefusesLegacyFactoryWithoutPlan(t *testing.T) {
+	testRefusesWriterAdmission(t, false)
+}
+
+func TestParallelWriterRefusesMaskedHostBind(t *testing.T) { testRefusesWriterAdmission(t, true) }
+
+func testRefusesWriterAdmission(t *testing.T, bind bool) {
+	t.Helper()
 	var mainCalls, legacyCalls atomic.Int32
+	dir, owned, mask := t.TempDir(), "owned.txt", ".env"
+	if bind {
+		suffix := filepath.Base(filepath.Dir(dir)) + "-" + filepath.Base(dir)
+		dir, owned, mask = "/usr", "wakil-owned-"+suffix, "wakil-masked-"+suffix
+		if runtime.GOOS != "linux" {
+			t.Skip("hisn requires Linux")
+		}
+		for _, name := range []string{owned, mask} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("synthetic path must not exist: %v", err)
+			}
+		}
+	}
 	result := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req capturedReq
@@ -39,7 +75,8 @@ func TestParallelWriterRefusesLegacyFactoryWithoutPlan(t *testing.T) {
 		if req.Model != "writer-model" {
 			switch mainCalls.Add(1) {
 			case 1:
-				frames = toolCallFrames("m1", "write", `{"spec":"change owned.txt","files":["owned.txt"],"background":true}`)
+				args, _ := json.Marshal(map[string]any{"spec": "change owned file", "files": []string{owned}, "background": true})
+				frames = toolCallFrames("m1", "write", string(args))
 			case 2:
 				result <- lastToolResultText(req)
 				frames = []string{contentChunk("done")}
@@ -52,20 +89,25 @@ func TestParallelWriterRefusesLegacyFactoryWithoutPlan(t *testing.T) {
 		sseWriteFrames(w, frames, 10, 20, 0, 0.01)
 	}))
 	defer srv.Close()
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".env"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "owned.txt"), []byte("original"), 0600); err != nil {
-		t.Fatal(err)
+	if !bind {
+		if err := os.WriteFile(filepath.Join(dir, mask), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, owned), []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
 	inner := maskedCopyTestHost{privateWriterTestHost{app.Exec}, false}
-	app.Exec = legacyFactoryHost{Executor: inner,
+	host := legacyFactoryHost{Executor: inner,
 		newPrivate: func(context.Context, string, string) (exec.Executor, error) {
 			legacyCalls.Add(1)
 			return nil, errors.New("legacy factory must not run")
 		}}
+	app.Exec = host
+	if bind {
+		app.Exec = maskedBindTestHost{host, filepath.Join(dir, mask)}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out strings.Builder
@@ -76,6 +118,9 @@ func TestParallelWriterRefusesLegacyFactoryWithoutPlan(t *testing.T) {
 	case got := <-result:
 		if !strings.Contains(got, "run the writer in the foreground") {
 			t.Errorf("expected foreground remedy; main received: %s", got)
+		}
+		if bind && !strings.Contains(got, "host bind /usr") {
+			t.Errorf("expected host bind /usr reason; main received: %s", got)
 		}
 		if strings.Contains(got, "queued as op-") {
 			t.Errorf("refusal must not queue a job; main received: %s", got)
@@ -89,7 +134,9 @@ func TestParallelWriterRefusesLegacyFactoryWithoutPlan(t *testing.T) {
 	if calls := legacyCalls.Load(); calls != 0 {
 		t.Errorf("legacy factory called %d times, want 0", calls)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, "owned.txt")); err != nil || string(got) != "original" {
-		t.Errorf("live file after refusal: %q, %v", got, err)
+	if !bind {
+		if got, err := os.ReadFile(filepath.Join(dir, owned)); err != nil || string(got) != "original" {
+			t.Errorf("live file after refusal: %q, %v", got, err)
+		}
 	}
 }
