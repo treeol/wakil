@@ -38,18 +38,14 @@ type WorktreeHost interface {
 	NewWorktreeExecutor(dir string) (Executor, error)
 }
 
-// PrivateWorkspaceHost starts a separate executor on a caller-owned private
+// PrivateWorkspaceHost plans a separate executor on a caller-owned private
 // directory. It must not mount the parent workspace or inherit its grants.
-// The caller owns closing the returned executor before removing the directory.
+// The returned plan supplies the workspace-relative masks to exclude from
+// snapshots and reject in proposals, and opens the executor; a non-nil error
+// forbids background writing on the current executor. The caller owns
+// closing the executor returned by the plan before removing the directory.
 type PrivateWorkspaceHost interface {
-	NewPrivateWorkspace(context.Context, string, string) (Executor, error)
-}
-
-// PrivateWorkspaceMasker supplies workspace-relative masks that the private
-// workspace caller must exclude from snapshots and reject in proposals. A
-// non-nil error forbids background writing on the current executor.
-type PrivateWorkspaceMasker interface {
-	PrivateWorkspaceMasks() ([]string, error)
+	PlanPrivateWorkspace() (*PrivateWorkspacePlan, error)
 }
 
 // ChatBinder is implemented by executors whose sandbox session belongs to a

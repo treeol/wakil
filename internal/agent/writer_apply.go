@@ -27,7 +27,7 @@ func findWriterRecovery(workspace string) (string, error) {
 	return "", nil
 }
 
-func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWorkspaceHost, root *os.Root, job *parallelWriterJob, owned, changes writerTree) ([]writerCheckResult, writerTree, []string, error) {
+func (a *App) integrateWriterCandidate(ctx context.Context, plan *exec.PrivateWorkspacePlan, root *os.Root, job *parallelWriterJob, owned, changes writerTree) ([]writerCheckResult, writerTree, []string, error) {
 	s := &a.parallelWriters
 	if err := s.checks.lock(ctx); err != nil {
 		return nil, nil, nil, err
@@ -52,7 +52,7 @@ func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWor
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		c, err := newWriterCandidate(ctx, host, job.sandboxID+"-checks")
+		c, err := newWriterCandidate(ctx, plan, job.sandboxID+"-checks")
 		if err != nil {
 			return nil, nil, nil, err
 		}

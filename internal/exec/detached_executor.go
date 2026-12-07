@@ -66,6 +66,7 @@ type detachedExecutor struct {
 
 var _ DetachedExecer = (*detachedExecutor)(nil)
 var _ Executor = (*detachedExecutor)(nil)
+var _ PrivateWorkspaceHost = (*detachedExecutor)(nil)
 
 // WrapDetachedExecer builds the DetachedExecer wrapper around be using db
 // (the hisn backend). The returned executor still satisfies Executor and,
@@ -78,24 +79,14 @@ func WrapDetachedExecer(be Executor, db sandbox.DetachedBackend) Executor {
 	return &detachedExecutor{Executor: be, backend: db, root: root}
 }
 
-// NewPrivateWorkspace forwards independent sandbox creation without reusing
+// PlanPrivateWorkspace forwards independent sandbox planning without reusing
 // the detached session or its grants.
-func (w *detachedExecutor) NewPrivateWorkspace(ctx context.Context, dir, id string) (Executor, error) {
+func (w *detachedExecutor) PlanPrivateWorkspace() (*PrivateWorkspacePlan, error) {
 	host, ok := w.Executor.(PrivateWorkspaceHost)
 	if !ok {
 		return nil, fmt.Errorf("executor does not support independent writer sandboxes")
 	}
-	return host.NewPrivateWorkspace(ctx, dir, id)
-}
-
-// PrivateWorkspaceMasks forwards the mask plan without reusing the
-// detached session. A wrapped executor without the method has no plan.
-func (w *detachedExecutor) PrivateWorkspaceMasks() ([]string, error) {
-	host, ok := w.Executor.(PrivateWorkspaceMasker)
-	if !ok {
-		return nil, nil
-	}
-	return host.PrivateWorkspaceMasks()
+	return host.PlanPrivateWorkspace()
 }
 
 // cursor is the journal-cursor accessor the leaf DetachedBackend surface

@@ -235,7 +235,11 @@ type checkTrackingWriterHost struct {
 	active, total *atomic.Int32
 }
 
-func (h checkTrackingWriterHost) NewPrivateWorkspace(_ context.Context, dir, id string) (exec.Executor, error) {
+func (h checkTrackingWriterHost) PlanPrivateWorkspace() (*exec.PrivateWorkspacePlan, error) {
+	return exec.NewPrivateWorkspacePlan(h.WorkspaceRoot(), nil, h.openPrivateWorkspace)
+}
+
+func (h checkTrackingWriterHost) openPrivateWorkspace(_ context.Context, dir, id string) (exec.Executor, error) {
 	e, err := exec.NewDirectExecutor(dir)
 	if err != nil || !strings.HasSuffix(id, "-checks") {
 		return e, err

@@ -1,0 +1,1 @@
+[["writer round 1/3 complete (model: writer-model)\n\n## Writer note (unverified — writer's own summary; files, checks and diff below are harness-measured)\nwriter done\n\n## Files changed\n- a.txt\n\n## Checks\n(none)\n\n## Unified diff\n```diff\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n```\n"],"","after\n"]

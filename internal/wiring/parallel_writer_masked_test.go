@@ -28,12 +28,12 @@ type maskedCopyTestExecutor struct {
 	proposeMasked bool
 }
 
-func (maskedCopyTestHost) PrivateWorkspaceMasks() ([]string, error) {
-	return []string{".env", "masked-dir"}, nil
+func (h maskedCopyTestHost) PlanPrivateWorkspace() (*exec.PrivateWorkspacePlan, error) {
+	return exec.NewPrivateWorkspacePlan(h.WorkspaceRoot(), []string{".env", "masked-dir"}, h.openPrivateWorkspace)
 }
 
-func (h maskedCopyTestHost) NewPrivateWorkspace(ctx context.Context, dir, id string) (exec.Executor, error) {
-	e, err := h.privateWriterTestHost.NewPrivateWorkspace(ctx, dir, id)
+func (h maskedCopyTestHost) openPrivateWorkspace(ctx context.Context, dir, id string) (exec.Executor, error) {
+	e, err := openPrivateWriterTestWorkspace(ctx, dir, id)
 	if err != nil {
 		return nil, err
 	}

@@ -21,7 +21,11 @@ import (
 // test drives the real headless turn loop and scripted HTTP backends.
 type privateWriterTestHost struct{ exec.Executor }
 
-func (privateWriterTestHost) NewPrivateWorkspace(_ context.Context, dir, _ string) (exec.Executor, error) {
+func (h privateWriterTestHost) PlanPrivateWorkspace() (*exec.PrivateWorkspacePlan, error) {
+	return exec.NewPrivateWorkspacePlan(h.WorkspaceRoot(), nil, openPrivateWriterTestWorkspace)
+}
+
+func openPrivateWriterTestWorkspace(_ context.Context, dir, _ string) (exec.Executor, error) {
 	return exec.NewDirectExecutor(dir)
 }
 
@@ -183,7 +187,7 @@ type maskedRootfsTestHost struct {
 	privateWriterTestHost
 }
 
-func (maskedRootfsTestHost) PrivateWorkspaceMasks() ([]string, error) {
+func (maskedRootfsTestHost) PlanPrivateWorkspace() (*exec.PrivateWorkspacePlan, error) {
 	return nil, errors.New("masked workspace cannot use a custom rootfs")
 }
 

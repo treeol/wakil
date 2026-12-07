@@ -148,8 +148,8 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 // newHisnExecutorWithOptions builds the executor from already-loaded opts.
 // Integration tests use it directly; production goes through newHisnExecutor.
 // Mask validation errors are never swallowed: the validated relative mask
-// plan is attached via BackendOptions.PrivateWorkspaceMasks, and the private
-// workspace factory re-validates before clearing masks on a copy to invoke
+// plan is attached via BackendOptions.PlanPrivateWorkspace, and the private
+// workspace plan re-validates before clearing masks on a copy to invoke
 // the legacy helper. The main workspace itself is never refused for masks.
 func newHisnExecutorWithOptions(cfg config.Config, opts hisn.Options) (exec.Executor, error) {
 	signingKey := opts.SigningKey
@@ -172,13 +172,12 @@ func newHisnExecutorWithOptions(cfg config.Config, opts hisn.Options) (exec.Exec
 	}
 	h := cfg.Sandbox.Hisn
 	be := exec.NewBackendExecutor(b, exec.BackendOptions{
-		Label:                 "hisn",
-		PrivateWorkspace:      privateHisnWorkspaceWithValidatedMasks(opts, b.NetworkMode),
-		PrivateWorkspaceMasks: func() ([]string, error) { return privateHisnWorkspaceMasks(opts) },
-		GrantableRW:           h.GrantableRW,
-		SigningEnforced:       signingKey != "",
-		SigningKey:            signingKey,
-		AllowedSignersPath:    allowedSignersPath,
+		Label:                "hisn",
+		PlanPrivateWorkspace: privateHisnWorkspaceWithValidatedMasks(opts, b.NetworkMode),
+		GrantableRW:          h.GrantableRW,
+		SigningEnforced:      signingKey != "",
+		SigningKey:           signingKey,
+		AllowedSignersPath:   allowedSignersPath,
 	})
 	// Stash the deferred reconcile on the executor so the caller can run it
 	// after the first prompt. Best-effort; errors go through diag so a
@@ -202,20 +201,27 @@ func newHisnExecutorWithOptions(cfg config.Config, opts hisn.Options) (exec.Exec
 	return be, nil
 }
 
-// privateHisnWorkspaceWithValidatedMasks is the production factory for
-// private workspaces. It validates opts via privateHisnWorkspaceMasks and,
-// on success, invokes the legacy helper on a copy with masks cleared solely
-// to reuse its closure logic. Raw privateHisnWorkspaceForParent remains
+// privateHisnWorkspaceWithValidatedMasks is the production planner for
+// private workspaces. It validates masks at call time via
+// privateHisnWorkspaceMasks and, on success, builds a plan whose opener
+// invokes the legacy helper on a copy with masks cleared solely to reuse
+// its closure logic. For no-mask signing it refuses during planning using
+// the same factory reason. Raw privateHisnWorkspaceForParent remains
 // fail-closed for any masks.
-func privateHisnWorkspaceWithValidatedMasks(opts hisn.Options, networkMode func() string) func(context.Context, string, string) (exec.Executor, error) {
-	if _, err := privateHisnWorkspaceMasks(opts); err != nil {
-		return func(context.Context, string, string) (exec.Executor, error) {
+func privateHisnWorkspaceWithValidatedMasks(opts hisn.Options, networkMode func() string) func() (*exec.PrivateWorkspacePlan, error) {
+	return func() (*exec.PrivateWorkspacePlan, error) {
+		masks, err := privateHisnWorkspaceMasks(opts)
+		if err != nil {
 			return nil, err
 		}
+		if len(masks) == 0 && opts.SigningKey != "" {
+			return nil, fmt.Errorf("background writer sandbox cannot preserve signing enforcement")
+		}
+		cleared := opts
+		cleared.Surface.Mask = nil
+		opener := privateHisnWorkspaceForParent(cleared, networkMode)
+		return exec.NewPrivateWorkspacePlan(opts.HostCwd, masks, opener)
 	}
-	cleared := opts
-	cleared.Surface.Mask = nil
-	return privateHisnWorkspaceForParent(cleared, networkMode)
 }
 
 // privateHisnWorkspaceForParent creates a fresh sandbox with no inherited

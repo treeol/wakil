@@ -126,7 +126,8 @@ excluded from the host-side copies used by the writer and its checks. A writer
 can create its own entry under a masked name in the private sandbox, but that
 entry cannot be applied to the live workspace. Masked copies require Linux
 safe path resolution (`openat2`) and the default root filesystem. If Wakil
-cannot verify the masks, it refuses the call before queueing. Use the
+cannot obtain a workspace-bound plan that supplies both the copy exclusions
+and the private sandbox, it refuses the call before queueing. Use the
 foreground writer explicitly if the configuration is unsupported; there is no
 automatic fallback.
 

@@ -20,11 +20,9 @@ import (
 
 // BackendOptions configures NewBackendExecutor.
 type BackendOptions struct {
-	// PrivateWorkspace creates an independent, already bound executor.
-	PrivateWorkspace func(context.Context, string, string) (Executor, error)
-	// PrivateWorkspaceMasks returns the validated workspace-relative masks
-	// for private workspace creation, or (nil, nil) when there are no masks.
-	PrivateWorkspaceMasks func() ([]string, error)
+	// PlanPrivateWorkspace returns the validated plan for private workspace
+	// creation.
+	PlanPrivateWorkspace func() (*PrivateWorkspacePlan, error)
 	// Label names the backend in Describe ("hisn").
 	Label string
 	// GrantableRW are the prefixes under which rw grants outside the workspace
@@ -79,16 +77,17 @@ type BackendExecutor struct {
 }
 
 var (
-	_ Executor        = (*BackendExecutor)(nil)
-	_ UserShellProber = (*BackendExecutor)(nil)
-	_ FileModer       = (*BackendExecutor)(nil)
-	_ WorktreeHost    = (*BackendExecutor)(nil)
-	_ ChatBinder      = (*BackendExecutor)(nil)
-	_ SandboxResetter = (*BackendExecutor)(nil)
-	_ AccessGranter   = (*BackendExecutor)(nil)
-	_ SandboxStatuser = (*BackendExecutor)(nil)
-	_ SessionEnsurer  = (*BackendExecutor)(nil)
-	_ KVRPlanner      = (*BackendExecutor)(nil)
+	_ Executor             = (*BackendExecutor)(nil)
+	_ PrivateWorkspaceHost = (*BackendExecutor)(nil)
+	_ UserShellProber      = (*BackendExecutor)(nil)
+	_ FileModer            = (*BackendExecutor)(nil)
+	_ WorktreeHost         = (*BackendExecutor)(nil)
+	_ ChatBinder           = (*BackendExecutor)(nil)
+	_ SandboxResetter      = (*BackendExecutor)(nil)
+	_ AccessGranter        = (*BackendExecutor)(nil)
+	_ SandboxStatuser      = (*BackendExecutor)(nil)
+	_ SessionEnsurer       = (*BackendExecutor)(nil)
+	_ KVRPlanner           = (*BackendExecutor)(nil)
 )
 
 // NewBackendExecutor wraps b. The session is started lazily on the first call
@@ -108,20 +107,12 @@ func NewBackendExecutor(b sandbox.Backend, opts BackendOptions) *BackendExecutor
 	}
 }
 
-func (e *BackendExecutor) NewPrivateWorkspace(ctx context.Context, dir, id string) (Executor, error) {
-	if e.child || e.opts.PrivateWorkspace == nil {
+// PlanPrivateWorkspace delegates to BackendOptions.PlanPrivateWorkspace.
+func (e *BackendExecutor) PlanPrivateWorkspace() (*PrivateWorkspacePlan, error) {
+	if e.child || e.opts.PlanPrivateWorkspace == nil {
 		return nil, errors.New("executor does not support independent writer sandboxes")
 	}
-	return e.opts.PrivateWorkspace(ctx, dir, id)
-}
-
-// PrivateWorkspaceMasks delegates to BackendOptions.PrivateWorkspaceMasks,
-// returning (nil, nil) when no mask plan is configured.
-func (e *BackendExecutor) PrivateWorkspaceMasks() ([]string, error) {
-	if e.opts.PrivateWorkspaceMasks == nil {
-		return nil, nil
-	}
-	return e.opts.PrivateWorkspaceMasks()
+	return e.opts.PlanPrivateWorkspace()
 }
 
 // ---- lifecycle ----
