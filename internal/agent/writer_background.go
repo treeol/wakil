@@ -54,6 +54,7 @@ type parallelWriterJob struct {
 	cancel      context.CancelFunc
 	files       []string
 	checks      []string
+	masks       writerMasks
 	model, spec string
 	round       int
 	maxRounds   int
@@ -207,7 +208,7 @@ func (a *App) writerMutationConflict(ctx context.Context, paths []string) string
 func (a *App) startParallelWriter(ctx context.Context, model, spec string, files, checks []string, previous string) string {
 	host, ok := a.Exec.(exec.PrivateWorkspaceHost)
 	if !ok {
-		return "ERROR: background write requires an independent writer sandbox; shared workspace fallback is disabled"
+		return "ERROR: background write requires an independent writer sandbox; shared workspace fallback is disabled; run the writer in the foreground"
 	}
 	if !a.writerMu.TryLock() {
 		return "ERROR: a synchronous writer is running"
@@ -271,7 +272,40 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	if msg != "" {
 		return msg
 	}
+	plan, err := host.PlanPrivateWorkspace()
+	if err != nil {
+		return "ERROR: " + err.Error() + "; run the writer in the foreground"
+	}
+	if plan == nil {
+		return "ERROR: background writer requires an independent writer sandbox; shared workspace fallback is disabled; run the writer in the foreground"
+	}
 	rootPath := a.Exec.WorkspaceRoot()
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return fmt.Sprintf("ERROR: open background writer workspace: %v; run the writer in the foreground", err)
+	}
+	defer root.Close()
+	if err := plan.ValidateSource(root); err != nil {
+		return "ERROR: " + err.Error() + "; run the writer in the foreground"
+	}
+	job.masks = plan.Masks()
+	if len(job.masks) != 0 {
+		probe, err := openWriterMaskedPath(root, ".", os.O_RDONLY)
+		if err != nil {
+			return "ERROR: background writer requires safe path resolution (Linux openat2); run the writer in the foreground"
+		}
+		_ = probe.Close()
+	}
+	for _, mask := range job.masks {
+		if !validWriterPath(mask) {
+			return "ERROR: background writer cannot validate workspace masks"
+		}
+	}
+	for _, path := range job.files {
+		if job.masks.intersects(path) {
+			return "ERROR: background writer owned files overlap a masked path"
+		}
+	}
 	s.mutation.Lock()
 	journal, err := findWriterRecovery(rootPath)
 	s.mutation.Unlock()
@@ -281,12 +315,7 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	if journal != "" {
 		return "ERROR: a background writer recovery journal requires inspection: " + journal
 	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return fmt.Sprintf("ERROR: open background writer workspace: %v", err)
-	}
-	defer root.Close()
-	owned, err := captureWriterOwned(root, job.files)
+	owned, err := captureWriterOwned(root, job.files, job.masks...)
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
@@ -362,17 +391,17 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	a.stateMu.Unlock()
 	s.mu.Unlock()
 	job.child = a.buildWriterChildWithExecutor(ctx, job.model, job.files, op.id, nil, a.ConfirmBackgroundWriter, view, backend)
-	go a.runParallelWriter(jobCtx, host, rootPath, job, owned)
+	go a.runParallelWriter(jobCtx, plan, rootPath, job, owned)
 	return fmt.Sprintf("queued as %s (background writer: %s) — collect with wait_for_completion or check_pending", op.id, strings.Join(job.files, ", "))
 }
 
-func (a *App) runParallelWriter(ctx context.Context, host exec.PrivateWorkspaceHost, rootPath string, job *parallelWriterJob, owned writerTree) {
+func (a *App) runParallelWriter(ctx context.Context, plan *exec.PrivateWorkspacePlan, rootPath string, job *parallelWriterJob, owned writerTree) {
 	defer job.cancel()
 	op := job.op
 	op.mu.Lock()
 	op.startedAt = time.Now()
 	op.mu.Unlock()
-	result, revision, err := a.parallelWriterCandidate(ctx, host, rootPath, job, owned)
+	result, revision, err := a.parallelWriterCandidate(ctx, plan, rootPath, job, owned)
 	s := &a.parallelWriters
 	s.mu.Lock()
 	delete(s.active, op.id)
@@ -401,7 +430,7 @@ type writerCandidate struct {
 	exe  exec.Executor
 }
 
-func newWriterCandidate(ctx context.Context, host exec.PrivateWorkspaceHost, id string) (*writerCandidate, error) {
+func newWriterCandidate(ctx context.Context, plan *exec.PrivateWorkspacePlan, id string) (*writerCandidate, error) {
 	dir, err := os.MkdirTemp("", "wakil-parallel-writer-")
 	if err != nil {
 		return nil, err
@@ -414,7 +443,7 @@ func newWriterCandidate(ctx context.Context, host exec.PrivateWorkspaceHost, id 
 	if err == nil {
 		// Open the executor first: unsupported surfaces must not receive a
 		// populated candidate, even if their normal workspace is readable.
-		c.exe, err = host.NewPrivateWorkspace(ctx, workspace, id)
+		c.exe, err = plan.NewPrivateWorkspace(ctx, workspace, id)
 	}
 	if err != nil {
 		return nil, errors.Join(err, c.close())
@@ -444,13 +473,16 @@ func (c *writerCandidate) close() error {
 	return os.RemoveAll(c.dir)
 }
 
-func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWorkspaceHost, rootPath string, job *parallelWriterJob, owned writerTree) (result string, revision *parallelWriterRevision, retErr error) {
+func (a *App) parallelWriterCandidate(ctx context.Context, plan *exec.PrivateWorkspacePlan, rootPath string, job *parallelWriterJob, owned writerTree) (result string, revision *parallelWriterRevision, retErr error) {
 	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return "", nil, err
 	}
 	defer root.Close()
-	candidate, err := newWriterCandidate(ctx, host, job.sandboxID+"-writer")
+	if err := plan.ValidateSource(root); err != nil {
+		return "", nil, err
+	}
+	candidate, err := newWriterCandidate(ctx, plan, job.sandboxID+"-writer")
 	if err != nil {
 		return "", nil, err
 	}
@@ -463,7 +495,7 @@ func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWork
 	if err := s.mutation.lock(ctx); err != nil {
 		return "", nil, err
 	}
-	base, err := readWriterTree(ctx, root)
+	base, err := readWriterTreeFiltered(ctx, root, job.masks)
 	s.mutation.Unlock()
 	if err != nil {
 		return "", nil, err
@@ -500,7 +532,10 @@ func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWork
 	if err := candidate.stop(); err != nil {
 		return "", nil, err
 	}
-	proposed, err := readWriterTree(ctx, candidate.root)
+	if err := job.masks.checkAncestors(candidate.root, initial); err != nil {
+		return "", nil, err
+	}
+	proposed, err := readWriterTreeWithMasks(ctx, candidate.root, job.masks, true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -523,7 +558,7 @@ func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWork
 	if len(changes) == 0 && len(outside) == 0 && note == "" {
 		return "", nil, errors.New("writer returned an empty result")
 	}
-	checks, accepted, checkOutside, err := a.integrateWriterCandidate(ctx, host, root, job, owned, changes)
+	checks, accepted, checkOutside, err := a.integrateWriterCandidate(ctx, plan, root, job, owned, changes)
 	outside = append(outside, checkOutside...)
 	slices.Sort(outside)
 	outside = slices.Compact(outside)

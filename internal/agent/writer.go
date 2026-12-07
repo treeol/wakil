@@ -60,7 +60,7 @@ const (
 // writer role is on. Unset writer → never added (golden byte-identical).
 const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly. " +
 	"Use write(spec, files, checks) to request file changes and revise(notes) to request follow-up fixes on the active writer run. " +
-	"On supported independent sandboxes, use background:true with disjoint listed paths for parallel jobs, collect via wait_for_completion/check_pending, and revise a completed job by job_id. " +
+	"Use background:true only on an independent sandbox that supports the current workspace's masks; list disjoint, unmasked paths, collect via wait_for_completion/check_pending, and revise a completed job by job_id. If admission refuses, use the foreground explicitly. " +
 	"Do not write or overwrite workspace files via run_shell."
 
 const writerSystemPrompt = `You are the writer role for Wakil.
@@ -114,7 +114,7 @@ func writerToolDefs() []proxy.Tool {
 			Name: "write",
 			Description: "Delegate file creation and edits to the writer model. " +
 				"Starts a fresh writer run in the same sandbox and workspace, runs any checks, " +
-				"and returns the raw unified diff, check results, and writer note. With background:true, requires an independent sandbox and returns a job ID instead.",
+				"and returns the raw unified diff, check results, and writer note. With background:true, returns a job ID only if the executor supports independent sandboxes and can safely exclude the current workspace's masks. Unsupported jobs are refused, not run in the foreground automatically.",
 			Parameters: wtools.SchemaObj(map[string]interface{}{
 				"spec":       wtools.StrProp("Detailed specification of what to produce/change and all constraints."),
 				"background": map[string]interface{}{"type": "boolean", "description": "Queue an isolated job and reserve the listed files until it completes."},

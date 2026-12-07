@@ -44,6 +44,24 @@ They also need a `wakil-dev` image pinned as in `Dockerfile`. The CI job
 `hisn-integration` runs them only when hisn is on `PATH` and `hisn check`
 passes; otherwise it logs why and exits clean.
 
+### Release host verification
+
+On the release testbed (`192.168.1.213`), use a fresh checkout of the exact
+pushed head under `/home/valon/wakil/`. Verify the pinned hisn binary against
+its SHA-256 before using it. Set `WAKIL_HISN_BIN` to that binary, make `hisn`
+on `PATH` resolve to the same binary, and set `HOME`, `TMPDIR`,
+`XDG_RUNTIME_DIR`, and `XDG_STATE_HOME` to isolated directories under the
+same testbed root. From the checkout, with `HISN_SHAPES_DIR` unset, run:
+
+```sh
+sh scripts/capture_hisn_detached_shapes.sh
+```
+
+Confirm it populated `.tmp/hisn-shapes` in that checkout, then run
+`WAKIL_HISN_REQUIRE=1 sh scripts/host_verify.sh <previous-release-tag>` there.
+The normal and race test legs both need these captures. Generate them in the
+gate checkout; do not reuse or commit captures.
+
 ### Host-log rule
 
 Tests that write to a user's real data directory fail. `testutil.Main` points

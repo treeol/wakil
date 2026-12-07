@@ -64,6 +64,15 @@ func validWriterPath(path string) bool {
 // readWriterTree reads only via a root handle. Special files and symlinks are
 // never opened for reading. A symlink is metadata only and is not copied.
 func readWriterTree(ctx context.Context, root *os.Root) (writerTree, error) {
+	return readWriterTreeFiltered(ctx, root, nil)
+}
+
+func readWriterTreeFiltered(ctx context.Context, root *os.Root, masks writerMasks) (writerTree, error) {
+	return readWriterTreeWithMasks(ctx, root, masks, false)
+}
+
+func readWriterTreeWithMasks(ctx context.Context, root *os.Root, masks writerMasks, reject bool) (writerTree, error) {
+	masked := len(masks) > 0
 	tree := make(writerTree)
 	remaining := int64(writerWorkspaceMaxBytes)
 	err := fs.WalkDir(root.FS(), ".", func(path string, dirent fs.DirEntry, err error) error {
@@ -75,6 +84,21 @@ func readWriterTree(ctx context.Context, root *os.Root) (writerTree, error) {
 		}
 		if path == "." {
 			return nil
+		}
+		if masked && masks.covers(path) {
+			if reject {
+				return errWriterMaskedProposal
+			}
+			if dirent.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if masked && masks.intersects(path) && !dirent.IsDir() {
+			if reject {
+				return errWriterMaskedProposal
+			}
+			return errors.New("background writer found an unsafe mask ancestor")
 		}
 		if strings.EqualFold(path, exec.ProtectedSandboxFile) {
 			if dirent.IsDir() {
@@ -105,10 +129,13 @@ func readWriterTree(ctx context.Context, root *os.Root) (writerTree, error) {
 		entry := writerEntry{info: info}
 		switch {
 		case info.Mode().IsRegular():
+			if masked && !writerSingleLink(info) {
+				return fmt.Errorf("%q is not a regular single-link file", path)
+			}
 			if info.Size() > remaining {
 				return fmt.Errorf("workspace exceeds %d bytes", writerWorkspaceMaxBytes)
 			}
-			entry.data, err = readWriterFile(root, path, info, remaining)
+			entry.data, err = readWriterFileFiltered(root, path, info, remaining, masked)
 			remaining -= int64(len(entry.data))
 		case info.Mode()&os.ModeSymlink != 0:
 			entry.link, err = root.Readlink(path)
@@ -122,8 +149,14 @@ func readWriterTree(ctx context.Context, root *os.Root) (writerTree, error) {
 	return tree, err
 }
 
-func readWriterFile(root *os.Root, path string, expected fs.FileInfo, limit int64) ([]byte, error) {
-	f, err := openWriterFile(root, path)
+func readWriterFileFiltered(root *os.Root, path string, expected fs.FileInfo, limit int64, checkSingleLink bool) ([]byte, error) {
+	var f *os.File
+	var err error
+	if checkSingleLink {
+		f, err = openWriterMaskedPath(root, path, os.O_RDONLY|writerNonblock)
+	} else {
+		f, err = openWriterFile(root, path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +167,9 @@ func readWriterFile(root *os.Root, path string, expected fs.FileInfo, limit int6
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(info, expected) {
 		return nil, fmt.Errorf("%q changed while opening", path)
+	}
+	if checkSingleLink && !writerSingleLink(info) {
+		return nil, fmt.Errorf("%q is not a regular single-link file", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
@@ -208,11 +244,21 @@ func exactWriterPath(root *os.Root, path string) error {
 	return fs.ErrNotExist
 }
 
-func captureWriterOwned(root *os.Root, files []string) (writerTree, error) {
+func captureWriterOwned(root *os.Root, files []string, masks ...string) (writerTree, error) {
 	tree := make(writerTree, len(files))
 	remaining := int64(writerWorkspaceMaxBytes)
 	for _, path := range files {
+		if writerMasks(masks).intersects(path) {
+			return nil, errWriterMaskedProposal
+		}
 		for parent := filepath.ToSlash(filepath.Dir(path)); parent != "."; parent = filepath.ToSlash(filepath.Dir(parent)) {
+			if len(masks) != 0 {
+				f, err := openWriterMaskedPath(root, parent, os.O_RDONLY|writerNonblock)
+				if err != nil {
+					return nil, fmt.Errorf("cannot safely resolve background writer path: %w", err)
+				}
+				_ = f.Close()
+			}
 			if err := exactWriterPath(root, parent); err != nil {
 				return nil, err
 			}
@@ -236,7 +282,7 @@ func captureWriterOwned(root *os.Root, files []string) (writerTree, error) {
 		if !info.Mode().IsRegular() || !writerSingleLink(info) {
 			return nil, fmt.Errorf("%q is not a regular single-link file", path)
 		}
-		data, err := readWriterFile(root, path, info, remaining)
+		data, err := readWriterFileFiltered(root, path, info, remaining, len(masks) != 0)
 		if err != nil {
 			return nil, err
 		}

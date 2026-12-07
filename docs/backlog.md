@@ -5,6 +5,11 @@ The source plan files are unchanged; this file only collects what they
 leaves open. Lines are short on purpose — the full context lives in the
 cited plan.
 
+## Background writers
+
+- hisn: enforce masks inside private workspaces. Wakil currently excludes live masked content from the private copy and rejects changes to masked paths; the private hisn profile does not hide writer-created entries at those names.
+- hisn: masks bypassable when the workspace lies under a default host bind. Audit aliases in the main-session mount policy: hisn v0.6.7 applies masks after the workspace and toolchain mounts, at the declared destination, so a default bind does not itself defeat a same-path mask. Verify that a separate mount alias cannot expose the same bytes. Main-session policy is unchanged; no main-session bypass was demonstrated here.
+
 ## 0.8.26 Block 4 verdicts
 
 - **ROCm image hipcc/hipconfig + PATH — NOT PROVEN, REVERTED in Mashūra review (v0.8.26).** The Dockerfile.rocm hipcc COPY block shipped unproven (docker daemon down here) and was reverted to v0.8.25 state. Still needs one build on a host with the daemon up, then `docker run --rm <image> ls /opt/rocm/core-10.2/bin` to list hipcc/hipconfig. The ABI-scan must cover clang-20 too, and the closure needs a compile proof, not just `test -x`.
