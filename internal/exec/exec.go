@@ -251,6 +251,10 @@ type DockerExecutor struct {
 	seccompProfilePath string
 	// stopTimeoutSec is the per-command teardown deadline (H5). 0 = default 30s.
 	stopTimeoutSec int
+	// sessionTmpDir is the host path of the per-session TMPDIR subdirectory
+	// under sandbox-home/tmp/. Removed in Close() so temp files from one
+	// session do not persist (F14). Empty when TMPDIR fallback to /tmp tmpfs.
+	sessionTmpDir string
 }
 
 // dockerSocketPath is the host docker socket bind-mounted into the sandbox when
@@ -388,7 +392,11 @@ const systemPath = "/usr/local/go/bin:/usr/local/go-workspace/bin" +
 // redirected: the bind mount is shared across workspaces, so a shared
 // cargo target dir would mix artifacts between projects (addendum
 // decision 3).
-func sandboxHomeArgs(sandboxHome string, uid, gid int, tmpReady bool) []string {
+// F14: tmpDir is a per-session subdirectory under /home/user/tmp/ (e.g.
+// "/home/user/tmp/a1b2c3"). An empty string omits TMPDIR entirely (the
+// container /tmp tmpfs remains the fallback). Each session gets its own
+// tmpDir so temp files from one session do not leak into another.
+func sandboxHomeArgs(sandboxHome string, uid, gid int, tmpDir string) []string {
 	args := []string{
 		"--user", fmt.Sprintf("%d:%d", uid, gid),
 		"-v", sandboxHome + ":/home/user:z",
@@ -401,11 +409,11 @@ func sandboxHomeArgs(sandboxHome string, uid, gid int, tmpReady bool) []string {
 		"-e", "CARGO_HOME=/home/user/.cargo",
 		"-e", "PATH=/home/user/go/bin:/home/user/.cargo/bin:" + systemPath,
 	}
-	// TMPDIR is emitted only when the disk-backed tmp dir was created; on
-	// failure the container /tmp tmpfs remains the fallback and every other
-	// home arg stays (v0.8.25 shape).
-	if tmpReady {
-		args = append(args, "-e", "TMPDIR=/home/user/tmp")
+	// TMPDIR is emitted only when the per-session disk-backed tmp dir was
+	// created; on failure the container /tmp tmpfs remains the fallback and
+	// every other home arg stays (v0.8.25 shape).
+	if tmpDir != "" {
+		args = append(args, "-e", "TMPDIR="+tmpDir)
 	}
 	return args
 }
@@ -740,6 +748,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 	}
 
 	name := "wakil-session-" + fmt.Sprint(os.Getpid()) + "-" + randSuffix(6)
+	var sessionTmpHost string
 	// The container name embeds os.Getpid() + 6 random hex chars, so a name
 	// collision with a prior run is essentially impossible. The previous
 	// pre-create `docker rm -f` was dropped: it failed with "No such container"
@@ -785,6 +794,11 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		path := opts.IOUringProfilePath
 		cleanupProfile = func() { _ = os.Remove(path) }
 	}
+	cleanupTmp := func() {
+		if sessionTmpHost != "" {
+			_ = os.RemoveAll(sessionTmpHost)
+		}
+	}
 
 	args := []string{"run", "-d", "--name", name, "-w", workdir}
 	args = append(args, dockerHardeningArgs(opts)...)
@@ -793,6 +807,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 			if cleanupProfile != nil {
 				cleanupProfile()
 			}
+			cleanupTmp()
 			return nil, fmt.Errorf("creating host workdir %s: %w", hostMount, err)
 		}
 		args = append(args, "-v", hostMount+":"+workdir+":z")
@@ -824,6 +839,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 			if cleanupProfile != nil {
 				cleanupProfile()
 			}
+			cleanupTmp()
 			return nil, fmt.Errorf("creating staging dir %s: %w", opts.StagingMount, err)
 		}
 		args = append(args, "-v", opts.StagingMount+":"+stagingContainerPath+":z")
@@ -852,11 +868,19 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if hostHome, err := os.UserHomeDir(); err == nil {
 			sandboxHome := filepath.Join(hostHome, ".wakil", "sandbox-home")
 			if os.MkdirAll(sandboxHome, 0o700) == nil {
-				// The home mount/user/env are unconditional as in v0.8.25;
-				// only the TMPDIR redirect is skipped when its dir cannot
-				// be created (container /tmp tmpfs remains the fallback).
-				tmpReady := os.MkdirAll(filepath.Join(sandboxHome, "tmp"), 0o700) == nil
-				args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid(), tmpReady)...)
+				// F14: per-session TMPDIR subdirectory under sandbox-home/tmp/.
+				// Each session gets its own dir so temp files do not leak
+				// across sessions. The container path is /home/user/tmp/<id>;
+				// the host path is sandboxHome/tmp/<id> (cleaned up in Close).
+				// On failure the container /tmp tmpfs remains the fallback.
+				sessionID := randSuffix(6)
+				hostTmpDir := filepath.Join(sandboxHome, "tmp", sessionID)
+				tmpDir := ""
+				if os.MkdirAll(hostTmpDir, 0o700) == nil {
+					tmpDir = "/home/user/tmp/" + sessionID
+					sessionTmpHost = hostTmpDir
+				}
+				args = append(args, sandboxHomeArgs(sandboxHome, uid, os.Getgid(), tmpDir)...)
 			}
 		}
 	}
@@ -885,6 +909,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 			if cleanupProfile != nil {
 				cleanupProfile()
 			}
+			cleanupTmp()
 			if rmErr != nil {
 				return nil, fmt.Errorf("%w (container name: %s — manual cleanup: docker rm -f %s)", err, name, name)
 			}
@@ -893,6 +918,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if cleanupProfile != nil {
 			cleanupProfile()
 		}
+		cleanupTmp()
 		msg := strings.TrimSpace(out)
 		if msg == "" {
 			return nil, fmt.Errorf("docker run failed: %w", err)
@@ -905,6 +931,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		stagingMount: opts.StagingMount, iouring: opts.DockerIOUring,
 		seccompProfilePath: opts.IOUringProfilePath,
 		stopTimeoutSec:     opts.DockerStopTimeout,
+		sessionTmpDir:      sessionTmpHost,
 	}
 
 	// Container health check: docker run -d returns success even if the
@@ -918,6 +945,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 		if cleanupProfile != nil {
 			cleanupProfile()
 		}
+		cleanupTmp()
 		return nil, fmt.Errorf("container exited immediately after startup. Logs:\n%s", logs)
 	}
 	// cleanupProfile ownership has been transferred: either it was called in
@@ -952,6 +980,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 				if cleanupProfile != nil {
 					cleanupProfile()
 				}
+				cleanupTmp()
 				return nil, fmt.Errorf("passwd entry setup for signing: %w", err)
 			}
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
@@ -1448,6 +1477,11 @@ func (d *DockerExecutor) Close() error {
 	// Clean up the seccomp profile temp file if one was created.
 	if d.seccompProfilePath != "" {
 		_ = os.Remove(d.seccompProfilePath)
+	}
+	// F14: remove the per-session TMPDIR subdirectory so temp files from
+	// this session do not persist for the next one.
+	if d.sessionTmpDir != "" {
+		_ = os.RemoveAll(d.sessionTmpDir)
 	}
 	if rmErr != nil {
 		return fmt.Errorf("docker rm -f %s (Close): %w (manual cleanup: docker rm -f %s)", d.container, rmErr, d.container)
