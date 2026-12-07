@@ -577,6 +577,18 @@ the tools; the gate is the unified predicate: effective level not `off` AND
 effective members non-empty AND the OpenRouter key (named by
 `openrouter_api_key_env`) is present.
 
+### Prompt caching on Mashūra panel calls
+
+Mashūra panel calls to Anthropic-class models (any model whose id contains
+`anthropic/claude` or starts with `claude-`) always carry ephemeral
+`cache_control` breakpoints on the system and user messages, independent of
+the endpoint's `cache_control` setting. This matches the proxy's
+`anthropicCacheHeuristic` but is applied in the counsel path regardless of
+whether the endpoint has prompt caching enabled. Non-Anthropic models receive
+plain-string messages without cache markers. The `UseCache` flag controls
+session-id affinity for debate rounds; it does not gate the cache markers
+themselves.
+
 ## Execution modes
 
 Tool calls run inside one persistent Docker container for the process

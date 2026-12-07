@@ -2,9 +2,8 @@
 
 Wakil can condense large tool results on a cheaper model before they reach
 the main model. The reader role spends its own cost; the main model never
-sees the raw bytes it distilled. This release is roles + per-role cost
-tracking + the reader; the writer role is a later release (reserve the
-config shape, don't build it yet).
+sees the raw bytes it distilled. The writer role is documented separately
+in [docs/roles-writer.md](roles-writer.md).
 
 ## Enabling
 
@@ -139,14 +138,22 @@ The reader **never blocks or fails a turn**:
 - **Circuit breaker**: 3 consecutive fallbacks latch the reader off for
   the session (a bad model name costs ≤ 3 calls, not one per large
   result). `/model reader <model>` resets it.
-- **Per-turn cap**: at most 8 reader calls per turn.
+- **Per-turn cap**: at most 8 reader calls per turn. The cap is shared
+  between tool-result condensation and `read_with_reader` calls — each
+  `read_with_reader` invocation counts as one reader call against the
+  same per-turn counter. When the cap is reached, further condensation
+  falls back to raw text and further `read_with_reader` calls return a
+  cap-reached notice instead of executing.
 - **Budget first**: if the session budget is exhausted the reader is not
   called at all (no wasted spend when the budget would stub anyway).
 - **Input bound**: results over 128k chars skip the call (a guaranteed
   paid failure).
 
-**Known limit:** Results inside subagent turns bypass the reader, and parent
-subagent summaries also bypass it. `Roles` is not copied into child config.
+**Known limit:** Parent subagent summaries bypass the reader (they are
+already structured digests). The reader runs inside subagent turns when
+`roles.reader.subagents` is `true` (the default); set it to `false` to
+keep subagent results raw. The reader block is copied into child config
+at dispatch (writer stays cleared).
 
 ## Per-role costs
 
@@ -167,12 +174,11 @@ outcome — `fired` or the rejection reason, omitted when no check ran),
 and `budget_usd`/`budget_exhausted` (omitempty, present when `--budget`
 is set) — all omitempty.
 
-## Writer role (reserved)
+## Writer role
 
-`roles.writer.*` is **parsed but rejected** at config load with
-`"roles.writer: not implemented yet"` — even an empty `{}` — so the key
-shape is stable for the writer release. Plain `/model` lists
-`writer: not available`.
+The writer role is implemented and documented in
+[docs/roles-writer.md](roles-writer.md). Configure it with
+`roles.writer.*` in config or `/model writer <model>` in the TUI.
 
 ## Intended cost control
 
@@ -199,6 +205,8 @@ passed.
 
 A/B runs require `hisn` on `PATH`. Each run gets a fresh workspace and Wakil's
 stock hisn profile, with signing off and without the user's sandbox overrides.
+Each run also gets its own private HOME directory (sessions, repo-state, and
+skills DB are isolated per run — before v0.8.27 runs shared a single HOME).
 The harness never asks for or records sandbox approval. If hisn refuses an
 unacknowledged risk, the harness stops and reports the refusal.
 

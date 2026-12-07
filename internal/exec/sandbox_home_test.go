@@ -12,7 +12,7 @@ import (
 // TestSandboxHomeArgs_TmpfsOverlays verifies that the two executable bin dirs
 // get tmpfs overlays (H3: persistence hole fix).
 func TestSandboxHomeArgs_TmpfsOverlays(t *testing.T) {
-	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, true)
+	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "/home/user/tmp")
 	joined := strings.Join(args, " ")
 
 	// The tmpfs overlays must shadow the persistent bind mount at the
@@ -32,7 +32,7 @@ func TestSandboxHomeArgs_TmpfsOverlays(t *testing.T) {
 // still exists (caches need it).
 func TestSandboxHomeArgs_BindMountPresent(t *testing.T) {
 	home := "/home/test/.wakil/sandbox-home"
-	args := sandboxHomeArgs(home, 1000, 1000, true)
+	args := sandboxHomeArgs(home, 1000, 1000, "/home/user/tmp")
 	joined := strings.Join(args, " ")
 
 	if !strings.Contains(joined, "-v "+home+":/home/user:z") {
@@ -43,7 +43,7 @@ func TestSandboxHomeArgs_BindMountPresent(t *testing.T) {
 // TestSandboxHomeArgs_PathIncludesBinDirs verifies PATH still puts the
 // bin dirs first (so installed tools work within the session).
 func TestSandboxHomeArgs_PathIncludesBinDirs(t *testing.T) {
-	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, true)
+	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "/home/user/tmp")
 	joined := strings.Join(args, " ")
 
 	if !strings.Contains(joined, "PATH=/home/user/go/bin:/home/user/.cargo/bin:") {
@@ -55,7 +55,7 @@ func TestSandboxHomeArgs_PathIncludesBinDirs(t *testing.T) {
 // appear AFTER the bind mount in the args list, so Docker applies them
 // as overlays (not the reverse).
 func TestSandboxHomeArgs_TmpfsAfterBindMount(t *testing.T) {
-	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, true)
+	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "/home/user/tmp")
 
 	bindIdx := -1
 	goBinTmpfsIdx := -1

@@ -62,9 +62,10 @@ type ResultJSON struct {
 	// (tokens recorded, $0 cost). Omitted when every role was priced.
 	UnpricedByRole []string `json:"unpriced_by_role,omitempty"`
 	TokensByRole   map[string]struct {
-		In     int64 `json:"in"`
-		Out    int64 `json:"out"`
-		Cached int64 `json:"cached,omitempty"`
+		In         int64 `json:"in"`
+		Out        int64 `json:"out"`
+		Cached     int64 `json:"cached,omitempty"`
+		CacheWrite int64 `json:"cache_write,omitempty"`
 	} `json:"tokens_by_role,omitempty"`
 	ReaderCalls          *int `json:"reader_calls,omitempty"`
 	ReaderFallbacks      *int `json:"reader_fallbacks,omitempty"`
@@ -161,9 +162,10 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 				var inTok, outTok, cachedTok int64
 				roleCost := map[string]float64{}
 				roleTok := map[string]struct {
-					In     int64 `json:"in"`
-					Out    int64 `json:"out"`
-					Cached int64 `json:"cached,omitempty"`
+					In         int64 `json:"in"`
+					Out        int64 `json:"out"`
+					Cached     int64 `json:"cached,omitempty"`
+					CacheWrite int64 `json:"cache_write,omitempty"`
 				}{}
 				unpricedRoles := map[string]bool{}
 				for _, r := range rows {
@@ -189,6 +191,11 @@ func writeResultJSON(path string, app *agent.App, code int, outcome string, star
 					for c, v := range r.CatCachedTok {
 						t := roleTok[c]
 						t.Cached += v
+						roleTok[c] = t
+					}
+					for c, v := range r.CatCacheWriteTok {
+						t := roleTok[c]
+						t.CacheWrite += v
 						roleTok[c] = t
 					}
 				}

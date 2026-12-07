@@ -11,7 +11,7 @@ import (
 // the bind mount is shared across workspaces), and a host-set TMPDIR is
 // NOT passed through (host paths do not exist inside the container).
 func TestTmpdirUnderSessionHome(t *testing.T) {
-	homeArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, true)
+	homeArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "/home/user/tmp")
 	// Compose the full docker run args the way NewDockerExecutor does, so the
 	// /tmp tmpfs check covers the same flag set.
 	args := append([]string{"run", "-d"}, dockerHardeningArgs(DockerOpts{})...)
@@ -43,7 +43,7 @@ func TestTmpdirUnderSessionHome(t *testing.T) {
 	// A host-set TMPDIR must NOT leak into the container (host paths
 	// do not exist in-container); the disk-backed path always wins.
 	t.Setenv("TMPDIR", "/run/user/1000/host-only")
-	hostArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, true)
+	hostArgs := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "/home/user/tmp")
 	joined := strings.Join(hostArgs, " ")
 	if strings.Contains(joined, "host-only") {
 		t.Errorf("host TMPDIR must not leak into the container args\ngot: %s", joined)
@@ -62,7 +62,7 @@ func TestTmpdirUnderSessionHome(t *testing.T) {
 // only the TMPDIR redirect: the user, home bind mount and env stay exactly
 // as v0.8.25 (which appended them whenever sandboxHome itself existed).
 func TestTmpdirFallbackKeepsHomeArgs(t *testing.T) {
-	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, false)
+	args := sandboxHomeArgs("/home/test/.wakil/sandbox-home", 1000, 1000, "")
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"--user 1000:1000",

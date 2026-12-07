@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.27] - 2026-12-07
+
+Review findings fix pass. The reader and writer remain **off by default and experimental**.
+
+### Fixed
+
+- **Cost tracking: per-role token maps survive `/resume` (F3).** `ReplaceRows` and `RestoreRows` now merge per-category token maps (`CatInTok`, `CatOutTok`, `CatCachedTok`, `CatCacheWriteTok`) in both branches, not gated on `Priced`. Previously, resuming a session lost the per-role token split for duplicate-source rows.
+- **Cost tracking: per-role cache-write tokens (F11).** `CatCacheWriteTok` is now tracked per category alongside `CatCachedTok`, populated in `RecordCategorized`, and exported/imported through the row round-trip. The `tokens_by_role` JSON output includes `cache_write` (omitempty).
+- **Cost tracking: misleading comments fixed (F19, F13).** The `RestoreRows` comment now matches the additive behavior; the category-promotion comment accurately describes "promote main to first non-main."
+- **`read_with_reader` shell-command path respects per-turn cap (F16).** The shell-command path now checks the per-turn reader call cap before executing, matching the file-path behavior. At cap, the command does not execute and a cap-reached notice is returned.
+- **`read_with_reader` uses `json.Marshal` for shell args (F17).** Synthetic `run_shell` arguments are built with `json.Marshal` instead of `fmt.Sprintf("%q")`, ensuring control characters and non-ASCII text round-trip safely through JSON.
+- **Reader digest truncates on rune boundary (F18/F7).** Digest truncation now steps back at most 3 bytes using `utf8.RuneStart` to find a rune boundary and appends a `[reader digest truncated to N runes]` notice with the actual kept rune count. The notice may push the result past the byte budget (the cap applies to reader text before the notice).
+- **`/model` matches role names case-insensitively (F9).** `/model Reader x` and `/model Writer x` now match the role name case-insensitively; `/model reader OFF` and `/model writer OFF` disable case-insensitively; extra arguments produce a usage error with the expected syntax instead of being ignored. Model values are not case-folded.
+- **Writer rollback restores file mode (F12).** Non-git rollback now restores the original file mode (executable bit) as well as content. A deleted executable recreated by the writer gets its original mode (e.g. 0755), not the default 0644.
+- **A/B script: exit 137 is timeout (F4).** `scripts/ab-roles.sh` now classifies exit 137 (SIGKILL after grace) as `timeout_no_result`, matching exit 124.
+- **A/B script: per-run HOME isolation (F5).** Each A/B run gets its own private HOME directory under the run workspace, so sessions, repo-state, and skills DB are isolated per run. Before v0.8.27, runs shared a single HOME directory.
+- **Docker: per-session TMPDIR (F14).** Docker sessions now get their own TMPDIR subdirectory (`/home/user/tmp/<sessionID>`) under the disk-backed session home. The host-side directory is removed when the session ends normally. Previously, TMPDIR was a shared fixed path across all sessions. A crashed/killed process may leave orphaned subdirectories.
+
+### Documentation
+
+- **Writer role is implemented (F1, F2).** Removed all statements that the writer is "not implemented", "reserved", or "parsed but rejected" from `docs/roles-reader.md` and `internal/config/config.go` comments. The writer is fully implemented since v0.8.24.
+- **Reader runs inside subagents by default (F6).** Corrected `docs/roles-reader.md` to reflect that the reader gate applies inside subagents when `roles.reader.subagents` is `true` (the default), not that subagent results bypass the reader.
+- **Shared per-turn cap documented (F10).** `docs/roles-reader.md` now documents that the per-turn reader call cap is shared between tool-result condensation and `read_with_reader` calls.
+- **Cache-write gap resolved (F15).** `docs/cache-discovery.md` marks the `prompt_tokens_details.cache_write_tokens` gap as resolved (the fix landed in v0.8.26 via `CacheWriteInPrompt`; the doc now reflects this).
+- **Mashūra cache markers documented (F8).** `docs/configuration.md` documents that Mashūra panel calls to Anthropic-class models always carry cache markers, independent of the endpoint's `cache_control` setting.
+- **README updated.** Feature overview now covers model roles (reader, writer, per-role endpoints), cost tracking, and sandbox features.
+
+### Known issues
+
+- The ROCm image hipcc change remains reverted (carried forward from v0.8.26). A build on a host with the daemon up is still needed.
+
 ## [0.8.26] - 2026-12-07
 
 Cleanup pass. The reader and writer remain **off by default and experimental**.
@@ -26,7 +57,7 @@ Cleanup pass. The reader and writer remain **off by default and experimental**.
 ### Known issues
 
 - The ROCm image hipcc change was reverted in review: it shipped unproven (docker build needed). A build on a host with the daemon up is still needed.
-- Docker `TMPDIR` (`~/.wakil/sandbox-home/tmp` on the host) is disk-backed, shared across sessions/workspaces and not auto-cleaned — temp files persist and accumulate there. Remove stale files manually; a per-session subdir with cleanup is a design decision left to the backlog.
+- Docker `TMPDIR` was disk-backed, shared across sessions/workspaces and not auto-cleaned — temp files persist and accumulate there. **Resolved in v0.8.27:** Docker sessions now get a per-session TMPDIR subdirectory removed at session end.
 
 ## [0.8.25] - 2026-12-06
 

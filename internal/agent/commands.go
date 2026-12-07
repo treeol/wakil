@@ -937,15 +937,18 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// (0.8.24). The reader scope is parsed here (not as a top-level
 		// command) because /model already owns the model surface; plain
 		// /model lists main + reader + writer lines.
-		if len(fields) >= 2 && fields[1] == "reader" {
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "reader") {
 			// /model reader [<model>|off] — set, show, or disable the
 			// session reader-role model. The reader runs on the active
 			// endpoint; the override is session-scoped and persisted in
 			// RepoState like /model. No server-side validation: a bad name
 			// surfaces as a reader fallback at runtime, honestly.
 			if len(fields) >= 3 {
+				if len(fields) > 3 {
+					return true, false, note("usage: /model reader <model|off>")
+				}
 				name := fields[2]
-				if name == "off" {
+				if strings.EqualFold(name, "off") {
 					// "off" clears the session override AND disables the
 					// reader for the session. The disabled flag wins over
 					// both the override and the config until the next
@@ -993,13 +996,16 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			}
 			return true, false, note("reader: " + cur)
 		}
-		if len(fields) >= 2 && fields[1] == "writer" {
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "writer") {
 			// /model writer [<model>|off] — set, show, or disable the
 			// session writer-role model. Runs on the active endpoint;
 			// persisted in RepoState like /model reader.
 			if len(fields) >= 3 {
+				if len(fields) > 3 {
+					return true, false, note("usage: /model writer <model|off>")
+				}
 				name := fields[2]
-				if name == "off" {
+				if strings.EqualFold(name, "off") {
 					app.SetWriterModelOverride("")
 					app.SetWriterEndpointOverride("", "")
 					app.SetWriterDisabled(true)
@@ -1048,6 +1054,9 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// the literal string the client sends. No server-side validation: a
 		// bad name surfaces as a request error, which is honest.
 		if len(fields) >= 2 {
+			if len(fields) > 2 {
+				return true, false, note("usage: /model <model> | /model reader <model|off> | /model writer <model|off>")
+			}
 			model := fields[1]
 			isOpenAI := app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI
 			ApplyModelOverride(app, model)

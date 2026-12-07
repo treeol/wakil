@@ -93,9 +93,13 @@ type costEntry struct {
 	CatInTok     map[string]int64
 	CatOutTok    map[string]int64
 	CatCachedTok map[string]int64
-	Category     string
-	Priced       bool   // false → render "—" rather than a fake "$0.00"
-	Confidence   string // ConfExact | ConfModeled | ConfApprox (weakest seen wins)
+	// CatCacheWriteTok is the per-category cache-write token count,
+	// mirroring CatCachedTok. Cache-write tokens are additive, not a
+	// subset of InputTok like cached reads.
+	CatCacheWriteTok map[string]int64
+	Category         string
+	Priced           bool   // false → render "—" rather than a fake "$0.00"
+	Confidence       string // ConfExact | ConfModeled | ConfApprox (weakest seen wins)
 	// UnpricedCalls counts calls with neither a provider-reported cost nor a
 	// price entry. They add tokens and a call, but no dollars: an unpriced call
 	// must never read as a free one.
@@ -149,7 +153,7 @@ func (t *CostTracker) RecordCategorized(source, category string, inTok, outTok i
 		e = &costEntry{Category: category}
 		t.src[source] = e
 	}
-	// If same source seen with different category, keep first non-main? Prefer aux/mashura/subagent over main.
+	// If same source seen with different category, promote main to the first non-main category (one-way). The per-category maps carry the real split; Category is only a fallback.
 	if e.Category == CostCatMain && category != CostCatMain {
 		e.Category = category
 	}
@@ -189,9 +193,13 @@ func (t *CostTracker) RecordCategorized(source, category string, inTok, outTok i
 	if e.CatCachedTok == nil {
 		e.CatCachedTok = map[string]int64{}
 	}
+	if e.CatCacheWriteTok == nil {
+		e.CatCacheWriteTok = map[string]int64{}
+	}
 	e.CatInTok[category] += inTok
 	e.CatOutTok[category] += outTok
 	e.CatCachedTok[category] += d.CachedTok
+	e.CatCacheWriteTok[category] += d.CacheWriteTok
 	e.Confidence = WeakerConfidence(e.Confidence, confidence)
 }
 
@@ -236,7 +244,7 @@ func (t *CostTracker) RecordRow(r CostRow, categoryOverride string) {
 		e.Priced = true
 	}
 	mergeCatUSD(e, r.CatUSD, cat, r.CostUSD)
-	mergeCatTok(e, r.CatInTok, r.CatOutTok, r.CatCachedTok, cat, r.InputTok, r.OutputTok, r.CachedTok)
+	mergeCatTok(e, r.CatInTok, r.CatOutTok, r.CatCachedTok, r.CatCacheWriteTok, cat, r.InputTok, r.OutputTok, r.CachedTok, r.CacheWriteTok)
 	e.Confidence = WeakerConfidence(e.Confidence, r.Confidence)
 	if e.Confidence == "" && r.Confidence != "" {
 		e.Confidence = r.Confidence
@@ -264,8 +272,12 @@ type CostRow struct {
 	CatInTok     map[string]int64
 	CatOutTok    map[string]int64
 	CatCachedTok map[string]int64
-	Priced       bool
-	Confidence   string
+	// CatCacheWriteTok is the per-category cache-write token count for
+	// this source (see costEntry.CatCacheWriteTok); nil when the row
+	// predates cache-write token split.
+	CatCacheWriteTok map[string]int64
+	Priced           bool
+	Confidence       string
 	// UnpricedCalls is the number of calls in this row that had no cost.
 	UnpricedCalls int
 }
@@ -293,8 +305,11 @@ func mergeCatUSD(e *costEntry, src map[string]float64, fallbackCat string, usd f
 
 // mergeCatTok adds the per-category token counts on e. A row restored or
 // folded without per-category token maps is attributed wholly to
-// fallbackCat (same rule as mergeCatUSD).
-func mergeCatTok(e *costEntry, inSrc, outSrc, cachedSrc map[string]int64, fallbackCat string, inTok, outTok, cachedTok int64) {
+// fallbackCat (same rule as mergeCatUSD). cacheWriteSrc and cacheWriteTok
+// are handled independently from the in/out/cached maps so a legacy row
+// with CatInTok present but no CatCacheWriteTok does not silently drop
+// its cache-write tokens.
+func mergeCatTok(e *costEntry, inSrc, outSrc, cachedSrc, cacheWriteSrc map[string]int64, fallbackCat string, inTok, outTok, cachedTok, cacheWriteTok int64) {
 	if e.CatInTok == nil {
 		e.CatInTok = map[string]int64{}
 	}
@@ -304,20 +319,35 @@ func mergeCatTok(e *costEntry, inSrc, outSrc, cachedSrc map[string]int64, fallba
 	if e.CatCachedTok == nil {
 		e.CatCachedTok = map[string]int64{}
 	}
+	if e.CatCacheWriteTok == nil {
+		e.CatCacheWriteTok = map[string]int64{}
+	}
 	if len(inSrc) == 0 && len(outSrc) == 0 && len(cachedSrc) == 0 {
 		e.CatInTok[fallbackCat] += inTok
 		e.CatOutTok[fallbackCat] += outTok
 		e.CatCachedTok[fallbackCat] += cachedTok
-		return
+	} else {
+		for c, v := range inSrc {
+			e.CatInTok[c] += v
+		}
+		for c, v := range outSrc {
+			e.CatOutTok[c] += v
+		}
+		for c, v := range cachedSrc {
+			e.CatCachedTok[c] += v
+		}
 	}
-	for c, v := range inSrc {
-		e.CatInTok[c] += v
-	}
-	for c, v := range outSrc {
-		e.CatOutTok[c] += v
-	}
-	for c, v := range cachedSrc {
-		e.CatCachedTok[c] += v
+	// Cache-write is handled independently: a legacy row may have
+	// CatInTok but no CatCacheWriteTok, so its CacheWriteTok must fall
+	// back to the category rather than being silently dropped.
+	if len(cacheWriteSrc) == 0 {
+		if cacheWriteTok != 0 {
+			e.CatCacheWriteTok[fallbackCat] += cacheWriteTok
+		}
+	} else {
+		for c, v := range cacheWriteSrc {
+			e.CatCacheWriteTok[c] += v
+		}
 	}
 }
 
@@ -362,7 +392,14 @@ func rowFromEntry(name string, e *costEntry) CostRow {
 			catCached[c] = v
 		}
 	}
-	return CostRow{Source: name, Category: cat, Calls: e.Calls, InputTok: e.InputTok, OutputTok: e.OutputTok, CachedTok: e.CachedTok, CacheWriteTok: e.CacheWriteTok, CostUSD: e.CostUSD, ProviderUSD: prov, ProviderPriced: e.ProviderPriced || (e.Confidence == ConfExact && e.Priced), EstimatedUSD: est, CatUSD: cats, CatInTok: catIn, CatOutTok: catOut, CatCachedTok: catCached, Priced: e.Priced, Confidence: e.Confidence, UnpricedCalls: e.UnpricedCalls}
+	var catCacheWrite map[string]int64
+	if len(e.CatCacheWriteTok) > 0 {
+		catCacheWrite = make(map[string]int64, len(e.CatCacheWriteTok))
+		for c, v := range e.CatCacheWriteTok {
+			catCacheWrite[c] = v
+		}
+	}
+	return CostRow{Source: name, Category: cat, Calls: e.Calls, InputTok: e.InputTok, OutputTok: e.OutputTok, CachedTok: e.CachedTok, CacheWriteTok: e.CacheWriteTok, CostUSD: e.CostUSD, ProviderUSD: prov, ProviderPriced: e.ProviderPriced || (e.Confidence == ConfExact && e.Priced), EstimatedUSD: est, CatUSD: cats, CatInTok: catIn, CatOutTok: catOut, CatCachedTok: catCached, CatCacheWriteTok: catCacheWrite, Priced: e.Priced, Confidence: e.Confidence, UnpricedCalls: e.UnpricedCalls}
 }
 
 // CategoryTotals aggregates priced USD by category and provider vs estimated.
@@ -468,8 +505,10 @@ func (t *CostTracker) ReplaceRows(rows []CostRow) {
 		if r.Priced {
 			mergeCatUSD(e, r.CatUSD, e.Category, r.CostUSD)
 		}
+		mergeCatTok(e, r.CatInTok, r.CatOutTok, r.CatCachedTok, r.CatCacheWriteTok, e.Category, r.InputTok, r.OutputTok, r.CachedTok, r.CacheWriteTok)
 		if existing := t.src[r.Source]; existing != nil {
 			mergeCatUSD(existing, e.CatUSD, e.Category, 0)
+			mergeCatTok(existing, e.CatInTok, e.CatOutTok, e.CatCachedTok, e.CatCacheWriteTok, e.Category, 0, 0, 0, 0)
 			existing.Calls += e.Calls
 			existing.InputTok += e.InputTok
 			existing.OutputTok += e.OutputTok
@@ -514,9 +553,11 @@ func (t *CostTracker) RestoreRows(rows []CostRow) {
 		if r.Priced {
 			mergeCatUSD(e, r.CatUSD, e.Category, r.CostUSD)
 		}
+		mergeCatTok(e, r.CatInTok, r.CatOutTok, r.CatCachedTok, r.CatCacheWriteTok, e.Category, r.InputTok, r.OutputTok, r.CachedTok, r.CacheWriteTok)
 		if existing := t.src[r.Source]; existing != nil {
 			mergeCatUSD(existing, e.CatUSD, e.Category, 0)
-			// Merge to avoid double-count on repeated restore.
+			mergeCatTok(existing, e.CatInTok, e.CatOutTok, e.CatCachedTok, e.CatCacheWriteTok, e.Category, 0, 0, 0, 0)
+			// Add (double-counts on repeated restore, matching the doc comment above).
 			existing.Calls += e.Calls
 			existing.InputTok += e.InputTok
 			existing.OutputTok += e.OutputTok
