@@ -217,6 +217,7 @@ type workspaceSnapshot struct {
 	// Non-git fallback: bounded executor-backed file map.
 	rootDir string
 	files   map[string][]byte
+	modes   map[string]os.FileMode
 }
 
 // cleanupSnapshot removes any sandbox temp backup files attached to snap.
@@ -1909,6 +1910,7 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 	sort.Strings(relPaths)
 
 	files := make(map[string][]byte, len(relPaths))
+	modes := make(map[string]os.FileMode, len(relPaths))
 	var totalBytes int64
 	for _, rel := range relPaths {
 		full := filepath.Join(root, filepath.FromSlash(rel))
@@ -1930,8 +1932,13 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 			return nil, fmt.Errorf("non-git workspace exceeds snapshot byte limit (> %d MiB); initialize git for writer snapshot/rollback", writerFSMaxBytes/(1024*1024))
 		}
 		files[rel] = data
+		if fm, ok := a.Exec.(exec.FileModer); ok {
+			if mode, err := fm.FileMode(ctx, full); err == nil {
+				modes[rel] = mode.Perm()
+			}
+		}
 	}
-	return &workspaceSnapshot{isGit: false, rootDir: root, files: files}, nil
+	return &workspaceSnapshot{isGit: false, rootDir: root, files: files, modes: modes}, nil
 }
 
 func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
@@ -1958,6 +1965,15 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 		}
 		if _, err := a.Exec.WriteFileBytes(ctx, rel, orig); err != nil {
 			return fmt.Errorf("rollback restore %s: %w", rel, err)
+		}
+	}
+	// Restore original file modes for files that had a mode recorded.
+	if fm, ok := a.Exec.(exec.FileModer); ok {
+		for rel, mode := range snap.modes {
+			full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
+			if err := fm.Chmod(ctx, full, mode); err != nil {
+				return fmt.Errorf("rollback restore mode %s: %w", rel, err)
+			}
 		}
 	}
 	return nil
