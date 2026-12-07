@@ -4026,9 +4026,9 @@ func validateTimeouts(cfg Config) error {
 // place: the reader model is whitespace-trimmed. The writer block is
 // validated (model, rounds, timeout, max_tokens, reasoning) and stored.
 // A threshold without a model stays off (no error) so partial hand-written
-// config is forgiven. The roles block is never carried into subagent
-// children (DefaultConfig only), so reader never leaks into
-// dispatch_subagent.
+// config is forgiven. The reader block is copied into subagent children
+// at dispatch when roles.reader.subagents is true (default); the writer
+// block stays cleared on subagent children.
 func validateRolesConfig(cfg *Config) error {
 	r := cfg.Roles.Reader
 	r.Model = strings.TrimSpace(r.Model)

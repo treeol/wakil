@@ -576,7 +576,11 @@ run_one() {
     # opt-in (preflight_external already proved the effective named
     # endpoints need it; otherwise it is never passed). The flag is a
     # single quoted argv element, never word-split from a variable.
-    _run_home="$_work/.ab-home"
+    # Per-run private HOME under AB_CFG_TMP (not inside the workspace, so
+    # it does not show up in git status, the repo map, or the judge's
+    # file listing). Each run gets its own sessions, repo-state, and
+    # skills DB (F5). Before v0.8.27 runs shared a single HOME.
+    _run_home="$AB_CFG_TMP/home-${_task}-${_arm}-${_repeat}"
     mkdir -p "$_run_home" || return 1
     _run_rc=0
     if [ "$allow_external" -eq 1 ]; then
@@ -1394,9 +1398,9 @@ CFGJSON
         echo "$prog --self-test: FAIL: per-run HOME must differ (got '$_home1' and '$_home2')" >&2
         exit 1
     fi
-    # Verify each HOME is under its run workspace (not the shared AB_CFG_TMP).
-    case "$_home1" in */.ab-home) ;; *) echo "$prog --self-test: FAIL: HOME must be under the run dir ($_home1)" >&2; exit 1 ;; esac
-    case "$_home2" in */.ab-home) ;; *) echo "$prog --self-test: FAIL: HOME must be under the run dir ($_home2)" >&2; exit 1 ;; esac
+    # Verify each HOME is under AB_CFG_TMP (not inside the workspace).
+    case "$_home1" in "$AB_CFG_TMP"/*) ;; *) echo "$prog --self-test: FAIL: HOME must be under AB_CFG_TMP ($_home1)" >&2; exit 1 ;; esac
+    case "$_home2" in "$AB_CFG_TMP"/*) ;; *) echo "$prog --self-test: FAIL: HOME must be under AB_CFG_TMP ($_home2)" >&2; exit 1 ;; esac
     # Run the actual default smoke fixture through setup, fake inference,
     # and the real judge. The fake supplies the known-good answer only.
     reset_launch_fail

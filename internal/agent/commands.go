@@ -948,7 +948,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					return true, false, note("usage: /model reader <model|off>")
 				}
 				name := fields[2]
-				if name == "off" {
+				if strings.EqualFold(name, "off") {
 					// "off" clears the session override AND disables the
 					// reader for the session. The disabled flag wins over
 					// both the override and the config until the next
@@ -1005,7 +1005,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					return true, false, note("usage: /model writer <model|off>")
 				}
 				name := fields[2]
-				if name == "off" {
+				if strings.EqualFold(name, "off") {
 					app.SetWriterModelOverride("")
 					app.SetWriterEndpointOverride("", "")
 					app.SetWriterDisabled(true)
@@ -1054,6 +1054,9 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// the literal string the client sends. No server-side validation: a
 		// bad name surfaces as a request error, which is honest.
 		if len(fields) >= 2 {
+			if len(fields) > 2 {
+				return true, false, note("usage: /model <model> | /model reader <model|off> | /model writer <model|off>")
+			}
 			model := fields[1]
 			isOpenAI := app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI
 			ApplyModelOverride(app, model)

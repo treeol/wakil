@@ -86,7 +86,7 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 		a.stateMu.RUnlock()
 		maxCalls := a.Cfg.EffectiveReaderMaxCallsPerTurn()
 		if callsThisTurn >= maxCalls {
-			return fmt.Sprintf("reader per-turn call cap reached (%d); raw text not included — read the file directly or narrow the targets", maxCalls)
+			return fmt.Sprintf("reader per-turn call cap reached (%d); raw text not included — run the command directly or narrow the targets", maxCalls)
 		}
 		synthArgs, err := json.Marshal(struct {
 			Command string `json:"command"`
@@ -242,16 +242,16 @@ func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question s
 	}
 	if len(digest) > readerMaxDigestChars*2 {
 		// Truncate on a rune boundary so we never split a multi-byte
-		// UTF-8 sequence. utf8.DecodeRuneInString returns RuneError for
-		// an incomplete sequence at the cut point, so we step back until
-		// the slice is valid. Leave room for the truncation notice so the
-		// total stays within the cap.
-		const truncNotice = "\n[... truncated]"
-		cut := readerMaxDigestChars*2 - len(truncNotice)
-		for cut > 0 && !utf8.ValidString(digest[:cut]) {
+		// UTF-8 sequence. Step back at most 3 bytes to find a rune
+		// start (UTF-8 sequences are 1-4 bytes). The notice may push
+		// the result past the byte budget — this is intended (the cap
+		// applies to reader text before the notice).
+		cut := readerMaxDigestChars * 2
+		for i := 0; i < 3 && cut > 0 && !utf8.RuneStart(digest[cut]); i++ {
 			cut--
 		}
-		digest = digest[:cut] + truncNotice
+		runes := utf8.RuneCountInString(digest[:cut])
+		digest = digest[:cut] + fmt.Sprintf("\n[reader digest truncated to %d runes]", runes)
 	}
 	a.stateMu.Lock()
 	a.readerRawBytes += int64(len(raw))
