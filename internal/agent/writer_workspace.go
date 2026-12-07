@@ -149,10 +149,6 @@ func readWriterTreeWithMasks(ctx context.Context, root *os.Root, masks writerMas
 	return tree, err
 }
 
-func readWriterFile(root *os.Root, path string, expected fs.FileInfo, limit int64) ([]byte, error) {
-	return readWriterFileFiltered(root, path, expected, limit, false)
-}
-
 func readWriterFileFiltered(root *os.Root, path string, expected fs.FileInfo, limit int64, checkSingleLink bool) ([]byte, error) {
 	var f *os.File
 	var err error
