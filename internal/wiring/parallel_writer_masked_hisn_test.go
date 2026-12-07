@@ -45,8 +45,10 @@ func TestParallelWriterHisnMaskedHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-	shellCmd := "test ! -e .env && test ! -e masked-dir && test ! -e " + quote(filepath.Join(workspace, ".env")) + " && test ! -e " + quote(filepath.Join(workspace, "masked-dir"))
-	var mainCalls, writerFirst, shellFailures atomic.Int32
+	const marker = "masked-entries-absent"
+	shellCmd := "test ! -e .env && test ! -e masked-dir && test ! -e " + quote(filepath.Join(workspace, ".env")) + " && test ! -e " + quote(filepath.Join(workspace, "masked-dir")) + " && printf '%s\\n' " + quote(marker)
+	var mainCalls, writerFirst atomic.Int32
+	var absenceMarkers [2]atomic.Int32
 	started := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -62,14 +64,14 @@ func TestParallelWriterHisnMaskedHeadless(t *testing.T) {
 		if req.Model == "writer-model" {
 			last := req.Messages[len(req.Messages)-1]
 			if last.Role == "tool" && last.Name == "run_shell" {
-				if last.Content != nil && strings.HasPrefix(*last.Content, "ERROR:") {
-					shellFailures.Add(1)
-				}
-				path, content := "a.txt", "a-result\n"
+				path, content, index := "a.txt", "a-result\n", 0
 				for _, m := range req.Messages {
 					if m.Role == "user" && m.Content != nil && strings.Contains(*m.Content, "b.txt") {
-						path, content = "b.txt", "b-result\n"
+						path, content, index = "b.txt", "b-result\n", 1
 					}
+				}
+				if last.Content != nil && strings.TrimSpace(*last.Content) == marker {
+					absenceMarkers[index].Add(1)
 				}
 				frames = toolCallFrames("w2", "write_file", fmt.Sprintf(`{"path":%q,"content":%q}`, path, content))
 			} else if last.Role == "tool" {
@@ -131,8 +133,12 @@ func TestParallelWriterHisnMaskedHeadless(t *testing.T) {
 	if code := RunHeadlessApp(ctx, app, "test masked parallel writers", false, HeadlessOptions{Auto: true}, &out); code != ExitOK {
 		t.Fatalf("headless exit %d:\n%s", code, out.String())
 	}
-	if shellFailures.Load() != 0 {
-		t.Errorf("masked shell check failed %d times", shellFailures.Load())
+	for i, label := range []string{"a.txt", "b.txt"} {
+		if got := absenceMarkers[i].Load(); got != 1 {
+			t.Errorf("writer for %s: absence markers = %d, want 1", label, got)
+		} else {
+			t.Logf("writer for %s: %s", label, marker)
+		}
 	}
 	if writerFirst.Load() != 2 {
 		t.Errorf("writer first requests = %d, want 2", writerFirst.Load())
