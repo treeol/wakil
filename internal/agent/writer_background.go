@@ -54,6 +54,7 @@ type parallelWriterJob struct {
 	cancel      context.CancelFunc
 	files       []string
 	checks      []string
+	masks       writerMasks
 	model, spec string
 	round       int
 	maxRounds   int
@@ -271,6 +272,23 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	if msg != "" {
 		return msg
 	}
+	if masker, ok := host.(exec.PrivateWorkspaceMasker); ok {
+		masks, err := masker.PrivateWorkspaceMasks()
+		if err != nil {
+			return "ERROR: " + err.Error()
+		}
+		job.masks = slices.Clone(masks)
+		for _, mask := range job.masks {
+			if !validWriterPath(mask) {
+				return "ERROR: background writer cannot validate workspace masks"
+			}
+		}
+		for _, path := range job.files {
+			if job.masks.intersects(path) {
+				return "ERROR: background writer owned files overlap a masked path"
+			}
+		}
+	}
 	rootPath := a.Exec.WorkspaceRoot()
 	s.mutation.Lock()
 	journal, err := findWriterRecovery(rootPath)
@@ -286,7 +304,7 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 		return fmt.Sprintf("ERROR: open background writer workspace: %v", err)
 	}
 	defer root.Close()
-	owned, err := captureWriterOwned(root, job.files)
+	owned, err := captureWriterOwned(root, job.files, job.masks...)
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
@@ -463,7 +481,7 @@ func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWork
 	if err := s.mutation.lock(ctx); err != nil {
 		return "", nil, err
 	}
-	base, err := readWriterTree(ctx, root)
+	base, err := readWriterTreeFiltered(ctx, root, job.masks)
 	s.mutation.Unlock()
 	if err != nil {
 		return "", nil, err
@@ -500,7 +518,10 @@ func (a *App) parallelWriterCandidate(ctx context.Context, host exec.PrivateWork
 	if err := candidate.stop(); err != nil {
 		return "", nil, err
 	}
-	proposed, err := readWriterTree(ctx, candidate.root)
+	if err := job.masks.checkAncestors(candidate.root, initial); err != nil {
+		return "", nil, err
+	}
+	proposed, err := readWriterTreeWithMasks(ctx, candidate.root, job.masks, true)
 	if err != nil {
 		return "", nil, err
 	}

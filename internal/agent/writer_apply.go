@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/treeol/wakil/internal/exec"
@@ -35,7 +36,7 @@ func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWor
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
-	current, err := captureWriterOwned(root, job.files)
+	current, err := captureWriterOwned(root, job.files, job.masks...)
 	if err != nil || !current.matches(owned, true) {
 		return nil, nil, nil, fmt.Errorf("owned files changed since admission: %w", errors.Join(err, errors.New("stale candidate")))
 	}
@@ -46,7 +47,7 @@ func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWor
 		if err := s.mutation.lock(ctx); err != nil {
 			return nil, nil, nil, err
 		}
-		baseline, err = readWriterTree(ctx, root)
+		baseline, err = readWriterTreeFiltered(ctx, root, job.masks)
 		s.mutation.Unlock()
 		if err != nil {
 			return nil, nil, nil, err
@@ -77,7 +78,7 @@ func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWor
 		return checks, nil, outside, errors.New("parallel writer apply blocked pending workspace recovery")
 	}
 	if baseline != nil {
-		live, err := readWriterTree(ctx, root)
+		live, err := readWriterTreeFiltered(ctx, root, job.masks)
 		if err != nil {
 			return checks, nil, outside, err
 		}
@@ -85,11 +86,11 @@ func (a *App) integrateWriterCandidate(ctx context.Context, host exec.PrivateWor
 			return checks, nil, outside, errors.New("main workspace changed during checks; candidate not applied")
 		}
 	}
-	current, err = captureWriterOwned(root, job.files)
+	current, err = captureWriterOwned(root, job.files, job.masks...)
 	if err != nil || !current.matches(owned, true) {
 		return checks, nil, outside, fmt.Errorf("owned files changed before apply: %w", errors.Join(err, errors.New("stale candidate")))
 	}
-	accepted, recovery, err := applyWriterChanges(root, job.files, owned, changes)
+	accepted, recovery, err := applyWriterChanges(root, job.files, owned, changes, job.masks...)
 	if recovery != "" {
 		s.mu.Lock()
 		s.recovery = recovery
@@ -119,11 +120,20 @@ func runParallelChecks(ctx context.Context, c *writerCandidate, job *parallelWri
 		if !res.Passed {
 			return checks, nil, nil, fmt.Errorf("background writer check failed: %s", cmd)
 		}
+		if err := job.masks.checkAncestors(c.root, baseline); err != nil {
+			return checks, nil, nil, err
+		}
+		if err := job.masks.checkAbsent(c.root); err != nil {
+			return checks, nil, nil, err
+		}
 	}
 	if err := c.stop(); err != nil {
 		return checks, nil, nil, err
 	}
-	result, err := readWriterTree(ctx, c.root)
+	if err := job.masks.checkAncestors(c.root, baseline); err != nil {
+		return checks, nil, nil, err
+	}
+	result, err := readWriterTreeWithMasks(ctx, c.root, job.masks, true)
 	if err != nil {
 		return checks, nil, nil, err
 	}
@@ -143,7 +153,12 @@ func runParallelChecks(ctx context.Context, c *writerCandidate, job *parallelWri
 // applyWriterChanges pre-stages replacement files and copies before-images into
 // a private journal in the same filesystem. It runs without cancellation once
 // begun. Only staged owned paths are installed in the workspace.
-func applyWriterChanges(root *os.Root, files []string, before, changes writerTree) (writerTree, string, error) {
+func applyWriterChanges(root *os.Root, files []string, before, changes writerTree, masks ...string) (writerTree, string, error) {
+	for path := range changes {
+		if writerMasks(masks).intersects(path) {
+			return nil, "", errWriterMaskedProposal
+		}
+	}
 	journal := ".wakil-writer-stage-" + shortRandomHex(16)
 	if err := root.Mkdir(journal, 0700); err != nil {
 		return nil, "", err
@@ -157,6 +172,7 @@ func applyWriterChanges(root *os.Root, files []string, before, changes writerTre
 	type update struct {
 		path, old, new string
 		next           writerEntry
+		parentInfo     os.FileInfo
 	}
 	var updates []update
 	type recoveryEntry struct {
@@ -200,17 +216,27 @@ func applyWriterChanges(root *os.Root, files []string, before, changes writerTre
 	if err := root.WriteFile(journal+"/recovery.json", metadata, 0600); err != nil {
 		return nil, "", err
 	}
-	current, err := captureWriterOwned(root, files)
+	current, err := captureWriterOwned(root, files, masks...)
 	if err != nil || !current.matches(before, true) {
 		return nil, "", fmt.Errorf("owned files changed during staging: %w", errors.Join(err, errors.New("stale candidate")))
 	}
+	masked := len(masks) != 0
 	for i, u := range updates {
-		var err error
-		if u.new != "" {
-			err = root.Rename(u.new, u.path)
-		} else {
-			err = root.Remove(u.path)
+		if masked {
+			updates[i].parentInfo = current[filepath.ToSlash(filepath.Dir(u.path))].info
 		}
+	}
+	applyOne := func(u update, staged string) error {
+		if masked {
+			return writerMaskedUpdate(root, u.path, staged, u.parentInfo)
+		}
+		if staged != "" {
+			return root.Rename(staged, u.path)
+		}
+		return root.Remove(u.path)
+	}
+	for i, u := range updates {
+		err := applyOne(u, u.new)
 		if err != nil {
 			var undoErr error
 			for j := i - 1; j >= 0; j-- {
@@ -218,7 +244,7 @@ func applyWriterChanges(root *os.Root, files []string, before, changes writerTre
 				info, statErr := root.Lstat(v.path)
 				matches := v.new == "" && errors.Is(statErr, fs.ErrNotExist)
 				if v.new != "" && statErr == nil && info.Mode() == v.next.info.Mode() && os.SameFile(info, v.next.info) {
-					data, readErr := readWriterFile(root, v.path, info, int64(len(v.next.data)))
+					data, readErr := readWriterFileFiltered(root, v.path, info, int64(len(v.next.data)), masked)
 					matches = readErr == nil && sha256.Sum256(data) == sha256.Sum256(v.next.data)
 				}
 				if !matches {
@@ -226,9 +252,9 @@ func applyWriterChanges(root *os.Root, files []string, before, changes writerTre
 					continue
 				}
 				if v.old != "" {
-					undoErr = errors.Join(undoErr, root.Rename(v.old, v.path))
+					undoErr = errors.Join(undoErr, applyOne(v, v.old))
 				} else {
-					undoErr = errors.Join(undoErr, root.Remove(v.path))
+					undoErr = errors.Join(undoErr, applyOne(v, ""))
 				}
 			}
 			if undoErr != nil {

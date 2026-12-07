@@ -45,6 +45,13 @@ type PrivateWorkspaceHost interface {
 	NewPrivateWorkspace(context.Context, string, string) (Executor, error)
 }
 
+// PrivateWorkspaceMasker supplies workspace-relative masks that the private
+// workspace caller must exclude from snapshots and reject in proposals. A
+// non-nil error forbids background writing on the current executor.
+type PrivateWorkspaceMasker interface {
+	PrivateWorkspaceMasks() ([]string, error)
+}
+
 // ChatBinder is implemented by executors whose sandbox session belongs to a
 // chat. BindChat is called whenever the main conversation's chat ID changes
 // (new, resume, handoff); binding a different ID ends the previous chat's

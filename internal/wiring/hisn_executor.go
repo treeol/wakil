@@ -129,6 +129,9 @@ func hisnOptionsWith(cfg config.Config, surface hisn.Surface) (hisn.Options, err
 	}, nil
 }
 
+// newHisnExecutor builds the executor for sandbox.backend "hisn". Every
+// failure is returned: there is no fallback to docker and never an unsandboxed
+// executor. The session itself starts lazily, once a chat is bound.
 func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	// Defence in depth for hand-built configs (LoadConfig already resolves
 	// the backend).
@@ -139,6 +142,16 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newHisnExecutorWithOptions(cfg, opts)
+}
+
+// newHisnExecutorWithOptions builds the executor from already-loaded opts.
+// Integration tests use it directly; production goes through newHisnExecutor.
+// Mask validation errors are never swallowed: the validated relative mask
+// plan is attached via BackendOptions.PrivateWorkspaceMasks, and the private
+// workspace factory re-validates before clearing masks on a copy to invoke
+// the legacy helper. The main workspace itself is never refused for masks.
+func newHisnExecutorWithOptions(cfg config.Config, opts hisn.Options) (exec.Executor, error) {
 	signingKey := opts.SigningKey
 	allowedSignersPath := ""
 	if signingKey != "" {
@@ -159,12 +172,13 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 	}
 	h := cfg.Sandbox.Hisn
 	be := exec.NewBackendExecutor(b, exec.BackendOptions{
-		Label:              "hisn",
-		PrivateWorkspace:   privateHisnWorkspaceForParent(opts, b.NetworkMode),
-		GrantableRW:        h.GrantableRW,
-		SigningEnforced:    signingKey != "",
-		SigningKey:         signingKey,
-		AllowedSignersPath: allowedSignersPath,
+		Label:                 "hisn",
+		PrivateWorkspace:      privateHisnWorkspaceWithValidatedMasks(opts, b.NetworkMode),
+		PrivateWorkspaceMasks: func() ([]string, error) { return privateHisnWorkspaceMasks(opts) },
+		GrantableRW:           h.GrantableRW,
+		SigningEnforced:       signingKey != "",
+		SigningKey:            signingKey,
+		AllowedSignersPath:    allowedSignersPath,
 	})
 	// Stash the deferred reconcile on the executor so the caller can run it
 	// after the first prompt. Best-effort; errors go through diag so a
@@ -186,6 +200,22 @@ func newHisnExecutor(cfg config.Config) (exec.Executor, error) {
 		return exec.WrapDetachedExecer(be, b), nil
 	}
 	return be, nil
+}
+
+// privateHisnWorkspaceWithValidatedMasks is the production factory for
+// private workspaces. It validates opts via privateHisnWorkspaceMasks and,
+// on success, invokes the legacy helper on a copy with masks cleared solely
+// to reuse its closure logic. Raw privateHisnWorkspaceForParent remains
+// fail-closed for any masks.
+func privateHisnWorkspaceWithValidatedMasks(opts hisn.Options, networkMode func() string) func(context.Context, string, string) (exec.Executor, error) {
+	if _, err := privateHisnWorkspaceMasks(opts); err != nil {
+		return func(context.Context, string, string) (exec.Executor, error) {
+			return nil, err
+		}
+	}
+	cleared := opts
+	cleared.Surface.Mask = nil
+	return privateHisnWorkspaceForParent(cleared, networkMode)
 }
 
 // privateHisnWorkspaceForParent creates a fresh sandbox with no inherited

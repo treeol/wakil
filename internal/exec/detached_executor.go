@@ -88,6 +88,16 @@ func (w *detachedExecutor) NewPrivateWorkspace(ctx context.Context, dir, id stri
 	return host.NewPrivateWorkspace(ctx, dir, id)
 }
 
+// PrivateWorkspaceMasks forwards the mask plan without reusing the
+// detached session. A wrapped executor without the method has no plan.
+func (w *detachedExecutor) PrivateWorkspaceMasks() ([]string, error) {
+	host, ok := w.Executor.(PrivateWorkspaceMasker)
+	if !ok {
+		return nil, nil
+	}
+	return host.PrivateWorkspaceMasks()
+}
+
 // cursor is the journal-cursor accessor the leaf DetachedBackend surface
 // does not carry; the hisn backend's JournalCursor method satisfies it.
 type journalCursorer interface {
