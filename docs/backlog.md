@@ -9,6 +9,7 @@ cited plan.
 
 - hisn: enforce masks inside private workspaces. Wakil currently excludes live masked content from the private copy and rejects changes to masked paths; the private hisn profile does not hide writer-created entries at those names.
 - hisn: masks bypassable when the workspace lies under a default host bind. Audit aliases in the main-session mount policy: hisn v0.6.7 applies masks after the workspace and toolchain mounts, at the declared destination, so a default bind does not itself defeat a same-path mask. Verify that a separate mount alias cannot expose the same bytes. Main-session policy is unchanged; no main-session bypass was demonstrated here.
+- host_verify: check checkout and TMPDIR path length up front and fail with a clear message. The v0.8.28 gate initially failed only `TestPrepareKVRDirNeverUnlinksALiveServer` with `bind: invalid argument` because the checkout path pushed Unix socket paths to 111 and 109 bytes (Linux 107-byte limit); a short checkout (`/home/valon/wakil/hv1`) passed all 27 checks. An up-front length check turns this setup error into a clear message instead of a mysterious test failure.
 
 ## 0.8.26 Block 4 verdicts
 
