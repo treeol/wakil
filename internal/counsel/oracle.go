@@ -800,13 +800,6 @@ func orChat(ctx context.Context, req orReq, apiKey, label string, ccfg PanelCall
 		endpoint = ccfg.Transport.BaseURL
 	}
 
-	// Test seam: an injected transport client targeting a test server is
-	// used verbatim (its BaseURL is the test URL); the policy it carries is
-	// the test's policy (defaults off).
-	if ccfg.Transport != nil && ccfg.Transport.BaseURL != "" && ccfg.OpenRouterEndpoint == "" {
-		endpoint = ccfg.Transport.BaseURL
-	}
-
 	// Ensure streaming is enabled.
 	req.Stream = true
 

@@ -1645,6 +1645,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			if d := chunk.Usage.PromptTokensDetails; d != nil {
 				usage.CachedTok = d.CachedTokens
 			}
+			usage.CacheWriteInPrompt = false
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
 			if usage.CacheWriteTok == 0 {
 				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
@@ -2102,6 +2103,7 @@ type idleReader struct {
 	timer   *time.Timer
 	mu      sync.Mutex
 	closed  bool
+	gen     uint64
 }
 
 // idleTimeoutErr is returned by idleReader.Read when the idle deadline fires.
@@ -2128,9 +2130,11 @@ func (r *idleReader) resetTimer() {
 	if r.timer != nil {
 		r.timer.Stop()
 	}
+	r.gen++
+	myGen := r.gen
 	r.timer = time.AfterFunc(r.timeout, func() {
 		r.mu.Lock()
-		if r.closed {
+		if r.closed || r.gen != myGen {
 			r.mu.Unlock()
 			return
 		}

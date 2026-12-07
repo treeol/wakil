@@ -168,24 +168,24 @@ func (c *Client) exec(ctx context.Context, req ChatRequest, observe func(line st
 	}
 
 	res, err := send(pol.Body, target)
+	res.SentBody = pol.Body
 	if err == nil {
-		res.SentBody = pol.Body
 		return res, nil
 	}
 	var hsErr *HTTPStatusError
 	if !errors.As(err, &hsErr) || hsErr.StatusCode != http.StatusNotFound || !pol.WithZDRFields {
-		return ChatResult{}, err
+		return res, err
 	}
 	if zdr != "auto" {
-		return ChatResult{}, err
+		return res, err
 	}
 	// zdr auto: exactly one retry without the two provider fields.
 	retryBody := withoutZDRFields(pol.Body)
 	res2, err2 := send(retryBody, target)
-	if err2 != nil {
-		return ChatResult{}, err2
-	}
 	res2.SentBody = retryBody
+	if err2 != nil {
+		return res2, err2
+	}
 	// The fallback succeeded: remember the model, record the decision, and
 	// emit the one-per-model-per-session transcript notice. Fired WITHOUT
 	// holding policyMu (the hook runs on the agent goroutine).
@@ -298,6 +298,7 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			if d := chunk.Usage.PromptTokensDetails; d != nil {
 				usage.CachedTok = d.CachedTokens
 			}
+			usage.CacheWriteInPrompt = false
 			usage.CacheWriteTok = chunk.Usage.CacheCreationInputTokens
 			if usage.CacheWriteTok == 0 {
 				if d := chunk.Usage.PromptTokensDetails; d != nil && d.CacheWriteTokens > 0 {
