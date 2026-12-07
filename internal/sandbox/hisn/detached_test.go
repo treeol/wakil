@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/treeol/wakil/internal/sandbox"
 )
 
 // startChatDetached starts a session (session id "test-session-1") against
@@ -164,6 +166,76 @@ func TestExecDetachCarriesNoJSON(t *testing.T) {
 	}
 	if !strings.Contains(calls, "exec --detach --session test-session-1 --detach --client wakil") {
 		t.Errorf("calls lack the expected exec --detach shape:\n%s", calls)
+	}
+}
+
+func TestStartDetachedSpecForwardsCwdAndSigningEnv(t *testing.T) {
+	b, fe := openDetachedChat(t)
+	b.opts.SigningKey = "test-key"
+	ctx := ctxT(t)
+	sub := filepath.Join(fe.cwd, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"GIT_CONFIG_COUNT":   "1",
+		"GIT_CONFIG_KEY_0":   "user.signingkey",
+		"GIT_CONFIG_VALUE_0": "key::test-key",
+	}
+	if _, _, err := b.StartDetachedSpec(ctx, "test-session-1", sandbox.ExecSpec{
+		Argv: []string{"sh", "-c", "echo hi"},
+		Cwd:  sub,
+		Env:  env,
+	}); err != nil {
+		t.Fatalf("StartDetachedSpec: %v", err)
+	}
+	calls := readCalls(t, fe)
+	for _, want := range []string{
+		"--cwd " + sub,
+		"--env GIT_CONFIG_COUNT=1",
+		"--env GIT_CONFIG_KEY_0=user.signingkey",
+		"--env GIT_CONFIG_VALUE_0=key::test-key",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("calls lack %q:\n%s", want, calls)
+		}
+	}
+	// Sorted order: GIT_CONFIG_COUNT < GIT_CONFIG_KEY_0 < GIT_CONFIG_VALUE_0.
+	iCount := strings.Index(calls, "--env GIT_CONFIG_COUNT=")
+	iKey := strings.Index(calls, "--env GIT_CONFIG_KEY_0=")
+	iVal := strings.Index(calls, "--env GIT_CONFIG_VALUE_0=")
+	if !(iCount >= 0 && iKey > iCount && iVal > iKey) {
+		t.Errorf("--env flags not in sorted order (count=%d key=%d value=%d):\n%s", iCount, iKey, iVal, calls)
+	}
+	// Disallowed env key fails without ErrDetachedAmbiguous.
+	_, _, err := b.StartDetachedSpec(ctx, "test-session-1", sandbox.ExecSpec{
+		Argv: []string{"sh", "-c", "echo hi"},
+		Env:  map[string]string{"DISALLOWED_KEY": "x"},
+	})
+	if err == nil {
+		t.Fatal("disallowed env key must fail")
+	}
+	var amb ErrDetachedAmbiguous
+	if errors.As(err, &amb) {
+		t.Fatalf("disallowed env must not be ErrDetachedAmbiguous: %v", err)
+	}
+}
+
+func TestVerifyInstanceShortTokenNoPanic(t *testing.T) {
+	for _, token := range []string{"", "short"} {
+		if got := hostnameFor(token); got != "" {
+			t.Errorf("hostnameFor(%q) = %q, want \"\"", token, got)
+		}
+	}
+	b, _ := openDetachedChat(t)
+	for _, token := range []string{"short", ""} {
+		verified, err := b.verifyInstance(ctxT(t), "test-session-1", token)
+		if verified {
+			t.Errorf("verifyInstance(token %q): verified=true, want false", token)
+		}
+		if err == nil {
+			t.Errorf("verifyInstance(token %q): err=nil, want non-nil", token)
+		}
 	}
 }
 

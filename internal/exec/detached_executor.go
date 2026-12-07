@@ -135,6 +135,16 @@ func (w *detachedExecutor) DetachedStart(ctx context.Context, argv []string) (st
 	if w.backend == nil {
 		return "", "", fmt.Errorf("detached exec unavailable (no backend)")
 	}
+	var env map[string]string
+	if se, ok := w.Executor.(interface{ signingEnv() map[string]string }); ok {
+		env = se.signingEnv()
+	}
+	if sb, ok := w.backend.(sandbox.DetachedSpecBackend); ok {
+		return sb.StartDetachedSpec(ctx, w.sessionID(), sandbox.ExecSpec{Argv: argv, Cwd: w.root, Env: env})
+	}
+	if len(env) > 0 {
+		return "", "", fmt.Errorf("detached exec backend does not support signing environment enforcement")
+	}
 	return w.backend.StartDetached(ctx, w.sessionID(), argv)
 }
 

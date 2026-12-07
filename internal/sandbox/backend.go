@@ -230,3 +230,10 @@ type DetachedOutputWinder interface {
 	// a rotated read below base.
 	DetachedOutputWindow(ctx context.Context, sessionID, execID, incarnation string, offset, limit int64) (data string, nextOffset int64, base int64, total int64, rotatedAway bool, err error)
 }
+
+// DetachedSpecBackend is an additive optional interface for DetachedBackends
+// that accept ExecSpec (Cwd + allowlisted Env) on detached starts. Callers
+// type-assert for it so existing DetachedBackend test doubles keep working.
+type DetachedSpecBackend interface {
+	StartDetachedSpec(ctx context.Context, sessionID string, spec ExecSpec) (execID, incarnation string, err error)
+}

@@ -27,7 +27,12 @@ func newToken() string {
 }
 
 // hostnameFor is the in-sandbox hostname that carries the instance token.
-func hostnameFor(token string) string { return "wakil-" + token[:16] }
+func hostnameFor(token string) string {
+	if len(token) < 16 {
+		return ""
+	}
+	return "wakil-" + token[:16]
+}
 
 // lsEntry is one row of `hisn ls --json`. Schema hisn-ls/v1 (hisn <= 0.3.3)
 // reports state "live" | "stale"; hisn-ls/v2 (0.4.0) reports "creating" |
@@ -246,6 +251,10 @@ func (b *Backend) listSessions(ctx context.Context) (map[string]lsEntry, error) 
 // verifyInstance reports whether the live session id is the instance carrying
 // token. verified=false with a nil error means a DIFFERENT session owns the id.
 func (b *Backend) verifyInstance(ctx context.Context, id, token string) (verified bool, err error) {
+	host := hostnameFor(token)
+	if host == "" {
+		return false, fmt.Errorf("hisn inspect %s: invalid owner token length %d", id, len(token))
+	}
 	out, err := b.output(ctx, false, "inspect", "--session", id, "--json")
 	if err != nil {
 		if rendered, ok := ownHisnError(strings.TrimSpace(out)); ok {
@@ -262,7 +271,7 @@ func (b *Backend) verifyInstance(ctx context.Context, id, token string) (verifie
 	}
 	// The token is 128 random bits, so a substring match cannot collide with a
 	// foreign session and does not depend on hisn's TOML quoting.
-	if strings.Contains(r.Policy, hostnameFor(token)) {
+	if strings.Contains(r.Policy, host) {
 		return true, nil
 	}
 	// A different instance is only proven when the policy NAMES a hostname and

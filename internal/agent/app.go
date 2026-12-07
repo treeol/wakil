@@ -858,6 +858,12 @@ type bgEntry struct {
 	// detachedSignalled is set by kill_process so the reaper reports
 	// `signalled`, never `finished`.
 	detachedSignalled bool
+	// detachedExitCode/detachedExitKnown/detachedErr capture the reaper's
+	// outcome under bgMu, so readDetachedTail can trust the bound wait
+	// instead of re-probing exec-status (which may then fail transiently).
+	detachedExitCode  int
+	detachedExitKnown bool
+	detachedErr       error
 }
 
 // CounselCallsCount returns how many auto-counsel calls have fired this session.
