@@ -3,6 +3,7 @@ package wiring
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,6 +170,83 @@ func TestParallelWriterRefusesDirectExecutor(t *testing.T) {
 	}
 	if calls := writerCalls.Load(); calls != 0 {
 		t.Errorf("unsupported executor contacted the writer %d times", calls)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
+		t.Errorf("live file after refusal: %q, %v", got, err)
+	}
+}
+
+// maskedRootfsTestHost simulates a masked workspace configuration that cannot
+// be honoured in a private workspace, while still advertising the private-
+// workspace capability through the embedded test host.
+type maskedRootfsTestHost struct {
+	privateWriterTestHost
+}
+
+func (maskedRootfsTestHost) PrivateWorkspaceMasks() ([]string, error) {
+	return nil, errors.New("masked workspace cannot use a custom rootfs")
+}
+
+func TestParallelWriterMaskedRootfsRefusesBeforeQueue(t *testing.T) {
+	var mainCalls, writerCalls atomic.Int32
+	result := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req capturedReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		var frames []string
+		if req.Model == "writer-model" {
+			if writerCalls.Add(1) == 1 {
+				frames = toolCallFrames("w1", "write_file", `{"path":"owned.txt","content":"candidate"}`)
+			} else {
+				frames = []string{contentChunk("changed")}
+			}
+		} else {
+			switch mainCalls.Add(1) {
+			case 1:
+				frames = toolCallFrames("m1", "write", `{"spec":"change owned.txt","files":["owned.txt"],"background":true}`)
+			default:
+				result <- lastToolResultText(req)
+				frames = []string{contentChunk("done")}
+			}
+		}
+		sseWriteFrames(w, frames, 10, 20, 0, 0.01)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owned.txt")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := newRealHeadlessWriterApp(t, srv.URL, dir, "writer-model")
+	app.Exec = maskedRootfsTestHost{privateWriterTestHost{app.Exec}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out strings.Builder
+	if code := RunHeadlessApp(ctx, app, "test masked rootfs admission", false, HeadlessOptions{Auto: true}, &out); code != ExitOK {
+		t.Fatalf("headless exit %d:\n%s", code, out.String())
+	}
+	select {
+	case got := <-result:
+		if !strings.Contains(got, "masked workspace cannot use a custom rootfs") {
+			t.Errorf("expected masked rootfs reason; main received: %s", got)
+		}
+		if !strings.Contains(got, "run the writer in the foreground") {
+			t.Errorf("expected foreground remediation; main received: %s", got)
+		}
+		if strings.Contains(got, "queued as op-") {
+			t.Errorf("refusal must not queue a job; main received: %s", got)
+		}
+	default:
+		t.Error("main did not receive admission result")
+	}
+	if jobs := app.BackgroundWriterJobs(); jobs != 0 {
+		t.Errorf("queued jobs = %d, want 0", jobs)
+	}
+	if calls := writerCalls.Load(); calls != 0 {
+		t.Errorf("refused writer contacted the writer %d times", calls)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
 		t.Errorf("live file after refusal: %q, %v", got, err)

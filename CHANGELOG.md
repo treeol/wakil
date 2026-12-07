@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Background writers can run on supported hisn workspaces with masked paths. Live masked content is excluded from private copies, and proposals that touch masked paths are rejected without applying any changes. Unsupported mask configurations are refused before queueing.
+
 ## [0.8.27] - 2026-12-07
 
 Review findings fix pass. The reader and writer remain **off by default and experimental**.

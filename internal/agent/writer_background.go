@@ -275,9 +275,21 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	if masker, ok := host.(exec.PrivateWorkspaceMasker); ok {
 		masks, err := masker.PrivateWorkspaceMasks()
 		if err != nil {
-			return "ERROR: " + err.Error()
+			return "ERROR: " + err.Error() + "; run the writer in the foreground"
 		}
 		job.masks = slices.Clone(masks)
+		if len(job.masks) != 0 {
+			root, err := os.OpenRoot(a.Exec.WorkspaceRoot())
+			if err != nil {
+				return "ERROR: cannot open the masked workspace safely; run the writer in the foreground"
+			}
+			probe, err := openWriterMaskedPath(root, ".", os.O_RDONLY)
+			_ = root.Close()
+			if err != nil {
+				return "ERROR: background writer requires safe path resolution (Linux openat2); run the writer in the foreground"
+			}
+			_ = probe.Close()
+		}
 		for _, mask := range job.masks {
 			if !validWriterPath(mask) {
 				return "ERROR: background writer cannot validate workspace masks"

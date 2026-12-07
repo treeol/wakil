@@ -16,7 +16,7 @@ import (
 // targets. Error messages are generic and contain no paths.
 func privateHisnWorkspaceMasks(opts hisn.Options) ([]string, error) {
 	if opts.Surface.Profile != "" {
-		return nil, errors.New("background writer cannot verify masks in a named profile; use a generated hisn profile or run the writer in the foreground")
+		return nil, errors.New("background writer cannot verify masks in a named profile")
 	}
 	masks := opts.Surface.Mask
 	if len(masks) == 0 {

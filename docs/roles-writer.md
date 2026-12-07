@@ -117,10 +117,18 @@ and printable ASCII characters. Only listed files can be applied. The
 writer and its checks use separate sandboxes on private byte copies with no
 shared Git metadata or inherited sandbox grants. Ignored regular files are
 also copied within a limit of 40,000 entries and 128 MiB; symlinks and special
-files are not reproduced. Unlisted effects are discarded and reported. There
-is no shared-sandbox fallback. Some configurations cannot be preserved (for
-example signing enforcement, custom profiles, or masks); those jobs fail
-closed.
+files are not reproduced. Unlisted effects are discarded and reported unless
+they touch a masked path, in which case the entire job fails without applying
+any changes.
+
+On supported generated hisn profiles, masked files and directories are
+excluded from the host-side copies used by the writer and its checks. A writer
+can create its own entry under a masked name in the private sandbox, but that
+entry cannot be applied to the live workspace. Masked copies require Linux
+safe path resolution (`openat2`) and the default root filesystem. If Wakil
+cannot verify the masks, it refuses the call before queueing. Use the
+foreground writer explicitly if the configuration is unsupported; there is no
+automatic fallback.
 
 Checks require normal shell authorization before the job is started, and run
 one job at a time on a fresh candidate. A background writer cannot prompt for
