@@ -55,11 +55,30 @@ cd your-project && wakil
 - **Ask and edit.** Read files, write and edit code, search the codebase, and run shell commands — the model calls the tools, and Wakil executes them.
 - **Run in the background.** Start long-running jobs with `run_background`, read their output with `read_process_log`, and stop them with `kill_process`.
 - **Delegate with subagents.** `dispatch_subagent` spawns a bounded worker (read-only discovery, file-editing, or tools/MCP-capable) to search the codebase, run a build, or fan out parallel tasks.
+- **Model roles for cost optimization.** Assign a **reader** (condenses large tool results on a cheaper model) and a **writer** (delegates file creation and edits) to their own endpoints. `/model reader <model>` and `/model writer <model>` set them per session, or configure `roles.reader` and `roles.writer` in config.
 - **Remember across sessions.** Durable memory entries and global skills persist per project and across projects; new sessions start with what earlier ones learned. `/remember` searches prior sessions, `/compact` shrinks the active context, and `/resume` returns to a saved conversation.
 - **Check your project.** `/verify` runs the tests, lint, or build you configured; `wakil doctor` checks the container runtime, config and image.
 - **Use the headless mode.** `wakil run` runs one task without the TUI and exits with a code. `/plan` walks a task through gather, plan, review and implement.
 - **Browse and search.** SearXNG web search (`searxng_search`, `searxng_url_read`) when `searxng_url` is configured, and `browser_*` tools for headless-browser verification when Chromium is available.
 - **Connect MCP servers.** List them under `mcp_servers` in the config; `/mcp` shows their tools.
+
+## Model roles
+
+Wakil supports two optional model roles that run on cheaper or specialized models:
+
+- **Reader.** Condenses large tool results before they reach the main model. Set `roles.reader.model` in config or `/model reader <model>` in the TUI. The reader runs on the active endpoint or a named endpoint of its own.
+- **Writer.** Delegates all file creation and edits to a writer model; the main model acts as orchestrator. Set `roles.writer.model` in config or `/model writer <model>` in the TUI.
+
+Both are off by default — with them unset, Wakil is byte-identical to having no roles configured. Example config:
+
+```json
+"roles": {
+  "reader": { "model": "anthropic/claude-haiku-4-5-20251001", "endpoint": "fast" },
+  "writer": { "model": "anthropic/claude-sonnet-4-6", "endpoint": "strong" }
+}
+```
+
+See [docs/roles-reader.md](docs/roles-reader.md) and [docs/roles-writer.md](docs/roles-writer.md) for details.
 
 ## How it keeps you safe
 

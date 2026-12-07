@@ -903,8 +903,8 @@ type Config struct {
 
 	// Roles holds per-role model bindings for cost optimization (0.8.24).
 	// The reader role condenses large tool results on a cheaper model
-	// before they reach the main model; the writer role is reserved
-	// (parsed, rejected as not implemented). Empty/absent = roles off,
+	// before they reach the main model; the writer role delegates file
+	// creation and edits to a writer model. Empty/absent = roles off,
 	// byte-identical behavior to pre-0.8.24.
 	Roles RolesConfig `json:"roles,omitempty"`
 
@@ -4023,12 +4023,12 @@ func validateTimeouts(cfg Config) error {
 }
 
 // validateRolesConfig validates the roles block and normalizes it in
-// place: the reader model is whitespace-trimmed. Any writer block (even
-// empty) is rejected as not implemented — fail-fast is the honest
-// signal for a future config on an older binary. A threshold without a
-// model stays off (no error) so partial hand-written config is forgiven.
-// The roles block is never carried into subagent children (DefaultConfig
-// only), so reader never leaks into dispatch_subagent.
+// place: the reader model is whitespace-trimmed. The writer block is
+// validated (model, rounds, timeout, max_tokens, reasoning) and stored.
+// A threshold without a model stays off (no error) so partial hand-written
+// config is forgiven. The roles block is never carried into subagent
+// children (DefaultConfig only), so reader never leaks into
+// dispatch_subagent.
 func validateRolesConfig(cfg *Config) error {
 	r := cfg.Roles.Reader
 	r.Model = strings.TrimSpace(r.Model)
