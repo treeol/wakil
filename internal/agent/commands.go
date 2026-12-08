@@ -96,9 +96,12 @@ func handleEndpointSwitch(app *App, name string, note func(string) Cmd) (handled
 		ep.Kind = config.EndpointKindOpenAI
 	}
 	switch ep.Kind {
-	case config.EndpointKindOpenAI:
+	case config.EndpointKindOpenAI, config.EndpointKindGoogle:
 		if ep.Model == "" {
-			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, config.EndpointKindOpenAI))
+			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, ep.Kind))
+		}
+		if ep.Kind == config.EndpointKindGoogle && ep.BaseURL == "" {
+			ep.BaseURL = config.DefaultGoogleBaseURL
 		}
 	case config.EndpointKindIlmProxy:
 		if ep.Model == "" {
@@ -187,11 +190,11 @@ func listEndpoints(app *App) string {
 func ApplyModelOverride(app *App, model string) {
 	app.stateMu.Lock()
 	defer app.stateMu.Unlock()
-	if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+	if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 		app.Client.ConfiguredModel = model
 		app.Client.Model = model
 		app.Cfg.Endpoint.Model = model
-		app.SelectedModel = "" // openai mode: ConfiguredModel is the single source
+		app.SelectedModel = "" // direct mode: ConfiguredModel is the single source
 		app.defaultModel = model
 		if app.Session != nil {
 			app.Session.Model = model
@@ -250,7 +253,7 @@ func rolePriceNote(a *App, endpoint string) string {
 	} else {
 		kind = a.Cfg.ActiveEndpoint().Kind
 	}
-	if kind == config.EndpointKindOpenAI {
+	if kind == config.EndpointKindOpenAI || kind == config.EndpointKindGoogle {
 		if _, priced := a.Cfg.Costs.InferenceCost(1000); !priced {
 			return " (unpriced)"
 		}
@@ -854,7 +857,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// (kind, base_url, model, auth, sampling) and re-resolves limits;
 		// no argument lists configured endpoints. The proxy-prefix routing
 		// below applies only while the ACTIVE endpoint is kind ilm-proxy.
-		if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+		if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 			if len(fields) >= 2 {
 				return handleEndpointSwitch(app, fields[1], note)
 			}
@@ -1058,7 +1061,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				return true, false, note("usage: /model <model> | /model reader <model|off> | /model writer <model|off>")
 			}
 			model := fields[1]
-			isOpenAI := app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI
+			isOpenAI := isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind)
 			ApplyModelOverride(app, model)
 			// Persist: repo-state stores the literal model string regardless
 			// of endpoint kind, since ApplyModelOverride clears SelectedModel
@@ -1485,7 +1488,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// /learn and memory_put are intentionally separate: /learn uses the
 		// proxy's conversation-scoped, auto-synthesized memory; memory_put
 		// uses the host-side, workspace-scoped, manually-curated store.
-		if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+		if kind := app.Cfg.ActiveEndpoint().Kind; isDirectEndpointKind(kind) {
 			epName := app.Cfg.EndpointName
 			if epName == "" {
 				epName = "(unnamed)"
@@ -1494,7 +1497,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				"/learn requires an ilm-proxy endpoint — current endpoint %q is kind %q.\n"+
 					"  The proxy memory (conversation-scoped, auto-synthesized) is not available.\n"+
 					"  Use the memory_put tool instead (workspace-scoped, works on all endpoints).",
-				epName, config.EndpointKindOpenAI))
+				epName, kind))
 		}
 		return true, false, func() Msg { return LearnTurnMsg{} }
 

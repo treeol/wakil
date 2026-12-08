@@ -28,11 +28,13 @@ import (
 // Provider names accepted by --provider.
 const (
 	ProviderOpenRouter = "openrouter"
+	ProviderGoogle     = "google"
 	ProviderOpenAI     = "openai-compatible"
 )
 
 const (
 	defaultOpenRouterBase = "https://openrouter.ai/api"
+	defaultGoogleBase     = config.DefaultGoogleBaseURL
 	defaultOllamaBase     = "http://localhost:11434"
 	maxListed             = 15
 	freeNote              = "free: may train on prompts; blocked if your OpenRouter privacy settings forbid that; 50 requests/day without credits"
@@ -68,7 +70,7 @@ func ParseArgs(args []string, errOut io.Writer) (Options, error) {
 	var o Options
 	fs := flag.NewFlagSet("wakil init", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&o.Provider, "provider", "", "openrouter | openai-compatible")
+	fs.StringVar(&o.Provider, "provider", "", "openrouter | google | openai-compatible")
 	fs.StringVar(&o.BaseURL, "base-url", "", "endpoint base URL (openai-compatible; Ollama default "+defaultOllamaBase+")")
 	fs.StringVar(&o.Model, "model", "", "model id")
 	fs.StringVar(&o.KeyEnv, "key-env", "", "NAME of the environment variable that holds the API key (the key itself is never a flag)")
@@ -108,6 +110,8 @@ type Env struct {
 	ConfigPath string
 	// OpenRouterBase overrides https://openrouter.ai/api (tests).
 	OpenRouterBase string
+	// GoogleBase overrides https://generativelanguage.googleapis.com (tests).
+	GoogleBase string
 	// ProbeSandbox runs the existing backend probe: reason is "" when hisn is
 	// usable.
 	ProbeSandbox func(ctx context.Context) (version, reason string)
@@ -135,6 +139,9 @@ func (e *Env) fill() {
 	}
 	if e.OpenRouterBase == "" {
 		e.OpenRouterBase = defaultOpenRouterBase
+	}
+	if e.GoogleBase == "" {
+		e.GoogleBase = defaultGoogleBase
 	}
 	if e.ProbeSandbox == nil {
 		e.ProbeSandbox = func(context.Context) (string, string) { return "", "not probed" }
@@ -212,7 +219,7 @@ func (s *session) run(ctx context.Context) error {
 		return fmt.Errorf("%s already exists: not touching it (use --force to replace it; a backup is made first)", e.ConfigPath)
 	}
 	if !e.Interactive && s.o.Provider == "" {
-		return errors.New("not a terminal: pass --provider openrouter|openai-compatible (see `wakil init -h`)")
+		return errors.New("not a terminal: pass --provider openrouter|google|openai-compatible (see `wakil init -h`)")
 	}
 
 	var p plan
@@ -220,18 +227,32 @@ func (s *session) run(ctx context.Context) error {
 	provider := s.o.Provider
 	if provider == "" {
 		s.printf("Wakil setup. Nothing is written until the last step.\n\n")
-		s.printf("Provider:\n  1) openrouter         hosted models (needs an OpenRouter key)\n  2) openai-compatible  Ollama, llama.cpp, vLLM or any OpenAI-style URL\n")
+		s.printf("Provider:\n  1) openrouter         hosted models (needs an OpenRouter key)\n  2) openai-compatible  Ollama, llama.cpp, vLLM or any OpenAI-style URL\n  3) google             Google AI Studio / Gemini native API\n")
 		var err error
-		if provider, err = s.choose("Provider", []string{ProviderOpenRouter, ProviderOpenAI}, ProviderOpenRouter); err != nil {
+		if provider, err = s.choose("Provider", []string{ProviderOpenRouter, ProviderOpenAI, ProviderGoogle}, ProviderOpenRouter); err != nil {
 			return err
 		}
 	}
 	switch provider {
 	case ProviderOpenRouter:
 		p.EndpointName = "openrouter"
+		p.EndpointKind = config.EndpointKindOpenAI
 		p.BaseURL = e.OpenRouterBase
+	case ProviderGoogle:
+		p.EndpointName = "google"
+		p.EndpointKind = config.EndpointKindGoogle
+		if s.o.BaseURL != "" {
+			base, err := normalizeBaseURL(s.o.BaseURL)
+			if err != nil {
+				return err
+			}
+			p.BaseURL = base
+		} else {
+			p.BaseURL = e.GoogleBase
+		}
 	case ProviderOpenAI:
 		p.EndpointName = "local"
+		p.EndpointKind = config.EndpointKindOpenAI
 		base := s.o.BaseURL
 		if base == "" {
 			if !e.Interactive {
@@ -249,7 +270,7 @@ func (s *session) run(ctx context.Context) error {
 		}
 		p.BaseURL = base
 	default:
-		return fmt.Errorf("unknown provider %q (want %s or %s)", provider, ProviderOpenRouter, ProviderOpenAI)
+		return fmt.Errorf("unknown provider %q (want %s, %s or %s)", provider, ProviderOpenRouter, ProviderGoogle, ProviderOpenAI)
 	}
 
 	// 2. credentials
@@ -343,7 +364,9 @@ func (s *session) credentials(provider string, p *plan) (string, error) {
 	defMode := "paste"
 	if provider == ProviderOpenAI {
 		defMode = "none"
-	} else if e.Getenv("OPENROUTER_API_KEY") != "" {
+	} else if provider == ProviderGoogle && e.Getenv("GEMINI_API_KEY") != "" {
+		defMode = "env"
+	} else if provider == ProviderOpenRouter && e.Getenv("OPENROUTER_API_KEY") != "" {
 		defMode = "env"
 	}
 	s.printf("\nAPI key:\n  1) paste   type or paste it now (hidden); stored in the config file (mode 0600)\n  2) env     name an environment variable that holds it; the file stores only the name\n  3) none    the endpoint needs no key (typical for local servers)\n")
@@ -358,6 +381,8 @@ func (s *session) credentials(provider string, p *plan) (string, error) {
 		def := ""
 		if provider == ProviderOpenRouter {
 			def = "OPENROUTER_API_KEY"
+		} else if provider == ProviderGoogle {
+			def = "GEMINI_API_KEY"
 		}
 		for {
 			name, err := s.line("Environment variable NAME", def)
@@ -407,7 +432,13 @@ func (s *session) modelAndTest(ctx context.Context, provider string, p *plan, au
 		listAuth = "" // the OpenRouter list is public
 	}
 	if s.o.Model == "" || e.Interactive {
-		l, err := orregistry.ListModels(ctx, e.HTTP, p.BaseURL+"/v1/models", listAuth)
+		var l []orregistry.Model
+		var err error
+		if provider == ProviderGoogle {
+			l, err = listGoogleModels(ctx, e.HTTP, p.BaseURL, authHeader)
+		} else {
+			l, err = orregistry.ListModels(ctx, e.HTTP, p.BaseURL+"/v1/models", listAuth)
+		}
 		if err != nil {
 			s.printf("could not list models (%s)\n", oneLine(scrub(err.Error(), strings.TrimPrefix(authHeader, "Bearer ")), 200))
 		} else {
@@ -441,7 +472,10 @@ func (s *session) modelAndTest(ctx context.Context, provider string, p *plan, au
 			// keeps the wire bytes identical to the old direct POST.
 			transport = &proxy.Client{HTTP: e.HTTP}
 		}
-		ok, msg := testCall(ctx, transport, p.BaseURL, model, authHeader)
+		if provider == ProviderGoogle {
+			s.printf("note: OpenRouter ZDR and region pins do not apply to Google AI Studio endpoints.\n")
+		}
+		ok, msg := testCallForKind(ctx, transport, p.EndpointKind, p.BaseURL, model, authHeader)
 		if ok {
 			s.printf("  ok: the model called the tool.\n")
 			return nil

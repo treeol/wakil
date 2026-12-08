@@ -515,7 +515,7 @@ func (a *App) handleRevise(ctx context.Context, tc proxy.ToolCall) string {
 	run.child.Costs = proxy.NewCostTracker()
 	// Update model if /model writer changed between rounds.
 	run.child.Client.Model = writerModel
-	if run.child.Client.Kind == config.EndpointKindOpenAI {
+	if run.child.Client.Kind == config.EndpointKindOpenAI || run.child.Client.Kind == config.EndpointKindGoogle {
 		run.child.Client.ConfiguredModel = writerModel
 	}
 	run.model = writerModel
@@ -645,7 +645,7 @@ func (a *App) writerEndpointSnapshot() (subagentEndpointView, string, bool) {
 		return subagentEndpointView{}, "", false
 	}
 	backend := configuredBackend
-	if backend == "" && name == "" && view.kind != config.EndpointKindOpenAI {
+	if backend == "" && name == "" && view.kind != config.EndpointKindOpenAI && view.kind != config.EndpointKindGoogle {
 		backend = a.SelectedBackendLocked()
 	}
 	isNamedNonMain := name != "" && !a.isMainRoleEndpoint(name, config.EndpointConfig{BaseURL: view.baseURL, Kind: view.kind})
@@ -693,7 +693,7 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 	a.stateMu.RUnlock()
 
 	configuredModel := ""
-	if view.kind == config.EndpointKindOpenAI {
+	if view.kind == config.EndpointKindOpenAI || view.kind == config.EndpointKindGoogle {
 		configuredModel = view.model
 	}
 
