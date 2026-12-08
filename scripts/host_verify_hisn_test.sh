@@ -97,5 +97,16 @@ ok "check: unparseable version" "$(run "$tmp/hisn-junk" -)" "0|"
 # A WAKIL_HISN_BIN that is not executable is not a floor failure either.
 ok "check: missing WAKIL_HISN_BIN" "$(run "$tmp/does-not-exist" -)" "77|"
 
+# Path-length check (hv_path_length_check): guards Linux 107-byte sun_path limit.
+run_pl() { out=$(hv_path_length_check "$1" "$2" "${3:-}") && rc=0 || rc=$?; printf '%s|%s' "$rc" "$out"; }
+ok "path-length: short paths" "$(run_pl /home/valon/wakil/hv1 /home/valon/wakil/hv1/t /home/valon/wakil/hv1/r)" "0|"
+ok "path-length: empty XDG_RUNTIME_DIR" "$(run_pl /home/valon/wakil/hv1 /tmp "")" "0|"
+long_tmp="/home/valon/wakil/runs/20261208-123456/tmp"
+case "$(run_pl /home/valon/wakil/hv1 "$long_tmp" "")" in 1\|*"TMPDIR"*"max 36"*) ok "path-length: long TMPDIR fails" "1" "1" ;; *) ok "path-length: long TMPDIR fails" "$(run_pl /home/valon/wakil/hv1 "$long_tmp" "")" "1|TMPDIR...max 36" ;; esac
+long_repo="/home/valon/wakil/runs/very-long-release-verification-checkout-path-0123456789"
+case "$(run_pl "$long_repo" /tmp "")" in 1\|*"checkout"*"max 70"*) ok "path-length: long checkout fails" "1" "1" ;; *) ok "path-length: long checkout fails" "$(run_pl "$long_repo" /tmp "")" "1|checkout...max 70" ;; esac
+long_rt="/home/valon/wakil/runs/very-long-runtime-directory-path-0123456789"
+case "$(run_pl /home/valon/wakil/hv1 /tmp "$long_rt")" in 1\|*"XDG_RUNTIME_DIR"*"max 60"*) ok "path-length: long XDG_RUNTIME_DIR fails" "1" "1" ;; *) ok "path-length: long XDG_RUNTIME_DIR fails" "$(run_pl /home/valon/wakil/hv1 /tmp "$long_rt")" "1|XDG_RUNTIME_DIR...max 60" ;; esac
+
 [ "$bad" -eq 0 ] || { echo "host_verify_hisn_test: $bad failed" >&2; exit 1; }
 echo "host_verify_hisn_test: ok"

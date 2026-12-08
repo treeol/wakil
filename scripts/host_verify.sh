@@ -125,6 +125,9 @@ else
   pass=$((pass+1))
 fi
 
+# --- 1b. checkout / TMPDIR / XDG_RUNTIME_DIR path length (Linux 107B sun_path) ---
+check path-length hv_path_length_check "$repo_root" "${TMPDIR:-/tmp}" "${XDG_RUNTIME_DIR:-}"
+
 # --- 2. every commit signed (needs SSH allowed-signers config + a
 # temp GNUPGHOME holding only the pinned GitHub web-flow key) ---
 # git log --format='%G?' needs gpg.ssh.allowedSignersFile for SSH

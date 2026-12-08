@@ -43,7 +43,15 @@ run_capture() {
   "$WAKIL_HISN_BIN" "$@" >"$WS/stdout" 2>"$WS/stderr"
   code=$?
   set -e
+  LAST_CODE=$code
   save "$name" "$code"
+}
+
+fail_capture() {
+  echo "capture_hisn_detached_shapes: $1 failed (exit $LAST_CODE)" >&2
+  [ -s "$WS/stderr" ] && { echo "--- stderr ---" >&2; cat "$WS/stderr" >&2; }
+  [ -s "$WS/stdout" ] && { echo "--- stdout ---" >&2; cat "$WS/stdout" >&2; }
+  exit 1
 }
 
 echo "workspace: $WS"
@@ -52,10 +60,12 @@ echo "out dir: $OUT_DIR"
 
 # Throwaway session in the temp workspace.
 run_capture "session-start" run --detach --session-id "$SESSION" --cwd "$WS"
+[ "$LAST_CODE" -eq 0 ] || fail_capture "session-start"
 sleep 1
 
 # 1. exec --detach a quick echo (the §8.3 fixture capture).
 run_capture "exec-start" exec --session "$SESSION" --detach --client wakil --cwd "$WS" -- sh -c 'echo hi; sleep 2'
+[ "$LAST_CODE" -eq 0 ] && [ -s "$WS/stdout" ] || fail_capture "exec-start"
 EXEC_ID=$(python3 -c "import json;print(json.load(open('$OUT_DIR/exec-start.json'))['stdout'].strip() and json.loads(json.load(open('$OUT_DIR/exec-start.json'))['stdout'].strip())['exec_id'])")
 
 # 2. exec-status while running.
@@ -72,6 +82,7 @@ run_capture "exec-output-exited" exec-output --session "$SESSION" --exec "$EXEC_
 
 # 5. A second sleep-30 exec, then exec-signal, then signalled status.
 run_capture "exec-start-2" exec --session "$SESSION" --detach --client wakil --cwd "$WS" -- sh -c 'sleep 30'
+[ "$LAST_CODE" -eq 0 ] && [ -s "$WS/stdout" ] || fail_capture "exec-start-2"
 EXEC_ID2=$(python3 -c "import json;print(json.loads(json.load(open('$OUT_DIR/exec-start-2.json'))['stdout'].strip())['exec_id'])")
 run_capture "exec-signal" exec-signal --session "$SESSION" --exec "$EXEC_ID2" --signal TERM
 sleep 1
