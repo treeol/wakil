@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.30] - 2026-12-08
+
+Native Google AI Studio (Gemini) provider support.
+
+### Added
+
+- **Native Google AI Studio endpoint (`kind: "google"`).** Direct `:streamGenerateContent?alt=sse` transport (`x-goog-api-key` header auth, default base URL `https://generativelanguage.googleapis.com`) supporting system instructions, images, parallel tool calls, `ThoughtSignature` + `SyntheticID` round-tripping (stripped from OpenAI/`ilm-proxy` wire JSON), Gemini 2.5 `thinkingBudget` vs Gemini 3+/4/`gemini-*-latest` `thinkingLevel`, `usageMetadata` token/cached/thought accounting, strict request validation, partial safety/recitation fail-closed handling, and local missing-key guard.
+- **Discovery, roles, `wakil init`, and `wakil config show`.** Paginated `GET /v1beta/models` listing and `GET /v1beta/models/<id>` context-limit probes; `kind: "google"` wired through main, reader, writer, subagent, prune-rater, and side-question paths; `wakil init --provider google` setup flow; `google_api_key_env` (default `GEMINI_API_KEY` with `GOOGLE_API_KEY` fallback, shown in `wakil config show`).
+- **Direct Google AI Studio Mashūra provider.** `google:<model>` / `gemini:<model>` panel members route directly to Google AI Studio with provider-aware tool gating, isolated base URLs, per-host egress consent, and skipped-server-tools disclosure.
+
 ## [0.8.29] - 2026-12-08
 
 Core stability and audit fix pass.
