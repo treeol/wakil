@@ -307,6 +307,12 @@ func (a *App) roleConsentOK(role string) bool {
 	if b == "" {
 		return true
 	}
+	// If a named non-main endpoint was already explicitly consented above (and
+	// the consent key already binds role+name+URL+backend), do not prompt a
+	// second time for the same backend; also skip if backend is non-external.
+	if name != "" && !a.isMainRoleEndpoint(name, config.EndpointConfig{BaseURL: view.baseURL, Kind: view.kind}) {
+		return true
+	}
 	if !IsExternalBackend(a.BackendListLocked(), a.Cfg, b) {
 		return true
 	}
@@ -351,8 +357,9 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 	// follows (resolveSubagentBackendForEndpoint).
 	configuredBackend := a.EffectiveReaderBackend()
 	backend := a.roleBackendForView(view, configuredBackend, name)
+	isNamedNonMain := name != "" && !a.isMainRoleEndpoint(name, config.EndpointConfig{BaseURL: view.baseURL, Kind: view.kind})
 	if !a.roleEndpointConsent("reader", name, configuredBackend, view, false) ||
-		(configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
+		(!isNamedNonMain && configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
 		return nil
 	}
 	// Budget precedence (v0.8.26): roles.reader.max_tokens (when set) > the

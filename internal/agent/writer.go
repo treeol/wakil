@@ -648,10 +648,11 @@ func (a *App) writerEndpointSnapshot() (subagentEndpointView, string, bool) {
 	if backend == "" && name == "" && view.kind != config.EndpointKindOpenAI {
 		backend = a.SelectedBackendLocked()
 	}
+	isNamedNonMain := name != "" && !a.isMainRoleEndpoint(name, config.EndpointConfig{BaseURL: view.baseURL, Kind: view.kind})
 	if !a.roleEndpointConsent("writer", name, configuredBackend, view, false) {
 		return subagentEndpointView{}, "", false
 	}
-	if configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
+	if !isNamedNonMain && configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
 		return subagentEndpointView{}, "", false
 	}
 	return view, backend, true

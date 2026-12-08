@@ -52,6 +52,15 @@ func (a *App) handleReadWithReader(ctx context.Context, tc proxy.ToolCall) strin
 	if readerModel == "" {
 		return "ERROR: reader role is off — read the files directly or enable it with /model reader <model>"
 	}
+	a.stateMu.RLock()
+	latched := a.readerLatched
+	a.stateMu.RUnlock()
+	if latched {
+		return "ERROR: reader circuit breaker is open after repeated failures — read the files directly"
+	}
+	if a.checkBudgetExhausted() {
+		return "ERROR: session budget exhausted — reader not called"
+	}
 	var args struct {
 		Targets  []string `json:"targets"`
 		Command  string   `json:"command"`
@@ -239,6 +248,10 @@ func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question s
 	digest := strings.TrimSpace(DerefStr(msg.Content))
 	if digest == "" {
 		return "", errReaderEmptyDigest
+	}
+	if (strings.Contains(digest, " at: ") && strings.Contains(digest, "[")) ||
+		readerSensitiveContent.MatchString(digest) || traceScrubber.Scrub(digest) != digest {
+		return "", fmt.Errorf("reader digest contained a spill marker or sensitive text")
 	}
 	if len(digest) > readerMaxDigestChars*2 {
 		// Truncate on a rune boundary so we never split a multi-byte
