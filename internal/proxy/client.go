@@ -196,12 +196,18 @@ type Message struct {
 	// (marshalWireMessages builds wireMessage field by field and never
 	// includes Turn).
 	Turn int `json:"wakil_turn,omitempty"`
+
+	// ThoughtSignature carries Gemini's thoughtSignature on text-only turns.
+	// Persisted in session JSON; never emitted on OpenAI/ilm-proxy wire bodies.
+	ThoughtSignature string `json:"wakil_thought_signature,omitempty"`
 }
 
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function FunctionCall `json:"function"`
+	ID               string       `json:"id"`
+	Type             string       `json:"type"`
+	Function         FunctionCall `json:"function"`
+	ThoughtSignature string       `json:"wakil_thought_signature,omitempty"`
+	SyntheticID      bool         `json:"wakil_synthetic_id,omitempty"`
 }
 
 type FunctionCall struct {
@@ -230,10 +236,16 @@ type ToolFunction struct {
 //
 // When cacheControl is off, marshalWireMessages produces JSON byte-identical
 // to json.Marshal of []Message — the golden no-op guarantee.
+type wireToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
 type wireMessage struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
-	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCalls  []wireToolCall  `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	Name       string          `json:"name,omitempty"`
 }
@@ -269,9 +281,16 @@ type cacheControlDirective struct {
 func marshalWireMessages(messages []Message, marked map[int]bool) ([]wireMessage, error) {
 	out := make([]wireMessage, len(messages))
 	for i, m := range messages {
+		var wtc []wireToolCall
+		if len(m.ToolCalls) > 0 {
+			wtc = make([]wireToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				wtc[j] = wireToolCall{ID: tc.ID, Type: tc.Type, Function: tc.Function}
+			}
+		}
 		wm := wireMessage{
 			Role:       m.Role,
-			ToolCalls:  m.ToolCalls,
+			ToolCalls:  wtc,
 			ToolCallID: m.ToolCallID,
 			Name:       m.Name,
 		}
@@ -1209,7 +1228,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	//.
 	c.SetUsage(UsageStat{})
 	if c.Kind == KindGoogle {
-		return Message{}, fmt.Errorf("%w: google endpoint transport not yet implemented", ErrBackendFatal)
+		return c.streamGoogle(ctx, messages, tools, sink, reasoningSink)
 	}
 	// proxyShape gates every ilm-proxy-specific request element. Kind ""
 	// means an old construction site that predates endpoint kinds — treat as

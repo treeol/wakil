@@ -625,10 +625,4 @@ func TestGoogleHelpersAndFailClosed(t *testing.T) {
 			t.Errorf("GoogleAPIKey(%q) expected error", bad)
 		}
 	}
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
-	defer srv.Close()
-	if _, err := (&Client{BaseURL: srv.URL, Kind: KindGoogle, ConfiguredModel: "gemini-2.5-pro", HTTP: srv.Client()}).Stream(context.Background(), nil, nil, nil, nil); !errors.Is(err, ErrBackendFatal) || calls.Load() != 0 {
-		t.Fatalf("Stream = %v, calls=%d", err, calls.Load())
-	}
 }
