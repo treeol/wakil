@@ -85,7 +85,11 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	requestStart := time.Now()
 	var firstByteRecorded bool
 
-	resp, err := c.HTTP.Do(req)
+	httpc := c.HTTP
+	if httpc == nil {
+		httpc = http.DefaultClient
+	}
+	resp, err := httpc.Do(req)
 	if err != nil {
 		c.retryAfterMu.Lock()
 		c.retryAfter = 0

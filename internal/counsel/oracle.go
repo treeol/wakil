@@ -111,6 +111,7 @@ type PanelCallConfig struct {
 	MaxTokens          int
 	TimeoutSeconds     int    // 0 → counselStreamTotalCap (30min) default
 	OpenRouterEndpoint string // "" = "https://openrouter.ai/api/v1/chat/completions"
+	GoogleBaseURL      string // "" = config.DefaultGoogleBaseURL
 	Transport          *proxy.Client
 
 	// ServerTools enables OpenRouter server-side tools (web_search, web_fetch,
@@ -252,7 +253,12 @@ type PanelMemberResult struct {
 	BudgetNote string
 	// Log records what this reviewer was sent (tokens, parts, context size,
 	// read-through section). Nil for results not produced by the dispatcher.
+	// Log records what this reviewer was sent (tokens, parts, context size,
+	// read-through section). Nil for results not produced by the dispatcher.
 	Log *ReviewLog
+	// ServerToolsSkippedNote is set when a panel configured OpenRouter server-side
+	// tools that were skipped for a direct provider member (e.g. google:*).
+	ServerToolsSkippedNote string
 }
 
 // panelOperationCounter numbers panel operations for OperationID.
@@ -533,6 +539,13 @@ func buildCritiqueAppendix(successes []debateRound1Result) string {
 // prov is kept for the call sites that resolve it via ParseModelPrefix;
 // anything that is not "anthropic" or "openrouter" fails closed.
 func callMember(ctx context.Context, prov, model, question, briefing, appendix string, ccfg PanelCallConfig, apiKeys map[string]string) (string, OracleUsage, error) {
+	if prov == "google" {
+		key := apiKeys["google"]
+		if key == "" {
+			return "", OracleUsage{}, fmt.Errorf("google: missing API key for google:%s", model)
+		}
+		return callGoogle(ctx, model, key, question, briefing, appendix, ccfg)
+	}
 	var slug string
 	var ok bool
 	switch prov {
@@ -936,6 +949,11 @@ func FormatPanelResult(results []PanelMemberResult) string {
 		return "[mashūra error: panel has no members]"
 	}
 	var sb strings.Builder
+	for _, r := range results {
+		if r.ServerToolsSkippedNote != "" {
+			fmt.Fprintf(&sb, "[note: %s]\n\n", r.ServerToolsSkippedNote)
+		}
+	}
 	// A failed member blocks the round banner only when it leaves the panel
 	// without a usable answer. When some other member produced a usable
 	// review, the panel still counts as completed; each failure is instead
@@ -1423,6 +1441,9 @@ func runMember(ctx context.Context, prefixed, prov, model, question, briefing, a
 		Usage:         out.Usage,
 		Err:           out.Err,
 		Log:           out.Log,
+	}
+	if prov == "google" && len(ccfg.ServerTools) > 0 {
+		res.ServerToolsSkippedNote = fmt.Sprintf("OpenRouter server tools (%s) skipped for google:%s", strings.Join(ccfg.ServerTools, ", "), model)
 	}
 	var v *VoidError
 	if errors.As(out.Err, &v) {

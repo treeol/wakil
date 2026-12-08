@@ -265,58 +265,19 @@ const magicToolCallPrefix = "wakil-auto-"
 // call targets OpenRouter (transportClient, mashura.go:40-53).
 const mashuraEgressHost = "openrouter"
 
-// mashuraEgressAllowed reports whether a Mashūra send to its host is allowed
-// under the session's egress consent model: has the user already consented,
-// this session, to send to the external host named "openrouter"?
-//
-// Consent is shaped like the main loop's external-backend gate
-// (checkEgressConsent): it is never auto-approved and it is exempt from the
-// /auto skip (SuspendAuto's external_backend carve-out, commands.go:30).
-// Subagent Apps are exempt: child Apps cannot prompt and inherit the
-// parent's consent snapshot; blocking their Mashūra calls would break the
-// delegation capability the workflow depends on.
-func (a *App) mashuraEgressAllowed() bool {
-	if a.IsSubagent {
-		return true
-	}
-	return a.hasBackendConsent(mashuraEgressHost)
-}
-
 // mashuraEgressConsent asks the user for consent to send to the Mashūra
 // host, through the same "external_backend" Confirm surface the main loop's
 // egress gate uses. It records consent in the session set on approval and
 // returns whether sending is allowed. The prompt always fires — even in
 // /auto mode — so an un-consented send can never slip through silently.
 func (a *App) mashuraEgressConsent() bool {
-	if a.mashuraEgressAllowed() {
-		return true
-	}
-	if a.Confirm == nil {
-		return false
-	}
-	detail := fmt.Sprintf(
-		"A Mashūra panel call will send task, plan and evidence from this session "+
-			"to the external AI host %q. Proceed?", mashuraEgressHost)
-	if !a.Confirm("external_backend",
-		"⚠ Send session context to external AI host "+mashuraEgressHost+"?",
-		detail, false) {
-		return false
-	}
-	a.grantBackendConsent(mashuraEgressHost)
-	return true
+	return a.mashuraEgressConsentForHost(mashuraEgressHost)
 }
 
 // GrantBackendConsentForTest is a test bridge: grants session consent for a
 // backend without going through the Confirm surface.
 func (a *App) GrantBackendConsentForTest(backend string) {
 	a.grantBackendConsent(backend)
-}
-
-// mashuraEgressBlockedMessage is the model-visible answer when a Mashūra
-// send is declined at the egress gate (entering the second call site).
-func (a *App) mashuraEgressBlockedMessage() string {
-	return "no consent to send to external host " + mashuraEgressHost +
-		" in this session — /mashura needs an OpenRouter consent first"
 }
 
 // runMashuraCore is the shared mashūra execution path. sync=true runs the
@@ -359,14 +320,11 @@ func (a *App) runMashuraCore(ctx context.Context, name string, tc proxy.ToolCall
 		return "ERROR: " + a.mashuraKeyErrorMessage(name, panelName, keyErr)
 	}
 
-	// Egress consent: the Mashūra send goes to OpenRouter (transportClient).
-	// A session whose main backend is not OpenRouter must not send there
-	// without explicit consent — even in /auto mode (the gate asks on
-	// approval surface and records the grant; a declined prompt blocks the
-	// send with the reason). The check runs before any source reads so a
-	// blocked send costs no evidence gathering.
-	if !a.mashuraEgressConsent() {
-		return "ERROR: " + a.mashuraEgressBlockedMessage()
+	// Egress consent: every external provider host targeted by the panel must be
+	// consented in this session — even in /auto mode. A declined host blocks the
+	// entire panel before any source reads so no evidence is gathered or sent.
+	if declinedHost, ok := a.mashuraEgressConsentForPanel(panel); !ok {
+		return "ERROR: " + mashuraEgressBlockedMessageFor(declinedHost)
 	}
 
 	var question, briefing string
@@ -414,6 +372,7 @@ func (a *App) runMashuraCore(ctx context.Context, name string, tc proxy.ToolCall
 	ccfg := counsel.PanelCallConfig{
 		MaxTokens:          maxTokens,
 		TimeoutSeconds:     a.Cfg.OracleTimeoutSeconds,
+		GoogleBaseURL:      a.mashuraGoogleBaseURL(),
 		ServerTools:        panel.ServerTools,
 		WebSearchEngine:    panel.WebSearchEngine,
 		ServerToolMaxCalls: panel.ServerToolMaxCalls,
@@ -811,14 +770,14 @@ func (a *App) fallbackModel() string {
 	// use it as-is to avoid double-prefixing. We check for known prefixes rather
 	// than any colon, because OpenRouter model IDs can contain colons in variant
 	// suffixes (e.g. "anthropic/claude-sonnet-4:free").
-	if strings.HasPrefix(a.Cfg.OracleModel, "anthropic:") || strings.HasPrefix(a.Cfg.OracleModel, "openrouter:") {
+	if strings.HasPrefix(a.Cfg.OracleModel, "anthropic:") || strings.HasPrefix(a.Cfg.OracleModel, "openrouter:") || strings.HasPrefix(a.Cfg.OracleModel, "google:") {
 		return a.Cfg.OracleModel
 	}
-	// Auto-detect based on the OpenRouter credential: every member routes
-	// through OpenRouter, so the resolved OpenRouter credential is the only
-	// signal; without it the preflight fails closed.
 	if _, err := a.Cfg.ResolveOpenRouterCredential(); err == nil {
 		return "openrouter:" + defaultOpenRouterModel
+	}
+	if _, err := a.Cfg.ResolveGoogleCredential(); err == nil {
+		return "google:gemini-2.5-pro"
 	}
 	return "anthropic:" + a.Cfg.OracleModel
 }
@@ -834,17 +793,10 @@ func (a *App) defaultPanel() (string, config.MashuraPanelConfig, bool) {
 	return a.resolvePanel("", "")
 }
 
-// mashuraPanelKeys collects the OpenRouter Authorization credential for the
-// panel via the single OpenRouter credential resolver, checking it is present
-// before the gate fires. Every member routes through OpenRouter now: a
-// configured "anthropic:<model>" member is mapped mechanically to the
-// OpenRouter slug "anthropic/<model>" and uses the resolved credential.
+// mashuraPanelKeys collects provider credentials for every provider targeted by
+// the panel (openrouter and/or google), failing closed if any required key is missing.
 func (a *App) mashuraPanelKeys(panel config.MashuraPanelConfig) (map[string]string, error) {
-	cred, err := a.Cfg.ResolveOpenRouterCredential()
-	if err != nil {
-		return nil, err
-	}
-	return map[string]string{"openrouter": cred.AuthHeader}, nil
+	return a.resolvePanelKeys(panel)
 }
 
 // mashuraCore returns the authoritative context shared by every mashura tool,
@@ -1864,12 +1816,12 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 			suggestNote("no panel members or key")
 			return
 		}
-		// Egress consent (Check A): no session consent for the Mashūra host
-		// means the round must not run, even in /auto mode. The suggest note
-		// carries the reason (and in headless mode the ask itself declines).
-		if !a.mashuraEgressConsent() {
+		// Egress consent (Check A): every external host targeted by the debug panel
+		// must be consented in this session, even in /auto mode.
+		_, debugPanel, _ := a.resolvePanel("mashura__debug", "")
+		if declinedHost, ok := a.mashuraEgressConsentForPanel(debugPanel); !ok {
 			eval.ActionTaken = ""
-			suggestNote("no consent in this session to send to external host " + mashuraEgressHost)
+			suggestNote("no consent in this session to send to external host " + declinedHost)
 			return
 		}
 		if a.counselCalls >= capMax {

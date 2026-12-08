@@ -1118,7 +1118,9 @@ func mashuraNotOfferedReason(cfg config.Config, repoLevel string) string {
 		return "no mashura block and oracle_enabled is false"
 	}
 	if _, err := cfg.ResolveOpenRouterCredential(); err != nil {
-		return "no OpenRouter credential: " + err.Error()
+		if _, gErr := cfg.ResolveGoogleCredential(); gErr != nil {
+			return "no OpenRouter credential (and no Google credential): " + err.Error()
+		}
 	}
 	return "unknown"
 }
@@ -1127,7 +1129,10 @@ func mashuraNotOfferedReason(cfg config.Config, repoLevel string) string {
 // needs is present, via the single ResolveOpenRouterCredential resolver. Every
 // member routes through OpenRouter, so an Anthropic key alone never counts.
 func keyPresentForMashura(cfg config.Config) bool {
-	_, err := cfg.ResolveOpenRouterCredential()
+	if _, err := cfg.ResolveOpenRouterCredential(); err == nil {
+		return true
+	}
+	_, err := cfg.ResolveGoogleCredential()
 	return err == nil
 }
 

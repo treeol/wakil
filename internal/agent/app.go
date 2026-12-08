@@ -2299,6 +2299,9 @@ func (a *App) mashuraCostFor(served, requested string, u counsel.OracleUsage) (f
 		if usd, ok := a.Cfg.Costs.MashuraCost(id, u.InputTokens, u.OutputTokens); ok {
 			return usd, true
 		}
+		if usd, ok := a.Cfg.Costs.ExternalInferenceCost("google/"+id, u.InputTokens, u.OutputTokens, config.TokenDetail{CachedTok: u.CachedTokens}); ok {
+			return usd, true
+		}
 	}
 	// OpenRouter registry: an openrouter/* request, or any served model when
 	// the call went through OpenRouter (the panel path always does).

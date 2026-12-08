@@ -230,11 +230,10 @@ func runWFPanel(ctx context.Context, app *App, headline, question, briefing, pan
 	if err != nil {
 		return err.Error(), nil, false
 	}
-	// Egress consent (Check A): the workflow-triggered panel must not send
-	// to the Mashūra host without session consent, even in /auto mode. The
-	// consent ask uses the same external_backend surface as the main loop.
-	if !app.mashuraEgressConsent() {
-		return "no consent to send to external host " + mashuraEgressHost + " in this session", nil, false
+	// Egress consent (Check A): every external host targeted by the workflow
+	// panel must be consented in this session, even in /auto mode.
+	if declinedHost, ok := app.mashuraEgressConsentForPanel(panel); !ok {
+		return "no consent to send to external host " + declinedHost + " in this session", nil, false
 	}
 	detail := counsel.PanelDetail(panelName, panel.Models, panel.Mode, question, briefing, panel.ServerTools)
 	if !app.Confirm("mashura__review", headline, detail, false) {
@@ -243,6 +242,7 @@ func runWFPanel(ctx context.Context, app *App, headline, question, briefing, pan
 	ccfg := counsel.PanelCallConfig{
 		MaxTokens:          app.Cfg.OracleMaxTokens,
 		TimeoutSeconds:     app.Cfg.OracleTimeoutSeconds,
+		GoogleBaseURL:      app.mashuraGoogleBaseURL(),
 		ServerTools:        panel.ServerTools,
 		WebSearchEngine:    panel.WebSearchEngine,
 		ServerToolMaxCalls: panel.ServerToolMaxCalls,

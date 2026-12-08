@@ -37,7 +37,7 @@ means a tool call came back), approval mode, and the sandbox probe.
   `approval`, and `sandbox.backend` only when you did not take the automatic
   choice), mode 0600 in a 0700 directory. Other config keys keep their defaults.
 
-Flags for scripts: `--provider openrouter|openai-compatible`, `--base-url URL`,
+Flags for scripts: `--provider openrouter|google|openai-compatible`, `--base-url URL`,
 `--model ID`, `--key-env NAME`, `--approval ask|auto`,
 `--sandbox hisn|docker|direct`, `--skip-test`, `--force`, `--yes` (accept
 defaults; also save when the test call fails, with a warning). Example:
@@ -116,12 +116,18 @@ These are operator/test variables: they have no config-file key, so the config-d
 ## Endpoints
 
 The `endpoints` block names each server wakil can talk to;
-`default_endpoint` selects the active one at startup. Two kinds:
+`default_endpoint` selects the active one at startup. Three kinds:
 
 - `openai` — any plain OpenAI-compatible Chat Completions server
   (llama.cpp server, OpenRouter, vLLM…). `model` is **required** and is the
   literal string sent in requests. No ilm-specific headers or body fields are
   sent.
+- `google` — native Google AI Studio Gemini API (`streamGenerateContent?alt=sse`,
+  `x-goog-api-key` auth, native `thinkingConfig` and `thoughtSignature`
+  round-tripping). `base_url` defaults to `https://generativelanguage.googleapis.com`
+  when omitted; `model` is **required**. Supports main, reader, writer, subagents,
+  and Mashūra (`google:<model>`). Incompatible with `zdr: "on"` or
+  `openrouter_region != "off"` (fails closed before sending).
 - `ilm-proxy` — the ilm proxy with memory/grounding. `model` defaults to the
   proxy alias `ilm`; backend prefix-routing and `X-Ilm-*` headers apply.
 
@@ -323,6 +329,7 @@ reference covering every section below.
 | `browser_path` | `""` | Override Chromium/Chrome binary path *(empty = search PATH)* |
 | `browser_idle_timeout_seconds` | `0` (→ 600) | Stop the headless browser after this many seconds without a `browser_*` call; the next call starts a fresh one. The browser is also stopped on `/new`, chat end and exit. It is started lazily on the first call, never with the container |
 | `openrouter_api_key_env` | `"OPENROUTER_API_KEY"` | Fallback env var for Mashūra's OpenRouter API key when no OpenRouter endpoint (`openrouter.ai`, `eu.openrouter.ai`, `us.openrouter.ai`) is configured in `endpoints` (for example, when the main backend is a local endpoint or an `ilm-proxy` route). If the active endpoint is an OpenRouter endpoint, Mashūra uses it and fails closed when it has no credential. Otherwise it uses the first OpenRouter endpoint, sorted by name, that has a credential of its own (`auth_header` or `api_key_env`; the global `api_key` is never sent to a non-active endpoint), and fails closed only when OpenRouter endpoints exist and none has one. The environment variable is used only when no OpenRouter endpoint exists. `/mashura` shows the chosen endpoint by name. |
+| `google_api_key_env` | `"GEMINI_API_KEY"` | Fallback env var for direct Google AI Studio (`google:<model>`) Mashūra members when no `kind: "google"` endpoint is configured in `endpoints`. Follows the same fail-closed resolution rules as `openrouter_api_key_env`: active `google` endpoint first, else first sorted `google` endpoint with its own credential, else `google_api_key_env` (falling back to `GOOGLE_API_KEY` when using the default). |
 | `subagent_max_tool_iterations` | `0` (→ 40) | Cap on tool round-trips per subagent dispatch; `0` = use built-in default |
 | `subagent_turn_tool_budget` | `0` (→ 120000) | Per-turn cumulative tool output budget for subagents; `0` = use built-in default *(an operator cap on the class-based work budget: lowers it, never raises it)* |
 | `subagent_tool_result_cap` | `0` (→ 12000) | Per-result char cap for subagents; `0` = use built-in default |
