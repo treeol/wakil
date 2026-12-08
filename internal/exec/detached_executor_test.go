@@ -10,7 +10,6 @@ import (
 
 // fakeDetachedBackend is a DetachedBackend test double recording starts.
 type fakeDetachedBackend struct {
-	spec *sandbox.ExecSpec
 	argv []string
 }
 
