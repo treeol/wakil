@@ -115,9 +115,15 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 	a.startDetachedReaper(de, entry, done, startedAt(entry))
 
 	// Wait for completion or the deadline (same shape as the legacy path).
+	// A non-positive deadline means always blocking: do not arm a zero/negative
+	// timer that would immediately auto-background a synchronous shell call.
 	deadline := time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
+	var timerCh <-chan time.Time
+	if deadline > 0 {
+		timer := time.NewTimer(deadline)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
 	select {
 	case <-done:
 		// Finished inside the deadline: read the bounded tail inline.
@@ -133,7 +139,7 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 			return formatResult(out, fmt.Errorf("exit status %d", exitCode))
 		}
 		return formatResult(out, nil)
-	case <-timer.C:
+	case <-timerCh:
 		// Deadline: leave it registered, arm the push notification
 		// (the reaper publishes exactly once, same as the legacy path).
 		regOp, _ := a.registerAsyncOp("run_shell", Truncate(rawCommand, 60))
