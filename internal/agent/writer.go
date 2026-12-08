@@ -1677,16 +1677,18 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 
 	// 2. Find newly added files (--no-renames --diff-filter=A -z) and remove them,
 	// pruning any newly created empty directories left behind.
+	var errs []error
 	added, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "A")
 	if err != nil {
-		return fmt.Errorf("rollback list added: %w", err)
+		errs = append(errs, fmt.Errorf("rollback list added: %w", err))
 	}
 	parentDirs := map[string]bool{}
 	for _, rel := range added {
 		full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
 		rmCmd := fmt.Sprintf("rm -rf %s", shellQuote(full))
 		if out, err := a.Exec.RunShell(ctx, rmCmd); err != nil {
-			return fmt.Errorf("rollback remove %s: %w (%s)", rel, err, strings.TrimSpace(out))
+			errs = append(errs, fmt.Errorf("rollback remove %s: %w (%s)", rel, err, strings.TrimSpace(out)))
+			continue
 		}
 		for d := filepath.Dir(rel); d != "." && d != "/" && d != ""; d = filepath.Dir(d) {
 			parentDirs[d] = true
@@ -1712,49 +1714,50 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 	// hit E2BIG.
 	restorePaths, err := gitDiffNamesZ(ctx, a, tmpIdx, snap.repoRoot, snap.treeOID, "MDT")
 	if err != nil {
-		return fmt.Errorf("rollback list modified/deleted: %w", err)
+		errs = append(errs, fmt.Errorf("rollback list modified/deleted: %w", err))
 	}
 	if len(restorePaths) > 0 {
 		readTreeCmd := fmt.Sprintf("%sGIT_INDEX_FILE=%s git -C %s %s read-tree %s",
 			gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(), shellQuote(snap.treeOID),
 		)
 		if out, err := a.Exec.RunShell(ctx, readTreeCmd); err != nil {
-			return fmt.Errorf("rollback read-tree: %w (%s)", err, strings.TrimSpace(out))
-		}
-		// Remove any directory that replaced a tracked file (type change) before checkout-index.
-		for _, rel := range restorePaths {
-			full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
-			_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi",
-				shellQuote(full), shellQuote(full), shellQuote(full)))
-		}
-		// Chunk NUL-delimited path batches so base64 payload stays <= 32 KiB per argv.
-		const maxChunkRaw = 24 * 1024
-		var batch bytes.Buffer
-		flushBatch := func() error {
-			if batch.Len() == 0 {
+			errs = append(errs, fmt.Errorf("rollback read-tree: %w (%s)", err, strings.TrimSpace(out)))
+		} else {
+			// Remove any directory that replaced a tracked file (type change) before checkout-index.
+			for _, rel := range restorePaths {
+				full := filepath.Join(snap.repoRoot, filepath.FromSlash(rel))
+				_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi",
+					shellQuote(full), shellQuote(full), shellQuote(full)))
+			}
+			// Chunk NUL-delimited path batches so base64 payload stays <= 32 KiB per argv.
+			const maxChunkRaw = 24 * 1024
+			var batch bytes.Buffer
+			flushBatch := func() error {
+				if batch.Len() == 0 {
+					return nil
+				}
+				b64 := base64.StdEncoding.EncodeToString(batch.Bytes())
+				batch.Reset()
+				coCmd := fmt.Sprintf("printf '%%s' %s | base64 -d | %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -f -z --stdin",
+					shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
+				)
+				if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
+					return fmt.Errorf("rollback checkout-index: %w (%s)", err, strings.TrimSpace(out))
+				}
 				return nil
 			}
-			b64 := base64.StdEncoding.EncodeToString(batch.Bytes())
-			batch.Reset()
-			coCmd := fmt.Sprintf("printf '%%s' %s | base64 -d | %sGIT_INDEX_FILE=%s git -C %s %s checkout-index -f -z --stdin",
-				shellQuote(b64), gitBaseEnv(), shellQuote(tmpIdx), shellQuote(snap.repoRoot), gitBaseArgs(),
-			)
-			if out, err := a.Exec.RunShell(ctx, coCmd); err != nil {
-				return fmt.Errorf("rollback checkout-index: %w (%s)", err, strings.TrimSpace(out))
-			}
-			return nil
-		}
-		for _, rel := range restorePaths {
-			if batch.Len() > 0 && batch.Len()+len(rel)+1 > maxChunkRaw {
-				if err := flushBatch(); err != nil {
-					return err
+			for _, rel := range restorePaths {
+				if batch.Len() > 0 && batch.Len()+len(rel)+1 > maxChunkRaw {
+					if err := flushBatch(); err != nil {
+						errs = append(errs, err)
+					}
 				}
+				batch.WriteString(rel)
+				batch.WriteByte(0)
 			}
-			batch.WriteString(rel)
-			batch.WriteByte(0)
-		}
-		if err := flushBatch(); err != nil {
-			return err
+			if err := flushBatch(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 
@@ -1765,21 +1768,21 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 		idxPath := filepath.Join(snap.gitDir, "index")
 		if snap.hadIndex && snap.indexBackupPath != "" {
 			if err := restoreSandboxFileFromBackup(ctx, a, idxPath, snap.indexBackupPath); err != nil {
-				return fmt.Errorf("rollback restore .git/index: %w", err)
+				errs = append(errs, fmt.Errorf("rollback restore .git/index: %w", err))
 			}
 		} else if !snap.hadIndex {
 			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(idxPath))
 		}
 		if snap.headBackupPath != "" {
 			if err := restoreSandboxFileFromBackup(ctx, a, filepath.Join(snap.gitDir, "HEAD"), snap.headBackupPath); err != nil {
-				return fmt.Errorf("rollback restore HEAD: %w", err)
+				errs = append(errs, fmt.Errorf("rollback restore HEAD: %w", err))
 			}
 		}
 		if snap.headSymRef != "" {
 			refPath := filepath.Join(snap.gitDir, filepath.FromSlash(snap.headSymRef))
 			if snap.headRefHad && snap.headRefBackup != "" {
 				if err := restoreSandboxFileFromBackup(ctx, a, refPath, snap.headRefBackup); err != nil {
-					return fmt.Errorf("rollback restore %s: %w", snap.headSymRef, err)
+					errs = append(errs, fmt.Errorf("rollback restore %s: %w", snap.headSymRef, err))
 				}
 			} else if !snap.headRefHad {
 				_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(refPath))
@@ -1788,13 +1791,13 @@ func restoreGitTreeSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot
 		packedPath := filepath.Join(snap.gitDir, "packed-refs")
 		if snap.packedHad && snap.packedBackup != "" {
 			if err := restoreSandboxFileFromBackup(ctx, a, packedPath, snap.packedBackup); err != nil {
-				return fmt.Errorf("rollback restore packed-refs: %w", err)
+				errs = append(errs, fmt.Errorf("rollback restore packed-refs: %w", err))
 			}
 		} else if !snap.packedHad {
 			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(packedPath))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func makeTempIndexPath(ctx context.Context, a *App) (string, func(), error) {
@@ -1869,19 +1872,18 @@ func readSandboxFileChunked(ctx context.Context, a *App, path string, maxBytes i
 
 // --- Non-git filesystem snapshot fallback (executor-backed & bounded) ---
 
-// captureFSWorkspaceSnapshot enumerates regular files inside the executor's
-// workspace (skipping .git, node_modules, vendor, and symlinks) and snapshots
-// them through a.Exec, bounded to writerFSMaxFiles files / writerFSMaxBytes
-// total bytes. Works uniformly in direct, docker, and hisn sandboxes without
-// touching the host filesystem directly.
-func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
-	root := a.Exec.WorkspaceRoot()
-	// Enumerate regular files inside the workspace via find -print0 (pruning
-	// .git, node_modules, vendor, and skipping symlinks), base64-encoded so
-	// NUL separators survive RunShell intact.
+func listFSWorkspacePaths(ctx context.Context, a *App, root string, includeSymlinks bool) ([]string, error) {
+	typeFilter := "-type f"
+	if includeSymlinks {
+		typeFilter = "\\( -type f -o -type l \\)"
+	}
+	// Enumerate files inside the workspace via find -print0 (pruning
+	// .git, node_modules, vendor), base64-encoded so NUL separators
+	// survive RunShell intact.
 	findCmd := fmt.Sprintf(
-		"cd %s && find . \\( -name .git -o -name node_modules -o -name vendor \\) -prune -o -type f -print0 | base64 | tr -d '\\r\\n'",
+		"cd %s && find . \\( -name .git -o -name node_modules -o -name vendor \\) -prune -o %s -print0 | base64 | tr -d '\\r\\n'",
 		shellQuote(root),
+		typeFilter,
 	)
 	b64Out, err := a.Exec.RunShell(ctx, findCmd)
 	if err != nil {
@@ -1904,10 +1906,24 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 			relPaths = append(relPaths, rel)
 		}
 	}
+	sort.Strings(relPaths)
+	return relPaths, nil
+}
+
+// captureFSWorkspaceSnapshot enumerates regular files inside the executor's
+// workspace (skipping .git, node_modules, vendor, and symlinks) and snapshots
+// them through a.Exec, bounded to writerFSMaxFiles files / writerFSMaxBytes
+// total bytes. Works uniformly in direct, docker, and hisn sandboxes without
+// touching the host filesystem directly.
+func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot, error) {
+	root := a.Exec.WorkspaceRoot()
+	relPaths, err := listFSWorkspacePaths(ctx, a, root, false)
+	if err != nil {
+		return nil, err
+	}
 	if len(relPaths) > writerFSMaxFiles {
 		return nil, fmt.Errorf("non-git workspace exceeds snapshot file limit (%d > %d files); initialize git for writer snapshot/rollback", len(relPaths), writerFSMaxFiles)
 	}
-	sort.Strings(relPaths)
 
 	files := make(map[string][]byte, len(relPaths))
 	modes := make(map[string]os.FileMode, len(relPaths))
@@ -1942,29 +1958,54 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 }
 
 func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
-	cur, err := captureFSWorkspaceSnapshot(ctx, a)
+	var errs []error
+	parentDirs := map[string]bool{}
+	curPaths, err := listFSWorkspacePaths(ctx, a, snap.rootDir, true)
 	if err != nil {
-		return err
-	}
-	// Remove files created since snapshot (via executor).
-	var removeErrs []string
-	for rel := range cur.files {
-		if _, existed := snap.files[rel]; !existed {
-			if err := a.Exec.DeletePath(ctx, rel); err != nil {
-				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", rel, err))
+		errs = append(errs, err)
+	} else {
+		for _, rel := range curPaths {
+			if _, existed := snap.files[rel]; !existed {
+				if err := a.Exec.DeletePath(ctx, rel); err != nil {
+					errs = append(errs, fmt.Errorf("rollback remove %s: %w", rel, err))
+				} else {
+					for dir := filepath.Dir(filepath.FromSlash(rel)); dir != "." && dir != "/" && dir != ""; dir = filepath.Dir(dir) {
+						parentDirs[dir] = true
+					}
+				}
 			}
 		}
 	}
-	if len(removeErrs) > 0 {
-		return fmt.Errorf("rollback remove created files: %s", strings.Join(removeErrs, "; "))
+	// Clean up parent dirs that no longer hold snapshotted files.
+	keepDirs := map[string]bool{}
+	for rel := range snap.files {
+		for dir := filepath.Dir(filepath.FromSlash(rel)); dir != "." && dir != ""; dir = filepath.Dir(dir) {
+			keepDirs[dir] = true
+		}
+	}
+	var dirs []string
+	for dir := range parentDirs {
+		if !keepDirs[dir] {
+			dirs = append(dirs, dir)
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for _, dir := range dirs {
+		full := filepath.Join(snap.rootDir, dir)
+		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("rmdir %s 2>/dev/null || true", shellQuote(full)))
 	}
 	// Restore modified or deleted files (via executor).
 	for rel, orig := range snap.files {
-		if curB, ok := cur.files[rel]; ok && bytes.Equal(curB, orig) {
-			continue
+		full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
+		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi", shellQuote(full), shellQuote(full), shellQuote(full)))
+		if sz, serr := a.Exec.StatFile(ctx, rel); serr == nil && sz == int64(len(orig)) {
+			curData, ok, err := readSandboxFileChunked(ctx, a, full, int64(len(orig))+1)
+			if err == nil && ok && bytes.Equal(curData, orig) {
+				continue
+			}
 		}
 		if _, err := a.Exec.WriteFileBytes(ctx, rel, orig); err != nil {
-			return fmt.Errorf("rollback restore %s: %w", rel, err)
+			errs = append(errs, fmt.Errorf("rollback restore %s: %w", rel, err))
 		}
 	}
 	// Restore original file modes for files that had a mode recorded.
@@ -1972,11 +2013,11 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 		for rel, mode := range snap.modes {
 			full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
 			if err := fm.Chmod(ctx, full, mode); err != nil {
-				return fmt.Errorf("rollback restore mode %s: %w", rel, err)
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // isBuildArtifact reports whether rel is a build artifact excluded from diffs.

@@ -265,5 +265,9 @@ func applyWriterChanges(root *os.Root, files []string, before, changes writerTre
 		}
 		accepted[u.path] = u.next
 	}
+	keep = true
+	if rmErr := root.RemoveAll(journal); rmErr != nil {
+		return accepted, journal, fmt.Errorf("changes applied, but failed to remove staging journal %s: %w", journal, rmErr)
+	}
 	return accepted, "", nil
 }
