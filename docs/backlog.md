@@ -43,6 +43,7 @@ cited plan.
 
 ## 0.8.30 follow-ups (non-blocking from release review)
 
+- Google endpoint intermittent backend errors: investigate occasional backend stream interruptions/errors on native Google endpoint (`generativelanguage.googleapis.com`); check Wakil's request assembly, SSE chunk parsing (e.g. multi-candidate or split JSON tokens), context length limits, connection reuse, and `HandleStreamError` retry logic to ensure client-side quirks aren't surfacing as spurious backend errors.
 - Google AI Studio counsel (`internal/counsel/google.go`): route `callGoogle` through `proxy.Client.Exec` (or add a retry loop + `WAKIL_DEBUG_REQUESTS` panel capture) for parity with OpenRouter retries on 429/503 and debug capture.
 - Google AI Studio tool schemas & thinking (`internal/proxy/google_wire.go`): add a deterministic tool-schema sanitizer if live MCP/built-in schemas trip Gemini validation; bump `maxOutputTokens` whenever `maxOut < budget + maxTokens` and clamp default 32768 against `OutputTokenLimit`; consider `json.RawMessage` for `GoogleFunctionCall.Args` to preserve >53-bit integer precision.
 - Google AI Studio pricing (`internal/agent/app.go`): add built-in/registry Gemini price lookup (`orregistry.LookupPricing("google/"+model)`) so direct Google endpoints show modeled USD costs by default without `costs.inference_backends`.
