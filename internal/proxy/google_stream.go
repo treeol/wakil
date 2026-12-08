@@ -34,7 +34,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	apiKey, err := GoogleAPIKey(c.AuthHeader)
 	if err != nil {
-		return Message{}, fmt.Errorf("%w: %v", ErrBackendFatal, err)
+		return Message{}, fmt.Errorf("%w: %w", ErrBackendFatal, err)
 	}
 
 	greq, err := BuildGoogleRequest(apiModel, messages, tools, c.Temperature, c.TopP, c.MaxTokens, c.ToolChoice, c.Reasoning)
