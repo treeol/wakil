@@ -41,6 +41,14 @@ cited plan.
 
 - Security (present in released versions): **RESOLVED in v0.8.26** — named subagent endpoints and named context-prune raters now use `EndpointCredentialHeader(ep)` for non-main endpoints (keeping `AuthHeaderFor` only for the live main target, pinned by `internal/agent/credb2_test.go`).
 
+## 0.8.29 follow-ups (non-blocking from release review)
+
+- Reader digest spill-marker heuristic (`internal/agent/reader.go`, `internal/agent/read_with_reader.go`): `strings.Contains(digest, " at: ") && strings.Contains(digest, "[")` is intentionally fail-safe but can false-positive on normal code summaries containing `" at: "` and brackets; consider anchoring more specifically to the spill-marker shape.
+- Non-git rollback (`internal/agent/writer.go`): `listFSWorkspacePaths` enumerates `-type f -o -type l` so newly created *empty* directories with no files inside remain after rollback; `restoreFSWorkspaceSnapshot` also ignores unlink errors before `WriteFileBytes`.
+- `scripts/host_verify_hisn.sh`: `hv_path_length_check` uses `${#var}` (character count in multibyte locales; fine for ASCII testbed paths, could use `LC_ALL=C` / `wc -c` for strict byte counting).
+- `scripts/capture_hisn_detached_shapes.sh`: validate JSON stdout cleanly if `hisn exec --detach` ever exits 0 with non-JSON stdout.
+- `internal/agent/writer_rollback_test.go`: add a failing-cleanup (`RemoveAll` error) test for `applyWriterChanges` alongside the happy-path cleanup test.
+
 ## 0.8.24
 
 - Cost: report the fixed base context per request in tokens (system prompt + tool definitions) in `runs.jsonl`/`summary.md`. Measured on the 2026-12-05 rubin smoke the per-request floor dominates: both arms spend ~$0.06 for ~95–117k input tokens because every request resends the base context (reader does not reduce it; it only replaces the tool-result payload). Per-role cached/uncached input tokens (a170689e) let the next check show what the reader really saves in money. Also worth measuring: base context is resent per request — caching policy per provider determines how much of the bill is avoidable.
