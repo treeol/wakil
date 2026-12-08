@@ -178,3 +178,23 @@ func TestConfigShowNeverPrintsAnySecretCharacter(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigShowGoogleEndpoint(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ILM_BASE_URL", "")
+	t.Setenv("WAKIL_BASE_URL", "")
+	p := writeTestCfg(t, `{"endpoints":{"g":{"kind":"google","model":"gemini-2.5-pro","auth_header":"Bearer AIza-SECRET-VALUE","api_key_env":"MY_G_K"}},"default_endpoint":"g"}`)
+	var out, errb bytes.Buffer
+	if code := runConfigShow(&out, &errb, []string{"--config", p, "--sandbox", "direct"}, envOf(map[string]string{"MY_G_K": "x", "GEMINI_API_KEY": "y"})); code != 0 {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	s := out.String()
+	if strings.Contains(s, "AIza-SECRET-VALUE") {
+		t.Fatalf("secret leaked:\n%s", s)
+	}
+	for _, want := range []string{"endpoint.kind", "google  [file]", "https://generativelanguage.googleapis.com", "google_api_key_env", "GEMINI_API_KEY (set)  [default]"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+}

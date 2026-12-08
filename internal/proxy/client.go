@@ -497,13 +497,30 @@ type GroundingEntry struct {
 	Score float64 // 0 if absent
 }
 
-// Endpoint kinds understood by the client. Mirrors config.EndpointKind* —
-// duplicated here (two string constants) rather than importing config, which
-// would invert the package dependency.
+// Endpoint kinds understood by the client. Mirrors config.EndpointKind*.
 const (
 	KindOpenAI   = "openai"
 	KindIlmProxy = "ilm-proxy"
+	KindGoogle   = "google"
 )
+
+// GoogleModelID strips at most one leading "models/" prefix.
+func GoogleModelID(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
+}
+
+// GoogleAPIKey extracts the raw key for x-goog-api-key from "Bearer <key>" or
+// a bare key; unsupported auth schemes or whitespace fail closed.
+func GoogleAPIKey(authHeader string) (string, error) {
+	if authHeader == "" {
+		return "", nil
+	}
+	raw := strings.TrimPrefix(authHeader, "Bearer ")
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("google auth_header must be a bare API key or \"Bearer <key>\"")
+	}
+	return raw, nil
+}
 
 const (
 	defaultAppReferer    = "https://wakiil.pro"
@@ -1191,6 +1208,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// RecordInferenceCost no-ops on zero usage, preventing double-recording
 	//.
 	c.SetUsage(UsageStat{})
+	if c.Kind == KindGoogle {
+		return Message{}, fmt.Errorf("%w: google endpoint transport not yet implemented", ErrBackendFatal)
+	}
 	// proxyShape gates every ilm-proxy-specific request element. Kind ""
 	// means an old construction site that predates endpoint kinds — treat as
 	// the proxy so existing behavior is untouched.
@@ -1991,7 +2011,7 @@ func calibrationKey(baseURL, kind, model, backend string) string {
 // in use.
 func (c *Client) calibrationKeyFor() string {
 	model := c.Model
-	if c.Kind == KindOpenAI && c.ConfiguredModel != "" {
+	if (c.Kind == KindOpenAI || c.Kind == KindGoogle) && c.ConfiguredModel != "" {
 		model = c.ConfiguredModel
 	}
 	return calibrationKey(c.BaseURL, c.Kind, model, c.Backend)

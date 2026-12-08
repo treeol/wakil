@@ -25,11 +25,20 @@ import (
 // Endpoint kinds. "openai" is a plain OpenAI-compatible chat-completions
 // server (llama.cpp server, OpenRouter, vLLM…); "ilm-proxy" is the ilm proxy
 // with its memory/grounding extensions (X-Ilm-* headers, metadata routing,
-// model aliasing).
+// model aliasing); "google" is a direct Google AI Studio endpoint.
 const (
 	EndpointKindOpenAI   = "openai"
 	EndpointKindIlmProxy = "ilm-proxy"
+	EndpointKindGoogle   = "google"
 )
+
+// DefaultGoogleBaseURL is the Google AI Studio base URL used when a
+// kind="google" endpoint omits base_url.
+const DefaultGoogleBaseURL = "https://generativelanguage.googleapis.com"
+
+// IsDirectKind reports whether kind talks to a provider directly (no
+// ilm proxy in between): "openai" and "google". "ilm-proxy" is not direct.
+func IsDirectKind(kind string) bool { return kind == EndpointKindOpenAI || kind == EndpointKindGoogle }
 
 // EndpointConfig is one named endpoint in the "endpoints" block.
 //
@@ -40,7 +49,7 @@ const (
 // request body entirely and the server's own defaults stay authoritative —
 // Wakil never invents sampling defaults.
 type EndpointConfig struct {
-	Kind       string `json:"kind,omitempty"`        // "openai" (default) | "ilm-proxy"
+	Kind       string `json:"kind,omitempty"`        // "openai" (default) | "ilm-proxy" | "google"
 	BaseURL    string `json:"base_url"`              // full URL, e.g. "http://llama-host:11400"
 	Model      string `json:"model,omitempty"`       // required for kind=openai; defaults to "ilm" for kind=ilm-proxy
 	AuthHeader string `json:"auth_header,omitempty"` // verbatim Authorization value; empty = fall back to api_key_env, then api_key
@@ -710,6 +719,7 @@ type Config struct {
 	// Defaults to "OPENROUTER_API_KEY". Used by mashura panel calls that route
 	// through OpenRouter (provider prefix "openrouter:").
 	OpenRouterAPIKeyEnv string `json:"openrouter_api_key_env,omitempty"` // env var that holds the OpenRouter API key
+	GoogleAPIKeyEnv     string `json:"google_api_key_env,omitempty"`     // env var that holds the Google AI Studio API key
 
 	// MashuraFallbackModel is an explicitly prefixed model string (e.g.
 	// "openrouter:anthropic/claude-sonnet-4" or "anthropic:claude-sonnet-4-6")
@@ -1767,6 +1777,7 @@ func DefaultConfig() Config {
 		OracleMaxTokens:            4096,
 		OracleAPIKeyEnv:            "ANTHROPIC_API_KEY",
 		OpenRouterAPIKeyEnv:        "OPENROUTER_API_KEY",
+		GoogleAPIKeyEnv:            "GEMINI_API_KEY",
 		// 0 = unset: the idle+total semantics (120s idle, 30min total)
 		// apply, per the documented default — set an explicit 0 in the file
 		// to preserve a truly zero cap, per OracleTimeoutExplicitZero.
@@ -2878,8 +2889,15 @@ func resolveEndpoint(cfg *Config, flagsSet map[string]bool) error {
 		if ep.Model == "" {
 			ep.Model = "ilm" // proxy alias routing, current behavior
 		}
+	case EndpointKindGoogle:
+		if ep.Model == "" {
+			return fmt.Errorf("endpoint %q: model is required for kind %q — set the literal model string the server expects (e.g. \"gemini-2.5-pro\")", name, EndpointKindGoogle)
+		}
+		if ep.BaseURL == "" {
+			ep.BaseURL = DefaultGoogleBaseURL
+		}
 	default:
-		return fmt.Errorf("endpoint %q: unknown kind %q (want %q or %q)", name, ep.Kind, EndpointKindOpenAI, EndpointKindIlmProxy)
+		return fmt.Errorf("endpoint %q: unknown kind %q (want %q, %q, or %q)", name, ep.Kind, EndpointKindOpenAI, EndpointKindGoogle, EndpointKindIlmProxy)
 	}
 	if ep.BaseURL == "" {
 		return fmt.Errorf("endpoint %q: base_url is required", name)
@@ -3138,6 +3156,120 @@ func (c Config) ResolveOpenRouterCredential() (OpenRouterCredential, error) {
 	return res, fmt.Errorf("mashūra API key not set (%s)", envName)
 }
 
+// GoogleCredential describes the resolved Google AI Studio Authorization
+// header and where it came from, without ever formatting the secret in
+// SourceLabel.
+type GoogleCredential struct {
+	AuthHeader   string
+	BaseURL      string
+	Source       OpenRouterCredentialSource
+	EndpointName string // non-empty when Source == OpenRouterSourceBackendConfig
+	EnvVar       string // non-empty when Source == OpenRouterSourceEnvironment
+}
+
+// SourceLabel formats the credential source for display, never exposing any
+// secret value. Matches OpenRouterCredential.SourceLabel.
+func (c GoogleCredential) SourceLabel() string {
+	if c.Source == OpenRouterSourceBackendConfig {
+		if c.EndpointName != "" {
+			return fmt.Sprintf("%s (%s)", c.Source, c.EndpointName)
+		}
+		return string(c.Source)
+	}
+	if c.EnvVar != "" {
+		return fmt.Sprintf("%s (%s)", c.Source, c.EnvVar)
+	}
+	return string(c.Source)
+}
+
+// ResolveGoogleCredential is the single credential resolver for Google AI
+// Studio requests. Order:
+//  1. Active endpoint, if its kind is "google". Uses AuthHeaderFor directly
+//     (same function a main request uses). If that endpoint has no
+//     credential, fails closed without falling back to any other endpoint
+//     or the environment variable.
+//  2. Otherwise the first configured Google endpoint, sorted by name, that
+//     has a credential of its own (auth_header or api_key_env; never the
+//     global api_key). Google endpoints without a credential are skipped.
+//     When Google endpoints exist and none has a credential, fails closed
+//     naming all of them, without falling back to the environment variable.
+//  3. Environment variable named by GoogleAPIKeyEnv only when no Google
+//     endpoint exists.
+func (c Config) ResolveGoogleCredential() (GoogleCredential, error) {
+	active := c.ActiveEndpoint()
+	if active.Kind == EndpointKindGoogle {
+		name := c.EndpointName
+		if name == "" {
+			name = "active"
+		}
+		hdr := c.AuthHeaderFor(active)
+		baseURL := active.BaseURL
+		if baseURL == "" {
+			baseURL = DefaultGoogleBaseURL
+		}
+		res := GoogleCredential{
+			AuthHeader:   hdr,
+			BaseURL:      baseURL,
+			Source:       OpenRouterSourceBackendConfig,
+			EndpointName: name,
+		}
+		if hdr == "" {
+			return res, fmt.Errorf("no credential on endpoint %s", name)
+		}
+		return res, nil
+	}
+
+	var noCred []string
+	if len(c.Endpoints) > 0 {
+		names := make([]string, 0, len(c.Endpoints))
+		for name := range c.Endpoints {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ep := c.Endpoints[name]
+			if ep.Kind != EndpointKindGoogle {
+				continue
+			}
+			hdr := ownCredentialHeader(ep)
+			if hdr == "" {
+				noCred = append(noCred, name)
+				continue
+			}
+			baseURL := ep.BaseURL
+			if baseURL == "" {
+				baseURL = DefaultGoogleBaseURL
+			}
+			return GoogleCredential{
+				AuthHeader:   hdr,
+				BaseURL:      baseURL,
+				Source:       OpenRouterSourceBackendConfig,
+				EndpointName: name,
+			}, nil
+		}
+	}
+	if len(noCred) > 0 {
+		return GoogleCredential{
+			Source:       OpenRouterSourceBackendConfig,
+			EndpointName: noCred[0],
+		}, fmt.Errorf("no credential on endpoint %s", strings.Join(noCred, ", "))
+	}
+
+	envName := c.GoogleAPIKeyEnv
+	res := GoogleCredential{
+		BaseURL: DefaultGoogleBaseURL,
+		Source:  OpenRouterSourceEnvironment,
+		EnvVar:  envName,
+	}
+	if envName != "" {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			res.AuthHeader = "Bearer " + v
+			return res, nil
+		}
+	}
+	return res, fmt.Errorf("google API key not set (%s)", envName)
+}
+
 // NormalizeEndpoint resolves and validates a named entry from the Endpoints
 // block, applying the same defaulting rules used when an endpoint becomes
 // active (resolveEndpoint at config load, handleEndpointSwitch on /backend):
@@ -3163,8 +3295,15 @@ func (c Config) NormalizeEndpoint(name string) (EndpointConfig, error) {
 		if ep.Model == "" {
 			ep.Model = "ilm"
 		}
+	case EndpointKindGoogle:
+		if ep.Model == "" {
+			return EndpointConfig{}, fmt.Errorf("endpoint %q: model is required for kind %q", name, EndpointKindGoogle)
+		}
+		if ep.BaseURL == "" {
+			ep.BaseURL = DefaultGoogleBaseURL
+		}
 	default:
-		return EndpointConfig{}, fmt.Errorf("endpoint %q: unknown kind %q (want %q or %q)", name, ep.Kind, EndpointKindOpenAI, EndpointKindIlmProxy)
+		return EndpointConfig{}, fmt.Errorf("endpoint %q: unknown kind %q (want %q, %q, or %q)", name, ep.Kind, EndpointKindOpenAI, EndpointKindGoogle, EndpointKindIlmProxy)
 	}
 	if ep.BaseURL == "" {
 		return EndpointConfig{}, fmt.Errorf("endpoint %q: base_url is required", name)
