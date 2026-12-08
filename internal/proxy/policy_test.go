@@ -593,3 +593,36 @@ func TestWithHostExtras(t *testing.T) {
 		t.Errorf("withoutZDRFields must keep sort: %s", out)
 	}
 }
+
+func TestGooglePolicyHostRules(t *testing.T) {
+	const gHost = "generativelanguage.googleapis.com"
+	for _, tc := range []struct {
+		zdr, reg, wantDec string
+		wantErr           bool
+	}{
+		{"on", "off", "", true},
+		{"off", "eu", "", true},
+		{"off", "us", "", true},
+		{"off", "off", "", false},
+		{"auto", "off", "not enforced (generativelanguage.googleapis.com)", false},
+	} {
+		out := ApplyPolicy(PolicyInput{Host: gHost, Model: "gemini-2.5-pro", ZDR: tc.zdr, Region: tc.reg}, policyBody)
+		if (out.EnforcementErr != nil) != tc.wantErr || (!tc.wantErr && out.Decision != tc.wantDec) {
+			t.Errorf("zdr=%s reg=%s: out=%+v", tc.zdr, tc.reg, out)
+		}
+	}
+}
+
+func TestGoogleHelpersAndFailClosed(t *testing.T) {
+	if got := GoogleModelID("  models/gemini-2.5-pro  "); got != "gemini-2.5-pro" {
+		t.Fatalf("GoogleModelID = %q", got)
+	}
+	if k, err := GoogleAPIKey("Bearer AIza123"); err != nil || k != "AIza123" {
+		t.Fatalf("GoogleAPIKey = %q, %v", k, err)
+	}
+	for _, bad := range []string{"Bearer ", "Basic abc", "ApiKey xyz", "AIza 123"} {
+		if _, err := GoogleAPIKey(bad); err == nil {
+			t.Errorf("GoogleAPIKey(%q) expected error", bad)
+		}
+	}
+}

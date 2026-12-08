@@ -96,9 +96,12 @@ func handleEndpointSwitch(app *App, name string, note func(string) Cmd) (handled
 		ep.Kind = config.EndpointKindOpenAI
 	}
 	switch ep.Kind {
-	case config.EndpointKindOpenAI:
+	case config.EndpointKindOpenAI, config.EndpointKindGoogle:
 		if ep.Model == "" {
-			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, config.EndpointKindOpenAI))
+			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, ep.Kind))
+		}
+		if ep.Kind == config.EndpointKindGoogle && ep.BaseURL == "" {
+			ep.BaseURL = config.DefaultGoogleBaseURL
 		}
 	case config.EndpointKindIlmProxy:
 		if ep.Model == "" {
@@ -187,11 +190,11 @@ func listEndpoints(app *App) string {
 func ApplyModelOverride(app *App, model string) {
 	app.stateMu.Lock()
 	defer app.stateMu.Unlock()
-	if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+	if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 		app.Client.ConfiguredModel = model
 		app.Client.Model = model
 		app.Cfg.Endpoint.Model = model
-		app.SelectedModel = "" // openai mode: ConfiguredModel is the single source
+		app.SelectedModel = "" // direct mode: ConfiguredModel is the single source
 		app.defaultModel = model
 		if app.Session != nil {
 			app.Session.Model = model
@@ -231,12 +234,34 @@ func ShellCmdFromDetail(detail string) string {
 // before the first colon is a configured endpoint name; otherwise the whole
 // string is the model (model ids may contain colons, e.g. qwen2.5-coder:32b).
 func splitRoleEndpointModel(cfg config.Config, s string) (string, string) {
-	if i := strings.Index(s, ":"); i > 0 {
-		if _, ok := cfg.Endpoints[s[:i]]; ok {
-			return s[:i], s[i+1:]
-		}
+	i := strings.Index(s, ":")
+	if i <= 0 {
+		return "", s
+	}
+	prefix, rest := s[:i], s[i+1:]
+	if _, ok := cfg.Endpoints[prefix]; ok {
+		return prefix, rest
+	}
+	if ep := resolveProviderAliasEndpoint(cfg, prefix); ep != "" {
+		return ep, rest
 	}
 	return "", s
+}
+
+func resolveProviderAliasEndpoint(cfg config.Config, alias string) string {
+	names := make([]string, 0, len(cfg.Endpoints))
+	for n := range cfg.Endpoints {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	a := strings.ToLower(alias)
+	for _, n := range names {
+		ep := cfg.Endpoints[n]
+		if (a == "openrouter" && config.IsOpenRouterHost(ep.BaseURL)) || ((a == "google" || a == "gemini") && ep.Kind == config.EndpointKindGoogle) {
+			return n
+		}
+	}
+	return ""
 }
 
 // rolePriceNote returns " (unpriced)" when the role's endpoint is a local
@@ -250,7 +275,7 @@ func rolePriceNote(a *App, endpoint string) string {
 	} else {
 		kind = a.Cfg.ActiveEndpoint().Kind
 	}
-	if kind == config.EndpointKindOpenAI {
+	if kind == config.EndpointKindOpenAI || kind == config.EndpointKindGoogle {
 		if _, priced := a.Cfg.Costs.InferenceCost(1000); !priced {
 			return " (unpriced)"
 		}
@@ -854,7 +879,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// (kind, base_url, model, auth, sampling) and re-resolves limits;
 		// no argument lists configured endpoints. The proxy-prefix routing
 		// below applies only while the ACTIVE endpoint is kind ilm-proxy.
-		if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+		if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 			if len(fields) >= 2 {
 				return handleEndpointSwitch(app, fields[1], note)
 			}
@@ -1058,7 +1083,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				return true, false, note("usage: /model <model> | /model reader <model|off> | /model writer <model|off>")
 			}
 			model := fields[1]
-			isOpenAI := app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI
+			isOpenAI := isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind)
 			ApplyModelOverride(app, model)
 			// Persist: repo-state stores the literal model string regardless
 			// of endpoint kind, since ApplyModelOverride clears SelectedModel
@@ -1156,12 +1181,24 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				app.saveRepoState(func(s *RepoState) { s.SubagentModel = "" })
 				return true, false, note("subagent model: inherit (endpoint model)")
 			}
-			app.SetSubagentModelOverride(name)
-			// Clear the limits cache so the next dispatch probes the new
-			// model's context window rather than returning a stale cached
-			// limit from the previous model.
+			ep, model := splitRoleEndpointModel(app.Cfg, name)
+			if model == "" {
+				return true, false, note("subagent model: model required")
+			}
+			if ep != "" {
+				if _, err := app.Cfg.NormalizeEndpoint(ep); err != nil {
+					return true, false, note(fmt.Sprintf("subagent endpoint %q: %v — not set", ep, err))
+				}
+				app.SetSubagentEndpointOverride(ep)
+			}
+			app.SetSubagentModelOverride(model)
 			app.subagentLimitsCachePtr = nil
-			app.saveRepoState(func(s *RepoState) { s.SubagentModel = name })
+			app.saveRepoState(func(s *RepoState) {
+				s.SubagentModel = model
+				if ep != "" {
+					s.SubagentEndpoint = ep
+				}
+			})
 			return true, false, note("subagent model: set to " + name)
 		}
 		cur := app.SubagentModelOverrideLocked()
@@ -1485,7 +1522,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// /learn and memory_put are intentionally separate: /learn uses the
 		// proxy's conversation-scoped, auto-synthesized memory; memory_put
 		// uses the host-side, workspace-scoped, manually-curated store.
-		if app.Cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+		if kind := app.Cfg.ActiveEndpoint().Kind; isDirectEndpointKind(kind) {
 			epName := app.Cfg.EndpointName
 			if epName == "" {
 				epName = "(unnamed)"
@@ -1494,7 +1531,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				"/learn requires an ilm-proxy endpoint — current endpoint %q is kind %q.\n"+
 					"  The proxy memory (conversation-scoped, auto-synthesized) is not available.\n"+
 					"  Use the memory_put tool instead (workspace-scoped, works on all endpoints).",
-				epName, config.EndpointKindOpenAI))
+				epName, kind))
 		}
 		return true, false, func() Msg { return LearnTurnMsg{} }
 

@@ -1092,14 +1092,10 @@ func mashuraOffered(cfg config.Config, repoLevel string) bool {
 		if level == config.MashuraLevelOff {
 			return false
 		}
-		// Members never block here: an empty members list resolves lazily
-		// through fallbackModel (MashuraFallbackModel → OracleModel → the
-		// OpenRouter default model), exactly as resolvePanel's fallback path
-		// yields — see the comment on mashuraOffered.
 	} else if !cfg.OracleEnabled {
 		return false
 	}
-	return keyPresentForMashura(cfg)
+	return keyPresentForMashura(cfg, repoLevel)
 }
 
 // mashuraNotOfferedReason names why mashuraOffered is false for cfg, for the
@@ -1118,7 +1114,13 @@ func mashuraNotOfferedReason(cfg config.Config, repoLevel string) string {
 		return "no mashura block and oracle_enabled is false"
 	}
 	if _, err := cfg.ResolveOpenRouterCredential(); err != nil {
-		return "no OpenRouter credential: " + err.Error()
+		if _, gErr := cfg.ResolveGoogleCredential(); gErr != nil {
+			return "no OpenRouter credential (and no Google credential): " + err.Error()
+		}
+		return "no OpenRouter credential for configured panel: " + err.Error()
+	}
+	if _, gErr := cfg.ResolveGoogleCredential(); gErr != nil {
+		return "no Google credential for configured panel: " + gErr.Error()
 	}
 	return "unknown"
 }
@@ -1126,9 +1128,14 @@ func mashuraNotOfferedReason(cfg config.Config, repoLevel string) string {
 // keyPresentForMashura reports whether the OpenRouter credential the panel
 // needs is present, via the single ResolveOpenRouterCredential resolver. Every
 // member routes through OpenRouter, so an Anthropic key alone never counts.
-func keyPresentForMashura(cfg config.Config) bool {
-	_, err := cfg.ResolveOpenRouterCredential()
-	return err == nil
+func keyPresentForMashura(cfg config.Config, repoLevel string) bool {
+	var members []string
+	if cfg.Mashura != nil {
+		_, members, _ = cfg.ResolveEffective("review", repoLevel)
+	} else if p, ok := cfg.MashuraPanels["default"]; ok {
+		members = p.Models
+	}
+	return hasCredsForMembers(cfg, members)
 }
 
 // BuildTools assembles the full tool list in stable groups: built-ins → searxng

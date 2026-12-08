@@ -1874,8 +1874,12 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 	// endpoint host and treat it as the external "openrouter" backend so it
 	// prices as external inference (real provider tokens × real provider rate).
 	directOR := usedBackend == "" && isOpenRouterHost(client.BaseURL)
+	directGoogle := usedBackend == "" && client.Kind == config.EndpointKindGoogle
 	if directOR {
 		usedBackend = "openrouter"
+		isExternal = true
+	} else if directGoogle {
+		usedBackend = "google"
 		isExternal = true
 	}
 
@@ -1908,10 +1912,10 @@ func (a *App) priceUsage(client *proxy.Client, u proxy.UsageStat) (usd float64, 
 
 	conf := proxy.ConfModeled
 	if isExternal {
-		if u.Exact {
-			conf = proxy.ConfExact
-		} else {
+		if !u.Exact {
 			conf = proxy.ConfApprox
+		} else if !directGoogle {
+			conf = proxy.ConfExact
 		}
 	} else if !u.Exact {
 		conf = proxy.ConfApprox
@@ -2293,6 +2297,9 @@ func (a *App) mashuraCostFor(served, requested string, u counsel.OracleUsage) (f
 			continue
 		}
 		if usd, ok := a.Cfg.Costs.MashuraCost(id, u.InputTokens, u.OutputTokens); ok {
+			return usd, true
+		}
+		if usd, ok := a.Cfg.Costs.ExternalInferenceCost("google/"+id, u.InputTokens, u.OutputTokens, config.TokenDetail{CachedTok: u.CachedTokens}); ok {
 			return usd, true
 		}
 	}

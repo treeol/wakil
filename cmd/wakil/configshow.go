@@ -142,6 +142,19 @@ func buildShowRows(argv []string, getenv func(string) string) ([]showRow, error)
 			add("api_key", redactSecret(cfg.APIKey), "file")
 		}
 	}
+	if gEnv := cfg.EffectiveGoogleAPIKeyEnv(); gEnv != "" && (inFile("google_api_key_env") || cfg.Endpoint.Kind == config.EndpointKindGoogle) {
+		set := "not set in this environment"
+		if strings.TrimSpace(getenv(gEnv)) != "" {
+			set = "set"
+		} else if gEnv == "GEMINI_API_KEY" && strings.TrimSpace(getenv("GOOGLE_API_KEY")) != "" {
+			set = "set via GOOGLE_API_KEY"
+		}
+		gsrc := "default"
+		if inFile("google_api_key_env") {
+			gsrc = "file"
+		}
+		add("google_api_key_env", gEnv+" ("+set+")", gsrc)
+	}
 
 	// approval
 	mode := "ask"

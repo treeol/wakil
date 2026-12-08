@@ -18,6 +18,12 @@
       "app_title": "your-app",
       "max_tokens": 65536
     },
+    "google": {
+      "kind": "google",
+      "base_url": "https://generativelanguage.googleapis.com",
+      "model": "gemini-2.5-pro",
+      "api_key_env": "GEMINI_API_KEY"
+    },
     "ionet": {
       "kind": "openai",
       "base_url": "https://api.intelligence.io.solutions/api",
@@ -126,6 +132,7 @@
   "oracle_model": "claude-sonnet-4-6",
   "oracle_api_key_env": "ANTHROPIC_API_KEY",
   "openrouter_api_key_env": "OPENROUTER_API_KEY",
+  "google_api_key_env": "GEMINI_API_KEY",
 
   "_comment_data_policy": "Data policy for model traffic. zdr controls zero-data-retention enforcement on OpenRouter (off|auto|on; off by default — bytes are identical to the unguarded path). openrouter_region pins OpenRouter traffic to a regional host (off|eu|us; off by default). trusted_local_hosts lists non-IP host names treated as local. Per-repo overrides via /zdr and /region win over these. The direct Anthropic path is removed: an Anthropic key, if set, is ignored (Mashura uses the configured backend).",
   "zdr": "off",

@@ -740,6 +740,7 @@ func (a *App) defaultSkillReview(ctx context.Context, question, briefing string)
 	ccfg := counsel.PanelCallConfig{
 		MaxTokens:        a.mashuraMaxTokensFor("mashura__review"),
 		TimeoutSeconds:   a.Cfg.OracleTimeoutSeconds,
+		GoogleBaseURL:    a.mashuraGoogleBaseURL(),
 		ModelLimits:      a.mashuraModelLimits(),
 		ReviewBudgetUSD:  a.Cfg.MashuraReviewBudgetUSD,
 		SessionBudgetUSD: a.BudgetUSD,

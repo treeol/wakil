@@ -211,11 +211,15 @@ func fetchContextLimit(ctx context.Context, httpc *http.Client, baseURL, auth, b
 // /v1/ilm/limits.
 func fetchContextLimitForKind(ctx context.Context, httpc *http.Client, cfg config.Config, backend, model string) (limitsResult, error) {
 	ep := cfg.ActiveEndpoint()
-	if ep.Kind != config.EndpointKindOpenAI {
+	switch ep.Kind {
+	case config.EndpointKindOpenAI:
+		return fetchContextLimitOpenAI(ctx, httpc, cfg, ep, model)
+	case config.EndpointKindGoogle:
+		return fetchContextLimitGoogle(ctx, httpc, cfg, ep, model)
+	default:
 		// ilm-proxy (and legacy/hand-built configs): unchanged.
 		return fetchContextLimit(ctx, httpc, cfg.BaseURL, cfg.AuthHeader(), backend, model)
 	}
-	return fetchContextLimitOpenAI(ctx, httpc, cfg, ep, model)
 }
 
 // fetchContextLimitOpenAI resolves limits for a plain OpenAI-compatible

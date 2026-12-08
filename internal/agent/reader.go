@@ -272,7 +272,7 @@ func (a *App) roleBackendForView(view subagentEndpointView, roleBackend, roleEnd
 	if roleEndpoint != "" {
 		return ""
 	}
-	if view.kind != config.EndpointKindOpenAI {
+	if view.kind != config.EndpointKindOpenAI && view.kind != config.EndpointKindGoogle {
 		return a.SelectedBackendLocked()
 	}
 	return ""

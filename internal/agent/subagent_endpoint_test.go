@@ -722,6 +722,24 @@ func TestSubmodelCommandNoArgShowsCurrent(t *testing.T) {
 	}
 }
 
+func TestSubmodelCommandEndpointPrefixAndProviderAlias(t *testing.T) {
+	app := newTestApp("https://generativelanguage.googleapis.com", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{
+		"or":     {Kind: config.EndpointKindOpenAI, BaseURL: "https://openrouter.ai/api", Model: "z-ai/glm-5.2"},
+		"google": {Kind: config.EndpointKindGoogle, BaseURL: config.DefaultGoogleBaseURL, Model: "gemini-4-neon"},
+	}
+	_, _, cmd := HandleTUICommand("/submodel or:meta/muse-ember", app)
+	runCmd(cmd)
+	if app.SubagentEndpointOverride != "or" || app.SubagentModelOverride != "meta/muse-ember" {
+		t.Fatalf("or: prefix got ep=%q model=%q, want or / meta/muse-ember", app.SubagentEndpointOverride, app.SubagentModelOverride)
+	}
+	_, _, cmd = HandleTUICommand("/submodel openrouter:anthropic/claude-haiku-4.5", app)
+	runCmd(cmd)
+	if app.SubagentEndpointOverride != "or" || app.SubagentModelOverride != "anthropic/claude-haiku-4.5" {
+		t.Fatalf("openrouter: alias got ep=%q model=%q, want or / anthropic/claude-haiku-4.5", app.SubagentEndpointOverride, app.SubagentModelOverride)
+	}
+}
+
 // TestSubmodelOverrideAppliedToInheritedView: with no endpoint override,
 // /submodel patches the inherited view's model field.
 func TestSubmodelOverrideAppliedToInheritedView(t *testing.T) {

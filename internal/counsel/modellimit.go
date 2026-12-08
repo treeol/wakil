@@ -35,6 +35,13 @@ var knownModelContexts = map[string]int{
 	"anthropic/claude-3.5-sonnet": 200_000,
 	"anthropic/claude-3-opus":     200_000,
 	"anthropic/claude-3-haiku":    200_000,
+	// Known Google Gemini context windows for direct google:* counsel members.
+	"google/gemini-2.5-pro":         1_048_576,
+	"google/gemini-2.5-flash":       1_048_576,
+	"google/gemini-2.5-flash-lite":  1_048_576,
+	"google/gemini-3-pro-preview":   1_048_576,
+	"google/gemini-3-flash-preview": 1_048_576,
+	"google/gemini-3.1-pro-preview": 1_048_576,
 }
 
 // FetchModelContextLimits retrieves model context lengths from OpenRouter's
@@ -67,6 +74,9 @@ func ResolveContextLength(_ context.Context, modelID string) int {
 		if cl, ok := knownModelContexts["anthropic/"+modelID]; ok {
 			return cl
 		}
+		if cl, ok := knownModelContexts["google/"+modelID]; ok {
+			return cl
+		}
 	}
 
 	// 2. If the OpenRouter cache is warm, read it without triggering a fetch.
@@ -75,6 +85,9 @@ func ResolveContextLength(_ context.Context, modelID string) int {
 	}
 	if !strings.Contains(modelID, "/") {
 		if cl, ok := orregistry.Lookup("anthropic/" + modelID); ok {
+			return cl
+		}
+		if cl, ok := orregistry.Lookup("google/" + modelID); ok {
 			return cl
 		}
 	}

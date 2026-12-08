@@ -39,6 +39,7 @@ type fileConfig struct {
 // plan is everything init decided; renderConfig turns it into the file.
 type plan struct {
 	EndpointName string
+	EndpointKind string // "openai" (default) or "google"
 	BaseURL      string
 	Model        string
 	KeyEnv       string // name of the env var holding the key ("" = none)
@@ -50,7 +51,11 @@ type plan struct {
 // renderConfig returns the minimal pretty-printed config: only the chosen
 // values, no _comment keys, 2-space indent, stable key order.
 func renderConfig(p plan) ([]byte, error) {
-	ep := fileEndpoint{Kind: "openai", BaseURL: p.BaseURL, Model: p.Model}
+	kind := p.EndpointKind
+	if kind == "" {
+		kind = "openai"
+	}
+	ep := fileEndpoint{Kind: kind, BaseURL: p.BaseURL, Model: p.Model}
 	switch {
 	case p.KeyHeader != "":
 		ep.AuthHeader = p.KeyHeader

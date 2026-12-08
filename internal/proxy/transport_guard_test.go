@@ -52,15 +52,17 @@ var outboundAllowlist = map[string]string{
 	// configured endpoint host, never chat completions; no request body, no
 	// prompt or transcript content. They do send the endpoint API key
 	// (Authorization) to that endpoint host, by design.
-	"internal/agent/backends.go": "metadata GETs /v1/ilm/backends, /v1/ilm/models, /v1/models to the configured endpoint host; endpoint key in Authorization header; no prompt/session content (no body, no query)",
-	"internal/agent/ctxlimit.go": "metadata GETs context-limit probe to the configured endpoint host with ?backend=&model= query; endpoint key in Authorization header; backend/model names only, no prompt/session content",
+	"internal/agent/backends.go":        "metadata GETs /v1/ilm/backends, /v1/ilm/models, /v1/models to the configured endpoint host; endpoint key in Authorization header; no prompt/session content (no body, no query)",
+	"internal/agent/ctxlimit.go":        "metadata GETs context-limit probe to the configured endpoint host with ?backend=&model= query; endpoint key in Authorization header; backend/model names only, no prompt/session content",
+	"internal/agent/google_endpoint.go": "metadata GETs /v1beta/models and /v1beta/models/<model> to the configured Google endpoint host; endpoint key in x-goog-api-key header; model names/limits only, no prompt/session content",
 	// Shared HTTP transport factory: builds the client handed to proxy.Client.
 	"internal/wiring/bootstrap.go": "transport factory only — opens no connection; the client it builds feeds the single transport (newHTTPClient)",
 	// Init: the /v1/models GET goes through orregistry; the chat test call
 	// goes through proxy.Exec. The only direct HTTP in this file is the
 	// http.Client construction handed to both (no request, no key, no body
 	// of its own).
-	"internal/initcmd/init.go": "model-list fetch via orregistry (metadata; no OpenRouter key on the public list) + http.Client construction for the proxy.Exec test call — this file issues no chat request itself",
+	"internal/initcmd/init.go":   "model-list fetch via orregistry (metadata; no OpenRouter key on the public list) + http.Client construction for the proxy.Exec test call — this file issues no chat request itself",
+	"internal/initcmd/google.go": "metadata GET /v1beta/models during wakil init setup (x-goog-api-key header; model list only, no prompt/session content); test call itself runs through proxy.Client.Stream",
 	// Unix-socket IPC (not HTTP, never leaves the host).
 	"internal/exec/exec.go":            "unix-socket IPC to the sandbox (DialTimeout \"unix\" — excluded by the unix-arg check)",
 	"internal/sandbox/hisn/kvrping.go": "unix-socket IPC to the kvr server (DialTimeout \"unix\" — excluded by the unix-arg check)",

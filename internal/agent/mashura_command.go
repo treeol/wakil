@@ -160,6 +160,9 @@ func mashuraStatus(app *App) string {
 			}
 		}
 	}
+	if gCred, gErr := app.Cfg.ResolveGoogleCredential(); gErr == nil {
+		sb.WriteString(fmt.Sprintf("google cred:    %s\n", gCred.SourceLabel()))
+	}
 
 	// Panels
 	if len(app.Cfg.MashuraPanels) == 0 {

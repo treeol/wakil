@@ -84,8 +84,14 @@ func FetchBackendList(ctx context.Context, httpc *http.Client, baseURL, auth str
 // kind=openai endpoints have no /v1/ilm/backends — the call is skipped
 // entirely (no request fired) and the config-list fallback applies directly,
 // which is the same place a failed fetch already lands.
+// isDirectEndpointKind reports whether kind is a direct provider endpoint
+// (openai or google) that does not expose /v1/ilm/backends or proxy routing.
+func isDirectEndpointKind(kind string) bool {
+	return kind == config.EndpointKindOpenAI || kind == config.EndpointKindGoogle
+}
+
 func FetchBackendListWithFallback(ctx context.Context, httpc *http.Client, cfg config.Config, out io.Writer) []BackendInfo {
-	if cfg.ActiveEndpoint().Kind == config.EndpointKindOpenAI {
+	if isDirectEndpointKind(cfg.ActiveEndpoint().Kind) {
 		if len(cfg.ExternalBackends) == 0 {
 			return nil
 		}
@@ -194,12 +200,17 @@ type openAIModelListJSON struct {
 // any failure — a bare server without the route just yields no completion.
 func FetchModelListForEndpoint(ctx context.Context, httpc *http.Client, cfg config.Config) []string {
 	ep := cfg.ActiveEndpoint()
-	if ep.Kind == config.EndpointKindOpenAI {
+	switch ep.Kind {
+	case config.EndpointKindOpenAI:
 		names, _ := fetchOpenAIModelList(ctx, httpc, ep.BaseURL, cfg.AuthHeader())
 		return names
+	case config.EndpointKindGoogle:
+		names, _ := fetchGoogleModelList(ctx, httpc, ep.BaseURL, cfg.AuthHeader())
+		return names
+	default:
+		names, _ := FetchModelList(ctx, httpc, cfg.BaseURL, cfg.AuthHeader())
+		return names
 	}
-	names, _ := FetchModelList(ctx, httpc, cfg.BaseURL, cfg.AuthHeader())
-	return names
 }
 
 // fetchOpenAIModelList fetches the standard /v1/models list. Same tolerance

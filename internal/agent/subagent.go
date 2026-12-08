@@ -988,7 +988,7 @@ func (v *subagentEndpointView) applyModelOverride(model string) {
 		return
 	}
 	v.model = model
-	if v.kind == config.EndpointKindOpenAI {
+	if v.kind == config.EndpointKindOpenAI || v.kind == config.EndpointKindGoogle {
 		v.configuredModel = model
 	}
 }
@@ -1172,7 +1172,7 @@ func (a *App) resolvedSubagentDisplayModel() string {
 // there is no proxy-side routing concept to select within it.
 // SelectedBackend is stateMu-protected; Cfg.SubagentBackend is immutable.
 func (a *App) resolveSubagentBackendForEndpoint(epKind string) string {
-	if epKind == config.EndpointKindOpenAI {
+	if epKind == config.EndpointKindOpenAI || epKind == config.EndpointKindGoogle {
 		return ""
 	}
 	a.stateMu.RLock()
@@ -1442,7 +1442,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 	// must not carry over a routing value that means nothing to the child's
 	// actual target.
 	backend := resolvedBackend
-	if !inherited && view.kind == config.EndpointKindOpenAI {
+	if !inherited && (view.kind == config.EndpointKindOpenAI || view.kind == config.EndpointKindGoogle) {
 		backend = ""
 	}
 

@@ -196,12 +196,18 @@ type Message struct {
 	// (marshalWireMessages builds wireMessage field by field and never
 	// includes Turn).
 	Turn int `json:"wakil_turn,omitempty"`
+
+	// ThoughtSignature carries Gemini's thoughtSignature on text-only turns.
+	// Persisted in session JSON; never emitted on OpenAI/ilm-proxy wire bodies.
+	ThoughtSignature string `json:"wakil_thought_signature,omitempty"`
 }
 
 type ToolCall struct {
-	ID       string       `json:"id"`
-	Type     string       `json:"type"`
-	Function FunctionCall `json:"function"`
+	ID               string       `json:"id"`
+	Type             string       `json:"type"`
+	Function         FunctionCall `json:"function"`
+	ThoughtSignature string       `json:"wakil_thought_signature,omitempty"`
+	SyntheticID      bool         `json:"wakil_synthetic_id,omitempty"`
 }
 
 type FunctionCall struct {
@@ -230,10 +236,16 @@ type ToolFunction struct {
 //
 // When cacheControl is off, marshalWireMessages produces JSON byte-identical
 // to json.Marshal of []Message — the golden no-op guarantee.
+type wireToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+
 type wireMessage struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
-	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCalls  []wireToolCall  `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
 	Name       string          `json:"name,omitempty"`
 }
@@ -269,9 +281,16 @@ type cacheControlDirective struct {
 func marshalWireMessages(messages []Message, marked map[int]bool) ([]wireMessage, error) {
 	out := make([]wireMessage, len(messages))
 	for i, m := range messages {
+		var wtc []wireToolCall
+		if len(m.ToolCalls) > 0 {
+			wtc = make([]wireToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				wtc[j] = wireToolCall{ID: tc.ID, Type: tc.Type, Function: tc.Function}
+			}
+		}
 		wm := wireMessage{
 			Role:       m.Role,
-			ToolCalls:  m.ToolCalls,
+			ToolCalls:  wtc,
 			ToolCallID: m.ToolCallID,
 			Name:       m.Name,
 		}
@@ -497,13 +516,30 @@ type GroundingEntry struct {
 	Score float64 // 0 if absent
 }
 
-// Endpoint kinds understood by the client. Mirrors config.EndpointKind* —
-// duplicated here (two string constants) rather than importing config, which
-// would invert the package dependency.
+// Endpoint kinds understood by the client. Mirrors config.EndpointKind*.
 const (
 	KindOpenAI   = "openai"
 	KindIlmProxy = "ilm-proxy"
+	KindGoogle   = "google"
 )
+
+// GoogleModelID strips at most one leading "models/" prefix.
+func GoogleModelID(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
+}
+
+// GoogleAPIKey extracts the raw key for x-goog-api-key from "Bearer <key>" or
+// a bare key; unsupported auth schemes or whitespace fail closed.
+func GoogleAPIKey(authHeader string) (string, error) {
+	if authHeader == "" {
+		return "", nil
+	}
+	raw := strings.TrimPrefix(authHeader, "Bearer ")
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
+		return "", fmt.Errorf("google auth_header must be a bare API key or \"Bearer <key>\"")
+	}
+	return raw, nil
+}
 
 const (
 	defaultAppReferer    = "https://wakiil.pro"
@@ -1191,6 +1227,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// RecordInferenceCost no-ops on zero usage, preventing double-recording
 	//.
 	c.SetUsage(UsageStat{})
+	if c.Kind == KindGoogle {
+		return c.streamGoogle(ctx, messages, tools, sink, reasoningSink)
+	}
 	// proxyShape gates every ilm-proxy-specific request element. Kind ""
 	// means an old construction site that predates endpoint kinds — treat as
 	// the proxy so existing behavior is untouched.
@@ -1991,7 +2030,7 @@ func calibrationKey(baseURL, kind, model, backend string) string {
 // in use.
 func (c *Client) calibrationKeyFor() string {
 	model := c.Model
-	if c.Kind == KindOpenAI && c.ConfiguredModel != "" {
+	if (c.Kind == KindOpenAI || c.Kind == KindGoogle) && c.ConfiguredModel != "" {
 		model = c.ConfiguredModel
 	}
 	return calibrationKey(c.BaseURL, c.Kind, model, c.Backend)
