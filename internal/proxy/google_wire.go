@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 
@@ -41,10 +42,11 @@ type GoogleBlob struct {
 }
 
 // GoogleFunctionCall is a model-emitted tool call.
+// Args omits omitempty so zero-argument tool calls always serialize "args": {}.
 type GoogleFunctionCall struct {
 	ID   string         `json:"id,omitempty"`
 	Name string         `json:"name"`
-	Args map[string]any `json:"args,omitempty"`
+	Args map[string]any `json:"args"`
 }
 
 // GoogleFunctionResponse is a user-supplied tool result.
@@ -212,16 +214,8 @@ func BuildGoogleThinkingConfig(model string, r *ReasoningConfig) *GoogleThinking
 			level = "HIGH"
 		case "":
 			if r.MaxTokens > 0 {
-				switch {
-				case r.MaxTokens <= 1024:
-					level = "MINIMAL"
-				case r.MaxTokens <= 2048:
-					level = "LOW"
-				case r.MaxTokens <= 6144:
-					level = "MEDIUM"
-				default:
-					level = "HIGH"
-				}
+				b := r.MaxTokens
+				return &GoogleThinkingConfig{IncludeThoughts: !r.Exclude, ThinkingBudget: &b}
 			}
 		}
 		include := !r.Exclude && effort != "none" && effort != "off"
@@ -235,6 +229,9 @@ func BuildGoogleThinkingConfig(model string, r *ReasoningConfig) *GoogleThinking
 	}
 
 	if effort == "none" || effort == "off" {
+		if strings.Contains(strings.ToLower(GoogleModelID(model)), "2.5-pro") {
+			return nil
+		}
 		zero := 0
 		return &GoogleThinkingConfig{ThinkingBudget: &zero}
 	}
@@ -291,13 +288,11 @@ func BuildGoogleRequest(
 				parts = append(parts, GooglePart{Text: *m.Content})
 			}
 			for _, img := range m.Images {
-				mime, b64 := splitImageDataURL(img)
-				if b64 != "" {
-					parts = append(parts, GooglePart{InlineData: &GoogleBlob{MimeType: mime, Data: b64}})
+				mime, b64, err := splitImageDataURL(img)
+				if err != nil {
+					return GoogleRequest{}, err
 				}
-			}
-			if len(parts) == 0 {
-				parts = append(parts, GooglePart{Text: ""})
+				parts = append(parts, GooglePart{InlineData: &GoogleBlob{MimeType: mime, Data: b64}})
 			}
 			appendRole("user", parts)
 		case "assistant":
@@ -309,21 +304,25 @@ func BuildGoogleRequest(
 				}
 				parts = append(parts, GooglePart{Text: *m.Content, ThoughtSignature: sig})
 			}
-			for _, tc := range m.ToolCalls {
+			carryMsgSig := m.ThoughtSignature != "" && (m.Content == nil || *m.Content == "") && len(m.ToolCalls) > 0 && m.ToolCalls[0].ThoughtSignature == ""
+			for i, tc := range m.ToolCalls {
 				callNameByID[tc.ID] = tc.Function.Name
 				if tc.SyntheticID {
 					syntheticByID[tc.ID] = true
 				}
 				args := map[string]any{}
 				if s := strings.TrimSpace(tc.Function.Arguments); s != "" {
-					_ = json.Unmarshal([]byte(s), &args)
-					if args == nil {
-						args = map[string]any{}
+					if err := json.Unmarshal([]byte(s), &args); err != nil || args == nil {
+						return GoogleRequest{}, fmt.Errorf("google request: invalid JSON object arguments for tool %q: %w", tc.Function.Name, err)
 					}
 				}
 				fcID := tc.ID
 				if tc.SyntheticID {
 					fcID = ""
+				}
+				sig := tc.ThoughtSignature
+				if i == 0 && carryMsgSig {
+					sig = m.ThoughtSignature
 				}
 				parts = append(parts, GooglePart{
 					FunctionCall: &GoogleFunctionCall{
@@ -331,7 +330,7 @@ func BuildGoogleRequest(
 						Name: tc.Function.Name,
 						Args: args,
 					},
-					ThoughtSignature: tc.ThoughtSignature,
+					ThoughtSignature: sig,
 				})
 			}
 			appendRole("model", parts)
@@ -341,7 +340,7 @@ func BuildGoogleRequest(
 				fnName = callNameByID[m.ToolCallID]
 			}
 			if fnName == "" {
-				fnName = "tool"
+				return GoogleRequest{}, fmt.Errorf("google request: unresolved function name for tool_call_id %q", m.ToolCallID)
 			}
 			frID := m.ToolCallID
 			if syntheticByID[m.ToolCallID] {
@@ -407,8 +406,8 @@ func BuildGoogleRequest(
 		maxOut = *maxTokens
 	}
 	tc := BuildGoogleThinkingConfig(model, reasoning)
-	if tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 && maxTokens != nil && *maxTokens <= *tc.ThinkingBudget {
-		maxOut = *maxTokens + *tc.ThinkingBudget
+	if tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 && maxOut <= *tc.ThinkingBudget {
+		maxOut += *tc.ThinkingBudget
 	}
 	req.GenerationConfig = &GoogleGenerationConfig{
 		Temperature:     temp,
@@ -420,18 +419,20 @@ func BuildGoogleRequest(
 	return req, nil
 }
 
-func splitImageDataURL(img ImagePart) (mime, b64 string) {
-	mime = img.MIME
-	s := img.DataURL
+func splitImageDataURL(img ImagePart) (mime, b64 string, err error) {
+	mime = strings.TrimSpace(img.MIME)
+	s := strings.TrimSpace(img.DataURL)
 	if strings.HasPrefix(s, "data:") {
 		if rest := s[len("data:"):]; rest != "" {
 			if idx := strings.Index(rest, ";base64,"); idx >= 0 {
-				if m := rest[:idx]; m != "" {
+				if m := strings.TrimSpace(rest[:idx]); m != "" {
 					mime = m
 				}
-				return mime, rest[idx+len(";base64,"):]
+				if b64 = strings.TrimSpace(rest[idx+len(";base64,"):]); mime != "" && b64 != "" {
+					return mime, b64, nil
+				}
 			}
 		}
 	}
-	return mime, ""
+	return "", "", fmt.Errorf("google request: malformed image data URL")
 }

@@ -229,7 +229,11 @@ func notifyMemberEvent(ccfg PanelCallConfig, ev PanelMemberEvent) {
 // only transport since the direct Anthropic path was removed).
 func ParseModelPrefix(s string) (provider, model string) {
 	if i := strings.IndexByte(s, ':'); i >= 0 {
-		return s[:i], s[i+1:]
+		p := s[:i]
+		if p == "gemini" {
+			p = "google"
+		}
+		return p, s[i+1:]
 	}
 	return "openrouter", s
 }

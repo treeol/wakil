@@ -3266,6 +3266,13 @@ func (c Config) ResolveGoogleCredential() (GoogleCredential, error) {
 			res.AuthHeader = "Bearer " + v
 			return res, nil
 		}
+		if envName == "GEMINI_API_KEY" {
+			if v := strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")); v != "" {
+				res.EnvVar = "GOOGLE_API_KEY"
+				res.AuthHeader = "Bearer " + v
+				return res, nil
+			}
+		}
 	}
 	return res, fmt.Errorf("google API key not set (%s)", envName)
 }

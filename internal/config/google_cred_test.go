@@ -555,4 +555,17 @@ func TestGoogleCredentialSourceLabel(t *testing.T) {
 			t.Errorf("SourceLabel leaked secret: %q", cred.SourceLabel())
 		}
 	})
+
+	t.Run("GEMINI_API_KEY default falls back to GOOGLE_API_KEY", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GOOGLE_API_KEY", "AIzaFallbackKey")
+		cfg := Config{GoogleAPIKeyEnv: "GEMINI_API_KEY"}
+		cred, err := cfg.ResolveGoogleCredential()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cred.AuthHeader != "Bearer AIzaFallbackKey" || cred.EnvVar != "GOOGLE_API_KEY" {
+			t.Fatalf("got AuthHeader=%q EnvVar=%q", cred.AuthHeader, cred.EnvVar)
+		}
+	})
 }

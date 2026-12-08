@@ -100,7 +100,10 @@ func testCallForKind(ctx context.Context, client *proxy.Client, kind, baseURL, m
 }
 
 func testCallGoogle(ctx context.Context, transport *proxy.Client, baseURL, model, authHeader string) (bool, string) {
-	key := strings.TrimPrefix(authHeader, "Bearer ")
+	key, err := proxy.GoogleAPIKey(authHeader)
+	if err != nil {
+		return false, err.Error()
+	}
 	c := &proxy.Client{
 		BaseURL:           strings.TrimRight(baseURL, "/"),
 		Kind:              proxy.KindGoogle,
@@ -112,7 +115,7 @@ func testCallGoogle(ctx context.Context, transport *proxy.Client, baseURL, model
 		Region:            transport.Region,
 		TrustedLocalHosts: transport.TrustedLocalHosts,
 	}
-	maxTok := 512
+	maxTok := 2048
 	c.MaxTokens = &maxTok
 	prompt := "Call the ping tool now. Do not answer in text."
 	tools := []proxy.Tool{{

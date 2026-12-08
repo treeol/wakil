@@ -178,4 +178,17 @@ func TestMashuraNotOfferedReason(t *testing.T) {
 	if got := mashuraNotOfferedReason(legacy, ""); !strings.Contains(got, "oracle_enabled is false") {
 		t.Errorf("legacy off: reason = %q", got)
 	}
+	// Provider-aware gating: Google-only panel needs Google key, not OpenRouter key.
+	t.Setenv("WAKIL_TEST_GOOGLE_KEY", "")
+	gCfg := config.DefaultConfig()
+	gCfg.OpenRouterAPIKeyEnv = "WAKIL_TEST_OR_KEY"
+	gCfg.GoogleAPIKeyEnv = "WAKIL_TEST_GOOGLE_KEY"
+	gCfg.Mashura = &config.MashuraConfig{Level: "medium", Members: []string{"google:gemini-2.5-pro"}}
+	if mashuraOffered(gCfg, "") {
+		t.Error("google-only panel must NOT be offered with only OpenRouter key")
+	}
+	t.Setenv("WAKIL_TEST_GOOGLE_KEY", "AIzaKey")
+	if !mashuraOffered(gCfg, "") {
+		t.Error("google-only panel should be offered when Google key is set")
+	}
 }

@@ -130,6 +130,22 @@ func TestRunPanelGoogleServerToolsSkippedNote(t *testing.T) {
 	}
 }
 
+func TestParseModelPrefixGeminiAliasAndNoLeak(t *testing.T) {
+	if prov, model := ParseModelPrefix("gemini:gemini-2.5-pro"); prov != "google" || model != "gemini-2.5-pro" {
+		t.Fatalf("ParseModelPrefix = (%q, %q)", prov, model)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("Google API key leaked to non-Google Transport BaseURL")
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _ = callGoogle(ctx, "gemini-2.5-pro", "AIzaSecret", "q", "b", "", PanelCallConfig{
+		Transport: &proxy.Client{BaseURL: srv.URL, Kind: proxy.KindOpenAI, HTTP: srv.Client()},
+		MaxTokens: 1024,
+	})
+}
+
 func TestResolveContextLengthGoogle(t *testing.T) {
 	if got := ResolveContextLength(context.Background(), "gemini-2.5-pro"); got != 1_048_576 {
 		t.Fatalf("ResolveContextLength(gemini-2.5-pro) = %d, want 1048576", got)

@@ -111,3 +111,21 @@ func (a *App) resolvePanelKeys(panel config.MashuraPanelConfig) (map[string]stri
 	}
 	return keys, nil
 }
+
+func hasCredsForMembers(cfg config.Config, members []string) bool {
+	if len(members) == 0 {
+		_, orErr := cfg.ResolveOpenRouterCredential()
+		_, gErr := cfg.ResolveGoogleCredential()
+		return orErr == nil || gErr == nil
+	}
+	for _, host := range panelProviders(members) {
+		if host == mashuraGoogleEgressHost {
+			if _, err := cfg.ResolveGoogleCredential(); err != nil {
+				return false
+			}
+		} else if _, err := cfg.ResolveOpenRouterCredential(); err != nil {
+			return false
+		}
+	}
+	return true
+}

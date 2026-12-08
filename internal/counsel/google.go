@@ -3,22 +3,12 @@ package counsel
 import (
 	"context"
 	"errors"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/proxy"
 )
-
-func isOpenRouterURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return false
-	}
-	h := strings.ToLower(u.Hostname())
-	return h == "openrouter.ai" || strings.HasSuffix(h, ".openrouter.ai")
-}
 
 // callGoogle sends a Mashūra consultation directly to Google AI Studio's native
 // Gemini API (:streamGenerateContent?alt=sse) through proxy.Client.
@@ -27,7 +17,7 @@ func callGoogle(ctx context.Context, model, apiKey, question, briefing, appendix
 
 	baseURL := strings.TrimRight(ccfg.GoogleBaseURL, "/")
 	if baseURL == "" {
-		if ccfg.Transport != nil && ccfg.Transport.BaseURL != "" && !isOpenRouterURL(ccfg.Transport.BaseURL) {
+		if ccfg.Transport != nil && ccfg.Transport.Kind == proxy.KindGoogle && ccfg.Transport.BaseURL != "" {
 			baseURL = strings.TrimRight(ccfg.Transport.BaseURL, "/")
 		} else {
 			baseURL = config.DefaultGoogleBaseURL
@@ -46,7 +36,10 @@ func callGoogle(ctx context.Context, model, apiKey, question, briefing, appendix
 	client.AuthHeader = apiKey
 	client.Reasoning = nil
 	if ccfg.Reasoning != nil && !ccfg.Reasoning.IsZero() {
-		client.Reasoning = &proxy.ReasoningConfig{Effort: ccfg.Reasoning.Effort, MaxTokens: ccfg.Reasoning.MaxTokens}
+		client.Reasoning = &proxy.ReasoningConfig{
+			Effort:    ccfg.Reasoning.Effort,
+			MaxTokens: ccfg.Reasoning.MaxTokens,
+		}
 	}
 	client.StreamIdleTimeout = counselStreamIdleTimeout
 	if ccfg.MaxTokens > 0 {
@@ -81,7 +74,7 @@ func callGoogle(ctx context.Context, model, apiKey, question, briefing, appendix
 		ServedModel:      u.ServedModel,
 	}
 	if err != nil {
-		if errors.Is(err, proxy.ErrTokenLimitPartial) {
+		if errors.Is(err, proxy.ErrTokenLimitPartial) || errors.Is(err, proxy.ErrTokenLimitEmpty) {
 			usage.FinishReason = "length"
 			return "", usage, &IncompleteReplyError{Length: true, Msg: "google: response truncated at max_tokens; raise max_tokens to avoid truncation"}
 		}

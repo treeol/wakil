@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -242,11 +243,12 @@ func (s *session) run(ctx context.Context) error {
 		p.EndpointName = "google"
 		p.EndpointKind = config.EndpointKindGoogle
 		if s.o.BaseURL != "" {
-			base, err := normalizeBaseURL(s.o.BaseURL)
-			if err != nil {
-				return err
+			raw := strings.TrimSpace(s.o.BaseURL)
+			u, err := url.Parse(raw)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("base URL %q must be http(s)://host[:port][/path]", raw)
 			}
-			p.BaseURL = base
+			p.BaseURL = strings.TrimRight(raw, "/")
 		} else {
 			p.BaseURL = e.GoogleBase
 		}
@@ -472,8 +474,8 @@ func (s *session) modelAndTest(ctx context.Context, provider string, p *plan, au
 			// keeps the wire bytes identical to the old direct POST.
 			transport = &proxy.Client{HTTP: e.HTTP}
 		}
-		if provider == ProviderGoogle {
-			s.printf("note: OpenRouter ZDR and region pins do not apply to Google AI Studio endpoints.\n")
+		if provider == ProviderGoogle && (strings.EqualFold(transport.ZDR, "on") || (transport.Region != "" && !strings.EqualFold(transport.Region, "off"))) {
+			s.printf("warning: active data policy (zdr=%s, region=%s) refuses non-OpenRouter hosts including Google AI Studio; disable zdr/region to use this endpoint.\n", transport.ZDR, transport.Region)
 		}
 		ok, msg := testCallForKind(ctx, transport, p.EndpointKind, p.BaseURL, model, authHeader)
 		if ok {

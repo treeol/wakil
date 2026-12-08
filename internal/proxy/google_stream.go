@@ -16,6 +16,8 @@ import (
 	"github.com/treeol/wakil/internal/diag"
 )
 
+var googleSynthSeq atomic.Uint64
+
 // streamGoogle executes one native Gemini :streamGenerateContent?alt=sse call
 // and assembles the assistant Message with full parity to Client.Stream.
 func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []Tool, sink Sink, reasoningSink Sink) (Message, error) {
@@ -107,10 +109,11 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		c.retryAfterMu.Unlock()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		msg := ParseGoogleErrorBody(body)
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body)}
 		if isFatalStatus(resp.StatusCode) {
-			return Message{}, fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendFatal, resp.Status, msg)
+			return Message{}, fmt.Errorf("%w: %w: %w: %s", ErrPreStreamStatus, ErrBackendFatal, statusErr, msg)
 		}
-		return Message{}, fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendStream, resp.Status, msg)
+		return Message{}, fmt.Errorf("%w: %w: %w: %s", ErrPreStreamStatus, ErrBackendStream, statusErr, msg)
 	}
 
 	c.SetGrounding(false, 0, nil)
@@ -216,7 +219,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 				synthetic := false
 				if id == "" {
 					synthetic = true
-					id = fmt.Sprintf("call_google_%d", len(toolCalls))
+					id = fmt.Sprintf("call_google_%d", googleSynthSeq.Add(1))
 				}
 				toolCalls = append(toolCalls, ToolCall{
 					ID:               id,
@@ -284,17 +287,24 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		return Message{}, wrapStreamErr(fmt.Errorf("Google SSE stream ended without finishReason — response truncated after ~%d bytes", bytesRead))
 	}
 
+	if usageSeen {
+		usage.Exact = true
+	} else {
+		usage = UsageStat{InputTok: ApproxTokens(len(raw)), OutputTok: ApproxTokens(content.Len() + reasoningChars), ServedModel: usage.ServedModel}
+	}
+	c.setUsageForRequest(usage, false)
+	c.learnCalibration(usage, len(raw), messages, trimmedRequest)
+
 	switch finishReason {
+	case "STOP":
 	case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
 		detail := finishReason
 		if finishMessage != "" {
 			detail += ": " + finishMessage
 		}
-		return Message{}, wrapStreamErr(fmt.Errorf("Google stream finished with %s", detail))
+		return Message{}, fmt.Errorf("%w: Google stream finished with %s", ErrBackendFatal, detail)
 	case "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII":
-		if content.Len() == 0 && len(toolCalls) == 0 {
-			return Message{}, fmt.Errorf("%w: Google response blocked (%s)", ErrBackendFatal, finishReason)
-		}
+		return Message{}, fmt.Errorf("%w: Google response blocked (%s)", ErrBackendFatal, finishReason)
 	case "MAX_TOKENS":
 		if content.Len() == 0 && len(toolCalls) == 0 {
 			hint := "increase max_tokens for this endpoint in config.json (endpoints.<name>.max_tokens)"
@@ -304,18 +314,13 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 			return Message{}, fmt.Errorf("%w: model hit token limit (finishReason=MAX_TOKENS) — %s; /model only changes the model name, not the token budget",
 				ErrTokenLimitEmpty, hint)
 		}
-	}
-
-	if usageSeen {
-		usage.Exact = true
-	} else {
-		usage = UsageStat{
-			InputTok:  ApproxTokens(len(raw)),
-			OutputTok: ApproxTokens(content.Len() + reasoningChars),
+	default:
+		detail := finishReason
+		if finishMessage != "" {
+			detail += ": " + finishMessage
 		}
+		return Message{}, fmt.Errorf("%w: Google stream finished with unexpected finishReason %s", ErrBackendFatal, detail)
 	}
-	c.setUsageForRequest(usage, false)
-	c.learnCalibration(usage, len(raw), messages, trimmedRequest)
 
 	msg := Message{
 		Role:             "assistant",

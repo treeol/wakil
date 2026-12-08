@@ -22,14 +22,18 @@ func TestBuildGoogleThinkingConfig(t *testing.T) {
 	if tc25Off == nil || tc25Off.ThinkingBudget == nil || *tc25Off.ThinkingBudget != 0 || tc25Off.IncludeThoughts {
 		t.Fatalf("gemini-2.5 off = %+v", tc25Off)
 	}
-	// Gemini 3+ uses thinkingLevel only, never thinkingBudget.
+	tc25ProOff := BuildGoogleThinkingConfig("gemini-2.5-pro", &ReasoningConfig{Effort: "none"})
+	if tc25ProOff != nil {
+		t.Fatalf("gemini-2.5-pro off = %+v, want nil (no thinkingBudget:0)", tc25ProOff)
+	}
+	// Gemini 3+ uses thinkingLevel for effort, and thinkingBudget when explicit numeric budget is set (never both).
 	tc3 := BuildGoogleThinkingConfig("gemini-3.0-pro", &ReasoningConfig{Effort: "high"})
 	if tc3 == nil || tc3.ThinkingLevel != "HIGH" || tc3.ThinkingBudget != nil || !tc3.IncludeThoughts {
 		t.Fatalf("gemini-3 high = %+v", tc3)
 	}
 	tc3Budget := BuildGoogleThinkingConfig("models/gemini-3.5-flash", &ReasoningConfig{MaxTokens: 2048})
-	if tc3Budget == nil || tc3Budget.ThinkingLevel != "LOW" || tc3Budget.ThinkingBudget != nil {
-		t.Fatalf("gemini-3 budget->level = %+v", tc3Budget)
+	if tc3Budget == nil || tc3Budget.ThinkingBudget == nil || *tc3Budget.ThinkingBudget != 2048 || tc3Budget.ThinkingLevel != "" {
+		t.Fatalf("gemini-3 explicit budget = %+v", tc3Budget)
 	}
 }
 
@@ -245,8 +249,42 @@ func TestStreamGoogle_ErrorAndTruncationCases(t *testing.T) {
 		defer srv.Close()
 		c := &Client{BaseURL: srv.URL, Kind: KindGoogle, ConfiguredModel: "gemini-2.5-pro", HTTP: srv.Client()}
 		_, err := c.Stream(context.Background(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
-		if !errors.Is(err, ErrBackendStream) || !errors.Is(err, ErrPreStreamStatus) || c.RetryAfter().Seconds() != 7 {
-			t.Fatalf("err=%v retryAfter=%v", err, c.RetryAfter())
+		var hs *HTTPStatusError
+		if !errors.Is(err, ErrBackendStream) || !errors.Is(err, ErrPreStreamStatus) || !errors.As(err, &hs) || hs.StatusCode != 429 || c.RetryAfter().Seconds() != 7 {
+			t.Fatalf("err=%v hs=%+v retryAfter=%v", err, hs, c.RetryAfter())
 		}
 	})
+
+	t.Run("partial_safety_fails_closed_and_records_usage", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":5}}\n\n")
+		}))
+		defer srv.Close()
+		c := &Client{BaseURL: srv.URL, Kind: KindGoogle, ConfiguredModel: "gemini-2.5-pro", HTTP: srv.Client()}
+		_, err := c.Stream(context.Background(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
+		if !errors.Is(err, ErrBackendFatal) || c.LastUsage().InputTok != 40 {
+			t.Fatalf("err=%v usage=%+v", err, c.LastUsage())
+		}
+	})
+}
+
+func TestBuildGoogleRequest_StrictValidationAndZeroArgs(t *testing.T) {
+	if _, err := BuildGoogleRequest("gemini-2.5-pro", []Message{{Role: "user", Images: []ImagePart{{DataURL: "not-a-data-url"}}}}, nil, nil, nil, nil, nil, nil); err == nil {
+		t.Error("malformed image data URL must fail")
+	}
+	if _, err := BuildGoogleRequest("gemini-2.5-pro", []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Function: FunctionCall{Name: "f", Arguments: "{bad"}}}}}, nil, nil, nil, nil, nil, nil); err == nil {
+		t.Error("invalid tool call JSON must fail")
+	}
+	if _, err := BuildGoogleRequest("gemini-2.5-pro", []Message{{Role: "tool", ToolCallID: "unknown", Content: strPtr("ok")}}, nil, nil, nil, nil, nil, nil); err == nil {
+		t.Error("unresolved tool name must fail")
+	}
+	req, err := BuildGoogleRequest("gemini-2.5-pro", []Message{{Role: "user", Content: strPtr("")}, {Role: "assistant", ThoughtSignature: "ts", ToolCalls: []ToolCall{{ID: "1", Function: FunctionCall{Name: "ping", Arguments: "{}"}}}}}, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("valid zero-arg request failed: %v", err)
+	}
+	b, _ := json.Marshal(req)
+	if !strings.Contains(string(b), `"args":{}`) || !strings.Contains(string(b), `"thoughtSignature":"ts"`) || strings.Contains(string(b), `{}`+",") {
+		t.Fatalf("unexpected marshaled request: %s", string(b))
+	}
 }
