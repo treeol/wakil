@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.29] - 2026-12-08
+
+Core stability and audit fix pass.
+
+### Fixed
+
+- **Detached `hisn` execution (`cwd`, signing env, probe/resume, owner tokens).** Detached starts now forward the executor's working directory (including worktree roots) and enforced `GIT_CONFIG_*` signing env via `StartDetachedSpec`, failing closed if signing env cannot be enforced. Session-ID mismatch probes wrap `sandbox.ErrDetachedLost` and terminate immediately as `lost` instead of retrying up to 24h (note: pre-upgrade detached execs from a mismatched session now report `lost` immediately on probe); `readDetachedTail` surfaces `DetachedStatus` errors and uses reaper exit codes instead of reporting exit `0`; `ResumeDetached` reattaches on transient status errors instead of marking live jobs permanently `lost`; `runDetachedShellWithDeadline` guards non-positive deadlines so blocking calls do not arm a zero timer; `hisn` owner-record token helpers guard against short/empty tokens (`len < 16`).
+- **Proxy SSE streaming & counsel billing.** Added a timer generation guard to `idleReader` so stale idle callbacks cannot close a live SSE stream after fresh bytes arrive; preserved partial `Usage` on `Client.exec` errors so Mashūra/oracle records billed partial-stream tokens; reset stale `CacheWriteInPrompt` across multi-chunk SSE usage updates; removed a duplicated transport-endpoint block in `internal/counsel/oracle.go`.
+- **Writer rollback & background writer admission/recovery.** `restoreGitTreeSnapshot` now accumulates errors with `errors.Join` instead of aborting before restoring modified/deleted files and `.git/index`/`HEAD`; `restoreFSWorkspaceSnapshot` enumerates without snapshot file/byte caps, unlinks symlink replacements before restoring regular files, and preserves mode-restore errors; background writer admission uses a stop `epoch` to reject jobs racing `stopParallelWriters()`; host-backed executors clear stale recovery locks once the staging journal is removed, and journal cleanup failures surface without discarding the applied diff.
+- **Turn loop, Mashūra watchdog & concurrency.** Second `ErrTokenLimitPartial` cuts now strip `prev` ratings before clearing tool calls and record billed inference cost; explicit-`0` Mashūra watchdogs now slide forward on panel chunks (bounded by the 30m total cap, with initial delay clamped and cancel preventing late-chunk rearm); `armSubagentWatchdog` locks `op.mu` with generation guards; remaining unlocked `BackendList` reads in `internal/agent` now use `BackendListLocked()`.
+- **Reader safety guards & role consent UX.** `read_with_reader` now enforces the reader circuit breaker, session budget exhaustion check, and output-digest spill-marker/secret screening; `roleConsentOK` prompts once (not twice) when a role uses a named non-main endpoint with an explicit external backend.
+- **Verification scripts.** `scripts/host_verify.sh` checks checkout, `TMPDIR`, and `XDG_RUNTIME_DIR` path lengths up front against Linux's 107-byte Unix socket limit; `scripts/capture_hisn_detached_shapes.sh` fails fast with captured `hisn` stderr/stdout when session or detached exec startup fails.
+
+### Documentation
+
+- Added canonical release runbook in `docs/releasing.md` (linked from `docs/README.md`, `AGENTS.md`, and `README.md`), documented short checkout/`TMPDIR` requirements in `CONTRIBUTING.md`, updated `README.md` to match current reader/writer, `/auto`, and Mashūra level behavior, and updated resolved items in `docs/backlog.md`.
+
+## [0.8.28] - 2026-12-07
+
 ### Fixed
 
 - Background writers can run on supported hisn workspaces with masked paths. Live masked content is excluded from private copies, and proposals that touch masked paths are rejected without applying any changes. Unsupported mask configurations are refused before queueing.
