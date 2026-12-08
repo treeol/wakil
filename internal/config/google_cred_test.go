@@ -142,8 +142,8 @@ func TestGoogleLoadConfig(t *testing.T) {
 	})
 
 	t.Run("google_api_key_env defaults to GEMINI_API_KEY", func(t *testing.T) {
-		if got := DefaultConfig().GoogleAPIKeyEnv; got != "GEMINI_API_KEY" {
-			t.Errorf("DefaultConfig().GoogleAPIKeyEnv = %q, want GEMINI_API_KEY", got)
+		if got := DefaultConfig().EffectiveGoogleAPIKeyEnv(); got != "GEMINI_API_KEY" {
+			t.Errorf("DefaultConfig().EffectiveGoogleAPIKeyEnv() = %q, want GEMINI_API_KEY", got)
 		}
 		clearIlmEnv(t)
 		p := writeCfg(t, `{
@@ -154,8 +154,8 @@ func TestGoogleLoadConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LoadConfig: %v", err)
 		}
-		if cfg.GoogleAPIKeyEnv != "GEMINI_API_KEY" {
-			t.Errorf("GoogleAPIKeyEnv = %q, want GEMINI_API_KEY", cfg.GoogleAPIKeyEnv)
+		if got := cfg.EffectiveGoogleAPIKeyEnv(); got != "GEMINI_API_KEY" {
+			t.Errorf("EffectiveGoogleAPIKeyEnv() = %q, want GEMINI_API_KEY", got)
 		}
 	})
 

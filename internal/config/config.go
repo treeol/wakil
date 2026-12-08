@@ -1777,7 +1777,6 @@ func DefaultConfig() Config {
 		OracleMaxTokens:            4096,
 		OracleAPIKeyEnv:            "ANTHROPIC_API_KEY",
 		OpenRouterAPIKeyEnv:        "OPENROUTER_API_KEY",
-		GoogleAPIKeyEnv:            "GEMINI_API_KEY",
 		// 0 = unset: the idle+total semantics (120s idle, 30min total)
 		// apply, per the documented default — set an explicit 0 in the file
 		// to preserve a truly zero cap, per OracleTimeoutExplicitZero.
@@ -3182,6 +3181,16 @@ func (c GoogleCredential) SourceLabel() string {
 	return string(c.Source)
 }
 
+// EffectiveGoogleAPIKeyEnv returns the env var name used for Google AI Studio
+// credentials, defaulting to "GEMINI_API_KEY" when unset (keeps DefaultConfig
+// unchanged).
+func (c Config) EffectiveGoogleAPIKeyEnv() string {
+	if s := strings.TrimSpace(c.GoogleAPIKeyEnv); s != "" {
+		return s
+	}
+	return "GEMINI_API_KEY"
+}
+
 // ResolveGoogleCredential is the single credential resolver for Google AI
 // Studio requests. Order:
 //  1. Active endpoint, if its kind is "google". Uses AuthHeaderFor directly
@@ -3255,7 +3264,7 @@ func (c Config) ResolveGoogleCredential() (GoogleCredential, error) {
 		}, fmt.Errorf("no credential on endpoint %s", strings.Join(noCred, ", "))
 	}
 
-	envName := c.GoogleAPIKeyEnv
+	envName := c.EffectiveGoogleAPIKeyEnv()
 	res := GoogleCredential{
 		BaseURL: DefaultGoogleBaseURL,
 		Source:  OpenRouterSourceEnvironment,
