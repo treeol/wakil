@@ -9,12 +9,17 @@ package proxy
 // passthrough, and the default-chat-client nil path.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -367,4 +372,255 @@ func TestParseChatChunkNestedCacheWriteTokens(t *testing.T) {
 	if res.Usage.CacheWriteInPrompt {
 		t.Errorf("CacheWriteInPrompt = true, want false (top-level wins; usage: %+v)", res.Usage)
 	}
+}
+
+// feederReader is a controllable io.ReadCloser whose reads are fed by the
+// test: data arrives only when a chunk is sent on feed, and a read past the
+// last fed chunk blocks until Close. That lets the idle-reader race test
+// hold a read in flight while timers fire around it, without depending on
+// network timing.
+type feederReader struct {
+	feed   chan []byte
+	closed chan struct{}
+	once   sync.Once
+	closes atomic.Int32
+
+	mu   sync.Mutex
+	pend []byte
+}
+
+func newFeederReader() *feederReader {
+	return &feederReader{
+		feed:   make(chan []byte, 1),
+		closed: make(chan struct{}),
+	}
+}
+
+func (f *feederReader) Read(p []byte) (int, error) {
+	for {
+		f.mu.Lock()
+		if len(f.pend) > 0 {
+			n := copy(p, f.pend)
+			f.pend = f.pend[n:]
+			f.mu.Unlock()
+			return n, nil
+		}
+		f.mu.Unlock()
+		select {
+		case chunk := <-f.feed:
+			f.mu.Lock()
+			f.pend = append(f.pend, chunk...)
+			f.mu.Unlock()
+		case <-f.closed:
+			return 0, io.ErrClosedPipe
+		}
+	}
+}
+
+func (f *feederReader) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	f.closes.Add(1)
+	return nil
+}
+
+func (f *feederReader) closeCount() int32 { return f.closes.Load() }
+
+// TestIdleReaderStaleTimerDoesNotCloseAfterReset stress-tests the timer
+// generation guard: an idleReader whose timer fires concurrently with
+// resetTimer must not close the underlying reader while data keeps arriving,
+// and a genuine stall (no reads past the timeout) must still close src and
+// surface idleTimeoutErr.
+func TestIdleReaderStaleTimerDoesNotCloseAfterReset(t *testing.T) {
+	t.Run("keeps feeding past stale timer fires", func(t *testing.T) {
+		src := newFeederReader()
+		r := newIdleReader(src, 2*time.Millisecond)
+
+		var wg sync.WaitGroup
+		// A concurrent resetTimer churner so resetTimer races the AfterFunc
+		// callbacks as hard as possible under -race.
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r.resetTimer()
+				}
+			}
+		}()
+
+		// Keep data arriving for well past several timeouts. With the
+		// generation guard a stale timer can never close src; without it
+		// the first stale fire kills the feed.
+		deadline := time.Now().Add(60 * time.Millisecond)
+		buf := make([]byte, 16)
+		for time.Now().Before(deadline) {
+			select {
+			case src.feed <- []byte("x"):
+			default:
+			}
+			n, err := r.Read(buf)
+			if err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("Read during steady feed: n=%d err=%v (stale timer closed src?)", n, err)
+			}
+			if n <= 0 {
+				close(stop)
+				wg.Wait()
+				t.Fatal("Read during steady feed returned no bytes")
+			}
+			if got := src.closeCount(); got != 0 {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("underlying reader closed %d times while data kept arriving", got)
+			}
+		}
+		close(stop)
+		wg.Wait()
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if got := src.closeCount(); got != 1 {
+			t.Fatalf("underlying closes after Close = %d, want 1", got)
+		}
+	})
+
+	// A genuine stall: no reads at all past the timeout, so the live timer
+	// must fire, close src, and turn the next read error into
+	// idleTimeoutErr.
+	t.Run("genuine stall still times out", func(t *testing.T) {
+		src := newFeederReader()
+		r := newIdleReader(src, 20*time.Millisecond)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Read(make([]byte, 16))
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("Read on a stalled idleReader returned no error")
+			}
+			var stall *idleTimeoutErr
+			if !errors.As(err, &stall) {
+				t.Fatalf("Read err = %T %v, want *idleTimeoutErr", err, err)
+			}
+			if !errors.Is(err, ErrBackendStream) {
+				t.Errorf("idleTimeoutErr must unwrap to ErrBackendStream, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled Read did not return after the idle timeout")
+		}
+		r.Close()
+	})
+}
+
+// TestExecPreservesPartialUsageOnStreamError verifies that a stream which
+// dies after a usage chunk still hands the billed tokens, provider cost and
+// sent body back to the caller alongside the error.
+func TestExecPreservesPartialUsageOnStreamError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Content chunk, then usage + cost, then a truncated stream: the
+		// connection closes without [DONE].
+		fmt.Fprintf(w, "data: %s\n\n", mustPolicyChunk(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "partial"}, "finish_reason": "stop"}}}))
+		fmt.Fprintf(w, "data: %s\n\n", mustPolicyChunk(map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 42, "completion_tokens": 7, "cost": 0.0123}}))
+	}))
+	defer srv.Close()
+
+	body := []byte(`{"model":"m","stream":true}`)
+	c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	res, err := c.Exec(context.Background(), ChatRequest{BaseURL: srv.URL, Model: "m", Body: body})
+	if err == nil {
+		t.Fatal("Exec on a truncated stream returned no error")
+	}
+	if res.Usage.InputTok != 42 || res.Usage.OutputTok != 7 {
+		t.Errorf("partial usage = %+v, want InputTok 42 / OutputTok 7", res.Usage)
+	}
+	if res.Usage.ProviderCostUSD != 0.0123 || !res.Usage.HasProviderCost {
+		t.Errorf("partial cost = %v/%v, want 0.0123/true", res.Usage.ProviderCostUSD, res.Usage.HasProviderCost)
+	}
+	if res.Content != "partial" {
+		t.Errorf("partial content = %q, want %q", res.Content, "partial")
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("partial StatusCode = %d, want 200", res.StatusCode)
+	}
+	if !bytes.Equal(res.SentBody, body) {
+		t.Errorf("partial SentBody = %q, want %q", res.SentBody, body)
+	}
+}
+
+// TestSSEUsageResetsCacheWriteInPrompt verifies that a later usage chunk
+// reporting the top-level cache_creation_input_tokens does not inherit a
+// stale CacheWriteInPrompt=true left by an earlier chunk that only carried
+// the nested prompt_tokens_details.cache_write_tokens shape, on both the
+// Exec and Stream SSE paths.
+func TestSSEUsageResetsCacheWriteInPrompt(t *testing.T) {
+	usageChunk1 := mustPolicyChunk(map[string]any{
+		"choices": []any{},
+		"usage": map[string]any{
+			"prompt_tokens": 1000, "completion_tokens": 10,
+			"prompt_tokens_details": map[string]any{"cache_write_tokens": 100},
+		},
+	})
+	usageChunk2 := mustPolicyChunk(map[string]any{
+		"choices": []any{},
+		"usage": map[string]any{
+			"prompt_tokens": 1000, "completion_tokens": 10,
+			"cache_creation_input_tokens": 200,
+		},
+	})
+
+	newSSEServer := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, "data: %s\n\n", mustPolicyChunk(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "ok"}, "finish_reason": "stop"}}}))
+			fmt.Fprintf(w, "data: %s\n\n", usageChunk1)
+			fmt.Fprintf(w, "data: %s\n\n", usageChunk2)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+	}
+
+	t.Run("Exec", func(t *testing.T) {
+		srv := newSSEServer()
+		defer srv.Close()
+
+		c := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+		res, err := c.Exec(context.Background(), ChatRequest{BaseURL: srv.URL, Model: "m", Body: []byte(`{"model":"m"}`)})
+		if err != nil {
+			t.Fatalf("Exec: %v", err)
+		}
+		if res.Usage.CacheWriteTok != 200 {
+			t.Errorf("CacheWriteTok = %d, want 200 (usage: %+v)", res.Usage.CacheWriteTok, res.Usage)
+		}
+		if res.Usage.CacheWriteInPrompt {
+			t.Errorf("CacheWriteInPrompt = true, want false (stale flag from earlier chunk; usage: %+v)", res.Usage)
+		}
+	})
+
+	t.Run("Stream", func(t *testing.T) {
+		srv := newSSEServer()
+		defer srv.Close()
+
+		c := &Client{BaseURL: srv.URL, Kind: KindOpenAI, ConfiguredModel: "m", Model: "m", HTTP: http.DefaultClient}
+		if _, err := c.Stream(t.Context(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		u := c.LastUsage()
+		if u.CacheWriteTok != 200 {
+			t.Errorf("CacheWriteTok = %d, want 200 (usage: %+v)", u.CacheWriteTok, u)
+		}
+		if u.CacheWriteInPrompt {
+			t.Errorf("CacheWriteInPrompt = true, want false (stale flag from earlier chunk; usage: %+v)", u)
+		}
+	})
 }

@@ -230,7 +230,11 @@ type asyncOp struct {
 	// populates synthetic subagent results, marks subagentEffectsCommitted,
 	// commits cost, and calls publishAsyncOp to release the slot and wake the
 	// waiter.
-	watchdog *time.Timer
+	// watchdog is the timeout timer armed at registration.
+	watchdog              *time.Timer
+	watchdogIdle          time.Duration // >0 for sliding idle watchdog (Mashūra explicit-0)
+	watchdogTotalDeadline time.Time     // absolute hard cap for sliding watchdog
+	watchdogGen           uint64        // invalidates stale callbacks after reset
 
 	done chan struct{} // closed exactly once at terminal completion
 
@@ -526,8 +530,15 @@ func (a *App) armSubagentWatchdog(op *asyncOp, timeout time.Duration) {
 	if timeout <= 0 {
 		return
 	}
+	op.mu.Lock()
+	op.watchdogGen++
+	myGen := op.watchdogGen
 	op.watchdog = time.AfterFunc(timeout+a.watchdogGracePeriod(), func() {
 		op.mu.Lock()
+		if op.watchdogGen != myGen {
+			op.mu.Unlock()
+			return
+		}
 		if op.terminal && op.published {
 			// Worker already terminalized AND published — nothing to do.
 			// Checking published too covers the liveness gap where the worker
@@ -600,6 +611,7 @@ func (a *App) armSubagentWatchdog(op *asyncOp, timeout time.Duration) {
 		// Release the slot + publish to inbox (wakes WaitForAsyncCompletion).
 		a.publishAsyncOp(op)
 	})
+	op.mu.Unlock()
 }
 
 // cancelWatchdog safely stops the watchdog timer. Called by the worker
@@ -608,6 +620,8 @@ func (a *App) cancelWatchdog(op *asyncOp) {
 	op.mu.Lock()
 	w := op.watchdog
 	op.watchdog = nil
+	op.watchdogIdle = 0
+	op.watchdogGen++
 	op.mu.Unlock()
 	if w != nil {
 		w.Stop()
@@ -631,11 +645,42 @@ func (a *App) armMashuraWatchdog(op *asyncOp, timeout time.Duration) {
 	if timeout <= 0 {
 		return
 	}
+	grace := a.watchdogGracePeriod()
 	// Assign the timer under op.mu so cancelWatchdog (which also locks op.mu)
 	// can never race an in-progress arm — a data race if both ran unlocked.
 	op.mu.Lock()
-	op.watchdog = time.AfterFunc(timeout+a.watchdogGracePeriod(), func() {
+	delay := timeout + grace
+	reportTimeout := timeout
+	if a.mashuraTimeoutExplicitZero() {
+		totalCap := a.mashuraTimeout() + grace
+		if delay > totalCap {
+			delay = totalCap
+			reportTimeout = a.mashuraTimeout()
+		}
+		op.watchdogIdle = delay
+		op.watchdogTotalDeadline = time.Now().Add(totalCap)
+	}
+	a.scheduleMashuraWatchdogLocked(op, reportTimeout, delay)
+	op.mu.Unlock()
+}
+
+// scheduleMashuraWatchdogLocked (re)arms the Mashūra watchdog timer.
+// Caller must hold op.mu. reportTimeout is the timeout reported in the error
+// message; delay is how long until the timer fires. Any previously armed timer
+// is stopped and its callback invalidated via watchdogGen so stale callbacks
+// after a reset/cancel are no-ops.
+func (a *App) scheduleMashuraWatchdogLocked(op *asyncOp, reportTimeout, delay time.Duration) {
+	if op.watchdog != nil {
+		op.watchdog.Stop()
+	}
+	op.watchdogGen++
+	myGen := op.watchdogGen
+	op.watchdog = time.AfterFunc(delay, func() {
 		op.mu.Lock()
+		if op.watchdogGen != myGen {
+			op.mu.Unlock()
+			return
+		}
 		if op.terminal && op.published {
 			// Worker already terminalized AND published — nothing to do. Checking
 			// published too covers the liveness gap where the worker set terminal
@@ -653,14 +698,37 @@ func (a *App) armMashuraWatchdog(op *asyncOp, timeout time.Duration) {
 		}
 		op.terminal = true
 		op.finishedAt = time.Now()
-		op.err = fmt.Errorf("Mashūra panel call timed out after %s", timeout)
+		op.err = fmt.Errorf("Mashūra panel call timed out after %s", reportTimeout)
 		op.result = "Mashūra panel call timed out: the provider did not return within the configured timeout."
 		op.mu.Unlock()
 		// Single registry publication → emits exactly one AsyncJobDoneMsg (uiJob
 		// branch) and releases the slot + wakes any waiter.
 		a.publishAsyncOp(op)
 	})
-	op.mu.Unlock()
+}
+
+// touchMashuraWatchdog slides the idle deadline forward on forward progress
+// (a panel chunk). The delay is clipped to the absolute total deadline so
+// repeated touches cannot extend past it.
+func (a *App) touchMashuraWatchdog(op *asyncOp) {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.terminal || op.watchdogIdle <= 0 {
+		return
+	}
+	d := op.watchdogIdle
+	reportTimeout := a.mashuraIdleTimeout()
+	if !op.watchdogTotalDeadline.IsZero() {
+		rem := time.Until(op.watchdogTotalDeadline)
+		if rem <= 0 {
+			return // let the pending total-cap timer fire
+		}
+		if rem < d {
+			d = rem
+			reportTimeout = a.mashuraTimeout()
+		}
+	}
+	a.scheduleMashuraWatchdogLocked(op, reportTimeout, d)
 }
 
 // bgShellTimeout returns the effective background-shell async-op watchdog

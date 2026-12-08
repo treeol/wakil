@@ -6,13 +6,17 @@ package agent
 //   - session gone → lost with the command, once, never silently
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
+	"github.com/treeol/wakil/internal/sandbox"
 )
 
 func TestResumeDetached_ReattachesRunning(t *testing.T) {
@@ -220,6 +224,98 @@ func TestResumeDetached_StartingRecordReportedLostWithNote(t *testing.T) {
 		t.Fatalf("starting record = %+v, want lost", rec)
 	}
 	// The exec-id is empty: the status call fails (no such exec) → lost.
+}
+
+func TestResumeDetached_TransientErrorReattachesNotLost(t *testing.T) {
+	app, f := newDetachedApp(t)
+	f.execs["ex-busy"] = &fakeExecState{ID: "ex-busy", Incarnation: "1", Running: true, StatusErr: errors.New("hisn: E_BUSY: busy")}
+	app.bgMu.Lock()
+	app.detachedRecs = map[string]*DetachedExecRecord{
+		"bg-busy": {ID: "bg-busy", ExecID: "ex-busy", Incarnation: "1", Generation: 1,
+			Command: "sleep 100", Label: "busy", StartedAt: time.Now().Add(-time.Minute),
+			Cursor: 100, State: "running"},
+	}
+	app.bgMu.Unlock()
+	app.Session = &Session{ChatID: "chat-busy", Conv: []proxy.Message{{Role: "user", Content: strPtr("hi")}}}
+	app.Conv = []proxy.Message{{Role: "user", Content: strPtr("hi")}}
+
+	app.ResumeDetached()
+
+	if rec := app.detachedRecord("bg-busy"); rec == nil || rec.State != "running" {
+		t.Fatalf("record = %+v, want running (transient error must reattach, not lost)", rec)
+	}
+	app.bgMu.RLock()
+	first := app.bgProcs["bg-busy"]
+	app.bgMu.RUnlock()
+	if first == nil {
+		t.Fatal("reattached exec missing from bgProcs")
+	}
+	for _, m := range app.Conv {
+		if m.Role == "tool" && m.Content != nil && strings.Contains(*m.Content, "is lost") {
+			t.Fatalf("transient error reported lost: %s", *m.Content)
+		}
+	}
+	// A second ResumeDetached must not overwrite the live entry or spawn a
+	// duplicate reaper.
+	app.ResumeDetached()
+	app.bgMu.RLock()
+	second := app.bgProcs["bg-busy"]
+	app.bgMu.RUnlock()
+	if second != first {
+		t.Fatal("second ResumeDetached overwrote bgProcs entry")
+	}
+	if rec := app.detachedRecord("bg-busy"); rec == nil || rec.State != "running" {
+		t.Fatalf("record after second resume = %+v, want running", rec)
+	}
+}
+
+func TestDetachedProbeStatus_SessionMismatchIsTerminal(t *testing.T) {
+	app, f := newDetachedApp(t)
+	f.sessionID = "sess-current"
+	rec := &DetachedExecRecord{ID: "bg-x", ExecID: "ex-x", Incarnation: "1", SessionID: "sess-other", State: "running"}
+	de, ok := app.Exec.(exec.DetachedExecer)
+	if !ok {
+		t.Fatal("app Exec does not offer DetachedExecer")
+	}
+	_, _, err := app.detachedProbeStatus(context.Background(), de, rec)
+	if err == nil {
+		t.Fatal("want session-mismatch error, got nil")
+	}
+	if !errors.Is(err, sandbox.ErrDetachedLost) {
+		t.Errorf("err = %v, want it to wrap sandbox.ErrDetachedLost", err)
+	}
+	if !isTerminalProbeReason(err) {
+		t.Errorf("isTerminalProbeReason(%v) = false, want true", err)
+	}
+}
+
+func TestReadDetachedTail_UsesReaperOutcomeAndSurfacesErrors(t *testing.T) {
+	// (a) reaper-known non-zero exit wins even when DetachedStatus errors.
+	app, f := newDetachedApp(t)
+	f.execs["ex-1"] = &fakeExecState{ID: "ex-1", Incarnation: "1", Running: false, ExitCode: 9, Output: "out-a\n", StatusErr: errors.New("hisn: E_BUSY")}
+	e := &bgEntry{id: "bg1", detachedExec: &DetachedExecRecord{ID: "bg1", ExecID: "ex-1", Incarnation: "1"}, detachedExitCode: 7, detachedExitKnown: true}
+	out, code, err := app.readDetachedTail(e)
+	if err != nil || code != 7 || out != "out-a" {
+		t.Errorf("(a) = (%q, %d, %v), want (out-a, 7, nil)", out, code, err)
+	}
+	// (b) detachedErr is surfaced, not exit 0.
+	app2, f2 := newDetachedApp(t)
+	f2.execs["ex-1"] = &fakeExecState{ID: "ex-1", Incarnation: "1", Running: false, ExitCode: 0, Output: "out-b\n"}
+	sentinel := errors.New("reaper lost")
+	e2 := &bgEntry{id: "bg1", detachedExec: &DetachedExecRecord{ID: "bg1", ExecID: "ex-1", Incarnation: "1"}, detachedErr: sentinel}
+	out, code, err = app2.readDetachedTail(e2)
+	if !errors.Is(err, sentinel) || code != 0 || out != "out-b" {
+		t.Errorf("(b) = (%q, %d, %v), want (out-b, 0, sentinel)", out, code, err)
+	}
+	// (c) unknown exit + DetachedStatus error surfaces the error.
+	app3, f3 := newDetachedApp(t)
+	statusErr := errors.New("hisn: E_BUSY")
+	f3.execs["ex-1"] = &fakeExecState{ID: "ex-1", Incarnation: "1", Running: false, Output: "out-c\n", StatusErr: statusErr}
+	e3 := &bgEntry{id: "bg1", detachedExec: &DetachedExecRecord{ID: "bg1", ExecID: "ex-1", Incarnation: "1"}}
+	out, code, err = app3.readDetachedTail(e3)
+	if !errors.Is(err, statusErr) || code != 0 || out != "out-c" {
+		t.Errorf("(c) = (%q, %d, %v), want (out-c, 0, statusErr)", out, code, err)
+	}
 }
 
 func TestDetachedRecordRoundTripJSON(t *testing.T) {

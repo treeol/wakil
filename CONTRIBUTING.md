@@ -47,7 +47,12 @@ passes; otherwise it logs why and exits clean.
 ### Release host verification
 
 On the release testbed (`192.168.1.213`), use a fresh checkout of the exact
-pushed head under `/home/valon/wakil/`. Verify the pinned hisn binary against
+pushed head under `/home/valon/wakil/`. Use a short checkout path (e.g. `/home/valon/wakil/hv1`)
+and a short `TMPDIR` under it (e.g. `/home/valon/wakil/hv1/t`): Unix socket paths under
+the testbed runtime and temp dirs must stay under 107 bytes, or tests that bind sockets
+fail with `bind: invalid argument` (seen with `TestPrepareKVRDirNeverUnlinksALiveServer`;
+long checkout paths made the sockets 111 and 109 bytes under Linux's 107-byte limit).
+Verify the pinned hisn binary against
 its SHA-256 before using it. Set `WAKIL_HISN_BIN` to that binary, make `hisn`
 on `PATH` resolve to the same binary, and set `HOME`, `TMPDIR`,
 `XDG_RUNTIME_DIR`, and `XDG_STATE_HOME` to isolated directories under the

@@ -922,7 +922,7 @@ func (r *externalActionsRecorder) snapshot() []ExternalAction {
 // goroutine spawns — never from inside one. Workers receive an immutable
 // snapshot of the consent state instead (see dispatchSubagent).
 func (a *App) ensureSubagentConsent(resolvedBackend string) bool {
-	if resolvedBackend == "" || !IsExternalBackend(a.BackendList, a.Cfg, resolvedBackend) {
+	if resolvedBackend == "" || !IsExternalBackend(a.BackendListLocked(), a.Cfg, resolvedBackend) {
 		return true
 	}
 	if a.hasBackendConsent(resolvedBackend) {
@@ -1656,7 +1656,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 			pinUserMessage: true, // pin the task instruction so it survives compaction
 		},
 		SelectedBackend:    backend,
-		BackendList:        a.BackendList,
+		BackendList:        a.BackendListLocked(),
 		consentedBackends:  consentSnapshot,
 		CtxLimit:           a.resolveChildCtxLimit(ctx, view, backend, ctxLimitInherited),
 		ReasoningEffort:    parentReasoningEffort,    // inherit /thinking — applied to Client.Reasoning by child's prepareTurn

@@ -9,18 +9,19 @@ cited plan.
 
 - hisn: enforce masks inside private workspaces. Wakil currently excludes live masked content from the private copy and rejects changes to masked paths; the private hisn profile does not hide writer-created entries at those names.
 - hisn: masks bypassable when the workspace lies under a default host bind. Audit aliases in the main-session mount policy: hisn v0.6.7 applies masks after the workspace and toolchain mounts, at the declared destination, so a default bind does not itself defeat a same-path mask. Verify that a separate mount alias cannot expose the same bytes. Main-session policy is unchanged; no main-session bypass was demonstrated here.
+- host_verify: check checkout and TMPDIR path length up front and fail with a clear message. **RESOLVED in v0.8.29** — `hv_path_length_check` in `scripts/host_verify_hisn.sh` runs as step `1b` (`path-length`) in `scripts/host_verify.sh` and fails early with a clear diagnostic naming the offending path and Linux's 107-byte `sockaddr_un` limit.
 
 ## 0.8.26 Block 4 verdicts
 
 - **ROCm image hipcc/hipconfig + PATH — NOT PROVEN, REVERTED in Mashūra review (v0.8.26).** The Dockerfile.rocm hipcc COPY block shipped unproven (docker daemon down here) and was reverted to v0.8.25 state. Still needs one build on a host with the daemon up, then `docker run --rm <image> ls /opt/rocm/core-10.2/bin` to list hipcc/hipconfig. The ABI-scan must cover clang-20 too, and the closure needs a compile proof, not just `test -x`.
-- Detached negative-deadline robustness (v0.8.26): `runDetachedShellWithDeadline` creates `time.NewTimer(deadline)` with no positive guard; `EffectiveShellTimeoutSec()` returning 0 for a negative config value would mean a zero timer firing immediately. Unreachable today (callers gate on `> 0`), but a defensive guard is worth adding when Block 5 is next touched.
+- Detached negative-deadline robustness (v0.8.26): **RESOLVED in v0.8.29** — `runDetachedShellWithDeadline` guards `deadline > 0` before arming `time.NewTimer` (leaving `timerCh` nil when non-positive), pinned by `TestRunDetachedShellWithDeadline_NonPositiveDeadlineBlocksUntilDone`.
 - Docker TMPDIR persistence (v0.8.26): **RESOLVED in v0.8.27** — Docker sessions now get a per-session TMPDIR subdirectory under `~/.wakil/sandbox-home/tmp/<sessionID>`, removed when the session ends normally. The parent directory `~/.wakil/sandbox-home/tmp` still exists (it is the parent for per-session subdirs). A crashed/killed Wakil process may leave orphaned subdirectories; they are not auto-swept at startup. Stable repo-map files under the toolcache root accumulate one per outline state (small, bounded by repo changes; sweep policy is a separate decision).
 - Notices in other text — NOT REPRODUCED (v0.8.26). The async-results notice and the Mashūra panel cost line both go through the session-note path on their own line; pinned by `TestScreenAsyncNoticeOnOwnLine` (`internal/tui/async_notice_screen_test.go`) and `TestScreenCostLineWhileToolOutputExpanded` (`internal/tui/async_notice_screen_0811_test.go`), both passing.
 - Same mid-turn collapse line repeated — NOT REPRODUCED (v0.8.26). `emitCollapseNotice` (`internal/agent/collapse.go`) is called once per collapse (three emit sites, one per collapse); no emitter duplicates. The live duplication needs a live session to reproduce and was not seen in code.
 - Lost Enter at startup — NOT REPRODUCED (v0.8.26). No code evidence found in the textarea/focus path.
 - /auto Mashūra prompt bug — NOT REPRODUCED (v0.8.26). Documented behavior: Mashūra calls are NOT suspended under /auto (`SuspendAuto`, `internal/agent/commands.go`) — opting into /auto covers counsel calls the same way headless --auto does; the ⚡ auto note announces the panel before the call. No contradiction found.
 - Copying text out over SSH — CAUSE FOUND (v0.8.26). Mouse cell-motion reporting is on (`cmd/wakil/main.go`: `tea.WithMouseCellMotion`), so the app captures the mouse and the terminal cannot select on its own. Fix: `alt+t` toggles terminal-selection mode (`nativeSel`, `tea.DisableMouse` in `tui_copy.go`) so the terminal's native click-drag selection works; OSC 52 also works (`clipboardMode` config: auto/native/osc52).
-- Capture script fail-fast: `scripts/capture_hisn_detached_shapes.sh` dies with a Python JSONDecodeError at line 75 when the session never started (local sandbox attempt, all captures exit 125); it should check session-start exit/stdout first and fail with the hisn error text. Script-only improvement, not built in v0.8.26 (the .213 capture path works).
+- Capture script fail-fast: **RESOLVED in v0.8.29** — `scripts/capture_hisn_detached_shapes.sh` checks `session-start`, `exec-start`, and `exec-start-2` exit codes/output and prints captured `hisn` stderr/stdout before exiting 1 instead of crashing with Python `JSONDecodeError`.
 
 ## 0.8.26
 
@@ -38,7 +39,15 @@ cited plan.
 - Deferred — Block 7: measure the fixed base context per request and identify potential reductions. `docs/plans/roles-followups.md:129`.
 - Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub; Wakil has no commit path outside hisn; workaround not possible, cause still open. `docs/plans/roles-followups.md:132`.
 
-- Security (present in released versions): named subagent endpoints and named context-prune raters still use `AuthHeaderFor`, which can send the global `api_key` to a different host when the endpoint lacks its own credential (`internal/agent/subagent.go:1122`, `internal/agent/prune.go:2530`, `internal/config/config.go:2936`). Resolve these separately. Mashūra's non-active OpenRouter endpoints already use endpoint-only credentials; only an active OpenRouter endpoint can use the main fallback (`ResolveOpenRouterCredential`).
+- Security (present in released versions): **RESOLVED in v0.8.26** — named subagent endpoints and named context-prune raters now use `EndpointCredentialHeader(ep)` for non-main endpoints (keeping `AuthHeaderFor` only for the live main target, pinned by `internal/agent/credb2_test.go`).
+
+## 0.8.29 follow-ups (non-blocking from release review)
+
+- Reader digest spill-marker heuristic (`internal/agent/reader.go`, `internal/agent/read_with_reader.go`): `strings.Contains(digest, " at: ") && strings.Contains(digest, "[")` is intentionally fail-safe but can false-positive on normal code summaries containing `" at: "` and brackets; consider anchoring more specifically to the spill-marker shape.
+- Non-git rollback (`internal/agent/writer.go`): `listFSWorkspacePaths` enumerates `-type f -o -type l` so newly created *empty* directories with no files inside remain after rollback; `restoreFSWorkspaceSnapshot` also ignores unlink errors before `WriteFileBytes`.
+- `scripts/host_verify_hisn.sh`: `hv_path_length_check` uses `${#var}` (character count in multibyte locales; fine for ASCII testbed paths, could use `LC_ALL=C` / `wc -c` for strict byte counting).
+- `scripts/capture_hisn_detached_shapes.sh`: validate JSON stdout cleanly if `hisn exec --detach` ever exits 0 with non-JSON stdout.
+- `internal/agent/writer_rollback_test.go`: add a failing-cleanup (`RemoveAll` error) test for `applyWriterChanges` alongside the happy-path cleanup test.
 
 ## 0.8.24
 

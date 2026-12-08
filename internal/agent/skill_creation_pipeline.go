@@ -336,7 +336,7 @@ func (a *App) defaultSkillPlan(ctx context.Context, prompt string) (string, erro
 	if cl == nil {
 		return "", errors.New("no model client available")
 	}
-	if a.SelectedBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, a.SelectedBackend) && !a.hasBackendConsent(a.SelectedBackend) {
+	if a.SelectedBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, a.SelectedBackend) && !a.hasBackendConsent(a.SelectedBackend) {
 		return "", fmt.Errorf("external backend %q not consented", a.SelectedBackend)
 	}
 	msg, err := cl.Stream(ctx, []proxy.Message{{Role: "user", Content: StrPtr(prompt)}}, nil, nil, nil)

@@ -323,3 +323,37 @@ func TestChatRequestShape(t *testing.T) {
 		t.Errorf("user message should contain the question, got %+v", req.Messages)
 	}
 }
+
+// TestOrChatPreservesPartialUsageOnStreamError verifies that a stream which
+// dies after a usage chunk still surfaces the billed tokens and provider
+// cost through orChat, alongside the stream error.
+func TestOrChatPreservesPartialUsageOnStreamError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Content chunk, then usage + cost, then the connection closes
+		// without [DONE].
+		fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": "partial"}, "finish_reason": "stop"}}}))
+		fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 42, "completion_tokens": 7, "cost": 0.0123}}))
+	}))
+	defer srv.Close()
+
+	ccfg := PanelCallConfig{MaxTokens: 256, TimeoutSeconds: 5, Transport: transportForTest(srv)}
+	req := orReq{
+		Model: "model",
+		Messages: []orMsg{
+			{Role: "system", Content: oracleSystemPrompt},
+			{Role: "user", Content: "the question?"},
+		},
+	}
+	_, usage, err := orChat(context.Background(), req, "key", "test", ccfg)
+	if err == nil {
+		t.Fatal("orChat on a truncated stream returned no error")
+	}
+	if usage.InputTokens != 42 || usage.OutputTokens != 7 {
+		t.Errorf("partial usage tokens = %d/%d, want 42/7 (usage: %+v)", usage.InputTokens, usage.OutputTokens, usage)
+	}
+	if usage.ProviderCostUSD != 0.0123 || !usage.HasProviderCost {
+		t.Errorf("partial usage cost = %v/%v, want 0.0123/true (usage: %+v)", usage.ProviderCostUSD, usage.HasProviderCost, usage)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,7 @@ type parallelWriterState struct {
 	mutation writerGate // Main managed writes and final compare/apply.
 	checks   writerGate // Check candidates run serially, including their apply.
 	stopping bool
+	epoch    uint64
 	recovery string
 	active   map[string]*parallelWriterJob
 	history  map[string]*parallelWriterRevision
@@ -98,10 +100,31 @@ func (a *App) hasParallelWriters() bool {
 	return len(s.active) != 0 || s.recovery != ""
 }
 
+func (a *App) clearStaleWriterRecovery(rootPath string) {
+	if rootPath == "" {
+		return
+	}
+	s := &a.parallelWriters
+	s.mu.Lock()
+	rec := s.recovery
+	s.mu.Unlock()
+	if rec == "" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(rootPath, rec)); errors.Is(err, fs.ErrNotExist) {
+		s.mu.Lock()
+		if s.recovery == rec {
+			s.recovery = ""
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (a *App) stopParallelWriters() {
 	s := &a.parallelWriters
 	s.mu.Lock()
 	s.stopping = true
+	s.epoch++
 	jobs := make([]*parallelWriterJob, 0, len(s.active))
 	for _, job := range s.active {
 		job.cancel()
@@ -110,6 +133,11 @@ func (a *App) stopParallelWriters() {
 	s.mu.Unlock()
 	for _, job := range jobs {
 		<-job.op.done
+	}
+	if a.Exec != nil {
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
 	}
 	s.mu.Lock()
 	s.history, s.order = nil, nil
@@ -160,6 +188,11 @@ func writerManagedMutation(name, raw string) ([]string, bool) {
 
 // writerMutationConflict is called under the managed mutation gate.
 func (a *App) writerMutationConflict(ctx context.Context, paths []string) string {
+	if a.Exec != nil {
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
+	}
 	s := &a.parallelWriters
 	s.mu.Lock()
 	if s.recovery != "" {
@@ -217,9 +250,15 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	if a.ConfirmBackgroundWriter == nil {
 		return "ERROR: background writers require a noninteractive session approval gate"
 	}
+	if a.Exec != nil {
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
+	}
 	s := &a.parallelWriters
 	job := &parallelWriterJob{model: model, spec: spec, files: slices.Clone(files), checks: slices.Clone(checks), round: 1, maxRounds: a.Cfg.EffectiveWriterMaxRounds()}
 	s.mu.Lock()
+	epoch := s.epoch
 	if previous != "" {
 		job.prior = s.history[previous]
 		if job.prior == nil {
@@ -254,6 +293,9 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 	refuse := func() string {
 		if s.stopping || s.recovery != "" {
 			return "ERROR: parallel writer is stopping or blocked pending workspace recovery"
+		}
+		if s.epoch != epoch {
+			return "ERROR: parallel writer was reset during admission"
 		}
 		if conflict := s.conflictLocked(job.files); conflict != "" {
 			return "ERROR: " + conflict
@@ -563,16 +605,26 @@ func (a *App) parallelWriterCandidate(ctx context.Context, plan *exec.PrivateWor
 	slices.Sort(outside)
 	outside = slices.Compact(outside)
 	run := &writerRun{round: job.round, maxRounds: job.maxRounds, model: job.model, lastNote: note, lastOutside: outside, lastChecks: checks}
+	if accepted != nil {
+		changed, run.lastDiff = buildParallelWriterDiff(job.files, owned, accepted)
+		run.lastChanged = changed
+	}
 	if err != nil {
-		a.emitWriterActivitySummary(job.op.id, nil, checks)
+		a.emitWriterActivitySummary(job.op.id, changed, checks)
 		detail := a.formatWriterReturn(run, false)
 		if marker := strings.Index(detail, "\nAll checks passed. Review the diff"); marker >= 0 {
 			detail = detail[:marker]
 		}
 		return detail, nil, err
 	}
+	a.emitWriterActivitySummary(job.op.id, changed, checks)
+	return a.formatWriterReturn(run, false), &parallelWriterRevision{files: job.files, checks: job.checks, model: job.model, spec: job.spec, round: job.round, maxRounds: job.maxRounds, accepted: accepted}, nil
+}
+
+func buildParallelWriterDiff(files []string, owned, accepted writerTree) ([]string, string) {
+	var changed []string
 	var diff strings.Builder
-	for _, path := range job.files {
+	for _, path := range files {
 		before, after := owned[path], accepted[path]
 		if !before.sameContents(after) {
 			changed = append(changed, path)
@@ -582,7 +634,5 @@ func (a *App) parallelWriterCandidate(ctx context.Context, plan *exec.PrivateWor
 			diff.WriteString(unifiedDiffBytes(path, before.data, before.info != nil, after.data, after.info != nil))
 		}
 	}
-	run.lastChanged, run.lastDiff = changed, diff.String()
-	a.emitWriterActivitySummary(job.op.id, changed, checks)
-	return a.formatWriterReturn(run, false), &parallelWriterRevision{files: job.files, checks: job.checks, model: job.model, spec: job.spec, round: job.round, maxRounds: job.maxRounds, accepted: accepted}, nil
+	return changed, diff.String()
 }

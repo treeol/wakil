@@ -71,7 +71,13 @@ func (a *App) roleEndpointConsent(role, name, backend string, view subagentEndpo
 		return false
 	}
 	destination := target.Scheme + "://" + target.Host
-	if !a.Confirm("external_backend", fmt.Sprintf("Send %s context to endpoint %s (%s)?", role, name, destination), fmt.Sprintf("The %s role will send context to endpoint %q at %s.", role, name, destination), false) {
+	title := fmt.Sprintf("Send %s context to endpoint %s (%s)?", role, name, destination)
+	detail := fmt.Sprintf("The %s role will send context to endpoint %q at %s.", role, name, destination)
+	if backend != "" {
+		title = fmt.Sprintf("Send %s context to endpoint %s (%s, backend %s)?", role, name, destination, backend)
+		detail = fmt.Sprintf("The %s role will send context to endpoint %q at %s (backend %q).", role, name, destination, backend)
+	}
+	if !a.Confirm("external_backend", title, detail, false) {
 		a.consentMu.Lock()
 		if a.consentedBackends == nil {
 			a.consentedBackends = make(map[string]bool)

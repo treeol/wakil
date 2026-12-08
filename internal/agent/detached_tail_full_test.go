@@ -11,8 +11,10 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/treeol/wakil/internal/exec"
 )
@@ -54,4 +56,24 @@ func TestDetachedShellDonePath_ReturnsFullOutputAbovePreviewCap(t *testing.T) {
 	}
 	// The unused variable guard: the interface only.
 	_ = exec.DetachedShellOutputCap
+}
+
+func TestRunDetachedShellWithDeadline_NonPositiveDeadlineBlocksUntilDone(t *testing.T) {
+	for _, timeoutSec := range []int{0, -5} {
+		t.Run(fmt.Sprintf("timeout_%d", timeoutSec), func(t *testing.T) {
+			app, f := newDetachedApp(t)
+			app.bgProcs = make(map[string]*bgEntry)
+			app.Cfg.ShellTimeoutSec = timeoutSec
+			f.mu.Lock()
+			f.execs["ex-1"] = &fakeExecState{ID: "ex-1", Incarnation: "1", Running: true, Output: "completed inline\n", WaitMode: "cont"}
+			f.mu.Unlock()
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				f.mutate("ex-1", func(st *fakeExecState) { st.Running = false; st.WaitMode = "bind" })
+			}()
+			if res := app.runDetachedShellWithDeadline(context.Background(), app.Exec.(exec.DetachedExecer), "echo ok", "echo ok", true, "bg1", 1); res != "completed inline" {
+				t.Fatalf("timeout=%d: got %q, want %q", timeoutSec, res, "completed inline")
+			}
+		})
+	}
 }

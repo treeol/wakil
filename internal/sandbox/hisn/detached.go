@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -89,13 +90,27 @@ func detachedWaitExit(code int, stderr string, cursor int64, sessionID string) e
 // exit 2; `exec --detach` prints the JSON object by itself). Verified
 // against the 0.6.7 binary's `exec --help` and a dry invocation.
 func (b *Backend) startDetached(ctx context.Context, argv []string) (string, string, error) {
+	return b.startDetachedSpec(ctx, argv, b.opts.HostCwd, nil)
+}
+
+func (b *Backend) startDetachedSpec(ctx context.Context, argv []string, cwd string, env map[string]string) (string, string, error) {
 	sessionID := b.ActiveID()
 	if sessionID == "" {
 		return "", "", sandbox.ErrNoSession
 	}
 	args := []string{"exec", "--session", sessionID, "--detach", "--client", "wakil"}
-	if cwd := b.opts.HostCwd; cwd != "" {
+	if cwd != "" {
 		args = append(args, "--cwd", cwd)
+	}
+	if len(env) > 0 {
+		keys := make([]string, 0, len(env))
+		for k := range env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--env", k+"="+env[k])
+		}
 	}
 	args = append(args, "--")
 	args = append(args, argv...)
@@ -146,10 +161,16 @@ func ambiguousStart(err error, _ string) error {
 var (
 	_ sandbox.DetachedBackend      = (*Backend)(nil)
 	_ sandbox.DetachedOutputWinder = (*Backend)(nil)
+	_ sandbox.DetachedSpecBackend  = (*Backend)(nil)
 )
 
 // StartDetached implements sandbox.DetachedBackend.
 func (b *Backend) StartDetached(ctx context.Context, sessionID string, argv []string) (string, string, error) {
+	return b.StartDetachedSpec(ctx, sessionID, sandbox.ExecSpec{Argv: argv})
+}
+
+// StartDetachedSpec implements sandbox.DetachedSpecBackend.
+func (b *Backend) StartDetachedSpec(ctx context.Context, sessionID string, spec sandbox.ExecSpec) (string, string, error) {
 	// §9 Block 3(c): the interface's sessionID is authoritative. If it does
 	// not match the ambient live session, no CLI call is made, so the error
 	// must be a definite "not started" — never ErrDetachedAmbiguous (hisn
@@ -159,7 +180,21 @@ func (b *Backend) StartDetached(ctx context.Context, sessionID string, argv []st
 	if active := b.ActiveID(); sessionID != "" && active != "" && sessionID != active {
 		return "", "", fmt.Errorf("hisn: detached start refused: session mismatch (want %q, active %q) — nothing was started", sessionID, active)
 	}
-	return b.startDetached(ctx, argv)
+	if len(spec.Argv) == 0 {
+		return "", "", fmt.Errorf("hisn exec --detach: empty argv")
+	}
+	cwd, err := b.resolveExecCwd(spec.Cwd)
+	if err != nil {
+		return "", "", err
+	}
+	if cwd == "" {
+		cwd = b.opts.HostCwd
+	}
+	env, err := b.validateExecEnv(spec.Env)
+	if err != nil {
+		return "", "", err
+	}
+	return b.startDetachedSpec(ctx, spec.Argv, cwd, env)
 }
 
 // DetachedStatus implements sandbox.DetachedBackend.

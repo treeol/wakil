@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/treeol/wakil/internal/proxy"
 	"github.com/treeol/wakil/internal/trace"
 )
 
@@ -184,4 +186,103 @@ func TestStreamLengthCutCallNeverExecutes(t *testing.T) {
 	if len(exe.writeCalls) != 0 {
 		t.Fatalf("cut call was executed: writes %v", exe.writeCalls)
 	}
+}
+
+// Both cuts are billed: each length-cut response carries a usage chunk, and
+// the tracker must hold 100+100 prompt and 50+50 completion tokens after the
+// turn stops. The second cut's kept message also has its tool-call "prev"
+// property removed (stripPrevFromMessage) and its in-content rating tag
+// stripped (appendConv's text channel) — both require pruning on, so the app
+// enables it (newTokenLimitApp defaults prune off, where neither strip runs).
+func TestStreamLengthSecondCutRecordsCostAndStripsPrev(t *testing.T) {
+	usageChunk := `{"usage":{"prompt_tokens":100,"completion_tokens":50}}`
+	srv := sseServer(t,
+		[]string{lengthChunk("first half"), usageChunk, lengthFinish},
+		[]string{
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c9","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"x.go\",\"prev\":\"drop\"}"}}]},"finish_reason":null}]}`,
+			lengthChunk("[[drop]]second half"),
+			usageChunk,
+			lengthFinish,
+		},
+	)
+	defer srv.Close()
+
+	app := newTokenLimitApp(srv.URL)
+	app.Costs = proxy.NewCostTracker()
+	app.Client.Model = "m"
+	app.Cfg.ContextPrune = "on"
+	app.Cfg.ContextPruneAt = 0.70
+	app.Cfg.ContextPruneTarget = 0.55
+	app.Cfg.ContextPruneProtect = 3
+
+	var traceToolCalls []trace.ToolTrace
+	_, _, err := app.streamTurn(context.Background(), "hi", nil, &traceToolCalls)
+	if err == nil {
+		t.Fatal("second cut: want TokenLimitError, got nil")
+	}
+	var tle *TokenLimitError
+	if !errors.As(err, &tle) {
+		t.Fatalf("second cut: want *TokenLimitError, got %T: %v", err, err)
+	}
+
+	// No TotalInputTokens/TotalOutputTokens on CostTracker — sum the rows.
+	_, rows := app.Costs.Snapshot()
+	var inTok, outTok int64
+	for _, r := range rows {
+		inTok += r.InputTok
+		outTok += r.OutputTok
+	}
+	if inTok != 200 || outTok != 100 {
+		t.Fatalf("billed tokens = (%d in, %d out), want (200, 100) — both cuts' usage must be recorded (rows: %+v)", inTok, outTok, rows)
+	}
+
+	// The kept second-cut message must carry neither the "prev" tool-arg
+	// property nor the [[drop]] rating tag. (stripPrevFromMessage only
+	// strips "prev" args; text tags go through appendConv's channel.)
+	found := false
+	for _, m := range app.Conv {
+		if m.Role != "assistant" {
+			continue
+		}
+		if m.Content != nil && strings.Contains(*m.Content, "[[") {
+			t.Errorf("stored second-cut text still carries a rating tag: %q", *m.Content)
+		}
+		for _, tc := range m.ToolCalls {
+			if strings.Contains(tc.Function.Arguments, `"prev"`) {
+				t.Errorf("stored second-cut tool-call args still carry prev: %s", tc.Function.Arguments)
+			}
+		}
+		if m.Content != nil && *m.Content == "second half" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("second partial text missing from Conv")
+	}
+}
+
+// SetBackendList writes BackendList under stateMu while checkEgressConsent
+// and BackendListLocked read it; 50 iterations of concurrent write/read must
+// stay race-free under -race.
+func TestBackendListConcurrentReadWriteRace(t *testing.T) {
+	app := newTestApp("http://unused.invalid", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.SelectedBackend = "ext"
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			app.SetBackendList([]BackendInfo{{Name: "ext", External: false}})
+			app.SetBackendList([]BackendInfo{{Name: "ext", External: true}})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = app.checkEgressConsent()
+			_ = app.BackendListLocked()
+		}
+	}()
+	wg.Wait()
 }

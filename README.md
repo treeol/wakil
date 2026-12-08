@@ -55,7 +55,7 @@ cd your-project && wakil
 - **Ask and edit.** Read files, write and edit code, search the codebase, and run shell commands — the model calls the tools, and Wakil executes them.
 - **Run in the background.** Start long-running jobs with `run_background`, read their output with `read_process_log`, and stop them with `kill_process`.
 - **Delegate with subagents.** `dispatch_subagent` spawns a bounded worker (read-only discovery, file-editing, or tools/MCP-capable) to search the codebase, run a build, or fan out parallel tasks.
-- **Model roles for cost optimization.** Assign a **reader** (condenses large tool results on a cheaper model) and a **writer** (delegates file creation and edits) to their own endpoints. `/model reader <model>` and `/model writer <model>` set them per session, or configure `roles.reader` and `roles.writer` in config.
+- **Model roles for cost optimization.** Assign a **reader** (condenses large tool results on a cheaper model) and a **writer** (delegates larger edits and new files, synchronously or in isolated background hisn sandboxes) to their own endpoints. `/model reader <model>` and `/model writer <model>` set them per session, or configure `roles.reader` and `roles.writer` in config.
 - **Remember across sessions.** Durable memory entries and global skills persist per project and across projects; new sessions start with what earlier ones learned. `/remember` searches prior sessions, `/compact` shrinks the active context, and `/resume` returns to a saved conversation.
 - **Check your project.** `/verify` runs the tests, lint, or build you configured; `wakil doctor` checks the container runtime, config and image.
 - **Use the headless mode.** `wakil run` runs one task without the TUI and exits with a code. `/plan` walks a task through gather, plan, review and implement.
@@ -66,8 +66,8 @@ cd your-project && wakil
 
 Wakil supports two optional model roles that run on cheaper or specialized models:
 
-- **Reader.** Condenses large tool results before they reach the main model. Set `roles.reader.model` in config or `/model reader <model>` in the TUI. The reader runs on the active endpoint or a named endpoint of its own.
-- **Writer.** Delegates all file creation and edits to a writer model; the main model acts as orchestrator. Set `roles.writer.model` in config or `/model writer <model>` in the TUI.
+- **Reader.** Condenses large tool results before they reach the main model, with `read_raw` for exact line-window readback and `read_with_reader` for on-demand questions over files or commands. Set `roles.reader.model` in config or `/model reader <model>` in the TUI. Runs on the active endpoint or a named endpoint of its own.
+- **Writer.** Delegates larger file edits and new files to a writer model (while main stays orchestrator and can still make small direct edits up to `direct_edit_max_lines`, default 20); on supported hisn workspaces it can also run isolated parallel background jobs (`background: true`). Set `roles.writer.model` in config or `/model writer <model>` in the TUI.
 
 Both are off by default — with them unset, Wakil is byte-identical to having no roles configured. Example config:
 
@@ -83,15 +83,15 @@ See [docs/roles-reader.md](docs/roles-reader.md) and [docs/roles-writer.md](docs
 ## How it keeps you safe
 
 - **Sandbox.** By default tools run in hisn (rootless) or Docker — not directly on your host. `--sandbox direct` opts out; the confirmation prompt stays on.
-- **Approvals.** The shell, file-write and background-process tools ask for confirmation before running. `/auto` turns on auto-approval, but destructive commands and counsel calls still gate. Skill and template writes always ask.
-- **Egress consent.** Sending session context or a Mashūra briefing to an external host asks first, once per session — even in `/auto` mode.
+- **Approvals.** The shell, file-write and background-process tools ask for confirmation before running. `/auto` turns on auto-approval (including Mashūra counsel calls, announced before running), while destructive commands, external egress, and skill/template writes still gate.
+- **Egress consent.** Sending session context, role calls, or a Mashūra briefing to an external host asks first, once per session — even in `/auto` mode.
 - **Data policy.** `/zdr` turns on OpenRouter zero-data-retention enforcement; `/region` pins OpenRouter traffic to a regional host. `trusted_local_hosts` treats listed host names as local.
 
 ## Second opinions (Mashūra)
 
 Mashūra sends a review, a debugging question, or a decision to models other than the one you are talking to, so you get a second opinion on the same briefing. The models are configured in the `mashura` block (`level` plus `members`), and the model calls the `mashura__review`, `mashura__debug`, `mashura__decide` and `mashura__check` tools.
 
-- `/mashura off|low|medium|high` changes the level for the current repo: `off` closes the gate, `low` suggests only, `medium` enables auto-counsel when the model struggles, `high` adds debate.
+- `/mashura off|low|medium|high` changes the level for the current repo: `off` closes the gate, `low` offers tools with reasoning off (suggests on struggle), `medium` uses medium reasoning (suggests on struggle), and `high` enables max reasoning, debate, and automatic debug counsel on detected struggles.
 - Cost: each call is billed per-token by the members' rates; caps (`mashura_review_budget_usd`) stop a panel before it spends more than you set.
 
 ## Configuration and docs
@@ -100,7 +100,7 @@ The config file is JSON at `~/.config/wakil/config.json` (`WAKIL_CONFIG` or `--c
 
 ## Project status and versioning
 
-Patch releases are cut from master with `vX.Y.Z` tags; [CHANGELOG.md](CHANGELOG.md) lists what each release changed, and the release page body is the matching section of that file. CI gates are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Patch releases are cut from master with `vX.Y.Z` tags; [CHANGELOG.md](CHANGELOG.md) lists what each release changed, and the release page body is the matching section of that file. CI gates are in [CONTRIBUTING.md](CONTRIBUTING.md), and the release runbook is in [docs/releasing.md](docs/releasing.md).
 
 ## License
 

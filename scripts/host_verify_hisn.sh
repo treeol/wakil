@@ -71,3 +71,23 @@ hv_hisn_floor_check() {
   done
   return "$hv_rc"
 }
+
+# hv_path_length_check <repo_root> <tmpdir> [xdg_runtime_dir]: fail up front when
+# checkout/temp paths would push Unix socket paths past Linux's 107-byte limit
+# (e.g. <tmpdir>/TestPrepareKVRDirNeverUnlinksALiveServer<10d>/001/.wakil/kvr.sock = +71B).
+hv_path_length_check() {
+  hv_repo="$1"; hv_tmp="$2"; hv_rt="${3:-}"; hv_rc=0
+  if [ "${#hv_tmp}" -gt 36 ]; then
+    printf 'TMPDIR %s is %d bytes (max 36; worst-case test socket %d > 107-byte Linux limit); use a short TMPDIR (e.g. /home/valon/wakil/hv1/t)\n' "$hv_tmp" "${#hv_tmp}" "$(( ${#hv_tmp} + 71 ))"
+    hv_rc=1
+  fi
+  if [ "${#hv_repo}" -gt 70 ]; then
+    printf 'checkout %s is %d bytes (max 70; workspace sockets risk Linux 107-byte limit); use a short checkout path (e.g. /home/valon/wakil/hv1)\n' "$hv_repo" "${#hv_repo}"
+    hv_rc=1
+  fi
+  if [ -n "$hv_rt" ] && [ "${#hv_rt}" -gt 60 ]; then
+    printf 'XDG_RUNTIME_DIR %s is %d bytes (max 60; runtime sockets risk Linux 107-byte limit); use a short XDG_RUNTIME_DIR\n' "$hv_rt" "${#hv_rt}"
+    hv_rc=1
+  fi
+  return "$hv_rc"
+}

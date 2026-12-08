@@ -58,7 +58,11 @@ func (a *App) ResumeDetached() {
 		running, exitCode, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
 		cancel()
 		if err != nil {
-			a.reportDetachedLost(rec, err.Error())
+			if isTerminalProbeReason(err) {
+				a.reportDetachedLost(rec, err.Error())
+			} else {
+				a.reattachDetached(de, rec)
+			}
 			continue
 		}
 		if running {
@@ -75,6 +79,10 @@ func (a *App) ResumeDetached() {
 // unchanged (its identity is what re-attach works from).
 func (a *App) reattachDetached(de exec.DetachedExecer, rec *DetachedExecRecord) {
 	a.bgMu.Lock()
+	if a.bgProcs[rec.ID] != nil {
+		a.bgMu.Unlock()
+		return
+	}
 	done := make(chan struct{})
 	entry := &bgEntry{
 		id:           rec.ID,

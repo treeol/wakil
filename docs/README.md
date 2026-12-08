@@ -35,6 +35,7 @@ release history is in [../CHANGELOG.md](../CHANGELOG.md).
 - [../CONTRIBUTING.md](../CONTRIBUTING.md) — build, test, lint, coverage gate, package layout.
 - [../AGENTS.md](../AGENTS.md) — build, test and CI gates for coding agents working in the repo.
 - [follow-ups.md](follow-ups.md) — deferred work that is still open.
+- [releasing.md](releasing.md) — release runbook.
 
 ## Historical
 

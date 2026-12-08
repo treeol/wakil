@@ -115,22 +115,31 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 	a.startDetachedReaper(de, entry, done, startedAt(entry))
 
 	// Wait for completion or the deadline (same shape as the legacy path).
+	// A non-positive deadline means always blocking: do not arm a zero/negative
+	// timer that would immediately auto-background a synchronous shell call.
 	deadline := time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
+	var timerCh <-chan time.Time
+	if deadline > 0 {
+		timer := time.NewTimer(deadline)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
 	select {
 	case <-done:
 		// Finished inside the deadline: read the bounded tail inline.
-		out, exitCode := a.readDetachedTail(entry)
-		if exitCode != 0 {
-			return formatResult(out, fmt.Errorf("exit status %d", exitCode))
-		}
+		out, exitCode, runErr := a.readDetachedTail(entry)
 		a.bgMu.Lock()
 		delete(a.bgProcs, bgID)
 		a.dropFinishedLocked(bgID)
 		a.bgMu.Unlock()
+		if runErr != nil {
+			return formatResult(out, runErr)
+		}
+		if exitCode != 0 {
+			return formatResult(out, fmt.Errorf("exit status %d", exitCode))
+		}
 		return formatResult(out, nil)
-	case <-timer.C:
+	case <-timerCh:
 		// Deadline: leave it registered, arm the push notification
 		// (the reaper publishes exactly once, same as the legacy path).
 		regOp, _ := a.registerAsyncOp("run_shell", Truncate(rawCommand, 60))
@@ -285,7 +294,14 @@ func (a *App) startDetachedReaper(de exec.DetachedExecer, entry *bgEntry, done c
 		}
 		const reaperMaxPoll = 24 * time.Hour
 		exitCode, signName, reqID, err := a.detachedWaitLoop(de, entry, bgCtx, reaperStart, reaperMaxPoll)
-
+		a.bgMu.Lock()
+		if err != nil {
+			entry.detachedErr = err
+		} else {
+			entry.detachedExitCode = exitCode
+			entry.detachedExitKnown = true
+		}
+		a.bgMu.Unlock()
 		close(done)
 		var statusLine, tail string
 		if err != nil {
@@ -592,7 +608,7 @@ func isTerminalProbeReason(err error) bool {
 func (a *App) detachedProbeStatus(ctx context.Context, de exec.DetachedExecer, rec *DetachedExecRecord) (exitCode int, running bool, err error) {
 	if s, ok := de.(interface{ DetachedSessionID() string }); ok {
 		if rec.SessionID != "" && s.DetachedSessionID() != "" && rec.SessionID != s.DetachedSessionID() {
-			return 0, false, fmt.Errorf("exec belongs to session %q, current session is %q", rec.SessionID, s.DetachedSessionID())
+			return 0, false, fmt.Errorf("%w: exec belongs to session %q, current session is %q", sandbox.ErrDetachedLost, rec.SessionID, s.DetachedSessionID())
 		}
 	}
 	running, exitCode, err = de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
@@ -606,17 +622,29 @@ func (a *App) detachedProbeStatus(ctx context.Context, de exec.DetachedExecer, r
 // re-check path). The 8 KB tail preview is a DISPLAY concern only
 // (readDetachedTailPreview for the tab/inbox notice) — returning it
 // here would starve the model (and the reader gate) of the real output.
-func (a *App) readDetachedTail(e *bgEntry) (string, int) {
+func (a *App) readDetachedTail(e *bgEntry) (string, int, error) {
 	_, out := a.readDetachedOutput(e)
-	code := 0
+	a.bgMu.RLock()
+	detachedErr := e.detachedErr
+	exitKnown := e.detachedExitKnown
+	exitCode := e.detachedExitCode
+	a.bgMu.RUnlock()
+	if detachedErr != nil {
+		return out, 0, detachedErr
+	}
+	if exitKnown {
+		return out, exitCode, nil
+	}
 	if e.detachedExec != nil {
 		if d, ok := a.Exec.(exec.DetachedExecer); ok {
-			if _, c, err := d.DetachedStatus(context.Background(), e.detachedExec.ExecID, e.detachedExec.Incarnation); err == nil {
-				code = c
+			if _, c, err := d.DetachedStatus(context.Background(), e.detachedExec.ExecID, e.detachedExec.Incarnation); err != nil {
+				return out, 0, err
+			} else {
+				return out, c, nil
 			}
 		}
 	}
-	return out, code
+	return out, 0, nil
 }
 
 // readDetachedOutput returns the full output window (up to
