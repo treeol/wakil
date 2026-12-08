@@ -288,3 +288,19 @@ func TestBuildGoogleRequest_StrictValidationAndZeroArgs(t *testing.T) {
 		t.Fatalf("unexpected marshaled request: %s", string(b))
 	}
 }
+
+func TestIsGemini3Model_LatestAliasesAndMissingKeyGuard(t *testing.T) {
+	for _, m := range []string{"gemini-4-neon", "gemini-3.8-flash", "gemini-flash-latest", "models/gemini-pro-latest", "gemini-flash-lite-latest"} {
+		if !IsGemini3Model(m) {
+			t.Errorf("IsGemini3Model(%q) = false, want true", m)
+		}
+	}
+	if IsGemini3Model("gemini-2.5-pro") {
+		t.Error("IsGemini3Model(gemini-2.5-pro) = true, want false")
+	}
+	c := &Client{BaseURL: "https://generativelanguage.googleapis.com", Kind: KindGoogle, ConfiguredModel: "gemini-4-neon"}
+	_, err := c.Stream(context.Background(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
+	if !errors.Is(err, ErrPreStreamStatus) || !strings.Contains(err.Error(), "missing Google API key") {
+		t.Fatalf("missing key err = %v, want ErrPreStreamStatus mentioning missing Google API key", err)
+	}
+}

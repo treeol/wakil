@@ -190,7 +190,11 @@ func ParseGoogleErrorBody(body []byte) string {
 // instead of Gemini 2.5 thinkingBudget semantics.
 func IsGemini3Model(model string) bool {
 	id := strings.ToLower(GoogleModelID(model))
-	return strings.HasPrefix(id, "gemini-3") || strings.HasPrefix(id, "gemini-4")
+	return strings.HasPrefix(id, "gemini-3") ||
+		strings.HasPrefix(id, "gemini-4") ||
+		id == "gemini-flash-latest" ||
+		id == "gemini-pro-latest" ||
+		id == "gemini-flash-lite-latest"
 }
 
 // BuildGoogleThinkingConfig maps Wakil's ReasoningConfig onto Gemini's

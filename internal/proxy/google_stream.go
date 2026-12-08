@@ -77,6 +77,9 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	if apiKey == "" && (c.BaseURL == "" || strings.Contains(strings.ToLower(c.BaseURL), "googleapis.com")) {
+		return Message{}, fmt.Errorf("%w: missing Google API key (set GEMINI_API_KEY, GOOGLE_API_KEY, or endpoint auth_header/api_key_env)", ErrPreStreamStatus)
+	}
 	if apiKey != "" {
 		req.Header.Set("x-goog-api-key", apiKey)
 	}
