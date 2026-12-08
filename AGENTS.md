@@ -80,7 +80,7 @@ Core packages (`internal/`):
 
 - Docker (`Dockerfile` — sandbox image)
 - GitHub Actions CI (`.github/workflows/ci.yml`)
-- Release (`.github/workflows/release.yml`, `.goreleaser.yaml`) — tag `v*` only: sandbox image → ghcr.io (digest) → goreleaser (digest injected via `SANDBOX_IMAGE`) → package smoke test. Local dry run: `goreleaser release --snapshot --clean --skip=sign,publish`
+- Release (`.github/workflows/release.yml`, `.goreleaser.yaml`) — tag `v*` only: sandbox image → ghcr.io (digest) → goreleaser (digest injected via `SANDBOX_IMAGE`) → package smoke test. Local dry run: `goreleaser release --snapshot --clean --skip=sign,publish`. Canonical runbook: `docs/releasing.md`.
 - Dependabot (gomod + github-actions, weekly)
 - `scripts/` — `check_coverage.sh`, `check_config_docs.sh`, `check_go_version_pins.sh`
 - `install.sh`, `config.quickstart.json` — quick installer (writes no config; runs `wakil init`) and the OpenRouter starter config, which is embedded in the binary (`quickstart.go`) as the single source of the default model; both attached to releases via goreleaser `extra_files` (`install.sh` is POSIX sh, `shellcheck -s sh install.sh` must be clean; test-only env `WAKIL_INSTALL_TEST_CORRUPT=1` corrupts downloads to prove checksum aborts)
