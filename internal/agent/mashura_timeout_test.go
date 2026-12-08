@@ -126,9 +126,15 @@ func TestMashuraZeroSlidingWatchdogSurvivesPastIdle(t *testing.T) {
 	op.uiJob = true
 	op.mu.Unlock()
 
-	// Arm with a 200ms idle bound (+50ms grace → 250ms idle deadline) and the
-	// 30-minute total cap.
+	// Arm with a 200ms idle bound (+50ms grace → 250ms idle deadline) and verify
+	// armMashuraWatchdog sets the absolute total deadline to ~mashuraIdleTotalCap.
 	a.armMashuraWatchdog(op, 200*time.Millisecond)
+	op.mu.Lock()
+	remTotal := time.Until(op.watchdogTotalDeadline)
+	op.mu.Unlock()
+	if remTotal < mashuraIdleTotalCap-2*time.Second || remTotal > mashuraIdleTotalCap+2*time.Second {
+		t.Fatalf("watchdogTotalDeadline remaining = %v, want ~%v", remTotal, mashuraIdleTotalCap)
+	}
 
 	// Touch every 100ms for 500ms — 2× the 250ms idle deadline. The sliding
 	// watchdog must NOT fire while forward progress arrives.
@@ -190,5 +196,25 @@ func TestMashuraZeroSlidingWatchdogRespectsTotalCap(t *testing.T) {
 	// watchdog should have fired at (or just past) ~300ms.
 	if elapsed > 400*time.Millisecond {
 		t.Fatalf("total cap fired %v after the touch loop, want prompt", elapsed)
+	}
+}
+
+func TestMashuraCancelWatchdogPreventsLateTouchRearm(t *testing.T) {
+	a := newTestApp("http://unused.invalid", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	a.Cfg.OracleTimeoutSeconds = 0
+	a.Cfg.OracleTimeoutExplicitZero = true
+	a.watchdogGrace = 10 * time.Millisecond
+	op, reason := a.registerAsyncOp("mashura__review", "cancel test")
+	if reason != "" {
+		t.Fatalf("register: %s", reason)
+	}
+	a.armMashuraWatchdog(op, 50*time.Millisecond)
+	a.cancelWatchdog(op)
+	a.touchMashuraWatchdog(op)
+	op.mu.Lock()
+	w := op.watchdog
+	op.mu.Unlock()
+	if w != nil {
+		t.Fatal("touchMashuraWatchdog re-armed watchdog after cancelWatchdog")
 	}
 }

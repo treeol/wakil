@@ -93,4 +93,20 @@ func TestRoleConsentSinglePromptForNamedEndpointAndExternalBackend(t *testing.T)
 	if _, _, ok := app.writerEndpointSnapshot(); !ok {
 		t.Error("writerEndpointSnapshot ok = false, want true")
 	}
+
+	denyApp := newTestApp("http://main.invalid", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return false })
+	denyApp.Cfg.EndpointName = "main"
+	denyApp.Cfg.Endpoints = map[string]config.EndpointConfig{"alt": {BaseURL: "https://alt.example/v1", Kind: config.EndpointKindIlmProxy}}
+	denyApp.Cfg.ExternalBackends = []string{"ext-backend"}
+	denyApp.Cfg.Roles.Reader = config.RoleConfig{Model: "reader-m", Endpoint: "alt", Backend: "ext-backend"}
+	denyApp.Cfg.Roles.Writer = &config.WriterRoleConfig{Model: "writer-m", Endpoint: "alt", Backend: "ext-backend"}
+	if denyApp.roleConsentOK("reader") || denyApp.readerBuildClient("reader-m") != nil {
+		t.Error("declined reader named endpoint+backend must fail closed")
+	}
+	if denyApp.roleConsentOK("writer") {
+		t.Error("declined writer named endpoint+backend must fail closed")
+	}
+	if _, _, ok := denyApp.writerEndpointSnapshot(); ok {
+		t.Error("writerEndpointSnapshot must fail closed on deny")
+	}
 }

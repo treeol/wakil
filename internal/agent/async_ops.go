@@ -649,11 +649,18 @@ func (a *App) armMashuraWatchdog(op *asyncOp, timeout time.Duration) {
 	// Assign the timer under op.mu so cancelWatchdog (which also locks op.mu)
 	// can never race an in-progress arm — a data race if both ran unlocked.
 	op.mu.Lock()
+	delay := timeout + grace
+	reportTimeout := timeout
 	if a.mashuraTimeoutExplicitZero() {
-		op.watchdogIdle = timeout + grace
-		op.watchdogTotalDeadline = time.Now().Add(a.mashuraTimeout() + grace)
+		totalCap := a.mashuraTimeout() + grace
+		if delay > totalCap {
+			delay = totalCap
+			reportTimeout = a.mashuraTimeout()
+		}
+		op.watchdogIdle = delay
+		op.watchdogTotalDeadline = time.Now().Add(totalCap)
 	}
-	a.scheduleMashuraWatchdogLocked(op, timeout, timeout+grace)
+	a.scheduleMashuraWatchdogLocked(op, reportTimeout, delay)
 	op.mu.Unlock()
 }
 
