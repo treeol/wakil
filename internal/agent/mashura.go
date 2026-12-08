@@ -770,7 +770,7 @@ func (a *App) fallbackModel() string {
 	// use it as-is to avoid double-prefixing. We check for known prefixes rather
 	// than any colon, because OpenRouter model IDs can contain colons in variant
 	// suffixes (e.g. "anthropic/claude-sonnet-4:free").
-	if strings.HasPrefix(a.Cfg.OracleModel, "anthropic:") || strings.HasPrefix(a.Cfg.OracleModel, "openrouter:") || strings.HasPrefix(a.Cfg.OracleModel, "google:") {
+	if strings.HasPrefix(a.Cfg.OracleModel, "anthropic:") || strings.HasPrefix(a.Cfg.OracleModel, "openrouter:") || strings.HasPrefix(a.Cfg.OracleModel, "google:") || strings.HasPrefix(a.Cfg.OracleModel, "gemini:") {
 		return a.Cfg.OracleModel
 	}
 	if _, err := a.Cfg.ResolveOpenRouterCredential(); err == nil {

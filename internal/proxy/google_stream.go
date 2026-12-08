@@ -16,7 +16,10 @@ import (
 	"github.com/treeol/wakil/internal/diag"
 )
 
-var googleSynthSeq atomic.Uint64
+var (
+	googleSynthSeq    atomic.Uint64
+	googleSynthPrefix = fmt.Sprintf("call_google_%x_", time.Now().UnixNano())
+)
 
 // streamGoogle executes one native Gemini :streamGenerateContent?alt=sse call
 // and assembles the assistant Message with full parity to Client.Stream.
@@ -78,7 +81,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	if apiKey == "" && (c.BaseURL == "" || strings.Contains(strings.ToLower(c.BaseURL), "googleapis.com")) {
-		return Message{}, fmt.Errorf("%w: missing Google API key (set GEMINI_API_KEY, GOOGLE_API_KEY, or endpoint auth_header/api_key_env)", ErrPreStreamStatus)
+		return Message{}, fmt.Errorf("%w: %w: missing Google API key (set GEMINI_API_KEY, GOOGLE_API_KEY, or endpoint auth_header/api_key_env)", ErrPreStreamStatus, ErrBackendFatal)
 	}
 	if apiKey != "" {
 		req.Header.Set("x-goog-api-key", apiKey)
@@ -222,7 +225,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 				synthetic := false
 				if id == "" {
 					synthetic = true
-					id = fmt.Sprintf("call_google_%d", googleSynthSeq.Add(1))
+					id = fmt.Sprintf("%s%d", googleSynthPrefix, googleSynthSeq.Add(1))
 				}
 				toolCalls = append(toolCalls, ToolCall{
 					ID:               id,

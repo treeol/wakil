@@ -206,6 +206,10 @@ func BuildGoogleThinkingConfig(model string, r *ReasoningConfig) *GoogleThinking
 	}
 	effort := strings.ToLower(strings.TrimSpace(r.Effort))
 	if IsGemini3Model(model) {
+		if r.MaxTokens > 0 {
+			b := r.MaxTokens
+			return &GoogleThinkingConfig{IncludeThoughts: !r.Exclude, ThinkingBudget: &b}
+		}
 		level := ""
 		switch effort {
 		case "none", "off", "minimal":
@@ -216,11 +220,6 @@ func BuildGoogleThinkingConfig(model string, r *ReasoningConfig) *GoogleThinking
 			level = "MEDIUM"
 		case "high", "xhigh", "max":
 			level = "HIGH"
-		case "":
-			if r.MaxTokens > 0 {
-				b := r.MaxTokens
-				return &GoogleThinkingConfig{IncludeThoughts: !r.Exclude, ThinkingBudget: &b}
-			}
 		}
 		include := !r.Exclude && effort != "none" && effort != "off"
 		if level != "" {
@@ -316,8 +315,11 @@ func BuildGoogleRequest(
 				}
 				args := map[string]any{}
 				if s := strings.TrimSpace(tc.Function.Arguments); s != "" {
-					if err := json.Unmarshal([]byte(s), &args); err != nil || args == nil {
+					if err := json.Unmarshal([]byte(s), &args); err != nil {
 						return GoogleRequest{}, fmt.Errorf("google request: invalid JSON object arguments for tool %q: %w", tc.Function.Name, err)
+					}
+					if args == nil {
+						return GoogleRequest{}, fmt.Errorf("google request: tool %q arguments must be a JSON object, got null", tc.Function.Name)
 					}
 				}
 				fcID := tc.ID

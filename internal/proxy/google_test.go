@@ -300,7 +300,14 @@ func TestIsGemini3Model_LatestAliasesAndMissingKeyGuard(t *testing.T) {
 	}
 	c := &Client{BaseURL: "https://generativelanguage.googleapis.com", Kind: KindGoogle, ConfiguredModel: "gemini-4-neon"}
 	_, err := c.Stream(context.Background(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
-	if !errors.Is(err, ErrPreStreamStatus) || !strings.Contains(err.Error(), "missing Google API key") {
-		t.Fatalf("missing key err = %v, want ErrPreStreamStatus mentioning missing Google API key", err)
+	if !errors.Is(err, ErrPreStreamStatus) || !errors.Is(err, ErrBackendFatal) || !strings.Contains(err.Error(), "missing Google API key") {
+		t.Fatalf("missing key err = %v, want ErrPreStreamStatus+ErrBackendFatal mentioning missing Google API key", err)
+	}
+	if _, err := BuildGoogleRequest("gemini-4-neon", []Message{{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Function: FunctionCall{Name: "f", Arguments: "null"}}}}}, nil, nil, nil, nil, nil, nil); err == nil || strings.Contains(err.Error(), "%!w") {
+		t.Fatalf("null args err = %v, want clean non-%%!w error", err)
+	}
+	tc := BuildGoogleThinkingConfig("gemini-4-neon", &ReasoningConfig{Effort: "medium", MaxTokens: 2048})
+	if tc == nil || tc.ThinkingBudget == nil || *tc.ThinkingBudget != 2048 || tc.ThinkingLevel != "" {
+		t.Fatalf("explicit MaxTokens on Gemini 3+ got %+v, want ThinkingBudget=2048 without ThinkingLevel", tc)
 	}
 }
