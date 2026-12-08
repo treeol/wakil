@@ -135,7 +135,9 @@ func (a *App) stopParallelWriters() {
 		<-job.op.done
 	}
 	if a.Exec != nil {
-		a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
 	}
 	s.mu.Lock()
 	s.history, s.order = nil, nil
@@ -187,7 +189,9 @@ func writerManagedMutation(name, raw string) ([]string, bool) {
 // writerMutationConflict is called under the managed mutation gate.
 func (a *App) writerMutationConflict(ctx context.Context, paths []string) string {
 	if a.Exec != nil {
-		a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
 	}
 	s := &a.parallelWriters
 	s.mu.Lock()
@@ -247,7 +251,9 @@ func (a *App) startParallelWriter(ctx context.Context, model, spec string, files
 		return "ERROR: background writers require a noninteractive session approval gate"
 	}
 	if a.Exec != nil {
-		a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		if _, ok := a.Exec.(exec.PrivateWorkspaceHost); ok {
+			a.clearStaleWriterRecovery(a.Exec.WorkspaceRoot())
+		}
 	}
 	s := &a.parallelWriters
 	job := &parallelWriterJob{model: model, spec: spec, files: slices.Clone(files), checks: slices.Clone(checks), round: 1, maxRounds: a.Cfg.EffectiveWriterMaxRounds()}

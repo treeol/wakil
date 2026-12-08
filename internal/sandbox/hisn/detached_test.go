@@ -222,12 +222,15 @@ func TestStartDetachedSpecForwardsCwdAndSigningEnv(t *testing.T) {
 }
 
 func TestVerifyInstanceShortTokenNoPanic(t *testing.T) {
+	b, _ := openDetachedChat(t)
 	for _, token := range []string{"", "short"} {
 		if got := hostnameFor(token); got != "" {
 			t.Errorf("hostnameFor(%q) = %q, want \"\"", token, got)
 		}
+		if b.dirCarriesToken("test-session-1", token) {
+			t.Errorf("dirCarriesToken(token %q) = true, want false", token)
+		}
 	}
-	b, _ := openDetachedChat(t)
 	for _, token := range []string{"short", ""} {
 		verified, err := b.verifyInstance(ctxT(t), "test-session-1", token)
 		if verified {

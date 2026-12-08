@@ -531,8 +531,14 @@ func (a *App) armSubagentWatchdog(op *asyncOp, timeout time.Duration) {
 		return
 	}
 	op.mu.Lock()
+	op.watchdogGen++
+	myGen := op.watchdogGen
 	op.watchdog = time.AfterFunc(timeout+a.watchdogGracePeriod(), func() {
 		op.mu.Lock()
+		if op.watchdogGen != myGen {
+			op.mu.Unlock()
+			return
+		}
 		if op.terminal && op.published {
 			// Worker already terminalized AND published — nothing to do.
 			// Checking published too covers the liveness gap where the worker
@@ -614,6 +620,7 @@ func (a *App) cancelWatchdog(op *asyncOp) {
 	op.mu.Lock()
 	w := op.watchdog
 	op.watchdog = nil
+	op.watchdogIdle = 0
 	op.watchdogGen++
 	op.mu.Unlock()
 	if w != nil {
@@ -703,6 +710,7 @@ func (a *App) touchMashuraWatchdog(op *asyncOp) {
 		return
 	}
 	d := op.watchdogIdle
+	reportTimeout := a.mashuraIdleTimeout()
 	if !op.watchdogTotalDeadline.IsZero() {
 		rem := time.Until(op.watchdogTotalDeadline)
 		if rem <= 0 {
@@ -710,9 +718,10 @@ func (a *App) touchMashuraWatchdog(op *asyncOp) {
 		}
 		if rem < d {
 			d = rem
+			reportTimeout = a.mashuraTimeout()
 		}
 	}
-	a.scheduleMashuraWatchdogLocked(op, a.mashuraIdleTimeout(), d)
+	a.scheduleMashuraWatchdogLocked(op, reportTimeout, d)
 }
 
 // bgShellTimeout returns the effective background-shell async-op watchdog

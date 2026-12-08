@@ -479,9 +479,9 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 				// executed on the second cut and are stripped so the stored
 				// message has no dangling tool_calls.
 				a.RecordInferenceCost()
+				a.stripPrevFromMessage(&msg)
 				msg.ToolCalls = nil
 				if DerefStr(msg.Content) != "" {
-					a.stripPrevFromMessage(&msg)
 					a.appendConv(msg)
 				}
 				return "", false, a.tokenLimitError()

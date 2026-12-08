@@ -1099,14 +1099,15 @@ func (b *Backend) abortStartLocked(rec record, sup *supervisorProc) bool {
 // too). A missing or unreadable file is "not ours": nothing is ever
 // signalled or removed on a guess.
 func (b *Backend) dirCarriesToken(id, token string) bool {
-	if token == "" {
+	host := hostnameFor(token)
+	if host == "" {
 		return false
 	}
 	raw, err := os.ReadFile(filepath.Join(b.primaryRuntimeRoot(), id, "policy.resolved.toml"))
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(raw), hostnameFor(token))
+	return strings.Contains(string(raw), host)
 }
 
 // dirIsWakilLeftoverOf reports whether the session directory under id is

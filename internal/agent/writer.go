@@ -1998,7 +1998,7 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 	// Restore modified or deleted files (via executor).
 	for rel, orig := range snap.files {
 		full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
-		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -d %s ] && [ ! -L %s ]; then rm -rf %s; fi", shellQuote(full), shellQuote(full), shellQuote(full)))
+		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -L %s ]; then rm -f %s; elif [ -d %s ]; then rm -rf %s; fi", shellQuote(full), shellQuote(full), shellQuote(full), shellQuote(full)))
 		if sz, serr := a.Exec.StatFile(ctx, rel); serr == nil && sz == int64(len(orig)) {
 			curData, ok, err := readSandboxFileChunked(ctx, a, full, int64(len(orig))+1)
 			if err == nil && ok && bytes.Equal(curData, orig) {
@@ -2014,7 +2014,7 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 		for rel, mode := range snap.modes {
 			full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
 			if err := fm.Chmod(ctx, full, mode); err != nil {
-				errs = append(errs, err)
+				errs = append(errs, fmt.Errorf("rollback restore mode %s: %w", rel, err))
 			}
 		}
 	}

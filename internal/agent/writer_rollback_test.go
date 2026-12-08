@@ -112,7 +112,14 @@ func TestRestoreFSWorkspaceSnapshotExceedsLimits(t *testing.T) {
 		t.Fatalf("captureFSWorkspaceSnapshot: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("dirty\n"), 0o644); err != nil {
+	// Overwrite keep.txt with a symlink to another file and create an oversized file.
+	if err := os.WriteFile(filepath.Join(dir, "other.txt"), []byte("orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other.txt", filepath.Join(dir, "keep.txt")); err != nil {
 		t.Fatal(err)
 	}
 	hugePath := filepath.Join(dir, "sub", "deep", "huge.bin")
@@ -134,6 +141,13 @@ func TestRestoreFSWorkspaceSnapshotExceedsLimits(t *testing.T) {
 		t.Fatalf("sub stat err = %v, want fs.ErrNotExist", err)
 	}
 
+	fi, err := os.Lstat(filepath.Join(dir, "keep.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("keep.txt is still a symlink after rollback, want regular file")
+	}
 	data, err := os.ReadFile(filepath.Join(dir, "keep.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +159,8 @@ func TestRestoreFSWorkspaceSnapshotExceedsLimits(t *testing.T) {
 
 func TestWriterRecoveryAutoClearsWhenJournalRemoved(t *testing.T) {
 	dir := t.TempDir()
-	app := newTestApp("http://unused.invalid", mustDirectExec(t, dir), func(_, _, _ string, _ bool) bool { return true })
+	ex := &fakePrivateHostExec{Executor: mustDirectExec(t, dir), root: dir}
+	app := newTestApp("http://unused.invalid", ex, func(_, _, _ string, _ bool) bool { return true })
 	journal := filepath.Join(dir, ".wakil-writer-stage-deadbeef")
 	if err := os.Mkdir(journal, 0o755); err != nil {
 		t.Fatal(err)
