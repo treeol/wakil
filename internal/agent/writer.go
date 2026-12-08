@@ -651,7 +651,7 @@ func (a *App) writerEndpointSnapshot() (subagentEndpointView, string, bool) {
 	if !a.roleEndpointConsent("writer", name, configuredBackend, view, false) {
 		return subagentEndpointView{}, "", false
 	}
-	if configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
+	if configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend) {
 		return subagentEndpointView{}, "", false
 	}
 	return view, backend, true
@@ -756,7 +756,7 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 		AgentPrefix:        runID,
 		AgentPrompt:        writerSystemPrompt,
 		RetryDelay:         a.RetryDelay,
-		BackendList:        a.BackendList,
+		BackendList:        a.BackendListLocked(),
 		consentedBackends:  a.snapshotBackendConsent(),
 		CtxLimit:           writerCtxLimit,
 		ReasoningEffort:    parentReasoningEffort,

@@ -197,7 +197,7 @@ func (a *App) checkEgressConsent() bool {
 	backend := a.SelectedBackend
 	a.stateMu.RUnlock()
 
-	if backend == "" || !IsExternalBackend(a.BackendList, a.Cfg, backend) {
+	if backend == "" || !IsExternalBackend(a.BackendListLocked(), a.Cfg, backend) {
 		return true
 	}
 	if a.hasBackendConsent(backend) {
@@ -473,12 +473,15 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 					continue
 				}
 			} else if errors.Is(err, proxy.ErrTokenLimitPartial) && tokenLimitRecovered {
-				// The continuation also hit the limit: best-effort keep the
-				// second partial text, then stop with the one clear line.
-				// Kept calls are NOT executed on the second cut and are
-				// stripped so the stored message has no dangling tool_calls.
+				// The continuation also hit the limit: record its billed cost,
+				// best-effort keep the second partial text (with prev stripped),
+				// then stop with the one clear line. Kept calls are NOT
+				// executed on the second cut and are stripped so the stored
+				// message has no dangling tool_calls.
+				a.RecordInferenceCost()
 				msg.ToolCalls = nil
 				if DerefStr(msg.Content) != "" {
+					a.stripPrevFromMessage(&msg)
 					a.appendConv(msg)
 				}
 				return "", false, a.tokenLimitError()

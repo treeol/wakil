@@ -505,6 +505,7 @@ func (a *App) runMashuraCore(ctx context.Context, name string, tc proxy.ToolCall
 					chunkOp.mu.Lock()
 					chunkOp.lastChunkAt = time.Now()
 					chunkOp.mu.Unlock()
+					a.touchMashuraWatchdog(chunkOp)
 				}
 				a.sendEvent(AsyncJobChunkMsg{OpID: opID, OriginChatID: originChatID, Text: line})
 			}

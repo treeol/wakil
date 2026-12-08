@@ -307,7 +307,7 @@ func (a *App) roleConsentOK(role string) bool {
 	if b == "" {
 		return true
 	}
-	if !IsExternalBackend(a.BackendList, a.Cfg, b) {
+	if !IsExternalBackend(a.BackendListLocked(), a.Cfg, b) {
 		return true
 	}
 	if a.hasBackendConsent(b) {
@@ -352,7 +352,7 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 	configuredBackend := a.EffectiveReaderBackend()
 	backend := a.roleBackendForView(view, configuredBackend, name)
 	if !a.roleEndpointConsent("reader", name, configuredBackend, view, false) ||
-		(configuredBackend != "" && IsExternalBackend(a.BackendList, a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
+		(configuredBackend != "" && IsExternalBackend(a.BackendListLocked(), a.Cfg, configuredBackend) && !a.hasBackendConsent(configuredBackend)) {
 		return nil
 	}
 	// Budget precedence (v0.8.26): roles.reader.max_tokens (when set) > the
