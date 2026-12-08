@@ -234,12 +234,34 @@ func ShellCmdFromDetail(detail string) string {
 // before the first colon is a configured endpoint name; otherwise the whole
 // string is the model (model ids may contain colons, e.g. qwen2.5-coder:32b).
 func splitRoleEndpointModel(cfg config.Config, s string) (string, string) {
-	if i := strings.Index(s, ":"); i > 0 {
-		if _, ok := cfg.Endpoints[s[:i]]; ok {
-			return s[:i], s[i+1:]
-		}
+	i := strings.Index(s, ":")
+	if i <= 0 {
+		return "", s
+	}
+	prefix, rest := s[:i], s[i+1:]
+	if _, ok := cfg.Endpoints[prefix]; ok {
+		return prefix, rest
+	}
+	if ep := resolveProviderAliasEndpoint(cfg, prefix); ep != "" {
+		return ep, rest
 	}
 	return "", s
+}
+
+func resolveProviderAliasEndpoint(cfg config.Config, alias string) string {
+	names := make([]string, 0, len(cfg.Endpoints))
+	for n := range cfg.Endpoints {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	a := strings.ToLower(alias)
+	for _, n := range names {
+		ep := cfg.Endpoints[n]
+		if (a == "openrouter" && config.IsOpenRouterHost(ep.BaseURL)) || ((a == "google" || a == "gemini") && ep.Kind == config.EndpointKindGoogle) {
+			return n
+		}
+	}
+	return ""
 }
 
 // rolePriceNote returns " (unpriced)" when the role's endpoint is a local
@@ -1159,12 +1181,24 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				app.saveRepoState(func(s *RepoState) { s.SubagentModel = "" })
 				return true, false, note("subagent model: inherit (endpoint model)")
 			}
-			app.SetSubagentModelOverride(name)
-			// Clear the limits cache so the next dispatch probes the new
-			// model's context window rather than returning a stale cached
-			// limit from the previous model.
+			ep, model := splitRoleEndpointModel(app.Cfg, name)
+			if model == "" {
+				return true, false, note("subagent model: model required")
+			}
+			if ep != "" {
+				if _, err := app.Cfg.NormalizeEndpoint(ep); err != nil {
+					return true, false, note(fmt.Sprintf("subagent endpoint %q: %v — not set", ep, err))
+				}
+				app.SetSubagentEndpointOverride(ep)
+			}
+			app.SetSubagentModelOverride(model)
 			app.subagentLimitsCachePtr = nil
-			app.saveRepoState(func(s *RepoState) { s.SubagentModel = name })
+			app.saveRepoState(func(s *RepoState) {
+				s.SubagentModel = model
+				if ep != "" {
+					s.SubagentEndpoint = ep
+				}
+			})
 			return true, false, note("subagent model: set to " + name)
 		}
 		cur := app.SubagentModelOverrideLocked()
