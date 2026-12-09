@@ -43,10 +43,11 @@ type GoogleBlob struct {
 
 // GoogleFunctionCall is a model-emitted tool call.
 // Args omits omitempty so zero-argument tool calls always serialize "args": {}.
+// RawMessage preserves >53-bit integer precision across tool-call round trips.
 type GoogleFunctionCall struct {
-	ID   string         `json:"id,omitempty"`
-	Name string         `json:"name"`
-	Args map[string]any `json:"args"`
+	ID   string          `json:"id,omitempty"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
 }
 
 // GoogleFunctionResponse is a user-supplied tool result.
@@ -59,6 +60,9 @@ type GoogleFunctionResponse struct {
 // GoogleTool declares function tools for Gemini.
 type GoogleTool struct {
 	FunctionDeclarations []GoogleFunctionDecl `json:"functionDeclarations,omitempty"`
+	GoogleSearch         *struct{}            `json:"googleSearch,omitempty"`
+	GoogleMaps           *struct{}            `json:"googleMaps,omitempty"`
+	URLContext           *struct{}            `json:"urlContext,omitempty"`
 }
 
 // GoogleFunctionDecl declares one callable tool using JSON Schema.
@@ -71,6 +75,18 @@ type GoogleFunctionDecl struct {
 // GoogleToolConfig controls Gemini function calling mode.
 type GoogleToolConfig struct {
 	FunctionCallingConfig *GoogleFunctionCallingConfig `json:"functionCallingConfig,omitempty"`
+	RetrievalConfig       *GoogleRetrievalConfig       `json:"retrievalConfig,omitempty"`
+}
+
+// GoogleRetrievalConfig configures location context for Google Maps grounding.
+type GoogleRetrievalConfig struct {
+	LatLng *GoogleLatLng `json:"latLng,omitempty"`
+}
+
+// GoogleLatLng is a WGS84 latitude/longitude pair.
+type GoogleLatLng struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
 }
 
 // GoogleFunctionCallingConfig holds the Gemini calling mode ("AUTO", "NONE", "ANY").
@@ -105,9 +121,47 @@ type GoogleStreamChunk struct {
 
 // GoogleCandidate is one response candidate inside a Gemini stream chunk.
 type GoogleCandidate struct {
-	Content       *GoogleContent `json:"content,omitempty"`
-	FinishReason  string         `json:"finishReason,omitempty"`
-	FinishMessage string         `json:"finishMessage,omitempty"`
+	Content            *GoogleContent            `json:"content,omitempty"`
+	FinishReason       string                    `json:"finishReason,omitempty"`
+	FinishMessage      string                    `json:"finishMessage,omitempty"`
+	GroundingMetadata  *GoogleGroundingMetadata  `json:"groundingMetadata,omitempty"`
+	URLContextMetadata *GoogleURLContextMetadata `json:"urlContextMetadata,omitempty"`
+}
+
+// GoogleGroundingMetadata holds Google Search / Maps grounding sources and queries.
+type GoogleGroundingMetadata struct {
+	WebSearchQueries []string               `json:"webSearchQueries,omitempty"`
+	GroundingChunks  []GoogleGroundingChunk `json:"groundingChunks,omitempty"`
+}
+
+// GoogleGroundingChunk is one cited web or maps source returned by Google grounding.
+type GoogleGroundingChunk struct {
+	Web  *GoogleGroundingWeb  `json:"web,omitempty"`
+	Maps *GoogleGroundingMaps `json:"maps,omitempty"`
+}
+
+// GoogleGroundingWeb is a cited web source.
+type GoogleGroundingWeb struct {
+	URI   string `json:"uri,omitempty"`
+	Title string `json:"title,omitempty"`
+}
+
+// GoogleGroundingMaps is a cited Google Maps place.
+type GoogleGroundingMaps struct {
+	URI     string `json:"uri,omitempty"`
+	Title   string `json:"title,omitempty"`
+	PlaceID string `json:"placeId,omitempty"`
+}
+
+// GoogleURLContextMetadata holds URL fetch outcomes for the urlContext tool.
+type GoogleURLContextMetadata struct {
+	URLMetadata []GoogleURLMetadata `json:"urlMetadata,omitempty"`
+}
+
+// GoogleURLMetadata records the retrieval status of one URL.
+type GoogleURLMetadata struct {
+	RetrievedURL       string `json:"retrievedUrl,omitempty"`
+	URLRetrievalStatus string `json:"urlRetrievalStatus,omitempty"`
 }
 
 // GooglePromptFeedback reports prompt-level safety blocks.
@@ -313,14 +367,16 @@ func BuildGoogleRequest(
 				if tc.SyntheticID {
 					syntheticByID[tc.ID] = true
 				}
-				args := map[string]any{}
+				args := json.RawMessage("{}")
 				if s := strings.TrimSpace(tc.Function.Arguments); s != "" {
-					if err := json.Unmarshal([]byte(s), &args); err != nil {
+					var obj map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(s), &obj); err != nil {
 						return GoogleRequest{}, fmt.Errorf("google request: invalid JSON object arguments for tool %q: %w", tc.Function.Name, err)
 					}
-					if args == nil {
+					if obj == nil {
 						return GoogleRequest{}, fmt.Errorf("google request: tool %q arguments must be a JSON object, got null", tc.Function.Name)
 					}
+					args = json.RawMessage(s)
 				}
 				fcID := tc.ID
 				if tc.SyntheticID {
@@ -407,13 +463,18 @@ func BuildGoogleRequest(
 		}
 	}
 
+	if len(req.Contents) == 0 {
+		return GoogleRequest{}, fmt.Errorf("%w: google request: cannot send request with no conversation contents", ErrBackendFatal)
+	}
+
 	maxOut := 32768
 	if maxTokens != nil {
 		maxOut = *maxTokens
 	}
+	baseMaxOut := maxOut
 	tc := BuildGoogleThinkingConfig(model, reasoning)
-	if tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 && maxOut <= *tc.ThinkingBudget {
-		maxOut += *tc.ThinkingBudget
+	if tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget > 0 && maxOut < *tc.ThinkingBudget+baseMaxOut {
+		maxOut = *tc.ThinkingBudget + baseMaxOut
 	}
 	req.GenerationConfig = &GoogleGenerationConfig{
 		Temperature:     temp,
@@ -423,6 +484,61 @@ func BuildGoogleRequest(
 	}
 
 	return req, nil
+}
+
+// ApplyGoogleBuiltInTools appends Google native built-in tools to req when req
+// has no existing tools.
+func ApplyGoogleBuiltInTools(req *GoogleRequest, toolNames []string, loc *GoogleLatLng) {
+	if req == nil || len(toolNames) == 0 || len(req.Tools) != 0 {
+		return
+	}
+	seen := map[string]bool{}
+	mapsEnabled := false
+	for _, name := range toolNames {
+		switch strings.TrimSpace(name) {
+		case "google_search", "google:search":
+			if seen["google_search"] {
+				continue
+			}
+			seen["google_search"] = true
+			req.Tools = append(req.Tools, GoogleTool{GoogleSearch: &struct{}{}})
+		case "google_maps", "google:maps":
+			if seen["google_maps"] {
+				continue
+			}
+			seen["google_maps"] = true
+			mapsEnabled = true
+			req.Tools = append(req.Tools, GoogleTool{GoogleMaps: &struct{}{}})
+		case "url_context", "google:url_context":
+			if seen["url_context"] {
+				continue
+			}
+			seen["url_context"] = true
+			req.Tools = append(req.Tools, GoogleTool{URLContext: &struct{}{}})
+		}
+	}
+	if loc != nil && mapsEnabled {
+		if req.ToolConfig == nil {
+			req.ToolConfig = &GoogleToolConfig{}
+		}
+		req.ToolConfig.RetrievalConfig = &GoogleRetrievalConfig{LatLng: &GoogleLatLng{Latitude: loc.Latitude, Longitude: loc.Longitude}}
+	}
+}
+
+// ClampGoogleOutputTokens caps req.GenerationConfig.MaxOutputTokens against
+// limit when limit > 0, and ensures ThinkingBudget stays strictly below limit.
+func ClampGoogleOutputTokens(req *GoogleRequest, limit int) {
+	if req == nil || req.GenerationConfig == nil || req.GenerationConfig.MaxOutputTokens == nil || limit <= 0 {
+		return
+	}
+	if *req.GenerationConfig.MaxOutputTokens > limit {
+		v := limit
+		req.GenerationConfig.MaxOutputTokens = &v
+	}
+	if tc := req.GenerationConfig.ThinkingConfig; tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget >= limit {
+		b := limit / 2
+		tc.ThinkingBudget = &b
+	}
 }
 
 func splitImageDataURL(img ImagePart) (mime, b64 string, err error) {

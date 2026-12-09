@@ -30,13 +30,14 @@ import (
 // Distinct from Source, which records where the *client* got the number
 // ("backend" | "fallback").
 type ContextLimit struct {
-	NCtx            int    // per-slot context size in tokens (the hard ceiling)
-	NCtxTrain       int    // model's trained context length in tokens; 0 if the backend didn't report it
-	Source          string // "backend" (fetched) or "fallback" (config; backend unreachable)
-	ContextSource   string // proxy-reported origin: "props", "model_meta", or "" (unknown)
-	UsableCtx       int    // proxy's pre-computed usable budget; 0 = not reported (fall back to client-side)
-	ReasoningBudget int    // tokens reserved for extended thinking
-	AnswerMargin    int    // tokens reserved for the final answer
+	NCtx             int    // per-slot context size in tokens (the hard ceiling)
+	NCtxTrain        int    // model's trained context length in tokens; 0 if the backend didn't report it
+	Source           string // "backend" (fetched) or "fallback" (config; backend unreachable)
+	ContextSource    string // proxy-reported origin: "props", "model_meta", or "" (unknown)
+	UsableCtx        int    // proxy's pre-computed usable budget; 0 = not reported (fall back to client-side)
+	ReasoningBudget  int    // tokens reserved for extended thinking
+	AnswerMargin     int    // tokens reserved for the final answer
+	OutputTokenLimit int    // backend-reported max output tokens; 0 = unreported
 
 	// ModelUnresolved is true when the proxy reported "resolved": false — the
 	// requested model was not in its catalogue and the returned limits belong
@@ -74,11 +75,12 @@ const limitsTimeout = 5 * time.Second
 
 // limitsResult carries the full response from a context-limit probe.
 type limitsResult struct {
-	nCtx          int
-	nCtxTrain     int
-	usableCtx     int
-	contextSource string
-	path          string
+	nCtx             int
+	nCtxTrain        int
+	usableCtx        int
+	outputTokenLimit int
+	contextSource    string
+	path             string
 
 	// Model-resolution telemetry from the proxy (P41 fix). resolvedPresent
 	// distinguishes "proxy said resolved:false" from "old proxy that doesn't
@@ -136,6 +138,7 @@ func resolveContextLimit(ctx context.Context, httpc *http.Client, cfg config.Con
 	lim.NCtx = res.nCtx
 	lim.NCtxTrain = res.nCtxTrain
 	lim.UsableCtx = res.usableCtx
+	lim.OutputTokenLimit = res.outputTokenLimit
 	lim.ContextSource = res.contextSource
 	lim.Source = "backend"
 	lim.ModelUnresolved = res.resolvedPresent && !res.resolved

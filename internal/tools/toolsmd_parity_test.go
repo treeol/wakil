@@ -23,7 +23,7 @@ func gatedTool(name string) bool { return IsGatedTool(name) }
 
 // TestGatedTool verifies which tools require human confirmation.
 func TestGatedTool(t *testing.T) {
-	gated := []string{"run_shell", "write_file", "write_binary_file", "edit_file", "delete_file", "move_file", "run_background", "kill_process", "open_url", "save_skill", "update_skill", "forget_skill", "apply_skill_template", "capture_skill_template"}
+	gated := []string{"run_shell", "write_file", "write_binary_file", "edit_file", "delete_file", "move_file", "run_background", "kill_process", "open_url", "google_url_context", "save_skill", "update_skill", "forget_skill", "apply_skill_template", "capture_skill_template"}
 	for _, name := range gated {
 		if !gatedTool(name) {
 			t.Errorf("gatedTool(%q) = false, want true", name)

@@ -135,7 +135,7 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		ProviderOnly:      ep.ProviderOnly,
 		ChatID:            agent.NewChatID(),
 		AuthHeader:        cfg.AuthHeader(),
-		HTTP:              newHTTPClient(),
+		HTTP:              newHTTPClientForKind(ep.Kind),
 		MaxRequestBytes:   cfg.MaxRequestBytes,
 		StreamIdleTimeout: time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second,
 		// Data policy: the effective switches (user config, overridable
@@ -543,12 +543,18 @@ func CloseResources(app *agent.App, res *AppResources) {
 	}
 }
 
-// newHTTPClient returns an HTTP client suitable for SSE streaming. It sets only
-// ResponseHeaderTimeout so stalls before the first response byte are caught, but
-// a live stream can run as long as needed — the per-turn ctx handles cancellation.
-func newHTTPClient() *http.Client {
+// newHTTPClientForKind returns an HTTP client suitable for SSE streaming. It
+// sets only ResponseHeaderTimeout so stalls before the first response byte are
+// caught, while allowing live streams to run as long as needed. Google Gemini
+// thinking models can pause longer before sending response headers, so kind
+// "google" gets 90s while other providers stay at 30s for fast failover.
+func newHTTPClientForKind(kind string) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.ResponseHeaderTimeout = 30 * time.Second
+	if kind == config.EndpointKindGoogle {
+		tr.ResponseHeaderTimeout = 90 * time.Second
+	} else {
+		tr.ResponseHeaderTimeout = 30 * time.Second
+	}
 	return &http.Client{Transport: tr}
 }
 

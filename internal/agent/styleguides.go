@@ -415,7 +415,8 @@ func (a *App) resetStyleGuides() {
 func (a *App) rolesActiveHint() string {
 	reader := a.EffectiveReaderModel()
 	writerOn := a.writerActive()
-	if reader == "" && !writerOn {
+	googleLines := a.googleToolRolesHintLines()
+	if reader == "" && !writerOn && len(googleLines) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -437,6 +438,10 @@ func (a *App) rolesActiveHint() string {
 			hintText += fmt.Sprintf(" Small direct edits of up to %d changed lines per edit_file call are allowed; larger edits and new files go through write.", limit)
 		}
 		fmt.Fprintf(&b, "\n- writer (%s): %s", disp, hintText)
+	}
+	for _, line := range googleLines {
+		b.WriteByte('\n')
+		b.WriteString(line)
 	}
 	return b.String()
 }

@@ -677,6 +677,15 @@ type Client struct {
 	ProviderOnly []string
 	// TokenLimitHint overrides the endpoint-settings wording in the token-limit fatal hint when non-empty.
 	TokenLimitHint string
+	// OutputTokenLimit caps maxOutputTokens for backends like Google when > 0.
+	// Guarded by policyMu when updated concurrently via SetOutputTokenLimit.
+	OutputTokenLimit int
+	// GoogleTools enables native Gemini built-in tools ("google_search",
+	// "google_maps", "url_context") on single-shot Google requests with no
+	// custom functionDeclarations.
+	GoogleTools []string
+	// GoogleLocation supplies optional lat/lng context for google_maps grounding.
+	GoogleLocation *GoogleLatLng
 
 	// Reasoning is the OpenRouter "reasoning" parameter for extended-thinking
 	// models. nil = omit from the request body (the model's default behavior
@@ -735,6 +744,8 @@ type Client struct {
 	grounding          []GroundingEntry
 	groundingAttempted bool
 	groundingMaxScore  float64
+	googleGrounding    *GoogleGroundingMetadata
+	googleURLContext   *GoogleURLContextMetadata
 
 	// Token usage of the most recent Stream call. Written by the agent goroutine,
 	// read by the cost tracker after each call → mutex-guarded.
@@ -968,6 +979,7 @@ func (c *Client) CloneForBaseURL(baseURL string) *Client {
 		Temperature:       c.Temperature,
 		TopP:              c.TopP,
 		MaxTokens:         c.MaxTokens,
+		OutputTokenLimit:  c.OutputTokenLimit,
 		Reasoning:         c.Reasoning,
 		CachePrompt:       c.CachePrompt,
 		ToolChoice:        c.ToolChoice,
@@ -984,6 +996,72 @@ func (c *Client) CloneForBaseURL(baseURL string) *Client {
 	n.onNoZDRNotice = c.onNoZDRNotice
 	n.policyMu.Unlock()
 	return n
+}
+
+// SetOutputTokenLimit updates OutputTokenLimit safely for concurrent readers.
+func (c *Client) SetOutputTokenLimit(limit int) {
+	if c == nil {
+		return
+	}
+	c.policyMu.Lock()
+	c.OutputTokenLimit = limit
+	c.policyMu.Unlock()
+}
+
+// GetOutputTokenLimit returns OutputTokenLimit safely.
+func (c *Client) GetOutputTokenLimit() int {
+	if c == nil {
+		return 0
+	}
+	c.policyMu.Lock()
+	defer c.policyMu.Unlock()
+	return c.OutputTokenLimit
+}
+
+// CloneForAux returns an isolated client for auxiliary background calls. It
+// copies immutable/config fields and snapshots the data-policy switches
+// under policyMu, while leaving all mutexes, maps, and stats
+// zero-initialized so the clone can run concurrently in a background
+// goroutine with zero races against c.
+func (c *Client) CloneForAux() *Client {
+	if c == nil {
+		return nil
+	}
+	c.policyMu.Lock()
+	zdr := c.ZDR
+	region := c.Region
+	trusted := append([]string(nil), c.TrustedLocalHosts...)
+	c.policyMu.Unlock()
+	providerOnly := append([]string(nil), c.ProviderOnly...)
+	return &Client{
+		BaseURL:           c.BaseURL,
+		Model:             c.Model,
+		ChatID:            c.ChatID,
+		AuthHeader:        c.AuthHeader,
+		NoMemoryWrite:     true,
+		HTTP:              c.HTTP,
+		Kind:              c.Kind,
+		Cwd:               c.Cwd,
+		ConfiguredModel:   c.ConfiguredModel,
+		Temperature:       c.Temperature,
+		TopP:              c.TopP,
+		MaxTokens:         c.MaxTokens,
+		ProviderOnly:      providerOnly,
+		TokenLimitHint:    c.TokenLimitHint,
+		OutputTokenLimit:  c.OutputTokenLimit,
+		Reasoning:         nil,
+		CachePrompt:       c.CachePrompt,
+		ToolChoice:        c.ToolChoice,
+		CacheControl:      c.CacheControl,
+		AppTitle:          c.AppTitle,
+		Backend:           c.Backend,
+		AuxModel:          c.AuxModel,
+		MaxRequestBytes:   c.MaxRequestBytes,
+		StreamIdleTimeout: c.StreamIdleTimeout,
+		ZDR:               zdr,
+		Region:            region,
+		TrustedLocalHosts: trusted,
+	}
 }
 
 // LastUsage returns the token usage recorded by the most recent Stream call.
@@ -1139,6 +1217,22 @@ func (c *Client) SetGrounding(attempted bool, maxScore float64, entries []Ground
 		}
 	}
 	c.grounding = kept
+}
+
+// SetGoogleGrounding stores the latest Google grounding and URL-context metadata.
+func (c *Client) SetGoogleGrounding(gm *GoogleGroundingMetadata, um *GoogleURLContextMetadata) {
+	c.groundingMu.Lock()
+	c.googleGrounding = gm
+	c.googleURLContext = um
+	c.groundingMu.Unlock()
+}
+
+// LastGoogleGrounding returns the Google grounding and URL-context metadata
+// recorded by the most recent Google stream call.
+func (c *Client) LastGoogleGrounding() (*GoogleGroundingMetadata, *GoogleURLContextMetadata) {
+	c.groundingMu.Lock()
+	defer c.groundingMu.Unlock()
+	return c.googleGrounding, c.googleURLContext
 }
 
 // AddGrounding appends a client-sourced grounding entry (web, oracle). Identical

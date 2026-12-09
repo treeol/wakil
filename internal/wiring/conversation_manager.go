@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,13 @@ type conversationManager struct {
 	// modelUserOverridden is set when the user sets /model or /backend
 	// mid-session. Same purpose as autoUserOverridden but for ModelExplicit.
 	modelUserOverridden atomic.Bool
+
+	// finMu guards lazy initialization of finSem.
+	finMu sync.Mutex
+	// finWG tracks in-flight background summary runs.
+	finWG sync.WaitGroup
+	// finSem bounds concurrent background summary runs.
+	finSem chan struct{}
 }
 
 // NewConversationManager creates a ConversationManager from config, executor,
@@ -82,6 +90,7 @@ func NewConversationManager(cfg config.Config, exe exec.Executor, principal core
 		cfg:       cfg,
 		exe:       exe,
 		principal: principal,
+		finSem:    make(chan struct{}, 2),
 	}
 	// P1: open the workspace-keyed SQLite event store. Best-effort — a failure
 	// falls back to MemLog (the host works, events just don't persist).
@@ -328,10 +337,11 @@ func (cm *conversationManager) NewConversation(ctx context.Context, principal co
 		timeline.Enter("/new")
 	}
 	var oldApp *agent.App
+	var pendingSummary *agent.PendingSessionSummary
 	if wf, ok := current.(*wiringFacade); ok && wf != nil && wf.app != nil {
 		oldApp = wf.app
 		endFin := timeline.Begin("finalize old conversation (history + summary)")
-		cm.finalizeOldConversation(ctx, wf.app)
+		pendingSummary = cm.indexOldConversationSync(ctx, wf.app)
 		endFin()
 	}
 	f, err := cm.newConversation(ctx)
@@ -347,25 +357,68 @@ func (cm *conversationManager) NewConversation(ctx context.Context, principal co
 	endRestore()
 	appendStartupNote(f.app, note)
 	carryApprovals(oldApp, f.app)
+	cm.startBackgroundSummary(pendingSummary)
 	return f, nil
 }
 
-// finalizeOldConversation ingests the just-finalized session into the
-// session-history index and records its end-of-session summary (m4b). It
-// mirrors the closure the old /new path ran inside HandleTUICommand: snapshot
-// the session BEFORE rotation so finalization can run on it while the old
-// App is still intact. Best-effort — failures never block rotation.
-func (cm *conversationManager) finalizeOldConversation(ctx context.Context, app *agent.App) {
-	if app == nil || app.SessionHistory == nil || app.Session == nil {
-		return
+// indexOldConversationSync indexes the old conversation into session history
+// synchronously and returns its pending summary, if any.
+func (cm *conversationManager) indexOldConversationSync(ctx context.Context, oldApp *agent.App) *agent.PendingSessionSummary {
+	if oldApp == nil || oldApp.Session == nil || oldApp.SessionHistory == nil {
+		return nil
 	}
-	sess := *app.Session
-	if sess.ChatID == "" {
-		return
-	}
-	finCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	idxCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	agent.FinalizeSessionHistory(finCtx, app, sess)
+	return agent.IndexSessionHistorySync(idxCtx, oldApp, *oldApp.Session)
+}
+
+// startBackgroundSummary runs a pending session summary in the background.
+func (cm *conversationManager) startBackgroundSummary(p *agent.PendingSessionSummary) {
+	if p == nil || p.Run == nil {
+		return
+	}
+	cm.finMu.Lock()
+	if cm.finSem == nil {
+		cm.finSem = make(chan struct{}, 2)
+	}
+	sem := cm.finSem
+	cm.finWG.Add(1)
+	cm.finMu.Unlock()
+	go func() {
+		defer cm.finWG.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				diag.Printf("session history: async summary panic: %v\n", r)
+			}
+		}()
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		select {
+		case sem <- struct{}{}:
+			waitCancel()
+		case <-waitCtx.Done():
+			waitCancel()
+			return
+		}
+		defer func() { <-sem }()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		_ = agent.RunPendingSessionSummary(bgCtx, p, nil)
+	}()
+}
+
+// WaitBackgroundSummaries waits for background summary runs to finish.
+func (cm *conversationManager) WaitBackgroundSummaries(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		cm.finWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // ResumeConversation loads an existing session by ID or prefix and returns

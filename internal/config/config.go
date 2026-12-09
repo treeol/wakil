@@ -313,8 +313,11 @@ type WriterRoleConfig struct {
 // unset writer is omitted from marshaled JSON (encoding/json ignores omitempty
 // on value structs) and keeps unset configs byte-identical.
 type RolesConfig struct {
-	Reader RoleConfig        `json:"reader,omitempty"`
-	Writer *WriterRoleConfig `json:"writer,omitempty"`
+	Reader     RoleConfig            `json:"reader,omitempty"`
+	Writer     *WriterRoleConfig     `json:"writer,omitempty"`
+	Search     *GoogleToolRoleConfig `json:"search,omitempty"`
+	Maps       *GoogleToolRoleConfig `json:"maps,omitempty"`
+	URLContext *GoogleToolRoleConfig `json:"url_context,omitempty"`
 }
 
 // Config is resolved with precedence: defaults < config file < env < flags.
@@ -2309,6 +2312,9 @@ func LoadConfig(argv []string) (Config, error) {
 		"openrouter:web_search": true,
 		"openrouter:web_fetch":  true,
 		"openrouter:datetime":   true,
+		"google:search":         true,
+		"google:maps":           true,
+		"google:url_context":    true,
 	}
 	validEngines := map[string]bool{
 		"":           true, // default = "auto"
@@ -2324,7 +2330,7 @@ func LoadConfig(argv []string) (Config, error) {
 			if !validServerTools[st] {
 				return cfg, fmt.Errorf(
 					"mashura_panels.%s.server_tools: unknown tool type %q "+
-						"(supported: openrouter:web_search, openrouter:web_fetch, openrouter:datetime)",
+						"(supported: openrouter:web_search, openrouter:web_fetch, openrouter:datetime, google:search, google:maps, google:url_context)",
 					pname, st)
 			}
 		}
@@ -4251,7 +4257,7 @@ func validateRolesConfig(cfg *Config) error {
 			return fmt.Errorf("roles.writer.endpoint %q not found in endpoints block", cfg.Roles.Writer.Endpoint)
 		}
 	}
-	return nil
+	return validateGoogleToolRoles(cfg)
 }
 
 // EffectiveShellTimeoutSec resolves the detach threshold in seconds: a

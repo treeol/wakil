@@ -87,8 +87,9 @@ type IndexedMeta struct {
 
 // Store is the session-history index for one workspace.
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex // single-writer discipline (mirrors memory.Store)
+	db   *sql.DB
+	path string
+	mu   sync.Mutex // single-writer discipline (mirrors memory.Store)
 }
 
 const (
@@ -144,7 +145,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, path: dbPath}, nil
 }
 
 // Close closes the underlying database handle.
@@ -154,6 +155,9 @@ func (s *Store) Close() error {
 	}
 	return s.db.Close()
 }
+
+// Path returns the path to the underlying database file.
+func (s *Store) Path() string { return s.path }
 
 // ─── Schema ────────────────────────────────────────────────────────────────
 
@@ -447,6 +451,27 @@ func (s *Store) GetSummary(ctx context.Context, chatID string) (summary string, 
 		return "", false, err
 	}
 	return summaryText, gen == 1, nil
+}
+
+// UpdateSummary updates the generated summary for chatID only when its stored
+// source_hash still matches expectedHash, preventing a slow background summary
+// from overwriting a session that was resumed and modified in the meantime.
+// Returns true if a row was updated.
+func (s *Store) UpdateSummary(ctx context.Context, chatID, expectedHash, summary string) (bool, error) {
+	summary = strings.TrimSpace(summary)
+	if chatID == "" || expectedHash == "" || summary == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET summary = ?, summary_generated = 1 WHERE chat_id = ? AND source_hash = ?`,
+		summary, chatID, expectedHash)
+	if err != nil {
+		return false, fmt.Errorf("sessionhistory: update summary: %w", err)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ListMeta returns reconciliation metadata for all indexed sessions in the
