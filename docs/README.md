@@ -8,6 +8,7 @@ release history is in [../CHANGELOG.md](../CHANGELOG.md).
 - [../README.md](../README.md) — install, quickstart, features.
 - [tui.md](tui.md) — slash commands, keybindings, how skills reach the model, the `/plan` workflow.
 - [headless.md](headless.md) — `wakil run`: flags, approval rules, exit codes, output events.
+- [stdio.md](stdio.md) — `wakil stdio`: one conversation over stdin and stdout for a GUI; methods, events, errors.
 - [endpoints.md](endpoints.md) — endpoint kinds (`openai`, `ilm-proxy`) and runtime switching.
 
 ## Configuration

@@ -1,7 +1,8 @@
 # Plan: stdio protocol for a desktop GUI (`wakil stdio`)
 
-Status: draft for review. Nothing is implemented. Written against `master`
-`7c64562` (v0.8.19).
+Status: written against `master` `7c64562` (v0.8.19). The first part is
+implemented; [../stdio.md](../stdio.md) describes what exists and lists what is
+still missing.
 
 ## 1. Goal and non-goals
 

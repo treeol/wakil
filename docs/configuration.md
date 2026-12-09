@@ -667,6 +667,7 @@ stopped on `/new`, `/resume`, handoff, `/rewind` and exit.
 | Command | Meaning |
 |---|---|
 | `wakil run [flags] "<task>"` | headless, non-interactive run; exits with a code. Flags and exit codes: [headless.md](headless.md) |
+| `wakil stdio [flags]` | one conversation over stdin and stdout (JSON-RPC, one object per line) for a program that starts Wakil as a child process. Methods, events and errors: [stdio.md](stdio.md) |
 | `wakil sandbox trust [dir]` | approve the project's `.wakil/sandbox.json` (interactive: reads `/dev/tty`; no flag skips the question). Until it is approved the file does not take effect, see [sandbox-backends.md](sandbox-backends.md#per-project-overrides-wakilsandboxjson) |
 | `wakil state migrate --from-legacy [--apply]` | copy attributable legacy shared-store memory entries into their project's store. Dry run unless `--apply`; never deletes and never writes the legacy store |
 | `wakil plan gc [--apply]` | list, and with `--apply` reject, dead quarantined `plan/current` entries (see [features.md](features.md#plan-quarantine-and-wakil-plan-gc)) |

@@ -104,6 +104,14 @@ func main() {
 		os.Exit(RunHeadless(cfg, os.Args[2:]))
 	}
 
+	// "wakil stdio" subcommand: one conversation over stdin and stdout, for a
+	// GUI that starts wakil as a child process (docs/stdio.md). The config is
+	// loaded when the client calls initialize, so a config error reaches the
+	// client as an answer instead of a dead process.
+	if len(os.Args) >= 2 && os.Args[1] == "stdio" {
+		os.Exit(runStdio(os.Args[2:]))
+	}
+
 	// "wakil plan gc" subcommand: list and optionally delete dead plan/current
 	// (and plan/tainted/) memory entries whose owning session no longer exists.
 	if len(os.Args) >= 2 && os.Args[1] == "plan" && len(os.Args) >= 3 && os.Args[2] == "gc" {

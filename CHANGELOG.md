@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`wakil stdio`, first part.** A program can start Wakil as a child process and drive one conversation over stdin and stdout (JSON-RPC 2.0, one object per line): `initialize`, `turn/submit`, `turn/interrupt`, `approval/respond`, `session/state` and `shutdown`, with every session event sent as a notification. Slash commands, rotation and the prompt queue are not part of it yet. Reference: `docs/stdio.md`.
+
 ## [0.8.31] - 2026-12-09
 
 Google native tool roles, non-blocking `/new` rotation, prompt-cache prefix stability, and v0.8.29/v0.8.30 follow-up fixes.

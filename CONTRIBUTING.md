@@ -141,6 +141,7 @@ internal/
   memory/          durable memory store — SQLite, two tiers, FTS5
   sandbox/         backend-neutral sandbox contract; sandbox/hisn is the hisn backend
   staging/         kvr client — in-sandbox ephemeral KV store
+  stdio/           `wakil stdio` protocol server (JSON-RPC over stdin/stdout)
   tools/           the tool set (run_shell, read_file, edit_file, …)
   tui/             terminal UI (Bubble Tea)
   wiring/          bootstrap, conversation manager, host turn
