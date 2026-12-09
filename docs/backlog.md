@@ -43,10 +43,7 @@ cited plan.
 
 ## 0.8.30 follow-ups (non-blocking from release review)
 
-- Google AI Studio counsel (`internal/counsel/google.go`): route `callGoogle` through `proxy.Client.Exec` (or add a retry loop + `WAKIL_DEBUG_REQUESTS` panel capture) for parity with OpenRouter retries on 429/503 and debug capture.
-- Google AI Studio tool schemas & thinking (`internal/proxy/google_wire.go`): add a deterministic tool-schema sanitizer if live MCP/built-in schemas trip Gemini validation; bump `maxOutputTokens` whenever `maxOut < budget + maxTokens` and clamp default 32768 against `OutputTokenLimit`; consider `json.RawMessage` for `GoogleFunctionCall.Args` to preserve >53-bit integer precision.
-- Google AI Studio pricing (`internal/agent/app.go`): add built-in/registry Gemini price lookup (`orregistry.LookupPricing("google/"+model)`) so direct Google endpoints show modeled USD costs by default without `costs.inference_backends`.
-- Google AI Studio session & init tests: add explicit session save/load round-trip test for `ThoughtSignature`/`SyntheticID` and verify `wakil init` ZDR/region warning with active policy config.
+- Google AI Studio tool schemas (`internal/proxy/google_wire.go`): add a deterministic tool-schema sanitizer if live MCP/built-in schemas trip Gemini validation (maxOutputTokens bump + `OutputTokenLimit` clamping, `json.RawMessage` `GoogleFunctionCall.Args`, `WAKIL_DEBUG_REQUESTS` panel capture, `orregistry` Gemini pricing fallback, `ThoughtSignature`/`SyntheticID` session round-trip test, and `wakil init` ZDR/region warning test are all landed).
 
 ## 0.8.29 follow-ups (non-blocking from release review)
 
