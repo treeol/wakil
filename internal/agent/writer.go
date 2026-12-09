@@ -214,10 +214,11 @@ type workspaceSnapshot struct {
 	headRefBackup   string
 	packedHad       bool
 	packedBackup    string
-	// Non-git fallback: bounded executor-backed file map.
+	// Non-git fallback: bounded executor-backed file and directory maps.
 	rootDir string
 	files   map[string][]byte
 	modes   map[string]os.FileMode
+	dirs    map[string]bool
 }
 
 // cleanupSnapshot removes any sandbox temp backup files attached to snap.
@@ -1878,6 +1879,14 @@ func listFSWorkspacePaths(ctx context.Context, a *App, root string, includeSymli
 	if includeSymlinks {
 		typeFilter = "\\( -type f -o -type l \\)"
 	}
+	return listFSWorkspaceEntries(ctx, a, root, typeFilter)
+}
+
+func listFSWorkspaceDirs(ctx context.Context, a *App, root string) ([]string, error) {
+	return listFSWorkspaceEntries(ctx, a, root, "-type d")
+}
+
+func listFSWorkspaceEntries(ctx context.Context, a *App, root, typeFilter string) ([]string, error) {
 	// Enumerate files inside the workspace via find -print0 (pruning
 	// .git, node_modules, vendor), base64-encoded so NUL separators
 	// survive RunShell intact.
@@ -1955,7 +1964,15 @@ func captureFSWorkspaceSnapshot(ctx context.Context, a *App) (*workspaceSnapshot
 			}
 		}
 	}
-	return &workspaceSnapshot{isGit: false, rootDir: root, files: files, modes: modes}, nil
+	dirList, err := listFSWorkspaceDirs(ctx, a, root)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make(map[string]bool, len(dirList))
+	for _, d := range dirList {
+		dirs[d] = true
+	}
+	return &workspaceSnapshot{isGit: false, rootDir: root, files: files, modes: modes, dirs: dirs}, nil
 }
 
 func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnapshot) error {
@@ -1977,16 +1994,26 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 			}
 		}
 	}
-	// Clean up parent dirs that no longer hold snapshotted files.
+	// Clean up directories created during the writer run, preserving snap.dirs.
 	keepDirs := map[string]bool{}
+	for d := range snap.dirs {
+		keepDirs[d] = true
+	}
 	for rel := range snap.files {
 		for dir := filepath.Dir(filepath.FromSlash(rel)); dir != "." && dir != ""; dir = filepath.Dir(dir) {
 			keepDirs[dir] = true
 		}
 	}
+	if curDirs, derr := listFSWorkspaceDirs(ctx, a, snap.rootDir); derr != nil {
+		errs = append(errs, derr)
+	} else {
+		for _, d := range curDirs {
+			parentDirs[filepath.FromSlash(d)] = true
+		}
+	}
 	var dirs []string
 	for dir := range parentDirs {
-		if !keepDirs[dir] {
+		if !keepDirs[filepath.ToSlash(dir)] {
 			dirs = append(dirs, dir)
 		}
 	}
@@ -1996,9 +2023,14 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("rmdir %s 2>/dev/null || true", shellQuote(full)))
 	}
 	// Restore modified or deleted files (via executor).
+	unlinkFailed := map[string]bool{}
 	for rel, orig := range snap.files {
 		full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
-		_, _ = a.Exec.RunShell(ctx, fmt.Sprintf("if [ -L %s ]; then rm -f %s; elif [ -d %s ]; then rm -rf %s; fi", shellQuote(full), shellQuote(full), shellQuote(full), shellQuote(full)))
+		if out, uerr := a.Exec.RunShell(ctx, fmt.Sprintf("if [ -L %s ]; then rm -f %s; elif [ -d %s ]; then rm -rf %s; fi", shellQuote(full), shellQuote(full), shellQuote(full), shellQuote(full))); uerr != nil {
+			errs = append(errs, fmt.Errorf("rollback unlink %s: %w (%s)", rel, uerr, strings.TrimSpace(out)))
+			unlinkFailed[rel] = true
+			continue
+		}
 		if sz, serr := a.Exec.StatFile(ctx, rel); serr == nil && sz == int64(len(orig)) {
 			curData, ok, err := readSandboxFileChunked(ctx, a, full, int64(len(orig))+1)
 			if err == nil && ok && bytes.Equal(curData, orig) {
@@ -2012,6 +2044,9 @@ func restoreFSWorkspaceSnapshot(ctx context.Context, a *App, snap *workspaceSnap
 	// Restore original file modes for files that had a mode recorded.
 	if fm, ok := a.Exec.(exec.FileModer); ok {
 		for rel, mode := range snap.modes {
+			if unlinkFailed[rel] {
+				continue
+			}
 			full := filepath.Join(snap.rootDir, filepath.FromSlash(rel))
 			if err := fm.Chmod(ctx, full, mode); err != nil {
 				errs = append(errs, fmt.Errorf("rollback restore mode %s: %w", rel, err))

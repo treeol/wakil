@@ -502,7 +502,7 @@ func (a *App) tryReader(ctx context.Context, tc proxy.ToolCall, result toolResul
 		a.readerFallback("empty digest")
 		return "", false
 	}
-	if strings.Contains(digest, " at: ") && strings.Contains(digest, "[") ||
+	if containsSpillMarker(digest) ||
 		readerSensitiveContent.MatchString(digest) || traceScrubber.Scrub(digest) != digest {
 		a.readerFallback("digest contained a spill marker or sensitive text")
 		return "", false
@@ -542,4 +542,23 @@ func (a *App) tryReader(ctx context.Context, tc proxy.ToolCall, result toolResul
 	fmt.Fprintf(a.Out, "reader call: tool=%s raw=%d digest=%d model=%s in=%d out=%d cost=%.4f fallback=no\n",
 		toolName, len(raw), len(digest), readerModel, u.InputTok, u.OutputTok, readerUSD)
 	return out, true
+}
+
+// containsSpillMarker reports whether s contains a Wakil spill-pointer marker
+// (e.g. "[full content at: ...]", "[subagent summary at: ...]", "[full diff at: ...]",
+// or "[budget — N chars at: ...]"). Anchoring to the real marker shapes prevents
+// false positives on ordinary prose containing "[" and " at: ".
+func containsSpillMarker(s string) bool {
+	if !strings.Contains(s, "[") {
+		return false
+	}
+	if strings.Contains(s, "full content at: ") ||
+		strings.Contains(s, "subagent summary at: ") ||
+		strings.Contains(s, "full diff at: ") {
+		return true
+	}
+	if idx := strings.Index(s, "[budget — "); idx >= 0 {
+		return strings.Contains(s[idx:], " at: ")
+	}
+	return false
 }

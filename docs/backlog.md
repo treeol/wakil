@@ -25,11 +25,11 @@ cited plan.
 
 ## 0.8.26
 
-- Style guides and the roles hint are inserted as the second message (style) and mid-session (roles hint), changing the prefix mid-session. Do not change here; a proposal is needed to stabilise the prefix (options: move both into messages[0] verbatim, or re-insert only at session start; measure hit-rate impact first). `docs/plans/cleanup-0.8.26.md:335`.
+- Style guides and the roles hint prefix stability: **RESOLVED for style guides** — dynamic style guidance now attaches to the trailing user turn (or appends a transient trailing user message mid-tool-loop) so mid-session/mid-turn language activation never shifts or invalidates the cached prefix (`internal/agent/styleguides.go`, `TestStyleGuidePrefixStability`); session-stable `rolesActiveHint` stays at index 1.
 - Mashūra plan review re-sends the whole plan file: proposal — store a hash/anchor of previously-reviewed plan content alongside the review record (`workflow.HashPlanSection` already exists for stale detection) and send only the new section or a diff via the existing `path_ranges`/`commit_range` briefing machinery. Design decision (prior-review state tracking), not built in v0.8.26. `docs/plans/cleanup-0.8.26.md` Block 5.3.
-- Main ends its turn although it has named the next step and nothing is wrong — auto-continue did not fire. Investigate why the auto-continue path did not trigger (small fix only; no new supervisor logic). `docs/plans/cleanup-0.8.26.md:409`.
+- Main ends its turn although it has named the next step: **confirmed no turn-loop defect** (`internal/agent/turn_phases.go:571-591`, `idle_wake.go`, `docs/plans/cleanup-0.8.26.md:420-436`) — remains a backlog proposal for a bounded, machine-readable continuation trigger (no keyword-guessing loop).
 - Block 7 races — NOT REPRODUCED (v0.8.26 continuation, the NAMED tests). `TestStrugglePathThroughRealStartup` (`internal/wiring/startup_struggle_test.go`): `go test -race -count=20 ./internal/wiring/ -run TestStrugglePathThroughRealStartup` → ok 21.350s, zero races. Code-read note: the test drives BootstrapTUI with a mutex-guarded event sink and a fake transport; the earlier cited `TestStrugglePathEndToEndAtEveryLevel` was the wrong test. `TestIntegrationOpenNetwork` (`internal/sandbox/hisn/integration_test.go`): on the .213 testbed, `remote_test.sh go-test '-race -count=20 -run TestIntegrationOpenNetwork ./internal/sandbox/hisn/'` → ok 83.315s, remote rc=0, zero FAIL lines. Code-read note: the accept-then-EOF handshake is bounded by `cdpConnectAttempts = 3` (`internal/browser/lifecycle.go:203`, v0.8.25); each retry spawns a fresh tunnel forwarder. No retry loop, no skip, no known_flaky entry added.
-- Agent test suite wall-clock: `internal/agent` takes ~177 s even on v0.8.25 (unchanged by this pass). It passes; the slowness is pre-existing (many auto-bg tests each await the real 10 s detach). Do not raise gate timeouts to compensate; speedups are a separate optimisation.
+- Agent test suite wall-clock: 4 slow watchdog/reaper tests in `internal/agent/auto_bg_async_test.go` (previously ~62s combined) now use per-`App` `shellDetachTimeout` / `watchdogGrace` overrides (~4.4s combined).
 
 ## 0.8.25
 
@@ -47,11 +47,7 @@ cited plan.
 
 ## 0.8.29 follow-ups (non-blocking from release review)
 
-- Reader digest spill-marker heuristic (`internal/agent/reader.go`, `internal/agent/read_with_reader.go`): `strings.Contains(digest, " at: ") && strings.Contains(digest, "[")` is intentionally fail-safe but can false-positive on normal code summaries containing `" at: "` and brackets; consider anchoring more specifically to the spill-marker shape.
-- Non-git rollback (`internal/agent/writer.go`): `listFSWorkspacePaths` enumerates `-type f -o -type l` so newly created *empty* directories with no files inside remain after rollback; `restoreFSWorkspaceSnapshot` also ignores unlink errors before `WriteFileBytes`.
-- `scripts/host_verify_hisn.sh`: `hv_path_length_check` uses `${#var}` (character count in multibyte locales; fine for ASCII testbed paths, could use `LC_ALL=C` / `wc -c` for strict byte counting).
-- `scripts/capture_hisn_detached_shapes.sh`: validate JSON stdout cleanly if `hisn exec --detach` ever exits 0 with non-JSON stdout.
-- `internal/agent/writer_rollback_test.go`: add a failing-cleanup (`RemoveAll` error) test for `applyWriterChanges` alongside the happy-path cleanup test.
+- **RESOLVED**: reader digest spill-marker heuristic anchored to real marker shapes (`containsSpillMarker` in `internal/agent/reader.go` + `read_with_reader.go`), non-git writer rollback removes newly created empty dirs while preserving pre-existing empty dirs and checks unlink errors before `WriteFileBytes` (`internal/agent/writer.go`), failing-cleanup `applyWriterChanges` test added (`internal/agent/writer_rollback_test.go`), `hv_path_length_check` uses strict `LC_ALL=C` byte counting (`scripts/host_verify_hisn.sh`), and `capture_hisn_detached_shapes.sh` validates JSON stdout cleanly on `hisn exec --detach`.
 
 ## 0.8.24
 

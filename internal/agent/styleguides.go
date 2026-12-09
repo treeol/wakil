@@ -446,9 +446,12 @@ func (a *App) rolesActiveHint() string {
 	return b.String()
 }
 
-// requestMessages adds the transient guide immediately after Conv[0], before
-// the optional core extension. It never changes Conv or collapse records. The
-// returned slice owns its backing array whenever a guide is active.
+// requestMessages injects the session-stable rolesActiveHint after Conv[0] and
+// attaches dynamic style guidance at the tail (appended to a copy of the
+// trailing user message, or as a transient trailing user message mid-tool-loop)
+// so mid-session style activation never invalidates the cached prompt prefix.
+// It never mutates Conv or collapse records, and returns an owned slice
+// whenever modified.
 func (a *App) requestMessages() []proxy.Message {
 	projection := a.withPruneReminder(a.contextProjection())
 	text := a.styleSelection().Text()
@@ -471,25 +474,34 @@ func (a *App) requestMessages() []proxy.Message {
 	}
 	out := make([]proxy.Message, 0, len(projection)+extra)
 	out = append(out, projection[:insertAt]...)
-	if hasStyle {
-		content := text
-		out = append(out, proxy.Message{Role: "system", Content: &content})
-	}
 	if hasRoles {
 		hint := rolesHint
 		out = append(out, proxy.Message{Role: "system", Content: &hint})
 	}
 	out = append(out, projection[insertAt:]...)
+	if hasStyle {
+		if n := len(out); n > 0 && out[n-1].Role == "user" && out[n-1].Content != nil {
+			combined := *out[n-1].Content + "\n\n" + text
+			out[n-1].Content = &combined
+		} else {
+			content := text
+			out = append(out, proxy.Message{Role: "user", Content: &content})
+		}
+	}
 	return out[:len(out):len(out)]
 }
 
 func (a *App) sentSize(messages []proxy.Message) int {
-	return TranscriptSize(messages) + a.styleSelection().Bytes()
+	extra := a.styleSelection().Bytes()
+	if extra > 0 && len(messages) > 0 && messages[len(messages)-1].Role == "user" && messages[len(messages)-1].Content != nil {
+		extra += 2 // "\n\n" separator when appended to the trailing user message
+	}
+	return TranscriptSize(messages) + extra
 }
 
 func requestHasStyleGuide(messages []proxy.Message) bool {
 	for _, message := range messages {
-		if message.Role == "system" && strings.HasPrefix(DerefStr(message.Content), "Language style guidance") {
+		if strings.Contains(DerefStr(message.Content), "Language style guidance") {
 			return true
 		}
 	}

@@ -307,8 +307,11 @@ type asyncRegistry struct {
 	// A field (not a const) so tests can shorten it.
 	asyncShutdownWait time.Duration
 	// watchdogGrace overrides the watchdog grace period for tests.
-	// 0 = use the default (15s).
+	// 0 = use the default (10s).
 	watchdogGrace time.Duration
+	// shellDetachTimeout overrides the run_shell auto-background detach
+	// threshold for tests. 0 = use Cfg.EffectiveShellTimeoutSec().
+	shellDetachTimeout time.Duration
 }
 
 // ensureWake initializes the coalescing wake channel once (idempotent).
@@ -501,6 +504,15 @@ func (a *App) watchdogGracePeriod() time.Duration {
 		return a.watchdogGrace
 	}
 	return 10 * time.Second
+}
+
+// shellDetachDuration returns the soft deadline after which run_shell
+// auto-backgrounds a long-running command. Zero means always blocking.
+func (a *App) shellDetachDuration() time.Duration {
+	if a.shellDetachTimeout > 0 {
+		return a.shellDetachTimeout
+	}
+	return time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
 }
 
 // armSubagentWatchdog arms a timeout watchdog for an async discovery

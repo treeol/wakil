@@ -117,7 +117,7 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 	// Wait for completion or the deadline (same shape as the legacy path).
 	// A non-positive deadline means always blocking: do not arm a zero/negative
 	// timer that would immediately auto-background a synchronous shell call.
-	deadline := time.Duration(a.Cfg.EffectiveShellTimeoutSec()) * time.Second
+	deadline := a.shellDetachDuration()
 	var timerCh <-chan time.Time
 	if deadline > 0 {
 		timer := time.NewTimer(deadline)

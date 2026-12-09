@@ -65,8 +65,9 @@ func TestStyleGuideRequestActivationAndNoPersistence(t *testing.T) {
 	if requestHasStyle(requests[0]) {
 		t.Fatal("unrelated first request activated a guide")
 	}
-	if !requestHasStyle(requests[1]) || !strings.Contains(DerefStr(requests[1][0].Content), "Language style guidance") {
-		t.Fatalf("style not leading system message: %+v", requests[1])
+	lastReq1 := requests[1][len(requests[1])-1]
+	if !requestHasStyle(requests[1]) || lastReq1.Role != "user" || !strings.Contains(DerefStr(lastReq1.Content), "Language style guidance") {
+		t.Fatalf("style not attached to trailing user message: %+v", requests[1])
 	}
 	if !requestHasStyle(requests[2]) {
 		t.Fatal("explicit selection should remain active on the next request")
@@ -177,7 +178,7 @@ func TestStyleGuideInsertionAndSize(t *testing.T) {
 	}
 	app.prepareStyleGuides("Implement a Python function")
 	got := app.requestMessages()
-	if DerefStr(got[1].Content) != app.styleSelection().Text() {
+	if len(got) != 3 || got[0].Role != "system" || DerefStr(got[0].Content) != "preamble" || DerefStr(got[1].Content) != "extension" || !strings.HasSuffix(DerefStr(got[2].Content), app.styleSelection().Text()) {
 		t.Fatalf("style insertion = %+v", got)
 	}
 	if len(app.Conv) != 3 || app.sentSize(app.Conv) != TranscriptSize(got) {
@@ -185,7 +186,7 @@ func TestStyleGuideInsertionAndSize(t *testing.T) {
 	}
 	app.styleState.path = []string{"go"}
 	app.publishStyleSelection()
-	if len(got) != 4 || len(app.requestMessages()) != 4 || !strings.Contains(DerefStr(got[1].Content), "python") || strings.Contains(DerefStr(got[1].Content), "## go") {
+	if len(got) != 3 || len(app.requestMessages()) != 3 || !strings.Contains(DerefStr(got[2].Content), "python") || strings.Contains(DerefStr(got[2].Content), "## go") {
 		t.Fatal("adding guide mutated the earlier independent request slice")
 	}
 }
@@ -525,4 +526,64 @@ func requestHasStyle(messages []proxy.Message) bool {
 		}
 	}
 	return false
+}
+
+func TestStyleGuidePrefixStability(t *testing.T) {
+	app := enabledStyleApp(t, "http://unused")
+	app.Conv = []proxy.Message{
+		{Role: "system", Content: StrPtr("preamble")},
+		{Role: "user", Content: StrPtr("u1")},
+		{Role: "assistant", Content: StrPtr("a1")},
+		{Role: "user", Content: StrPtr("u2")},
+	}
+	base := app.requestMessages()
+	if len(base) != 4 {
+		t.Fatalf("base len = %d, want 4", len(base))
+	}
+	app.prepareStyleGuides("edit main.go")
+	withGo := app.requestMessages()
+	if len(withGo) != len(base) {
+		t.Fatalf("withGo len = %d, base len = %d", len(withGo), len(base))
+	}
+	for i := range 3 {
+		if withGo[i].Role != base[i].Role || DerefStr(withGo[i].Content) != DerefStr(base[i].Content) {
+			t.Fatalf("withGo[%d] = %v %q, base[%d] = %v %q", i, withGo[i].Role, DerefStr(withGo[i].Content), i, base[i].Role, DerefStr(base[i].Content))
+		}
+	}
+	if withGo[3].Role != "user" || !strings.Contains(DerefStr(withGo[3].Content), "u2") || !strings.Contains(DerefStr(withGo[3].Content), "Language style guidance") {
+		t.Fatalf("withGo[3] = %v %q", withGo[3].Role, DerefStr(withGo[3].Content))
+	}
+	if !requestHasStyleGuide(withGo) {
+		t.Fatal("requestHasStyleGuide(withGo) = false")
+	}
+	if DerefStr(app.Conv[3].Content) != "u2" {
+		t.Fatalf("Conv[3] = %q, want u2 (Conv never mutated)", DerefStr(app.Conv[3].Content))
+	}
+	app.prepareStyleGuides("edit app.py")
+	withPy := app.requestMessages()
+	if len(withPy) != len(base) {
+		t.Fatalf("withPy len = %d, base len = %d", len(withPy), len(base))
+	}
+	for i := range 3 {
+		if withPy[i].Role != base[i].Role || DerefStr(withPy[i].Content) != DerefStr(base[i].Content) {
+			t.Fatalf("withPy[%d] = %v %q, base[%d] = %v %q", i, withPy[i].Role, DerefStr(withPy[i].Content), i, base[i].Role, DerefStr(base[i].Content))
+		}
+	}
+	app.Conv = append(app.Conv,
+		proxy.Message{Role: "assistant", ToolCalls: []proxy.ToolCall{{ID: "tc1", Type: "function", Function: proxy.FunctionCall{Name: "read_file", Arguments: `{"path":"app.py"}`}}}},
+		proxy.Message{Role: "tool", ToolCallID: "tc1", Name: "read_file", Content: StrPtr("tool output")},
+	)
+	midTool := app.requestMessages()
+	if len(midTool) != len(app.Conv)+1 {
+		t.Fatalf("midTool len = %d, want %d", len(midTool), len(app.Conv)+1)
+	}
+	if midTool[len(midTool)-2].Role != "tool" || DerefStr(midTool[len(midTool)-2].Content) != "tool output" {
+		t.Fatalf("midTool[len-2] = %v %q, want tool %q", midTool[len(midTool)-2].Role, DerefStr(midTool[len(midTool)-2].Content), "tool output")
+	}
+	if midTool[len(midTool)-1].Role != "user" || !strings.Contains(DerefStr(midTool[len(midTool)-1].Content), "Language style guidance") {
+		t.Fatalf("midTool[len-1] = %v %q", midTool[len(midTool)-1].Role, DerefStr(midTool[len(midTool)-1].Content))
+	}
+	if !requestHasStyleGuide(midTool) {
+		t.Fatal("requestHasStyleGuide(midTool) = false")
+	}
 }
