@@ -412,11 +412,15 @@ func BuildGoogleRequest(
 			if m.Content != nil {
 				outStr = *m.Content
 			}
+			respPayload := map[string]any{"output": outStr}
+			if strings.HasPrefix(outStr, "ERROR:") {
+				respPayload = map[string]any{"error": outStr}
+			}
 			appendRole("user", []GooglePart{{
 				FunctionResponse: &GoogleFunctionResponse{
 					ID:       frID,
 					Name:     fnName,
-					Response: map[string]any{"output": outStr},
+					Response: respPayload,
 				},
 			}})
 		}

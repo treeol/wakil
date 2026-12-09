@@ -170,3 +170,19 @@ func TestGoogleBuiltInToolsAndGroundingMetadata(t *testing.T) {
 		t.Errorf("URLMetadata = %+v, want 1 entry https://example.com URL_RETRIEVAL_STATUS_SUCCESS", um.URLMetadata)
 	}
 }
+
+func TestGoogleFunctionResponseErrorKey(t *testing.T) {
+	req, err := BuildGoogleRequest("gemini-2.5-pro", []Message{
+		{Role: "user", Content: strPtr("run")},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Type: "function", Function: FunctionCall{Name: "run_shell", Arguments: `{}`}}, {ID: "c2", Type: "function", Function: FunctionCall{Name: "read_file", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "c1", Name: "run_shell", Content: strPtr("ERROR: permission denied")},
+		{Role: "tool", ToolCallID: "c2", Name: "read_file", Content: strPtr("ok")},
+	}, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildGoogleRequest: %v", err)
+	}
+	parts := req.Contents[len(req.Contents)-1].Parts
+	if parts[0].FunctionResponse.Response["error"] != "ERROR: permission denied" || parts[1].FunctionResponse.Response["output"] != "ok" {
+		t.Fatalf("unexpected responses: %#v / %#v", parts[0].FunctionResponse.Response, parts[1].FunctionResponse.Response)
+	}
+}

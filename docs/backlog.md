@@ -43,6 +43,7 @@ cited plan.
 
 ## 0.8.30 follow-ups (non-blocking from release review)
 
+- Fast confabulated "Done!" turns on Gemini (next session): investigate cases where the model claims task completion in ~10s without mutating files (immediate mitigations landed: `GoogleFunctionResponse` now sends `{"error": ...}` for `ERROR:` tool results in `internal/proxy/google_wire.go`, and `streamTurn` logs `agent: turn done model=... iters=N tools=M errors=E suspended=... elapsed_ms=...` to `diag` so the next occurrence pinpoints 0-tool-call confabulation vs ignored tool errors). Consider adding a subtle TUI turn-footer badge when a turn finishes with `0` edits or unresolved tool errors.
 - Google AI Studio tool schemas (`internal/proxy/google_wire.go`): add a deterministic tool-schema sanitizer if live MCP/built-in schemas trip Gemini validation (maxOutputTokens bump + `OutputTokenLimit` clamping, `json.RawMessage` `GoogleFunctionCall.Args`, `WAKIL_DEBUG_REQUESTS` panel capture, `orregistry` Gemini pricing fallback, `ThoughtSignature`/`SyntheticID` session round-trip test, and `wakil init` ZDR/region warning test are all landed).
 
 ## 0.8.29 follow-ups (non-blocking from release review)
