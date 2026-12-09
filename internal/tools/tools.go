@@ -660,6 +660,9 @@ var gatedToolList = map[string]bool{
 	// open_url opens a URL on the host desktop; the query string can carry
 	// data out, and every other outbound path needs consent.
 	"open_url": true,
+	// google_url_context hands arbitrary URLs to Google for retrieval; gated to
+	// prevent silent URL-query exfiltration.
+	"google_url_context": true,
 }
 
 // IsGatedTool reports whether a built-in tool requires human confirmation.

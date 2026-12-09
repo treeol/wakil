@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/treeol/wakil/internal/diag"
 	"github.com/treeol/wakil/internal/proxy"
 	"github.com/treeol/wakil/internal/sessionhistory"
 )
@@ -830,14 +831,111 @@ func stripControl(s string) string {
 	return b.String()
 }
 
-// FinalizeSessionHistory ingests the just-finalized session and (if it meets
-// the turn threshold) captures an end-of-session summary into the index. It
-// is the exported wrapper the wiring layer's rotation path calls (m4b): the
-// old TUI path ran this inside HandleTUICommand's /new Cmd closure; on the
-// wiring path the ConversationManager owns it. ctx must carry a timeout for
-// the summarizer call.
-func FinalizeSessionHistory(ctx context.Context, app *App, s Session) {
-	app.finalizeSessionHistory(ctx, s)
+// PendingSessionSummary holds an immutable, self-contained background
+// summarization job produced by IndexSessionHistorySync. Running it never
+// reads or mutates the originating App or Session.
+type PendingSessionSummary struct {
+	ChatID     string
+	SourceHash string
+	DBPath     string
+	Run        func(ctx context.Context) (string, error)
+}
+
+// IndexSessionHistorySync indexes s synchronously and, when it meets the
+// turn threshold, returns a PendingSessionSummary whose Run performs the
+// LLM summary out of band. The transcript is rendered before returning so
+// the background run never touches s.Conv.
+func IndexSessionHistorySync(ctx context.Context, app *App, s Session) *PendingSessionSummary {
+	if app == nil || app.SessionHistory == nil {
+		return nil
+	}
+	ws := app.SessionWorkspace()
+	if ws == "" {
+		return nil
+	}
+	// Count non-empty user turns past preamble (same logic as finalizeSessionHistory).
+	turns := 0
+	for _, m := range s.Conv {
+		if m.Role == "user" && stripRetrievalBlock(DerefStr(m.Content)) != "" {
+			turns++
+		}
+	}
+	in := sessionToIndexInput(s)
+	in.SourceHash = sourceHash(s)
+	if existing, gen, err := app.SessionHistory.GetSummary(ctx, s.ChatID); err == nil && gen && existing != "" {
+		in.Summary = existing
+		in.SummaryGenerated = true
+	}
+	if err := app.SessionHistory.Index(ctx, in); err != nil {
+		diag.Printf("session history: index %s: %v\n", ShortID(s.ChatID), err)
+		return nil
+	}
+	if turns < minSummaryTurns {
+		return nil
+	}
+	// Render transcript synchronously BEFORE returning so the goroutine never touches s.Conv.
+	conv := s.Conv
+	if len(conv) > 0 && conv[0].Role == "system" {
+		conv = conv[1:]
+	}
+	text := handoffSummaryPrompt + renderIndexableTranscript(conv)
+	var runFn func(context.Context) (string, error)
+	if app.Summarize != nil {
+		fn := app.Summarize
+		runFn = func(ctx context.Context) (string, error) { return fn(ctx, text) }
+	} else if app.Client != nil {
+		iso := app.Client.CloneForAux()
+		runFn = func(ctx context.Context) (string, error) {
+			msg, err := iso.Stream(ctx, []proxy.Message{{Role: "user", Content: StrPtr(text)}}, nil, nil, nil)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(DerefStr(msg.Content)), nil
+		}
+	} else {
+		return nil
+	}
+	return &PendingSessionSummary{ChatID: s.ChatID, SourceHash: in.SourceHash, DBPath: app.SessionHistory.Path(), Run: runFn}
+}
+
+// RunPendingSessionSummary executes a PendingSessionSummary and persists its
+// result via UpdateSummary, opening the index at p.DBPath or falling back
+// to fallbackStore. It never touches the originating App or Session.
+func RunPendingSessionSummary(ctx context.Context, p *PendingSessionSummary, fallbackStore *sessionhistory.Store) error {
+	if p == nil || p.Run == nil {
+		return nil
+	}
+	summary, err := p.Run(ctx)
+	if err != nil {
+		diag.Printf("session history: async summary for %s: %v\n", ShortID(p.ChatID), err)
+		return err
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		return nil
+	}
+	if p.DBPath != "" {
+		st, err := sessionhistory.Open(p.DBPath)
+		if err != nil {
+			diag.Printf("session history: async summary for %s: %v\n", ShortID(p.ChatID), err)
+			return err
+		}
+		defer st.Close()
+		_, err = st.UpdateSummary(ctx, p.ChatID, p.SourceHash, summary)
+		if err != nil {
+			diag.Printf("session history: async summary for %s: %v\n", ShortID(p.ChatID), err)
+			return err
+		}
+		return nil
+	}
+	if fallbackStore != nil {
+		_, err := fallbackStore.UpdateSummary(ctx, p.ChatID, p.SourceHash, summary)
+		if err != nil {
+			diag.Printf("session history: async summary for %s: %v\n", ShortID(p.ChatID), err)
+			return err
+		}
+	}
+	return nil
 }
 
 // finalizeSessionHistory ingests the just-finalized session and (if it meets

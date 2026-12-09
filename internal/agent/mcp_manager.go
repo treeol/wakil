@@ -984,6 +984,11 @@ func (a *App) toolsForTurn() []proxy.Tool {
 	if a.writerActive() {
 		tools = a.withWriterTools(tools)
 	}
+	// Google native tool roles (search, maps, url_context): advertised only
+	// when active on main, keeping unset sessions byte-identical.
+	if defs := a.googleToolRoleDefs(); len(defs) > 0 {
+		tools = append(tools, defs...)
+	}
 	return tools
 }
 

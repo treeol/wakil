@@ -632,6 +632,97 @@ func contains(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
 }
 
+func TestUpdateSummary(t *testing.T) {
+	ctx := context.Background()
+
+	dbPath := filepath.Join(t.TempDir(), "sessionhistory", "test.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	if got := st.Path(); got != dbPath {
+		t.Fatalf("Path() = %q, want %q", got, dbPath)
+	}
+
+	const chatID = "chat-1"
+	const workspace = "/ws/a"
+	in := input(chatID, workspace, []Turn{
+		{Ordinal: 0, Role: "user", Text: "initial discussion topic"},
+	})
+	in.SourceHash = "hash-v1"
+	in.Summary = ""
+	if err := st.Index(ctx, in); err != nil {
+		t.Fatalf("index: %v", err)
+	}
+
+	updated, err := st.UpdateSummary(ctx, chatID, "hash-v1", "async generated summary")
+	if err != nil {
+		t.Fatalf("UpdateSummary: %v", err)
+	}
+	if !updated {
+		t.Fatal("UpdateSummary with matching hash should return true")
+	}
+
+	summary, generated, err := st.GetSummary(ctx, chatID)
+	if err != nil {
+		t.Fatalf("GetSummary: %v", err)
+	}
+	if summary != "async generated summary" {
+		t.Fatalf("summary = %q, want %q", summary, "async generated summary")
+	}
+	if !generated {
+		t.Fatal("SummaryGenerated should be true after UpdateSummary")
+	}
+
+	res, err := st.Search(ctx, "async generated", workspace, "", 8)
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	if len(res) != 1 || res[0].ChatID != chatID {
+		t.Fatalf("expected new summary to be findable via Search, got %+v", res)
+	}
+
+	updated, err = st.UpdateSummary(ctx, chatID, "stale-hash", "should not overwrite")
+	if err != nil {
+		t.Fatalf("UpdateSummary with stale hash: %v", err)
+	}
+	if updated {
+		t.Fatal("UpdateSummary with stale hash should return false")
+	}
+
+	summary, generated, err = st.GetSummary(ctx, chatID)
+	if err != nil {
+		t.Fatalf("GetSummary after stale update: %v", err)
+	}
+	if summary != "async generated summary" || !generated {
+		t.Fatalf("stale UpdateSummary changed summary: (%q, %v)", summary, generated)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		chatID  string
+		hash    string
+		summary string
+	}{
+		{"empty chatID", "", "hash-v1", "some summary"},
+		{"empty hash", chatID, "", "some summary"},
+		{"empty summary", chatID, "hash-v1", ""},
+		{"whitespace summary", chatID, "hash-v1", "   "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated, err := st.UpdateSummary(ctx, tc.chatID, tc.hash, tc.summary)
+			if err != nil {
+				t.Fatalf("UpdateSummary: %v", err)
+			}
+			if updated {
+				t.Fatalf("UpdateSummary with %s should return false", tc.name)
+			}
+		})
+	}
+}
+
 func indexOf(s, sub string) int {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

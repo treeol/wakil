@@ -636,6 +636,9 @@ func callOpenRouter(ctx context.Context, model, apiKey, question, briefing, appe
 	// server-side; the model decides when to call them.
 	if len(ccfg.ServerTools) > 0 {
 		for _, toolType := range ccfg.ServerTools {
+			if strings.HasPrefix(toolType, "google:") {
+				continue
+			}
 			tool := orServerTool{Type: toolType}
 			// web_search supports an engine parameter.
 			if toolType == "openrouter:web_search" && ccfg.WebSearchEngine != "" {
@@ -1447,7 +1450,15 @@ func runMember(ctx context.Context, prefixed, prov, model, question, briefing, a
 		Log:           out.Log,
 	}
 	if prov == "google" && len(ccfg.ServerTools) > 0 {
-		res.ServerToolsSkippedNote = fmt.Sprintf("OpenRouter server tools (%s) skipped for google:%s", strings.Join(ccfg.ServerTools, ", "), model)
+		var skipped []string
+		for _, st := range ccfg.ServerTools {
+			if !strings.HasPrefix(st, "google:") {
+				skipped = append(skipped, st)
+			}
+		}
+		if len(skipped) > 0 {
+			res.ServerToolsSkippedNote = fmt.Sprintf("OpenRouter server tools (%s) skipped for google:%s", strings.Join(skipped, ", "), model)
+		}
 	}
 	var v *VoidError
 	if errors.As(out.Err, &v) {

@@ -40,6 +40,18 @@ Beyond build/test/lint, CI enforces:
 - **sandbox image multi-arch** — buildx linux/amd64+arm64 of `Dockerfile`, `push: false`
 - **installer** — shellcheck of `install.sh`, then `sh install.sh --version v0.6.0 --no-config` in ubuntu:22.04, debian:12, fedora:latest, alpine:latest (hisn variant, `wakil version`, uninstall, tampered-download abort). `HISN_VERSION` in `install.sh` must equal `MinVersion` in `internal/sandbox/hisn/backend.go` (`go test ./internal/sandbox/hisn/`)
 
+## Pre-commit / Pre-push Checklist
+
+Run all applicable gates on the exact tree before committing or pushing (and re-run after any rebase):
+
+1. Formatting (exclude `.tmp/` module cache): `test -z "$(gofmt -l cmd internal)"`
+2. Build & vet: `go build ./... && go vet ./...`
+3. Config-doc consistency (when touching config/docs): `sh scripts/check_config_docs.sh`
+4. Full race tests: `go test -race ./...` (use `WAKIL_TEST_ALLOW_REAL_DIR_CHANGES=1` only if a live Wakil chat is running on the same machine)
+5. Lint & deadcode: `golangci-lint run` and `deadcode -test ./...`
+6. Coverage floors (when touching agent/tools/exec/proxy): `go test -cover ./internal/agent ./internal/tools ./internal/exec ./internal/proxy | sh scripts/check_coverage.sh`
+7. Darwin cross-compile (before push): `GOOS=darwin GOARCH=amd64 go vet ./... && GOOS=darwin GOARCH=arm64 go vet ./...`
+
 ## Architecture
 
 Entry point:

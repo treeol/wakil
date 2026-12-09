@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -149,5 +151,97 @@ func TestParseModelPrefixGeminiAliasAndNoLeak(t *testing.T) {
 func TestResolveContextLengthGoogle(t *testing.T) {
 	if got := ResolveContextLength(context.Background(), "gemini-2.5-pro"); got != 1_048_576 {
 		t.Fatalf("ResolveContextLength(gemini-2.5-pro) = %d, want 1048576", got)
+	}
+}
+
+func TestGooglePanelDebugCapture(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAKIL_DEBUG_REQUESTS", dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"LGTM — no bugs.\"}]},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-2.5-pro\"}\n\n")
+	}))
+	defer srv.Close()
+
+	_, _, err := callGoogle(context.Background(), "gemini-2.5-pro", "AIzaSy-secret-key-test", "check this", "briefing", "", PanelCallConfig{GoogleBaseURL: srv.URL, Transport: &proxy.Client{HTTP: srv.Client()}})
+	if err != nil {
+		t.Fatalf("callGoogle: %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "panel-google-*.json"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("Glob found %d files, want 1: %v", len(files), files)
+	}
+	info, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %o, want 600", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !strings.Contains(string(raw), `"http_status": 200`) {
+		t.Errorf("capture missing http_status 200:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), `"request_body"`) {
+		t.Errorf("capture missing request_body:\n%s", raw)
+	}
+	if strings.Contains(string(raw), "AIzaSy-secret-key-test") {
+		t.Errorf("capture leaks API key:\n%s", raw)
+	}
+}
+
+func TestGoogleServerToolsPassedAndSourcesAppended(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Checked docs.\"}]},\"finishReason\":\"STOP\",\"groundingMetadata\":{\"webSearchQueries\":[\"go 1.26\"],\"groundingChunks\":[{\"web\":{\"uri\":\"https://go.dev\",\"title\":\"Go\"}}]}}]}\n\n")
+	}))
+	defer srv.Close()
+
+	text, usage, err := callGoogle(context.Background(), "gemini-2.5-pro", "AIzaKey", "check?", "briefing", "", PanelCallConfig{
+		GoogleBaseURL: srv.URL,
+		MaxTokens:     4096,
+		ServerTools:   []string{"google:search", "google:url_context", "openrouter:web_search"},
+	})
+	if err != nil {
+		t.Fatalf("callGoogle: %v", err)
+	}
+	if usage.WebSearchRequests != 1 {
+		t.Errorf("usage.WebSearchRequests = %d, want 1", usage.WebSearchRequests)
+	}
+	if !strings.Contains(text, "Checked docs.") || !strings.Contains(text, "https://go.dev") {
+		t.Errorf("text = %q, want Checked docs. and https://go.dev", text)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("bodies = %d, want 1", len(bodies))
+	}
+	if !strings.Contains(bodies[0], `"googleSearch":{}`) {
+		t.Errorf("request body missing \"googleSearch\":{}:\n%s", bodies[0])
+	}
+	if !strings.Contains(bodies[0], `"urlContext":{}`) {
+		t.Errorf("request body missing \"urlContext\":{}:\n%s", bodies[0])
+	}
+	if strings.Contains(bodies[0], "openrouter:web_search") {
+		t.Errorf("request body contains openrouter:web_search:\n%s", bodies[0])
+	}
+
+	res := RunPanel(context.Background(), []string{"google:gemini-2.5-pro"}, "panel", "check?", "briefing", PanelCallConfig{
+		GoogleBaseURL: srv.URL,
+		MaxTokens:     4096,
+		ServerTools:   []string{"google:search"},
+	}, map[string]string{"google": "AIzaKey"})
+	if len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("results = %+v", res)
+	}
+	if res[0].ServerToolsSkippedNote != "" {
+		t.Errorf("ServerToolsSkippedNote = %q, want empty", res[0].ServerToolsSkippedNote)
 	}
 }

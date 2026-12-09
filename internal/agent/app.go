@@ -2227,7 +2227,9 @@ func (a *App) externalInferenceCost(usedBackend, modelForCost string, u proxy.Us
 	// OpenRouter: a direct openrouter.ai endpoint (no backend name, but the
 	// active endpoint's host is OpenRouter) or a proxy backend literally
 	// named "openrouter".
-	if !a.isOpenRouterRoute(usedBackend) {
+	isOR := a.isOpenRouterRoute(usedBackend)
+	isGoogle := a.isGoogleRoute(usedBackend)
+	if !isOR && !isGoogle {
 		return 0, false
 	}
 	// Best-effort warm so the first OpenRouter turn of a proxy-routed session
@@ -2239,6 +2241,10 @@ func (a *App) externalInferenceCost(usedBackend, modelForCost string, u proxy.Us
 	orregistry.Warm(warmCtx)
 	cancel()
 	modelID := strings.TrimPrefix(modelForCost, "openrouter/")
+	if isGoogle {
+		clean := strings.TrimPrefix(proxy.GoogleModelID(modelForCost), "google/")
+		modelID = "google/" + clean
+	}
 	p, ok := orregistry.LookupPricing(modelID)
 	if !ok {
 		return 0, false
@@ -2262,6 +2268,14 @@ func (a *App) isOpenRouterRoute(usedBackend string) bool {
 		return true
 	}
 	return isOpenRouterHost(a.Cfg.ActiveEndpoint().BaseURL)
+}
+
+// isGoogleRoute reports whether this call was routed directly to Google AI Studio.
+func (a *App) isGoogleRoute(usedBackend string) bool {
+	if usedBackend == "google" {
+		return true
+	}
+	return a.Cfg.ActiveEndpoint().Kind == config.EndpointKindGoogle
 }
 
 // RecordOracleCostFor records one panel member's usage under the per-model
@@ -2305,14 +2319,21 @@ func (a *App) mashuraCostFor(served, requested string, u counsel.OracleUsage) (f
 	}
 	// OpenRouter registry: an openrouter/* request, or any served model when
 	// the call went through OpenRouter (the panel path always does).
-	if !strings.HasPrefix(requested, "openrouter/") && !isOpenRouterHost(a.Cfg.ActiveEndpoint().BaseURL) {
+	isGoogleReq := strings.HasPrefix(requested, "google:")
+	if !strings.HasPrefix(requested, "openrouter/") && !isGoogleReq && !isOpenRouterHost(a.Cfg.ActiveEndpoint().BaseURL) {
 		return 0, false
 	}
 	warmCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	orregistry.Warm(warmCtx)
 	cancel()
-	for _, id := range []string{served, strings.TrimPrefix(requested, "openrouter/")} {
-		if id == "" || id == "auto" {
+	candidates := []string{served, strings.TrimPrefix(requested, "openrouter/")}
+	if isGoogleReq {
+		cleanReq := strings.TrimPrefix(proxy.GoogleModelID(strings.TrimPrefix(requested, "google:")), "google/")
+		cleanServed := strings.TrimPrefix(proxy.GoogleModelID(served), "google/")
+		candidates = []string{"google/" + cleanServed, "google/" + cleanReq}
+	}
+	for _, id := range candidates {
+		if id == "" || id == "auto" || id == "google/" {
 			continue
 		}
 		p, ok := orregistry.LookupPricing(id)
@@ -2320,10 +2341,12 @@ func (a *App) mashuraCostFor(served, requested string, u counsel.OracleUsage) (f
 			continue
 		}
 		rate := config.ModelRate{
-			InputUSDPer1M:  p.Prompt,
-			OutputUSDPer1M: p.Completion,
+			InputUSDPer1M:       p.Prompt,
+			OutputUSDPer1M:      p.Completion,
+			CachedInputUSDPer1M: p.CachedInput,
+			CacheWriteUSDPer1M:  p.CacheWrite,
 		}
-		return config.ModelRateCost(rate, u.InputTokens, u.OutputTokens, config.TokenDetail{}), true
+		return config.ModelRateCost(rate, u.InputTokens, u.OutputTokens, config.TokenDetail{CachedTok: u.CachedTokens, CacheWriteTok: u.CacheWriteTokens}), true
 	}
 	return 0, false
 }
@@ -3935,6 +3958,8 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleReadRaw(tc))
 	case "read_with_reader":
 		return stringToToolResult(a.handleReadWithReader(ctx, tc))
+	case "google_search", "google_maps", "google_url_context":
+		return stringToToolResult(a.handleGoogleToolRole(ctx, tc))
 	case "write":
 		return stringToToolResult(a.handleWrite(ctx, tc))
 	case "revise":
@@ -3963,7 +3988,7 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 		return stringToToolResult(a.handleSearxngSearch(ctx, tc))
 	case "searxng_url_read":
 		return stringToToolResult(a.handleSearxngURLRead(ctx, tc))
-	case "google_search", "google_fetch_url":
+	case "google_fetch_url":
 		return stringToToolResult("ERROR: the Google search tools were removed in 0.8.3")
 	case "run_background":
 		return stringToToolResult(a.handleRunBackground(ctx, tc))

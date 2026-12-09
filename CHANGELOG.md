@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.31] - 2026-12-09
+
+Google native tool roles, non-blocking `/new` rotation, prompt-cache prefix stability, and v0.8.29/v0.8.30 follow-up fixes.
+
+### Added
+- **Google native tool roles (`roles.search`, `roles.maps`, `roles.url_context`).** Opt-in lightweight roles backed by a `kind: "google"` endpoint expose main-only `google_search`, `google_maps` (with optional `default_location: {lat, lng}`), and `google_url_context` (with fail-closed confirmation and URL credential/scheme validation) to any main model, with pre-call egress consent, pre-call session taint, and cited sources/retrieved URLs.
+- **Mashūra Google server tools.** `mashura_panels.<name>.server_tools` now accepts `google:search`, `google:maps`, and `google:url_context`, routing them to `google:` panel members (filtered out of OpenRouter requests and `ServerToolsSkippedNote`) and appending grounding sources to panel replies.
+- **Default Gemini pricing fallback & `WAKIL_DEBUG_REQUESTS` capture.** Direct Google inference and `google:` Mashūra calls now fall back to `orregistry.LookupPricing("google/" + model)` (preserving cached-token pricing); `callGoogle` writes `0600` panel debug captures when `WAKIL_DEBUG_REQUESTS` is set.
+
+### Fixed
+- **Non-blocking `/new` rotation.** Local SQLite session-history indexing stays synchronous (<50ms), while end-of-session LLM summarization runs asynchronously with `Client.CloneForAux()`, bounded concurrency, and `source_hash`-guarded `Store.UpdateSummary` so `/new` no longer stalls for up to 60s.
+- **Google wire, streaming & diagnostics.** Scoped a 90s `ResponseHeaderTimeout` to `kind: "google"` endpoints; added secret-free `diag.Printf` stream-error and turn-completion telemetry (`agent: turn done ...`); switched `GoogleFunctionCall.Args` to `json.RawMessage` (preserving >53-bit integers); emitted `{"error": ...}` in `GoogleFunctionResponse` for `ERROR:` tool results; bumped `maxOutputTokens` for thinking budgets and clamped against `OutputTokenLimit`; rejected empty `Contents` as fatal.
+- **Prompt-cache prefix stability.** Dynamic language style guidance now attaches to the trailing user turn (or a transient trailing user message mid-tool-loop) instead of splicing at index 1, keeping cached prefixes stable across mid-session/mid-turn language switches.
+- **0.8.29 polish & test speedups.** Anchored reader spill-marker detection (`containsSpillMarker`) to real marker shapes; preserved pre-existing empty directories while removing newly created empty directories and checking unlink errors in non-git writer rollback; switched `hv_path_length_check` (`scripts/host_verify_hisn.sh`) to strict `LC_ALL=C` byte counting and added JSON validation in `scripts/capture_hisn_detached_shapes.sh`; added per-`App` `shellDetachTimeout` overrides cutting ~58s from `auto_bg_async_test.go`.
+
+### Documentation
+- Documented `roles.search`, `roles.maps`, `roles.url_context` in `config.example.json` and `docs/configuration.md`, added the pre-commit/pre-push CI checklist to `AGENTS.md`, and updated `docs/backlog.md`.
+
 ## [0.8.30] - 2026-12-08
 
 Native Google AI Studio (Gemini) provider support.

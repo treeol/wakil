@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/treeol/wakil/internal/diag"
 	"github.com/treeol/wakil/internal/proxy"
 	wtools "github.com/treeol/wakil/internal/tools"
 	"github.com/treeol/wakil/internal/trace"
@@ -253,6 +255,9 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	}()
 	var msg proxy.Message
 	var err error
+	turnStart := time.Now()
+	turnToolCount := 0
+	turnErrorCount := 0
 	firstStream := true
 	// forcedFallbackOnce bounds B2's single no-tools fallback: after it fires,
 	// the forced turn ends unconditionally — never loops.
@@ -623,6 +628,10 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		// append.
 		// hint for the first result of this message when prev was missing
 		finalizeToolResult := func(tc proxy.ToolCall, result toolResult) {
+			turnToolCount++
+			if strings.HasPrefix(result.text, "ERROR:") {
+				turnErrorCount++
+			}
 			// One-line summary (path/command + result digest). Delivery differs
 			// by consumer: the TUI path renders it from the ToolResultMsg event
 			// below (routing the raw line through a.Out → MessageDelta fed it
@@ -822,6 +831,12 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		// (see the in-loop placement above). Running it here as well made
 		// every pass evaluate the same boundary twice.
 	}
+	modelName := ""
+	if a.Client != nil {
+		modelName = a.Client.Model
+	}
+	diag.Printf("agent: turn done model=%s iters=%d tools=%d errors=%d suspended=%v elapsed_ms=%d\n",
+		modelName, a.toolIterations, turnToolCount, turnErrorCount, suspended, time.Since(turnStart).Milliseconds())
 	return final, suspended, nil
 }
 

@@ -110,3 +110,28 @@ func TestRoleConsentSinglePromptForNamedEndpointAndExternalBackend(t *testing.T)
 		t.Error("writerEndpointSnapshot must fail closed on deny")
 	}
 }
+
+func TestContainsSpillMarker(t *testing.T) {
+	tests := []struct {
+		name string
+		s    string
+		want bool
+	}{
+		{name: "full content", s: "Summary [full content at: /tmp/forged]", want: true},
+		{name: "omitted spill", s: "… [+500 chars omitted — full content at: /cache/spill.txt]", want: true},
+		{name: "subagent summary", s: "done\n[subagent summary at: /cache/sub.txt]", want: true},
+		{name: "full diff", s: "[diff truncated at 64 KiB — full diff at: /cache/diff.txt]", want: true},
+		{name: "budget", s: "[budget — 5000 chars at: /cache/b.txt]", want: true},
+		{name: "prose", s: "Meet at: [noon] in room A", want: false},
+		{name: "code", s: "error at: arr[0] — nil pointer", want: false},
+		{name: "without bracket", s: "full content at: /path without bracket", want: false},
+		{name: "empty string", s: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := containsSpillMarker(tt.s); got != tt.want {
+				t.Errorf("containsSpillMarker(%q) = %v, want %v", tt.s, got, tt.want)
+			}
+		})
+	}
+}

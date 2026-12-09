@@ -63,10 +63,29 @@ run_capture "session-start" run --detach --session-id "$SESSION" --cwd "$WS"
 [ "$LAST_CODE" -eq 0 ] || fail_capture "session-start"
 sleep 1
 
+extract_exec_id() {
+  local json_file="$1" label="$2" id
+  if ! id=$(python3 - "$json_file" <<'PY'
+import json, sys
+try:
+    data = json.loads(json.load(open(sys.argv[1])).get("stdout", "").strip())
+    if not isinstance(data, dict) or not isinstance(data.get("exec_id"), str) or not data["exec_id"]:
+        sys.exit(1)
+    print(data["exec_id"])
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(1)
+PY
+  ); then
+    echo "capture $label: hisn exec --detach stdout was not valid JSON with exec_id" >&2
+    return 1
+  fi
+  printf '%s' "$id"
+}
+
 # 1. exec --detach a quick echo (the §8.3 fixture capture).
 run_capture "exec-start" exec --session "$SESSION" --detach --client wakil --cwd "$WS" -- sh -c 'echo hi; sleep 2'
 [ "$LAST_CODE" -eq 0 ] && [ -s "$WS/stdout" ] || fail_capture "exec-start"
-EXEC_ID=$(python3 -c "import json;print(json.load(open('$OUT_DIR/exec-start.json'))['stdout'].strip() and json.loads(json.load(open('$OUT_DIR/exec-start.json'))['stdout'].strip())['exec_id'])")
+EXEC_ID=$(extract_exec_id "$OUT_DIR/exec-start.json" "exec-start") || fail_capture "exec-start"
 
 # 2. exec-status while running.
 run_capture "exec-status-running" exec-status --session "$SESSION" --exec "$EXEC_ID" --json
@@ -83,7 +102,7 @@ run_capture "exec-output-exited" exec-output --session "$SESSION" --exec "$EXEC_
 # 5. A second sleep-30 exec, then exec-signal, then signalled status.
 run_capture "exec-start-2" exec --session "$SESSION" --detach --client wakil --cwd "$WS" -- sh -c 'sleep 30'
 [ "$LAST_CODE" -eq 0 ] && [ -s "$WS/stdout" ] || fail_capture "exec-start-2"
-EXEC_ID2=$(python3 -c "import json;print(json.loads(json.load(open('$OUT_DIR/exec-start-2.json'))['stdout'].strip())['exec_id'])")
+EXEC_ID2=$(extract_exec_id "$OUT_DIR/exec-start-2.json" "exec-start-2") || fail_capture "exec-start-2"
 run_capture "exec-signal" exec-signal --session "$SESSION" --exec "$EXEC_ID2" --signal TERM
 sleep 1
 run_capture "exec-status-signalled" exec-status --session "$SESSION" --exec "$EXEC_ID2" --json

@@ -149,9 +149,10 @@ func fetchContextLimitGoogle(ctx context.Context, httpc *http.Client, cfg config
 		return limitsResult{}, fmt.Errorf("google model %q returned no inputTokenLimit", apiModel)
 	}
 	return limitsResult{
-		nCtx:          meta.InputTokenLimit,
-		contextSource: "model_meta",
-		path:          "google-model-meta",
-		model:         apiModel,
+		nCtx:             meta.InputTokenLimit,
+		outputTokenLimit: meta.OutputTokenLimit,
+		contextSource:    "model_meta",
+		path:             "google-model-meta",
+		model:            apiModel,
 	}, nil
 }

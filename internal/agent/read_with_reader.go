@@ -249,7 +249,7 @@ func (a *App) callReaderDigest(ctx context.Context, readerModel, raw, question s
 	if digest == "" {
 		return "", errReaderEmptyDigest
 	}
-	if (strings.Contains(digest, " at: ") && strings.Contains(digest, "[")) ||
+	if containsSpillMarker(digest) ||
 		readerSensitiveContent.MatchString(digest) || traceScrubber.Scrub(digest) != digest {
 		return "", fmt.Errorf("reader digest contained a spill marker or sensitive text")
 	}

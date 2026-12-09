@@ -624,6 +624,8 @@ func TestBgShellWatchdogReleasesSlot(t *testing.T) {
 		Confirm: func(_, _, _ string, _ bool) bool { return true },
 		Cfg:     cfg,
 	}
+	app.shellDetachTimeout = 150 * time.Millisecond
+	app.watchdogGrace = 100 * time.Millisecond
 
 	bgID := startAutoBGShell(t, app, "sleep 30")
 
@@ -677,6 +679,7 @@ func TestReaperAbandonmentReleasesSlot(t *testing.T) {
 		Confirm: func(_, _, _ string, _ bool) bool { return true },
 		Cfg:     cfg,
 	}
+	app.shellDetachTimeout = 150 * time.Millisecond
 
 	bgID := startAutoBGShell(t, app, "sleep 30")
 
@@ -737,6 +740,8 @@ func TestBgShellWatchdogClosesDone(t *testing.T) {
 		Confirm: func(_, _, _ string, _ bool) bool { return true },
 		Cfg:     cfg,
 	}
+	app.shellDetachTimeout = 150 * time.Millisecond
+	app.watchdogGrace = 100 * time.Millisecond
 
 	bgID := startAutoBGShell(t, app, "sleep 30")
 
@@ -788,6 +793,7 @@ func TestPublishBgCompletionPreservesWatchdogOutcome(t *testing.T) {
 		Confirm: func(_, _, _ string, _ bool) bool { return true },
 		Cfg:     cfg,
 	}
+	app.shellDetachTimeout = 150 * time.Millisecond
 
 	bgID := startAutoBGShell(t, app, "sleep 30")
 	defer func() {

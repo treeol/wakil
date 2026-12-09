@@ -41,6 +41,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	if err != nil {
 		return Message{}, err
 	}
+	ClampGoogleOutputTokens(&greq, c.GetOutputTokenLimit())
+	ApplyGoogleBuiltInTools(&greq, c.GoogleTools, c.GoogleLocation)
 	raw, err := json.Marshal(greq)
 	if err != nil {
 		return Message{}, err
@@ -59,6 +61,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		if err != nil {
 			return Message{}, err
 		}
+		ClampGoogleOutputTokens(&greq, c.GetOutputTokenLimit())
+		ApplyGoogleBuiltInTools(&greq, c.GoogleTools, c.GoogleLocation)
 		raw, err = json.Marshal(greq)
 		if err != nil {
 			return Message{}, err
@@ -105,6 +109,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return Message{}, ctx.Err()
 		}
+		diag.Printf("proxy: google stream error phase=do_request model=%s elapsed_ms=%d err=%v\n",
+			apiModel, time.Since(requestStart).Milliseconds(), err)
 		return Message{}, wrapStreamErr(err)
 	}
 	defer resp.Body.Close()
@@ -123,6 +129,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 
 	c.SetGrounding(false, 0, nil)
+	c.SetGoogleGrounding(nil, nil)
 	c.SetLastUsedBackend("")
 
 	var (
@@ -137,7 +144,10 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		blockReason    string
 		sawFinish      bool
 		bytesRead      int
+		chunks         int
 		dataLines      []string
+		lastGrounding  *GoogleGroundingMetadata
+		lastURLContext *GoogleURLContextMetadata
 	)
 
 	const maxSSELineSize = 10 * 1024 * 1024
@@ -159,6 +169,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 			diag.Printf("proxy: google malformed SSE chunk at ~%d bytes: %v (data: %.120q)\n", bytesRead, err, payload)
 			return wrapStreamErr(fmt.Errorf("malformed Google SSE chunk at ~%d bytes: %w", bytesRead, err))
 		}
+		chunks++
 		if !firstByteRecorded {
 			firstByteRecorded = true
 			c.setLastLatencyMs(time.Since(requestStart).Milliseconds())
@@ -193,6 +204,12 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 			return nil
 		}
 		cand := chunk.Candidates[0]
+		if cand.GroundingMetadata != nil && (len(cand.GroundingMetadata.WebSearchQueries) > 0 || len(cand.GroundingMetadata.GroundingChunks) > 0) {
+			lastGrounding = cand.GroundingMetadata
+		}
+		if cand.URLContextMetadata != nil && len(cand.URLContextMetadata.URLMetadata) > 0 {
+			lastURLContext = cand.URLContextMetadata
+		}
 		if cand.FinishReason != "" {
 			finishReason = cand.FinishReason
 			finishMessage = cand.FinishMessage
@@ -214,12 +231,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 			}
 			if part.FunctionCall != nil {
 				argsJSON := "{}"
-				if part.FunctionCall.Args != nil {
-					b, err := json.Marshal(part.FunctionCall.Args)
-					if err != nil {
-						return wrapStreamErr(fmt.Errorf("marshal Google functionCall args for %q: %w", part.FunctionCall.Name, err))
-					}
-					argsJSON = string(b)
+				if trimmed := bytes.TrimSpace(part.FunctionCall.Args); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+					argsJSON = string(trimmed)
 				}
 				id := part.FunctionCall.ID
 				synthetic := false
@@ -277,6 +290,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		if ctx.Err() != nil {
 			return Message{}, ctx.Err()
 		}
+		diag.Printf("proxy: google stream error phase=scanner_err model=%s elapsed_ms=%d chunks=%d bytes=%d err=%v\n",
+			apiModel, time.Since(requestStart).Milliseconds(), chunks, bytesRead, err)
 		return Message{}, wrapStreamErr(fmt.Errorf("Google SSE stream: %w", err))
 	}
 	if ctx.Err() != nil {
@@ -290,6 +305,8 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		return Message{}, fmt.Errorf("%w: Google prompt blocked (%s)", ErrBackendFatal, blockReason)
 	}
 	if !sawFinish {
+		diag.Printf("proxy: google stream error phase=no_finish_reason model=%s elapsed_ms=%d chunks=%d bytes=%d\n",
+			apiModel, time.Since(requestStart).Milliseconds(), chunks, bytesRead)
 		return Message{}, wrapStreamErr(fmt.Errorf("Google SSE stream ended without finishReason — response truncated after ~%d bytes", bytesRead))
 	}
 
@@ -299,6 +316,7 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		usage = UsageStat{InputTok: ApproxTokens(len(raw)), OutputTok: ApproxTokens(content.Len() + reasoningChars), ServedModel: usage.ServedModel}
 	}
 	c.setUsageForRequest(usage, false)
+	c.SetGoogleGrounding(lastGrounding, lastURLContext)
 	c.learnCalibration(usage, len(raw), messages, trimmedRequest)
 
 	switch finishReason {

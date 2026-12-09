@@ -96,6 +96,21 @@
       "max_parallel": 3,
       "direct_edit_max_lines": 20,
       "timeout_seconds": 0
+    },
+    "search": {
+      "model": "",
+      "endpoint": "",
+      "timeout_seconds": 0
+    },
+    "maps": {
+      "model": "",
+      "endpoint": "",
+      "timeout_seconds": 0
+    },
+    "url_context": {
+      "model": "",
+      "endpoint": "",
+      "timeout_seconds": 0
     }
   },
 

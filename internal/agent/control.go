@@ -119,7 +119,11 @@ func (a *App) SetCtxLimit(lim ContextLimit) {
 	a.stateMu.Lock()
 	a.CtxLimit = lim
 	a.CtxPressureWarned = false
+	client := a.Client
 	a.stateMu.Unlock()
+	if client != nil {
+		client.SetOutputTokenLimit(lim.OutputTokenLimit)
+	}
 }
 
 // SetModelList replaces the model list used for /model and /submodel
