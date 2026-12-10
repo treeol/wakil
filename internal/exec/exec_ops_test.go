@@ -193,6 +193,35 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 	}
 }
 
+// TestDirectExecutor_StartBackgroundRunsInRoot verifies that StartBackground
+// runs the command with cmd.Dir set to the executor root.
+func TestDirectExecutor_StartBackgroundRunsInRoot(t *testing.T) {
+	ex, root := newDirectExec(t)
+	ctx := context.Background()
+	logPath := filepath.Join(root, "pwd.log")
+
+	pid, _, err := ex.StartBackground(ctx, "pwd", logPath)
+	if err != nil {
+		t.Fatalf("StartBackground: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var got string
+	for time.Now().Before(deadline) {
+		content, err := os.ReadFile(logPath)
+		if err == nil {
+			got = strings.TrimSpace(string(content))
+			if got != "" && !ex.IsProcessAlive(ctx, pid) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != root {
+		t.Errorf("StartBackground pwd = %q, want %q (root)", got, root)
+	}
+}
+
 func TestReadFileTailCap(t *testing.T) {
 	ex, root := newDirectExec(t)
 	p := filepath.Join(root, "big.txt")

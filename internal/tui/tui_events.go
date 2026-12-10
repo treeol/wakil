@@ -864,7 +864,9 @@ func (m *tuiModel) commitToolTrailSummary() {
 		summary += "s"
 	}
 	summary += ": " + strings.Join(parts, ", ")
-	if errs > 0 {
+	if errs == len(trail) {
+		summary += " — all failed"
+	} else if errs > 0 {
 		summary += sprint(" — %d failed", errs)
 	}
 	m.addItem(iDiag, dim2(summary))
