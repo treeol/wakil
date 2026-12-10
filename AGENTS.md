@@ -77,6 +77,7 @@ Core packages (`internal/`):
 - `scrub/` — secret scrubbing
 - `sessionhistory/` — session history persistence
 - `staging/` — ephemeral KV store
+- `stdio/` — the `wakil stdio` protocol server (JSON-RPC over stdin/stdout for a GUI); talks to the conversation through `sessionclient.Facade` only. Reference: `docs/stdio.md`
 - `store/` — storage layer
 - `styleguide/` — embedded language style guides
 - `testutil/` — test isolation from the real Wakil data/config dirs

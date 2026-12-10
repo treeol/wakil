@@ -288,6 +288,23 @@ type e2e struct {
 	evStore   *sqlstore.SQLiteStore
 }
 
+// e2eAmbientEnv lists the endpoint, workdir and backend variables a harness
+// blanks, so that LoadConfig reads only the generated file and flags.
+var e2eAmbientEnv = []string{
+	"ILM_BASE_URL", "WAKIL_BASE_URL", "ILM_HOST", "WAKIL_HOST",
+	"ILM_PORT", "WAKIL_PORT", "ILM_API_KEY", "WAKIL_API_KEY",
+	"ILM_MODEL", "WAKIL_MODEL", "ILM_EXEC_MODE", "WAKIL_EXEC_MODE",
+	"WAKIL_SANDBOX_BACKEND", "WAKIL_OUTPUT_MODE", "WAKIL_CLIPBOARD_MODE",
+	"ILM_CONTAINER_IMAGE", "WAKIL_IMAGE", "ILM_WORKDIR", "WAKIL_WORKDIR",
+	"ILM_HOST_WORKDIR", "WAKIL_HOST_WORKDIR", "ILM_DOCKER_SOCKET",
+	"WAKIL_DOCKER_SOCKET", "ILM_SSH_SIGNING", "WAKIL_SSH_SIGNING",
+	"WAKIL_KVR_DISABLED", "WAKIL_KVR_MAX_ENTRIES",
+	"WAKIL_KVR_SWEEP_INTERVAL_SECS", "WAKIL_KVR_SNAPSHOT_INTERVAL_SECS",
+	"WAKIL_TRACE_SESSIONS", "WAKIL_TRACE_DIR", "WAKIL_CONTEXT_MODE",
+	"WAKIL_PROMPT_MODE", "WAKIL_CONFIG", "SEARXNG_URL",
+	"WAKIL_MENTION_BASE", "WAKIL_REPO_STATE_DIR",
+}
+
 func startE2E(t *testing.T, opts e2eOpts) *e2e {
 	t.Helper()
 	if opts.width == 0 {
@@ -317,20 +334,7 @@ func startE2E(t *testing.T, opts e2eOpts) *e2e {
 	// Neutralise ambient endpoint, workdir, and backend env vars so
 	// LoadConfig reads only the generated file and flags. Empty values
 	// are ignored by the env readers (config.go envStr and friends).
-	for _, k := range []string{
-		"ILM_BASE_URL", "WAKIL_BASE_URL", "ILM_HOST", "WAKIL_HOST",
-		"ILM_PORT", "WAKIL_PORT", "ILM_API_KEY", "WAKIL_API_KEY",
-		"ILM_MODEL", "WAKIL_MODEL", "ILM_EXEC_MODE", "WAKIL_EXEC_MODE",
-		"WAKIL_SANDBOX_BACKEND", "WAKIL_OUTPUT_MODE", "WAKIL_CLIPBOARD_MODE",
-		"ILM_CONTAINER_IMAGE", "WAKIL_IMAGE", "ILM_WORKDIR", "WAKIL_WORKDIR",
-		"ILM_HOST_WORKDIR", "WAKIL_HOST_WORKDIR", "ILM_DOCKER_SOCKET",
-		"WAKIL_DOCKER_SOCKET", "ILM_SSH_SIGNING", "WAKIL_SSH_SIGNING",
-		"WAKIL_KVR_DISABLED", "WAKIL_KVR_MAX_ENTRIES",
-		"WAKIL_KVR_SWEEP_INTERVAL_SECS", "WAKIL_KVR_SNAPSHOT_INTERVAL_SECS",
-		"WAKIL_TRACE_SESSIONS", "WAKIL_TRACE_DIR", "WAKIL_CONTEXT_MODE",
-		"WAKIL_PROMPT_MODE", "WAKIL_CONFIG", "SEARXNG_URL",
-		"WAKIL_MENTION_BASE", "WAKIL_REPO_STATE_DIR",
-	} {
+	for _, k := range e2eAmbientEnv {
 		t.Setenv(k, "")
 	}
 	srv := (*e2eFakeServer)(nil)

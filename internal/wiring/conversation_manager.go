@@ -421,6 +421,18 @@ func (cm *conversationManager) WaitBackgroundSummaries(ctx context.Context) erro
 	}
 }
 
+// ResumeLoadError is returned by ResumeConversation when the session to resume
+// could not be loaded: no saved session matches, the prefix is ambiguous, or
+// the session file cannot be read. It is a type so that a caller can tell this
+// from a failure to build the conversation.
+type ResumeLoadError struct {
+	Err error
+}
+
+func (e *ResumeLoadError) Error() string { return "resume: " + e.Err.Error() }
+
+func (e *ResumeLoadError) Unwrap() error { return e.Err }
+
 // ResumeConversation loads an existing session by ID or prefix and returns
 // a facade backed by a fresh App with the loaded conversation state.
 func (cm *conversationManager) ResumeConversation(ctx context.Context, principal core.Principal, idOrPrefix string) (sessionclient.Facade, error) {
@@ -431,10 +443,10 @@ func (cm *conversationManager) ResumeConversation(ctx context.Context, principal
 	s, err := agent.LoadSessionScoped(idOrPrefix, agent.SessionScope{All: true})
 	endLoad()
 	if err != nil {
-		return nil, fmt.Errorf("resume: %w", err)
+		return nil, &ResumeLoadError{Err: err}
 	}
 	if s == nil {
-		return nil, fmt.Errorf("resume: session %q not found", idOrPrefix)
+		return nil, &ResumeLoadError{Err: fmt.Errorf("session %q not found", idOrPrefix)}
 	}
 
 	// Capture the live conversation's standing approvals BEFORE building the
