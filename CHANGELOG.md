@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.32] - 2026-12-10
+
+Generalized reasoning transport timeouts, turn edit telemetry, TUI failure indicators, and testbed isolation fixes.
+
+### Added
+- **Generalized reasoning transport timeouts.** Extended the 90s `ResponseHeaderTimeout` to all reasoning models (`r1`, `o1`, `o3`, `o4`, `qwq`, `reasoner`, `thinking`, `claude-3-7-sonnet`) and reasoning-configured endpoints (via `ReasoningBudgetTokens`, `ThinkEffort`, or `--think`), retaining 30s failover for standard endpoints (`internal/wiring/bootstrap.go`).
+- **Turn edit telemetry & observability.** Tracked successful mutating tool operations (`turnEditCount` gated on `result.ok`) across `write`, `edit_file`, `write_file`, `write_binary_file`, `delete_file`, and `move_file`, and surfaced `edits=%d` in per-turn diagnostic logs to expose confabulated completion turns (`internal/agent/turn_phases.go`).
+
+### Fixed
+- **TUI tool trail failure visibility.** Updated the per-turn collapsed tool summary so turns where all executed tool calls fail explicitly render `— all failed` instead of obscuring errors (`internal/tui/tui_events.go`).
+- **DirectExecutor background execution working directory.** Ensured background commands set `cmd.Dir = e.root`, preventing scratch artifacts from polluting package working directories during test execution (`internal/exec/exec_ops.go`).
+- **Backlog & pre-commit documentation.** Updated `AGENTS.md` coverage step to include `./internal/counsel`, and recorded resolution of earlier Smaragd GPU findings in `docs/backlog.md`.
+
 ## [0.8.31] - 2026-12-09
 
 Google native tool roles, non-blocking `/new` rotation, prompt-cache prefix stability, and v0.8.29/v0.8.30 follow-up fixes.

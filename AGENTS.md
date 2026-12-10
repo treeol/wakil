@@ -49,7 +49,7 @@ Run all applicable gates on the exact tree before committing or pushing (and re-
 3. Config-doc consistency (when touching config/docs): `sh scripts/check_config_docs.sh`
 4. Full race tests: `go test -race ./...` (use `WAKIL_TEST_ALLOW_REAL_DIR_CHANGES=1` only if a live Wakil chat is running on the same machine)
 5. Lint & deadcode: `golangci-lint run` and `deadcode -test ./...`
-6. Coverage floors (when touching agent/tools/exec/proxy): `go test -cover ./internal/agent ./internal/tools ./internal/exec ./internal/proxy | sh scripts/check_coverage.sh`
+6. Coverage floors (when touching agent/tools/exec/proxy/counsel): `go test -cover ./internal/agent ./internal/tools ./internal/exec ./internal/proxy ./internal/counsel | sh scripts/check_coverage.sh`
 7. Darwin cross-compile (before push): `GOOS=darwin GOARCH=amd64 go vet ./... && GOOS=darwin GOARCH=arm64 go vet ./...`
 
 ## Architecture

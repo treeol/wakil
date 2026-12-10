@@ -407,6 +407,7 @@ func (d *DockerExecutor) StartBackground(ctx context.Context, command, logPath s
 
 func (e *DirectExecutor) StartBackground(_ context.Context, command, logPath string) (pid, pgid int, err error) {
 	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir = e.root
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
@@ -420,7 +421,7 @@ func (e *DirectExecutor) StartBackground(_ context.Context, command, logPath str
 	}
 	pid = cmd.Process.Pid
 	// Reap the child when it exits so it doesn't become a zombie.
-	safe.Go("docker/reaper:startbg", func() { _ = cmd.Wait() })
+	safe.Go("direct/reaper:startbg", func() { _ = cmd.Wait() })
 	return pid, pid, nil // Setpgid: PGID == PID
 }
 

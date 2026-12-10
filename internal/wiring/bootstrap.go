@@ -135,7 +135,7 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		ProviderOnly:      ep.ProviderOnly,
 		ChatID:            agent.NewChatID(),
 		AuthHeader:        cfg.AuthHeader(),
-		HTTP:              newHTTPClientForKind(ep.Kind),
+		HTTP:              newHTTPClientForEndpoint(ep, cfg),
 		MaxRequestBytes:   cfg.MaxRequestBytes,
 		StreamIdleTimeout: time.Duration(cfg.StreamIdleTimeoutSeconds) * time.Second,
 		// Data policy: the effective switches (user config, overridable
@@ -309,9 +309,6 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	// at construction; RestoreRepoState later applies any per-repo
 	// override on top.
 	app.WireNoZDRNotice()
-	// Bind the sandbox session to this conversation's chat (no-op for
-	// executors without per-chat sessions). The session starts lazily.
-	app.SetChatID(client.ChatID)
 	// Bind the sandbox session to this conversation's chat (no-op for
 	// executors without per-chat sessions). The session starts lazily.
 	app.SetChatID(client.ChatID)
@@ -543,19 +540,58 @@ func CloseResources(app *agent.App, res *AppResources) {
 	}
 }
 
-// newHTTPClientForKind returns an HTTP client suitable for SSE streaming. It
-// sets only ResponseHeaderTimeout so stalls before the first response byte are
-// caught, while allowing live streams to run as long as needed. Google Gemini
-// thinking models can pause longer before sending response headers, so kind
-// "google" gets 90s while other providers stay at 30s for fast failover.
-func newHTTPClientForKind(kind string) *http.Client {
+// isReasoningModelOrEndpoint reports whether a request to ep under cfg is
+// likely to pause before its first response header: a Google endpoint, a
+// reasoning budget/effort/think setting, or a model whose name marks it as a
+// reasoning model. cfg.ReasoningEffort in this package's terms is the
+// --think flag's ThinkEffort/ThinkExplicit pair on config.Config.
+func isReasoningModelOrEndpoint(ep config.EndpointConfig, cfg config.Config) bool {
+	if ep.Kind == config.EndpointKindGoogle {
+		return true
+	}
+	if cfg.ReasoningBudgetTokens > 0 {
+		return true
+	}
+	effort := strings.ToLower(strings.TrimSpace(cfg.ThinkEffort))
+	if effort != "" && effort != "off" && effort != "none" {
+		return true
+	}
+	// ThinkExplicit is the config spelling of a bare "think" setting; it
+	// counts unless the effort explicitly turns reasoning off (--think off).
+	if cfg.ThinkExplicit && effort != "off" && effort != "none" {
+		return true
+	}
+	model := strings.ToLower(ep.Model)
+	for _, marker := range []string{
+		"r1", "o1", "o3", "o4", "qwq", "reasoner", "thinking", "claude-3-7-sonnet",
+	} {
+		if strings.Contains(model, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// newHTTPClientForEndpoint returns an HTTP client suitable for SSE streaming.
+// It sets only ResponseHeaderTimeout so stalls before the first response byte
+// are caught, while allowing live streams to run as long as needed. Reasoning
+// endpoints (see isReasoningModelOrEndpoint) can pause longer before sending
+// response headers, so they get 90s while others stay at 30s for fast failover.
+func newHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if kind == config.EndpointKindGoogle {
+	if isReasoningModelOrEndpoint(ep, cfg) {
 		tr.ResponseHeaderTimeout = 90 * time.Second
 	} else {
 		tr.ResponseHeaderTimeout = 30 * time.Second
 	}
 	return &http.Client{Transport: tr}
+}
+
+// newHTTPClientForKind delegates to newHTTPClientForEndpoint with an otherwise
+// empty endpoint/config, preserving the kind-only timeouts (90s for google,
+// 30s otherwise).
+func newHTTPClientForKind(kind string) *http.Client {
+	return newHTTPClientForEndpoint(config.EndpointConfig{Kind: kind}, config.Config{})
 }
 
 // NewExecutor builds the sandbox executor from config. It is the single
