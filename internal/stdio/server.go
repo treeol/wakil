@@ -306,22 +306,26 @@ func (s *server) initialize(req request) {
 			s.replyError(req.ID, rerr)
 			return
 		}
-		s.reply(req.ID, initializeResult{
+		result := initializeResult{
 			ProtocolVersion: ProtocolVersion,
 			Server:          serverInfo{Name: s.opts.ServerName, Version: s.opts.ServerVersion},
 			State:           state,
-		})
-		// Ready only now: no other answer, event or info precedes the result.
+		}
 		s.mu.Lock()
 		if s.phase != phaseStarting {
 			// Shutdown gave up waiting for this startup. Close what it built.
 			s.mu.Unlock()
+			s.reply(req.ID, result)
 			rt.Close()
 			return
 		}
 		s.rt = rt
 		s.sessionID = event.SessionID(state.SessionID)
 		s.phase = phaseReady
+		// The result is queued before the lock is released: a request sees the
+		// server ready only once its answer can no longer precede the result,
+		// and no event or info precedes it either, the pump starts below.
+		s.reply(req.ID, result)
 		s.mu.Unlock()
 		rt.Facade.StartEventPump(context.Background())
 		rt.Facade.RunDeferredStartup(func(note string) { s.sendInfo(rt, note) })
