@@ -111,3 +111,11 @@ cited plan.
 - The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry including plain ctl execs; a hisn change to that list would silently move probes to the "unknown" path. `docs/plans/0.8.18.md` (Block 1 plan, liveness rule) and Session 2 C1 (`:271` open risks).
 - A fleet of quiet live execs probes once per `waitIdle` interval each; the 10 s bound limits each probe, not the aggregate rate. `docs/plans/0.8.18.md:271` (open risks).
 - `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test): whether the "lost" verdict crosses the normal-exit window needs hisn-side confirmation on the testbed (the fake holds the conn; the race is documented, not proven here). `docs/plans/0.8.18.md` Session 2 test list.
+
+## Generic OAuth 2.0 (docs/plans/oauth2-auth.md)
+
+- Provider-side token revocation on `wakil auth logout` (e.g. Google `https://oauth2.googleapis.com/revoke`).
+- 401 Unauthorized proactive refresh recovery hook (invalidating token cache on 401 mid-session).
+- Google Vertex AI / Cloud project quota header (`x-goog-user-project`) support for enterprise/workspace GCP accounts.
+- OAuth credential resolution for auxiliary, Mashūra counsel, and subagent endpoints when switched to oauth mode.
+
