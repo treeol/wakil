@@ -1542,7 +1542,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 
 	authName, authVal, authErr := c.resolveAuth(ctx)
 	if authErr != nil {
-		return Message{}, fmt.Errorf("%w: %w", ErrPreStreamStatus, authErr)
+		return Message{}, fmt.Errorf("%w: %w: %w", ErrPreStreamStatus, ErrBackendFatal, authErr)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, effectiveBase+"/v1/chat/completions", bytes.NewReader(raw))

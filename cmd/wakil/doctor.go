@@ -121,16 +121,21 @@ func checkDoctorOAuth(w io.Writer, cfg config.Config, authPath string) bool {
 		profile = "default"
 	}
 
+	if _, err := os.Lstat(authPath); err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintf(w, "[FAIL] auth: %s not found (run 'wakil auth login --profile %s')\n", authPath, profile)
+			return false
+		}
+		fmt.Fprintf(w, "[FAIL] auth: check store: %v\n", err)
+		return false
+	}
+
 	store := auth.NewTokenStore(authPath)
 	tokens, err := store.Load()
 	if err != nil {
 		var perr *auth.ErrInsecurePermissions
 		if errors.As(err, &perr) {
 			fmt.Fprintf(w, "[FAIL] auth: %v (run 'chmod 600 %s')\n", perr, authPath)
-			return false
-		}
-		if os.IsNotExist(err) {
-			fmt.Fprintf(w, "[FAIL] auth: %s not found (run 'wakil auth login --profile %s')\n", authPath, profile)
 			return false
 		}
 		fmt.Fprintf(w, "[FAIL] auth: load store: %v\n", err)
@@ -153,7 +158,11 @@ func checkDoctorOAuth(w io.Writer, cfg config.Config, authPath string) bool {
 		return false
 	}
 
-	fmt.Fprintf(w, "[ ok ] auth: profile %q valid (expires %s)\n", profile, tok.Expiry.Local().Format(time.RFC3339))
+	expiryStr := "never"
+	if !tok.Expiry.IsZero() {
+		expiryStr = tok.Expiry.Local().Format(time.RFC3339)
+	}
+	fmt.Fprintf(w, "[ ok ] auth: profile %q valid (expires %s)\n", profile, expiryStr)
 	return true
 }
 

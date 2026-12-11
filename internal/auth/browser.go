@@ -25,7 +25,11 @@ func OpenBrowser(targetURL string) error {
 	}
 
 	if b := strings.TrimSpace(os.Getenv("BROWSER")); b != "" {
-		if err := exec.Command(b, targetURL).Start(); err == nil {
+		cmd := exec.Command(b, targetURL)
+		if err := cmd.Start(); err == nil {
+			go func() {
+				_ = cmd.Wait()
+			}()
 			return nil
 		}
 	}

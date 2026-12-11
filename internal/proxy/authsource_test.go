@@ -101,6 +101,9 @@ func TestAuthSource_ErrorAbortsBeforeRequest(t *testing.T) {
 	if !errors.Is(err, expectedErr) {
 		t.Errorf("got error %v, want errors.Is expectedErr", err)
 	}
+	if !errors.Is(err, ErrBackendFatal) {
+		t.Errorf("got error %v, want errors.Is ErrBackendFatal", err)
+	}
 	if serverHit {
 		t.Error("server was hit despite AuthSource error")
 	}

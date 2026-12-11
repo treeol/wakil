@@ -150,6 +150,12 @@ func (s *TokenStore) lockFile(ctx context.Context) (func(), error) {
 		if serr == nil && time.Since(fi.ModTime()) > 30*time.Second {
 			content, rerr := os.ReadFile(lockPath)
 			if rerr == nil {
+				// An old empty lock file means the writer crashed after
+				// creating it but before writing its payload, so it is stale.
+				if len(strings.TrimSpace(string(content))) == 0 {
+					os.Remove(lockPath)
+					continue
+				}
 				parts := strings.Fields(string(content))
 				if len(parts) > 0 {
 					if oldPID, perr := strconv.Atoi(parts[0]); perr == nil {

@@ -41,11 +41,21 @@ func NewPersistingTokenSource(store *TokenStore, profile, provider string, scope
 
 // Token returns a valid OAuth 2.0 token, refreshing and persisting it if needed.
 func (s *PersistingTokenSource) Token() (*oauth2.Token, error) {
+	return s.TokenContext(context.Background())
+}
+
+// TokenContext returns a valid OAuth 2.0 token respecting ctx cancellation.
+func (s *PersistingTokenSource) TokenContext(ctx context.Context) (*oauth2.Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// In-memory fast path: if current token is valid, avoid disk lock and read.
+	if s.last.AccessToken != "" && (s.last.Expiry.IsZero() || s.last.Expiry.After(time.Now().Add(10*time.Second))) {
+		return s.last.OAuth2Token(), nil
+	}
+
 	// Acquire cross-process file lock before checking or refreshing.
-	unlock, err := s.store.lockFile(context.Background())
+	unlock, err := s.store.lockFile(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire token store lock: %w", err)
 	}
@@ -86,7 +96,7 @@ func (s *PersistingTokenSource) Token() (*oauth2.Token, error) {
 // Header returns ("Authorization", "Bearer <access_token>", nil) per request,
 // refreshing and persisting the token when expired.
 func (s *PersistingTokenSource) Header(ctx context.Context) (string, string, error) {
-	tok, err := s.Token()
+	tok, err := s.TokenContext(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve oauth token for profile %q: %w (run \"wakil auth login --profile %s\")", s.profile, err, s.profile)
 	}

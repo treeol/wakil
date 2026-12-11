@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Auth modes for an endpoint. AuthModeAPIKey is the default static-credential
@@ -66,8 +69,10 @@ func legacyAuthPath() string {
 }
 
 // validateOAuth checks the OAuth surface of a loaded config: every endpoint's
-// AuthMode must be unset, "api_key", or "oauth", and every named profile's
-// RedirectPort must be a valid TCP port (0 = ephemeral loopback port).
+// AuthMode must be unset, "api_key", or "oauth", every named profile's
+// RedirectPort must be a valid TCP port (0 = ephemeral loopback port), and
+// every non-empty AuthURL/TokenURL must use https, or http on a loopback host
+// (a local test provider); empty URLs fall back to the provider preset.
 // Referenced-profile existence is deliberately not checked here: it is
 // resolved at OAuth use time (internal/auth), so `wakil auth login` can run
 // against a config whose profile entry it creates on first login.
@@ -95,6 +100,54 @@ func validateOAuth(cfg Config) error {
 		if p.RedirectPort < 0 || p.RedirectPort > 65535 {
 			return fmt.Errorf("oauth_profiles.%s.redirect_port must be in range 0-65535 (got %d; 0 = ephemeral loopback port)", name, p.RedirectPort)
 		}
+		if err := validateOAuthURL(p.AuthURL, "oauth_profiles."+name+".auth_url"); err != nil {
+			return err
+		}
+		if err := validateOAuthURL(p.TokenURL, "oauth_profiles."+name+".token_url"); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// validateOAuthURL checks one OAuth endpoint URL: empty means the provider
+// preset supplies it, https is always accepted, and plain http is accepted
+// only for a loopback host (localhost or a loopback IP literal such as
+// 127.0.0.1), where a local test provider can serve it without exposing
+// tokens on the wire. Any other http host is rejected as insecure.
+func validateOAuthURL(raw, field string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: invalid URL %q: %w", field, raw, err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s: URL must have a host (got %q)", field, raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("%s: insecure URL %q must use https (http is allowed only for loopback hosts)", field, raw)
+	default:
+		return fmt.Errorf("%s: must be https URL (got %q)", field, raw)
+	}
+}
+
+// isLoopbackHost reports whether host names this machine: "localhost" or a
+// loopback IP literal. No DNS lookup is made, so a remote name that merely
+// resolves to a loopback address does not qualify.
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

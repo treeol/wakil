@@ -119,7 +119,9 @@ func LoopbackFlow(ctx context.Context, cfg OAuthConfig, store *TokenStore, profi
 
 	select {
 	case <-ctx.Done():
-		_ = server.Shutdown(context.Background())
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutCancel()
+		_ = server.Shutdown(shutCtx)
 		return nil, ctx.Err()
 	case res := <-resCh:
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -91,7 +91,10 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	if c.AuthSource != nil {
 		authName, authVal, authErr := c.AuthSource(ctx)
 		if authErr != nil {
-			return Message{}, fmt.Errorf("%w: %w", ErrPreStreamStatus, authErr)
+			return Message{}, fmt.Errorf("%w: %w: %w", ErrPreStreamStatus, ErrBackendFatal, authErr)
+		}
+		if authVal == "" && (c.BaseURL == "" || strings.Contains(strings.ToLower(c.BaseURL), "googleapis.com")) {
+			return Message{}, fmt.Errorf("%w: %w: empty OAuth token for Google endpoint", ErrPreStreamStatus, ErrBackendFatal)
 		}
 		if authVal != "" {
 			req.Header.Set(authName, authVal)

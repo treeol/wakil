@@ -9,7 +9,7 @@ import (
 )
 
 func addOAuthShowRows(add func(string, string, string), cfg config.Config, getenv func(string) string) {
-	if cfg.Endpoint.AuthMode != "" {
+	if cfg.Endpoint.AuthMode == config.AuthModeOAuth {
 		add("endpoint.auth_mode", cfg.Endpoint.AuthMode, "file")
 	}
 	if cfg.Endpoint.OAuthProfile != "" {
