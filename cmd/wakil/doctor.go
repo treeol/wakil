@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/treeol/wakil/internal/auth"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/sandbox/hisn"
 )
@@ -25,7 +27,8 @@ func execRunner(ctx context.Context, name string, args ...string) (string, error
 
 // runDoctor implements `wakil doctor`. It only talks to the local container
 // runtime (CLI → local daemon socket); no other network access. Returns the
-// process exit code: 1 when no usable container runtime is found, else 0.
+// process exit code: 1 when no usable container runtime is found or a required
+// component fails, else 0.
 func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(w)
@@ -75,6 +78,8 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 
 	// 2. Config file: path and whether it loaded. Missing is fine (defaults).
 	image := config.DefaultSandboxImage()
+	var activeCfg config.Config
+	hasCfg := false
 	if _, err := os.Stat(*cfgPath); err != nil {
 		fmt.Fprintf(w, "[info] config: %s not found (built-in defaults; created on first run)\n", *cfgPath)
 	} else if cfg, err := config.LoadConfig([]string{"--config", *cfgPath}); err != nil {
@@ -82,6 +87,14 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	} else {
 		fmt.Fprintf(w, "[ ok ] config: %s loaded\n", *cfgPath)
 		image = cfg.Image
+		activeCfg = cfg
+		hasCfg = true
+	}
+
+	// Non-destructive OAuth check when the active endpoint selects auth_mode: "oauth".
+	oauthOK := true
+	if hasCfg && activeCfg.Endpoint.AuthMode == config.AuthModeOAuth {
+		oauthOK = checkDoctorOAuth(w, activeCfg, config.DefaultAuthPath())
 	}
 
 	// 3. Sandbox image present locally (never pulls; prints the command).
@@ -92,10 +105,56 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 			fmt.Fprintf(w, "[ ok ] sandbox image present: %s\n", image)
 		}
 	}
-	if runtime == "" && !hisnWillRun {
+	if (runtime == "" && !hisnWillRun) || !oauthOK {
 		return 1
 	}
 	return 0
+}
+
+// checkDoctorOAuth inspects the OAuth store without mutating state.
+func checkDoctorOAuth(w io.Writer, cfg config.Config, authPath string) bool {
+	profile := cfg.Endpoint.OAuthProfile
+	if profile == "" {
+		profile = cfg.EndpointName
+	}
+	if profile == "" {
+		profile = "default"
+	}
+
+	store := auth.NewTokenStore(authPath)
+	tokens, err := store.Load()
+	if err != nil {
+		var perr *auth.ErrInsecurePermissions
+		if errors.As(err, &perr) {
+			fmt.Fprintf(w, "[FAIL] auth: %v (run 'chmod 600 %s')\n", perr, authPath)
+			return false
+		}
+		if os.IsNotExist(err) {
+			fmt.Fprintf(w, "[FAIL] auth: %s not found (run 'wakil auth login --profile %s')\n", authPath, profile)
+			return false
+		}
+		fmt.Fprintf(w, "[FAIL] auth: load store: %v\n", err)
+		return false
+	}
+
+	tok, ok := tokens[profile]
+	if !ok || tok.AccessToken == "" {
+		fmt.Fprintf(w, "[FAIL] auth: profile %q not found in %s (run 'wakil auth login --profile %s')\n", profile, authPath, profile)
+		return false
+	}
+
+	now := time.Now()
+	if !tok.Expiry.IsZero() && now.After(tok.Expiry) {
+		if tok.RefreshToken != "" {
+			fmt.Fprintf(w, "[info] auth: profile %q access token expired (will refresh on next request)\n", profile)
+			return true
+		}
+		fmt.Fprintf(w, "[FAIL] auth: profile %q access token expired with no refresh token (run 'wakil auth login --profile %s')\n", profile, profile)
+		return false
+	}
+
+	fmt.Fprintf(w, "[ ok ] auth: profile %q valid (expires %s)\n", profile, tok.Expiry.Local().Format(time.RFC3339))
+	return true
 }
 
 // backendIsDefaulted reports whether the config at path (plus env and defaults)

@@ -57,9 +57,17 @@ type EndpointConfig struct {
 	// variable is set the request carries "Authorization: Bearer <value>".
 	// An explicit auth_header wins over it. The key itself never has to be
 	// written to the config file. Written by `wakil init --key-env`.
-	APIKeyEnv   string   `json:"api_key_env,omitempty"`
-	Temperature *float64 `json:"temperature,omitempty"`
-	TopP        *float64 `json:"top_p,omitempty"`
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	// AuthMode selects the endpoint credential: "" | "api_key" (default,
+	// static API key flow) or "oauth" (dynamic Bearer token from the OAuth
+	// token store). See EffectiveAuthMode and the AuthMode* constants in
+	// oauth.go.
+	AuthMode string `json:"auth_mode,omitempty"`
+	// OAuthProfile names the oauth_profiles entry used when AuthMode is
+	// "oauth". Empty = the endpoint's own name, falling back to "default".
+	OAuthProfile string   `json:"oauth_profile,omitempty"`
+	Temperature  *float64 `json:"temperature,omitempty"`
+	TopP         *float64 `json:"top_p,omitempty"`
 	// MaxTokens is unset by default; kind=openai then falls back to a
 	// client-side default (see proxy.Client.Stream) sized for reasoning
 	// models. Set explicitly for models that need more (extended-thinking
@@ -364,6 +372,11 @@ type Config struct {
 	// override the selected endpoint's model / base_url.
 	Endpoints       map[string]EndpointConfig `json:"endpoints,omitempty"`
 	DefaultEndpoint string                    `json:"default_endpoint,omitempty"`
+
+	// OAuthProfiles holds named OAuth client definitions for endpoints with
+	// auth_mode "oauth", keyed by the endpoint's oauth_profile (default:
+	// endpoint name, else "default"). See OAuthProfileConfig in oauth.go.
+	OAuthProfiles map[string]OAuthProfileConfig `json:"oauth_profiles,omitempty"`
 
 	// Endpoint is the resolved active endpoint (runtime-only, never serialized).
 	// Populated by LoadConfig; hand-built Configs should go through
@@ -2773,6 +2786,9 @@ func LoadConfig(argv []string) (Config, error) {
 	if err := validateExternalCommands(cfg); err != nil {
 		return cfg, err
 	}
+	if err := validateOAuth(cfg); err != nil {
+		return cfg, err
+	}
 
 	cfg.workDirLoaded = true
 	return cfg, nil
@@ -2988,6 +3004,9 @@ func (c Config) AuthHeader() string {
 // active one — used to resolve a named endpoint that may differ from
 // c.Endpoint (e.g. a subagent_endpoint override).
 func (c Config) AuthHeaderFor(ep EndpointConfig) string {
+	if EffectiveAuthMode(ep) == AuthModeOAuth {
+		return ""
+	}
 	if ep.AuthHeader != "" {
 		return ep.AuthHeader
 	}

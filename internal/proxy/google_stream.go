@@ -32,9 +32,13 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	if apiModel == "" {
 		return Message{}, fmt.Errorf("%w: google endpoint requires a non-empty model", ErrBackendFatal)
 	}
-	apiKey, err := GoogleAPIKey(c.AuthHeader)
-	if err != nil {
-		return Message{}, fmt.Errorf("%w: %w", ErrBackendFatal, err)
+	var apiKey string
+	if c.AuthSource == nil {
+		var err error
+		apiKey, err = GoogleAPIKey(c.AuthHeader)
+		if err != nil {
+			return Message{}, fmt.Errorf("%w: %w", ErrBackendFatal, err)
+		}
 	}
 
 	greq, err := BuildGoogleRequest(apiModel, messages, tools, c.Temperature, c.TopP, c.MaxTokens, c.ToolChoice, c.Reasoning)
@@ -84,11 +88,21 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if apiKey == "" && (c.BaseURL == "" || strings.Contains(strings.ToLower(c.BaseURL), "googleapis.com")) {
-		return Message{}, fmt.Errorf("%w: %w: missing Google API key (set GEMINI_API_KEY, GOOGLE_API_KEY, or endpoint auth_header/api_key_env)", ErrPreStreamStatus, ErrBackendFatal)
-	}
-	if apiKey != "" {
-		req.Header.Set("x-goog-api-key", apiKey)
+	if c.AuthSource != nil {
+		authName, authVal, authErr := c.AuthSource(ctx)
+		if authErr != nil {
+			return Message{}, fmt.Errorf("%w: %w", ErrPreStreamStatus, authErr)
+		}
+		if authVal != "" {
+			req.Header.Set(authName, authVal)
+		}
+	} else {
+		if apiKey == "" && (c.BaseURL == "" || strings.Contains(strings.ToLower(c.BaseURL), "googleapis.com")) {
+			return Message{}, fmt.Errorf("%w: %w: missing Google API key (set GEMINI_API_KEY, GOOGLE_API_KEY, or endpoint auth_header/api_key_env)", ErrPreStreamStatus, ErrBackendFatal)
+		}
+		if apiKey != "" {
+			req.Header.Set("x-goog-api-key", apiKey)
+		}
 	}
 
 	promptTok := estimatePromptTokens(len(raw), hasImages(messages), c.calibratedTokensPerByte())

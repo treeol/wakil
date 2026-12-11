@@ -84,6 +84,9 @@ for key in $keys; do
 		endpoints.*)
 			continue
 			;;
+		oauth_profiles.*)
+			continue
+			;;
 		lsp_servers.*)
 			continue
 			;;

@@ -63,6 +63,8 @@ var outboundAllowlist = map[string]string{
 	// of its own).
 	"internal/initcmd/init.go":   "model-list fetch via orregistry (metadata; no OpenRouter key on the public list) + http.Client construction for the proxy.Exec test call — this file issues no chat request itself",
 	"internal/initcmd/google.go": "metadata GET /v1beta/models during wakil init setup (x-goog-api-key header; model list only, no prompt/session content); test call itself runs through proxy.Client.Stream",
+	// OAuth token refresh: bounded client for token-endpoint exchange only (no model traffic).
+	"internal/auth/source.go": "OAuth loopback callback + token endpoint via golang.org/x/oauth2; loopback/no model traffic",
 	// Unix-socket IPC (not HTTP, never leaves the host).
 	"internal/exec/exec.go":            "unix-socket IPC to the sandbox (DialTimeout \"unix\" — excluded by the unix-arg check)",
 	"internal/sandbox/hisn/kvrping.go": "unix-socket IPC to the kvr server (DialTimeout \"unix\" — excluded by the unix-arg check)",

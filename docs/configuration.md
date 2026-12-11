@@ -220,6 +220,9 @@ reference covering every section below.
 
 | Field | Default | Meaning |
 |---|---|---|
+| `oauth_profiles` | *unset* | Top-level map of named OAuth 2.0 PKCE client definitions for endpoints with `auth_mode: "oauth"`. Supports client configuration (provider preset, client_id, client_secret_env, auth_url, token_url, scopes, redirect_port). Tokens are stored host-side at `$XDG_CONFIG_HOME/wakil/auth.json` (mode 0600) via `wakil auth login` and never exposed to sandboxes |
+| `endpoints.<name>.auth_mode` | `""` (`"api_key"`) | Credential resolution mode: `""` or `"api_key"` (default static key flow via `auth_header`/`api_key_env`) or `"oauth"` (dynamic Bearer token from host-side OAuth store) |
+| `endpoints.<name>.oauth_profile` | `""` (endpoint name) | Named profile in `oauth_profiles` to use when `auth_mode` is `"oauth"`. Empty defaults to the endpoint's own name, falling back to `"default"` |
 | `endpoints.<name>.provider_only` | *unset* | `[]string` of OpenRouter provider slugs; when set, sent as `provider.only` to restrict OpenRouter routing; unset = no `provider` field; `provider.order` is never set; not sent on Mashūra panel calls |
 | `max_parallel_subagents` | `2` | Max concurrent `dispatch_subagent` workers per turn |
 | `subagent_endpoint` | `""` (inherit) | Named endpoint for subagents (`""`/`"inherit"` = follow parent) |

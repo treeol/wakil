@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/treeol/wakil/internal/agent"
+	"github.com/treeol/wakil/internal/auth"
 	"github.com/treeol/wakil/internal/browser"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/diag"
@@ -145,6 +146,15 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		ZDR:               cfg.ZDR,
 		Region:            cfg.Region,
 		TrustedLocalHosts: cfg.TrustedLocalHosts,
+	}
+
+	if config.EffectiveAuthMode(ep) == config.AuthModeOAuth {
+		src, err := auth.NewTokenSourceForEndpoint(cfg, cfg.EndpointName, ep)
+		if err != nil {
+			return nil, nil, fmt.Errorf("oauth initialization: %w", err)
+		}
+		client.AuthSource = src.Header
+		client.AuthHeader = ""
 	}
 
 	// MCP manager. Servers connect in the BACKGROUND (concurrently), so this

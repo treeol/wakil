@@ -156,6 +156,9 @@ func buildShowRows(argv []string, getenv func(string) string) ([]showRow, error)
 		add("google_api_key_env", gEnv+" ("+set+")", gsrc)
 	}
 
+	// oauth
+	addOAuthShowRows(add, cfg, getenv)
+
 	// approval
 	mode := "ask"
 	if cfg.AutoApprove || cfg.Approval == "auto" {

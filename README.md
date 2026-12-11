@@ -58,6 +58,7 @@ cd your-project && wakil
 - **Model roles for cost optimization.** Assign a **reader** (condenses large tool results on a cheaper model) and a **writer** (delegates larger edits and new files, synchronously or in isolated background hisn sandboxes) to their own endpoints. `/model reader <model>` and `/model writer <model>` set them per session, or configure `roles.reader` and `roles.writer` in config.
 - **Remember across sessions.** Durable memory entries and global skills persist per project and across projects; new sessions start with what earlier ones learned. `/remember` searches prior sessions, `/compact` shrinks the active context, and `/resume` returns to a saved conversation.
 - **Check your project.** `/verify` runs the tests, lint, or build you configured; `wakil doctor` checks the container runtime, config and image.
+- **Authenticate via OAuth 2.0.** `wakil auth login` authenticates endpoints configured with `auth_mode: "oauth"` using PKCE, storing tokens strictly host-side with automatic refresh. Inspect profiles with `wakil auth status` and remove them with `wakil auth logout`.
 - **Use the headless mode.** `wakil run` runs one task without the TUI and exits with a code. `/plan` walks a task through gather, plan, review and implement.
 - **Browse and search.** SearXNG web search (`searxng_search`, `searxng_url_read`) when `searxng_url` is configured, and `browser_*` tools for headless-browser verification when Chromium is available.
 - **Connect MCP servers.** List them under `mcp_servers` in the config; `/mcp` shows their tools.
