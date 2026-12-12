@@ -124,10 +124,10 @@ func (s *TokenStore) lockFile(ctx context.Context) (func(), error) {
 		if err == nil {
 			if _, werr := f.WriteString(payload); werr != nil {
 				f.Close()
-				os.Remove(lockPath)
+				_ = os.Remove(lockPath)
 				return nil, fmt.Errorf("write lock payload: %w", werr)
 			}
-			f.Sync()
+			_ = f.Sync()
 			f.Close()
 
 			var once sync.Once
@@ -135,7 +135,7 @@ func (s *TokenStore) lockFile(ctx context.Context) (func(), error) {
 				once.Do(func() {
 					content, rerr := os.ReadFile(lockPath)
 					if rerr == nil && strings.TrimSpace(string(content)) == strings.TrimSpace(payload) {
-						os.Remove(lockPath)
+						_ = os.Remove(lockPath)
 					}
 				})
 			}
@@ -153,14 +153,14 @@ func (s *TokenStore) lockFile(ctx context.Context) (func(), error) {
 				// An old empty lock file means the writer crashed after
 				// creating it but before writing its payload, so it is stale.
 				if len(strings.TrimSpace(string(content))) == 0 {
-					os.Remove(lockPath)
+					_ = os.Remove(lockPath)
 					continue
 				}
 				parts := strings.Fields(string(content))
 				if len(parts) > 0 {
 					if oldPID, perr := strconv.Atoi(parts[0]); perr == nil {
 						if kerr := syscall.Kill(oldPID, 0); errors.Is(kerr, syscall.ESRCH) {
-							os.Remove(lockPath)
+							_ = os.Remove(lockPath)
 							continue
 						}
 					}
@@ -290,7 +290,7 @@ func (s *TokenStore) saveLocked(profile string, tok Token) error {
 	}
 
 	if df, err := os.Open(dir); err == nil {
-		df.Sync()
+		_ = df.Sync()
 		df.Close()
 	}
 
@@ -344,7 +344,7 @@ func (s *TokenStore) Delete(profile string) (bool, error) {
 			return false, fmt.Errorf("remove empty auth file: %w", err)
 		}
 		if df, err := os.Open(filepath.Dir(s.path)); err == nil {
-			df.Sync()
+			_ = df.Sync()
 			df.Close()
 		}
 		return true, nil
@@ -383,7 +383,7 @@ func (s *TokenStore) Delete(profile string) (bool, error) {
 		return false, fmt.Errorf("rename auth file: %w", err)
 	}
 	if df, err := os.Open(dir); err == nil {
-		df.Sync()
+		_ = df.Sync()
 		df.Close()
 	}
 	return true, nil

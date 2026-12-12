@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -122,8 +123,11 @@ func TestStore_Permissions(t *testing.T) {
 	}
 	if _, err := store.Load(); err == nil {
 		t.Fatalf("Load() with 0644 file: err = nil, want ErrInsecurePermissions")
-	} else if _, ok := err.(*ErrInsecurePermissions); !ok {
-		t.Fatalf("Load() with 0644 file: err = %T (%v), want *ErrInsecurePermissions", err, err)
+	} else {
+		var insecure *ErrInsecurePermissions
+		if !errors.As(err, &insecure) {
+			t.Fatalf("Load() with 0644 file: err = %T (%v), want *ErrInsecurePermissions", err, err)
+		}
 	}
 
 	// Replace the regular file with a symlink; Load must reject it.
@@ -139,8 +143,11 @@ func TestStore_Permissions(t *testing.T) {
 	}
 	if _, err := store.Load(); err == nil {
 		t.Fatalf("Load() via symlink: err = nil, want ErrInsecurePermissions")
-	} else if _, ok := err.(*ErrInsecurePermissions); !ok {
-		t.Fatalf("Load() via symlink: err = %T (%v), want *ErrInsecurePermissions", err, err)
+	} else {
+		var insecure *ErrInsecurePermissions
+		if !errors.As(err, &insecure) {
+			t.Fatalf("Load() via symlink: err = %T (%v), want *ErrInsecurePermissions", err, err)
+		}
 	}
 }
 
