@@ -118,6 +118,9 @@ cited plan.
 - 401 Unauthorized proactive refresh recovery hook (invalidating token cache on 401 mid-session).
 - Google Vertex AI / Cloud project quota header (`x-goog-user-project`) support for enterprise/workspace GCP accounts.
 - OAuth credential resolution for auxiliary, Mashūra counsel, and subagent endpoints when switched to oauth mode.
-- OS-level advisory locking (POSIX `flock` / Windows `LockFileEx`) migration for `auth.json.lock` cross-process synchronization.
+- OS-level advisory locking (POSIX `flock` / Windows `LockFileEx`) migration for `auth.json.lock` cross-process synchronization (also addresses Windows `syscall.Kill` portability if Windows release targets are added).
 - Port re-binding reservation window in manual loopback flow.
+- Mid-session `/model` switching between `api_key` and `oauth` endpoints (re-attaching or clearing `proxy.Client.AuthSource`).
+- Sandbox environment isolation pin-test verifying `WAKIL_AUTH` and `ClientSecretEnv` values do not leak into container/direct sandbox subprocesses.
+- `wakil config show` Invariant I1 refinement: omit `oauth_profiles.*` rows when active endpoint is `api_key` unless explicitly requested.
 

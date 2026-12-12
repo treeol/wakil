@@ -2,13 +2,50 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/scrub"
 	"golang.org/x/oauth2"
 )
+
+var oauthScrubber = scrub.New(scrub.LevelAggressive)
+
+// ValidateOAuthURL validates that raw, if set, uses https://, or http://
+// only for loopback hosts.
+func ValidateOAuthURL(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		switch u.Hostname() {
+		case "127.0.0.1", "localhost", "::1":
+			return nil
+		}
+	}
+	return fmt.Errorf("%s must use https:// (http:// is allowed only for loopback)", field)
+}
+
+func scrubOAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errors.New(oauthScrubber.Scrub(err.Error()))
+}
 
 // OAuthConfig is the runtime configuration for an OAuth 2.0 client.
 type OAuthConfig struct {
@@ -53,7 +90,7 @@ func Resolve(cfg config.Config, epName string, ep config.EndpointConfig) (OAuthC
 	res := OAuthConfig{}
 	profCfg, hasProf := cfg.OAuthProfiles[profileName]
 	provider := profCfg.Provider
-	if provider == "" {
+	if provider == "" && profCfg.AuthURL == "" && profCfg.TokenURL == "" {
 		provider = "google"
 	}
 
@@ -117,6 +154,13 @@ func Resolve(cfg config.Config, epName string, ep config.EndpointConfig) (OAuthC
 		return res, profileName, fmt.Errorf("oauth profile %q: client_id is required (configure oauth_profiles.%s.client_id or run wakil auth login --client-id ...)", profileName, profileName)
 	}
 
+	if err := ValidateOAuthURL("auth_url", res.AuthURL); err != nil {
+		return res, profileName, err
+	}
+	if err := ValidateOAuthURL("token_url", res.TokenURL); err != nil {
+		return res, profileName, err
+	}
+
 	return res, profileName, nil
 }
 
@@ -152,9 +196,16 @@ func (c OAuthConfig) AuthCodeURL(verifierChallenge, state, redirectURI string) s
 
 // Exchange exchanges an authorization code for an OAuth 2.0 token using the PKCE verifier.
 func (c OAuthConfig) Exchange(ctx context.Context, code, verifier, redirectURI string) (*oauth2.Token, error) {
+	if err := ValidateOAuthURL("token_url", c.TokenURL); err != nil {
+		return nil, err
+	}
 	conf := c.OAuth2Config(redirectURI)
 	opts := []oauth2.AuthCodeOption{
 		oauth2.SetAuthURLParam("code_verifier", verifier),
 	}
-	return conf.Exchange(ctx, code, opts...)
+	tok, err := conf.Exchange(ctx, code, opts...)
+	if err != nil {
+		return nil, scrubOAuthError(err)
+	}
+	return tok, nil
 }

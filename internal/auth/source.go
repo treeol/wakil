@@ -55,30 +55,39 @@ func (s *PersistingTokenSource) TokenContext(ctx context.Context) (*oauth2.Token
 	}
 
 	// Acquire cross-process file lock before checking or refreshing.
-	unlock, err := s.store.lockFile(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("acquire token store lock: %w", err)
+	unlock, lockErr := s.store.lockFile(ctx)
+	if lockErr != nil {
+		return nil, fmt.Errorf("acquire token store lock: %w", lockErr)
 	}
 	defer unlock()
 
 	// Check if another process refreshed the token on disk while we waited.
-	tokens, err := s.store.loadRaw()
-	if err == nil {
-		if diskTok, ok := tokens[s.profile]; ok {
-			if diskTok.Expiry.After(time.Now().Add(10*time.Second)) && diskTok.UpdatedAt.After(s.last.UpdatedAt) {
+	tokens, loadErr := s.store.loadRaw()
+	if loadErr == nil {
+		if diskTok, ok := tokens[s.profile]; ok && diskTok.UpdatedAt.After(s.last.UpdatedAt) {
+			if diskTok.AccessToken != "" && (diskTok.Expiry.IsZero() || diskTok.Expiry.After(time.Now().Add(10*time.Second))) {
 				s.last = diskTok
-				refreshClient := &http.Client{Timeout: 15 * time.Second}
-				refreshCtx := context.WithValue(context.Background(), oauth2.HTTPClient, refreshClient)
-				s.source = s.cfg.OAuth2Config("http://127.0.0.1/callback").TokenSource(refreshCtx, diskTok.OAuth2Token())
 				return diskTok.OAuth2Token(), nil
+			} else if diskTok.RefreshToken != "" {
+				s.last = diskTok
 			}
 		}
 	}
 
-	// Token refresh through the wrapped oauth2.TokenSource.
-	newTok, err := s.source.Token()
+	var (
+		newTok *oauth2.Token
+		err    error
+	)
+	if s.source != nil {
+		newTok, err = s.source.Token()
+	} else {
+		refreshClient := &http.Client{Timeout: 15 * time.Second}
+		refreshCtx := context.WithValue(ctx, oauth2.HTTPClient, refreshClient)
+		o2Conf := s.cfg.OAuth2Config("http://127.0.0.1/callback")
+		newTok, err = o2Conf.TokenSource(refreshCtx, s.last.OAuth2Token()).Token()
+	}
 	if err != nil {
-		return nil, fmt.Errorf("refresh oauth token: %w", err)
+		return nil, fmt.Errorf("refresh oauth token: %w", scrubOAuthError(err))
 	}
 
 	// Persist the refreshed token if it changed.
@@ -99,6 +108,9 @@ func (s *PersistingTokenSource) Header(ctx context.Context) (string, string, err
 	tok, err := s.TokenContext(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve oauth token for profile %q: %w (run \"wakil auth login --profile %s\")", s.profile, err, s.profile)
+	}
+	if tok == nil || tok.AccessToken == "" {
+		return "", "", fmt.Errorf("oauth token for profile %q has empty access token (run \"wakil auth login --profile %s\")", s.profile, s.profile)
 	}
 	return "Authorization", "Bearer " + tok.AccessToken, nil
 }
@@ -124,12 +136,5 @@ func NewTokenSourceForEndpoint(cfg config.Config, epName string, ep config.Endpo
 		return nil, fmt.Errorf("oauth token for profile %q is expired and has no refresh token: run \"wakil auth login --profile %s\"", profileName, profileName)
 	}
 
-	// Use a dedicated HTTP client with bounded timeout for token refresh.
-	refreshClient := &http.Client{Timeout: 15 * time.Second}
-	refreshCtx := context.WithValue(context.Background(), oauth2.HTTPClient, refreshClient)
-
-	o2Conf := authCfg.OAuth2Config("http://127.0.0.1/callback")
-	src := o2Conf.TokenSource(refreshCtx, tok.OAuth2Token())
-
-	return NewPersistingTokenSource(store, profileName, authCfg.Provider, authCfg.Scopes, authCfg, src, tok), nil
+	return NewPersistingTokenSource(store, profileName, authCfg.Provider, authCfg.Scopes, authCfg, nil, tok), nil
 }

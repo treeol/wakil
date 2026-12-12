@@ -18,6 +18,12 @@ import (
 // LoopbackFlow executes the interactive authorization-code flow using a local
 // loopback HTTP listener or manual prompt fallback.
 func LoopbackFlow(ctx context.Context, cfg OAuthConfig, store *TokenStore, profile string, noBrowser bool, stdin io.Reader, stdout, stderr io.Writer) (*Token, error) {
+	if err := ValidateOAuthURL("auth_url", cfg.AuthURL); err != nil {
+		return nil, err
+	}
+	if err := ValidateOAuthURL("token_url", cfg.TokenURL); err != nil {
+		return nil, err
+	}
 	verifier, err := NewCodeVerifier()
 	if err != nil {
 		return nil, fmt.Errorf("create code verifier: %w", err)
@@ -58,6 +64,10 @@ func LoopbackFlow(ctx context.Context, cfg OAuthConfig, store *TokenStore, profi
 	}
 
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		host := r.Host
 		if !strings.HasPrefix(host, "127.0.0.1:") && !strings.HasPrefix(host, "localhost:") && host != "127.0.0.1" && host != "localhost" {
 			http.Error(w, "Invalid Host header", http.StatusBadRequest)

@@ -114,7 +114,7 @@ func (s *TokenStore) lockFile(ctx context.Context) (func(), error) {
 	pid := os.Getpid()
 	payload := fmt.Sprintf("%d %s\n", pid, nonce)
 
-	deadline := time.Now().Add(s.lockWait)
+	deadline := s.now().Add(s.lockWait)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
@@ -343,6 +343,10 @@ func (s *TokenStore) Delete(profile string) (bool, error) {
 		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 			return false, fmt.Errorf("remove empty auth file: %w", err)
 		}
+		if df, err := os.Open(filepath.Dir(s.path)); err == nil {
+			df.Sync()
+			df.Close()
+		}
 		return true, nil
 	}
 
@@ -377,6 +381,10 @@ func (s *TokenStore) Delete(profile string) (bool, error) {
 	}
 	if err := os.Rename(tmpPath, s.path); err != nil {
 		return false, fmt.Errorf("rename auth file: %w", err)
+	}
+	if df, err := os.Open(dir); err == nil {
+		df.Sync()
+		df.Close()
 	}
 	return true, nil
 }

@@ -73,9 +73,17 @@ func runAuthLogin(w, errw io.Writer, argv []string, getenv func(string) string) 
 
 	var cfg config.Config
 	if _, serr := os.Stat(*cfgPath); serr == nil {
-		if loaded, lerr := config.LoadConfig([]string{"--config", *cfgPath}); lerr == nil {
-			cfg = loaded
+		loaded, lerr := config.LoadConfig([]string{"--config", *cfgPath})
+		if lerr != nil {
+			fmt.Fprintf(errw, "login error: load config %s: %v\n", *cfgPath, lerr)
+			return 1
 		}
+		cfg = loaded
+	}
+
+	if *redirectPort < 0 || *redirectPort > 65535 {
+		fmt.Fprintf(errw, "login error: --redirect-port must be between 0 and 65535 (got %d)\n", *redirectPort)
+		return 2
 	}
 
 	ep := config.EndpointConfig{OAuthProfile: *profile}
@@ -89,8 +97,12 @@ func runAuthLogin(w, errw io.Writer, argv []string, getenv func(string) string) 
 	if *provider != "" {
 		authCfg.Provider = *provider
 		if preset, ok := auth.Preset(*provider); ok {
-			authCfg.AuthURL = preset.AuthURL
-			authCfg.TokenURL = preset.TokenURL
+			if authCfg.AuthURL == "" {
+				authCfg.AuthURL = preset.AuthURL
+			}
+			if authCfg.TokenURL == "" {
+				authCfg.TokenURL = preset.TokenURL
+			}
 			if len(authCfg.Scopes) == 0 {
 				authCfg.Scopes = preset.Scopes
 			}
