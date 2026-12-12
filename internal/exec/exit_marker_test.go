@@ -193,7 +193,7 @@ func TestProcGroupAliveScriptHostSide(t *testing.T) {
 	// Setpgid gives it its OWN group — without it the child inherits the
 	// test process's group and the probe can never report it gone.
 	ctx := context.Background()
-	cmd := exec.Command("sh", "-c", "sleep 2")
+	cmd := exec.Command("sh", "-c", "exec sleep 60")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
