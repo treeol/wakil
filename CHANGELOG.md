@@ -16,6 +16,9 @@ Generic OAuth 2.0 + PKCE authentication with built-in Google preset, host-side t
 - **Configuration & dynamic proxy auth (`internal/config`, `internal/proxy`, `internal/wiring`).** Added optional `auth_mode` (`"api_key"` default | `"oauth"`), `oauth_profile`, and top-level `oauth_profiles` with HTTPS/loopback URL validation and full backward compatibility for existing API-key configs; added per-request `proxy.Client.AuthSource` injecting `Authorization: Bearer` tokens (suppressing `x-goog-api-key` on Google endpoints and failing closed with `ErrBackendFatal` on auth errors).
 - **CLI subcommands & diagnostics (`cmd/wakil`).** Added `wakil auth login|status|logout` (stdlib `flag`, never prints tokens), non-destructive `wakil doctor` OAuth health checks (`auth.json` presence, `0600` mode, profile, expiry), and masked `wakil config show` OAuth output.
 
+### Changed
+- **Go toolchain bumped to 1.27.5.** Updated `go.mod` and `Dockerfile` (`golang:1.27.5-bookworm` multi-arch index digest) to pick up Go standard library security fixes (`net/http`, `encoding/json`) so `govulncheck` passes cleanly.
+
 ### Documentation
 - Documented `wakil auth`, `oauth_profiles`, `auth_mode`, and `oauth_profile` in `README.md`, `config.example.json`, `docs/configuration.md`, `docs/plans/oauth2-auth.md`, and `docs/plans/release-0.8.33.md`.
 
