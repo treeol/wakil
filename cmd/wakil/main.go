@@ -49,6 +49,8 @@ func main() {
 			return
 		case "doctor":
 			os.Exit(runDoctor(os.Stdout, os.Args[2:], execRunner))
+		case "auth":
+			os.Exit(runAuth(os.Stdout, os.Stderr, os.Args[2:], os.Getenv))
 		}
 	}
 

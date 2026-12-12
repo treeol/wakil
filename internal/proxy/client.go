@@ -633,6 +633,19 @@ type orWirePlugin struct {
 	Enabled bool   `json:"enabled"`
 }
 
+// AuthSource resolves the authorization header per request.
+type AuthSource func(ctx context.Context) (headerName, headerValue string, err error)
+
+func (c *Client) resolveAuth(ctx context.Context) (name, value string, err error) {
+	if c != nil && c.AuthSource != nil {
+		return c.AuthSource(ctx)
+	}
+	if c == nil {
+		return "Authorization", "", nil
+	}
+	return "Authorization", c.AuthHeader, nil
+}
+
 // Client is a thin HTTP client of an OpenAI-compatible chat endpoint —
 // either the remote ilm proxy (Kind "ilm-proxy") or a plain server
 // (Kind "openai": llama.cpp server, OpenRouter, vLLM…).
@@ -641,7 +654,8 @@ type Client struct {
 	Model         string
 	ChatID        string
 	AuthHeader    string // full "Authorization" value, e.g. "Bearer sk-…"; empty = none
-	NoMemoryWrite bool   // when true: tell the proxy not to write this traffic to memory/learn stores
+	AuthSource    AuthSource
+	NoMemoryWrite bool // when true: tell the proxy not to write this traffic to memory/learn stores
 	HTTP          *http.Client
 
 	// Kind gates the proxy-specific request shape. "" is treated as
@@ -971,6 +985,7 @@ func (c *Client) CloneForBaseURL(baseURL string) *Client {
 		Model:             c.Model,
 		ChatID:            c.ChatID,
 		AuthHeader:        c.AuthHeader,
+		AuthSource:        c.AuthSource,
 		NoMemoryWrite:     c.NoMemoryWrite,
 		HTTP:              c.HTTP,
 		Kind:              c.Kind,
@@ -1038,6 +1053,7 @@ func (c *Client) CloneForAux() *Client {
 		Model:             c.Model,
 		ChatID:            c.ChatID,
 		AuthHeader:        c.AuthHeader,
+		AuthSource:        c.AuthSource,
 		NoMemoryWrite:     true,
 		HTTP:              c.HTTP,
 		Kind:              c.Kind,
@@ -1524,14 +1540,19 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		c.recordDecision("sent without ZDR (not available)", model)
 	}
 
+	authName, authVal, authErr := c.resolveAuth(ctx)
+	if authErr != nil {
+		return Message{}, fmt.Errorf("%w: %w: %w", ErrPreStreamStatus, ErrBackendFatal, authErr)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, effectiveBase+"/v1/chat/completions", bytes.NewReader(raw))
 	if err != nil {
 		return Message{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if c.AuthHeader != "" {
-		req.Header.Set("Authorization", c.AuthHeader)
+	if authVal != "" {
+		req.Header.Set(authName, authVal)
 	}
 	if proxyShape {
 		if c.NoMemoryWrite {
@@ -1608,8 +1629,8 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		}
 		req2.Header.Set("Content-Type", "application/json")
 		req2.Header.Set("Accept", "text/event-stream")
-		if c.AuthHeader != "" {
-			req2.Header.Set("Authorization", c.AuthHeader)
+		if authVal != "" {
+			req2.Header.Set(authName, authVal)
 		}
 		if proxyShape {
 			if c.NoMemoryWrite {
