@@ -955,6 +955,18 @@ func (b *Backend) waitReady(ctx context.Context, id, name string, sup *superviso
 	}
 	var last string
 	gotReady := false // latch: the "ready\n" line was received once; don't re-read the pipe
+	// checkRunExit handles a non-blocking run-process exit when !sup.detachExited:
+	// exit 0 is 0.4.1 detach (switch to tracking the real supervisor), non-zero is
+	// a genuine start failure.
+	checkRunExit := func(failErr error) error {
+		if sup.detachExited || !sup.hasExited() {
+			return nil
+		}
+		if sup.waitErr == nil {
+			return b.trackSupervisor(ctx, sup, id)
+		}
+		return failErr
+	}
 	for {
 		if !gotReady && sup.hasExited() && !sup.detachExited {
 			return fmt.Errorf("hisn run --detach exited before the session was ready (last probe: %s)", orNone(last))
@@ -966,29 +978,14 @@ func (b *Backend) waitReady(ctx context.Context, id, name string, sup *superviso
 			}
 			if ok {
 				gotReady = true
-				// 0.4.1: the run process exits 0 right after the ready line.
-				// Wait briefly for it to exit; if it does (exit 0), find and
-				// track the real supervisor. If it stays alive, it is 0.4.0
-				// (the process IS the supervisor) and we proceed as before.
-				// Use the remaining readiness budget, capped at 500ms — the
-				// run process should exit within milliseconds of the ready line.
-				waitBudget := time.Until(deadline)
-				if waitBudget < 0 {
-					waitBudget = 0
-				}
-				if waitBudget > 500*time.Millisecond {
-					waitBudget = 500 * time.Millisecond
-				}
-				if sup.waitExit(waitBudget) {
-					if sup.waitErr == nil {
-						if err := b.trackSupervisor(ctx, sup, id); err != nil {
-							return err
-						}
-					} else if !sup.detachExited {
-						// The run process exited non-zero before the session
-						// was ready — a genuine start failure.
-						return fmt.Errorf("hisn run --detach exited before the session was ready: %s", sup.exitStatus())
-					}
+				// 0.4.1: if the run process already exited 0 right after the
+				// ready line, track the real supervisor now. Do not block here
+				// waiting for an exit — a 0.4.0 supervisor stays alive, and
+				// burning readiness budget before the first probe starves
+				// diagnostics on short timeouts. Any later 0.4.1 exit is picked
+				// up during probing and the readyPoll confirmation window.
+				if err := checkRunExit(fmt.Errorf("hisn run --detach exited before the session was ready: %s", sup.exitStatus())); err != nil {
+					return err
 				}
 			}
 		}
@@ -999,8 +996,8 @@ func (b *Backend) waitReady(ctx context.Context, id, name string, sup *superviso
 				if why != "" {
 					last = why
 				}
-				if sup.hasExited() && !sup.detachExited {
-					return fmt.Errorf("hisn run --detach exited right after the readiness line")
+				if err := checkRunExit(fmt.Errorf("hisn run --detach exited right after the readiness line")); err != nil {
+					return err
 				}
 			} else {
 				// In 0.4.0: wait for the supervisor to stay alive through one
@@ -1009,13 +1006,19 @@ func (b *Backend) waitReady(ctx context.Context, id, name string, sup *superviso
 				if !sup.detachExited {
 					select {
 					case <-sup.exited:
-						return fmt.Errorf("hisn run --detach exited right after the session became ready")
+						if err := checkRunExit(fmt.Errorf("hisn run --detach exited right after the session became ready")); err != nil {
+							return err
+						}
 					case <-ctx.Done():
 						return fmt.Errorf("waiting for hisn session %s: %w", id, ctx.Err())
 					case <-time.After(readyPoll):
 					}
 				}
-				if ok2, why2 := probe(); ok2 && !sup.hasExited() {
+				ok2, why2 := probe()
+				if err := checkRunExit(fmt.Errorf("hisn run --detach exited right after the session became ready")); err != nil {
+					return err
+				}
+				if ok2 && !sup.hasExited() {
 					return nil
 				} else if sup.hasExited() && !sup.detachExited {
 					return fmt.Errorf("hisn run --detach exited right after the session became ready")
