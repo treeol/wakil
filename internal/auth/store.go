@@ -266,7 +266,7 @@ func (s *TokenStore) saveLocked(profile string, tok Token) error {
 		return fmt.Errorf("create temp auth file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		tmpFile.Close()
@@ -362,7 +362,7 @@ func (s *TokenStore) Delete(profile string) (bool, error) {
 		return false, fmt.Errorf("create temp auth file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		tmpFile.Close()
