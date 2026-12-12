@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -72,13 +73,14 @@ func runAuthLogin(w, errw io.Writer, argv []string, getenv func(string) string) 
 	}
 
 	var cfg config.Config
-	if _, serr := os.Stat(*cfgPath); serr == nil {
-		loaded, lerr := config.LoadConfig([]string{"--config", *cfgPath})
-		if lerr != nil {
-			fmt.Fprintf(errw, "login error: load config %s: %v\n", *cfgPath, lerr)
+	if raw, rerr := os.ReadFile(*cfgPath); rerr == nil {
+		if jerr := json.Unmarshal(raw, &cfg); jerr != nil {
+			fmt.Fprintf(errw, "login error: parse config %s: %v\n", *cfgPath, jerr)
 			return 1
 		}
-		cfg = loaded
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		fmt.Fprintf(errw, "login error: read config %s: %v\n", *cfgPath, rerr)
+		return 1
 	}
 
 	if *redirectPort < 0 || *redirectPort > 65535 {
