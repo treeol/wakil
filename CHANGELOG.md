@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.33] - 2026-12-12
+
+Generic OAuth 2.0 + PKCE authentication with built-in Google preset, host-side token store, dynamic proxy auth, and `wakil auth` CLI.
+
+### Added
+- **Generic OAuth 2.0 + PKCE (`internal/auth`).** RFC 7636 `S256` PKCE + `crypto/rand` CSRF state, named profiles with a built-in `google` preset, single-shot loopback callback server (`127.0.0.1`) with `--no-browser` manual fallback, host-side `0600` atomic `auth.json` token store (`$XDG_CONFIG_HOME/wakil/auth.json` / `WAKIL_AUTH`) with cross-process lockfile and stale-lock recovery, and auto-refreshing `PersistingTokenSource` with in-memory fast path, rotated refresh-token adoption, caller context cancellation, and scrubbed token-endpoint errors.
+- **Configuration & dynamic proxy auth (`internal/config`, `internal/proxy`, `internal/wiring`).** Added optional `auth_mode` (`"api_key"` default | `"oauth"`), `oauth_profile`, and top-level `oauth_profiles` with HTTPS/loopback URL validation and full backward compatibility for existing API-key configs; added per-request `proxy.Client.AuthSource` injecting `Authorization: Bearer` tokens (suppressing `x-goog-api-key` on Google endpoints and failing closed with `ErrBackendFatal` on auth errors).
+- **CLI subcommands & diagnostics (`cmd/wakil`).** Added `wakil auth login|status|logout` (stdlib `flag`, never prints tokens), non-destructive `wakil doctor` OAuth health checks (`auth.json` presence, `0600` mode, profile, expiry), and masked `wakil config show` OAuth output.
+
+### Documentation
+- Documented `wakil auth`, `oauth_profiles`, `auth_mode`, and `oauth_profile` in `README.md`, `config.example.json`, `docs/configuration.md`, `docs/plans/oauth2-auth.md`, and `docs/plans/release-0.8.33.md`.
+
 ## [0.8.32] - 2026-12-10
 
 Generalized reasoning transport timeouts, turn edit telemetry, TUI failure indicators, and testbed isolation fixes.
