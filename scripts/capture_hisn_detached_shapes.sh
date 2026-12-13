@@ -1,15 +1,15 @@
 #!/bin/sh
-# Capture one real reply of every detached-path hisn call (0.6.7) into
+# Capture one real reply of every detached-path hisn call (0.7.2) into
 # .tmp/hisn-shapes/<call>.json. Run on a host where hisn runs:
 #
-#   WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.6.7/hisn-x86_64-linux-gnu bash scripts/capture_hisn_detached_shapes.sh
+#   WAKIL_HISN_BIN=$PWD/.tmp/hisn-0.7.2/hisn-x86_64-linux-gnu bash scripts/capture_hisn_detached_shapes.sh
 #
 # It starts a throwaway session in a temp workspace, runs each call once,
 # saves raw stdout/stderr/exit, and stops the session via trap (a failed
 # run never leaves a session). No secrets, no real keys, no network.
 set -eu
 
-: "${WAKIL_HISN_BIN:?set WAKIL_HISN_BIN to the hisn 0.6.7 binary}"
+: "${WAKIL_HISN_BIN:?set WAKIL_HISN_BIN to the hisn 0.7.2 binary}"
 [ -x "$WAKIL_HISN_BIN" ] || { echo "WAKIL_HISN_BIN not executable: $WAKIL_HISN_BIN" >&2; exit 1; }
 
 OUT_DIR="${HISN_SHAPES_DIR:-.tmp/hisn-shapes}"

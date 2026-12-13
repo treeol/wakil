@@ -50,7 +50,7 @@ func TestParseLandlockABI(t *testing.T) {
 // mode when present — in both directions — through the fake binary.
 func TestCheckOpenLandlockABIPresentGatesOnABI(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	o := fe.options()
 	o.Network = "open"
 	b, err := Open(ctxT(t), o)
@@ -125,7 +125,7 @@ func TestCheckOpenLandlockABIAbsentFallsBack(t *testing.T) {
 	// truth; unreadable-release fails closed for open, so the test must
 	// not rely on the sandbox's /proc.
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	hostKernelRelease = func() string { return "6.7.0" }
 	o := fe.options()
 	o.Network = "open"

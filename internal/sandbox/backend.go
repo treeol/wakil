@@ -10,28 +10,23 @@ import (
 )
 
 // MinHisnVersion is the oldest hisn release the hisn backend (and the
-// launcher's default-backend decision) supports. 0.6.7 is the first release
-// whose ssh-agent proxy gates signing by seat role (owner/member sign, an
-// observer is refused SSH_AGENT_FAILURE): before it, signing was
-// allowlist-only, so a non-owner exec could sign. The 0.6.5 floor it
-// replaces was the first sound open-mode release (0.6.1 fixed a policy bypass
-// where network = "open" did not fully enforce the policy for a socket
-// handed to a program before a connect that then failed, and 0.6.2 closed
-// the remaining open-mode timing gap — the supervisor executes every listen
-// and INET connect/bind itself; hisn 0.6.2+ also requires Landlock ABI v4,
-// i.e. kernel 6.7, for network = "open", enforced at Preflight). The
-// constant lives here, in the leaf backend-neutral package both
+// launcher's default-backend decision) supports. 0.7.2 is the first release
+// with instance-bound stop/kill (--incarnation), immediate name release on
+// stop, scoped runtime-root prune (--runtime-root), mounts.strict_masks,
+// self-activating SSH Git signing (--git-sign), and sessioninfo telemetry.
+// The constant lives here, in the leaf backend-neutral package both
 // internal/config and internal/sandbox/hisn already import, so the minimum
 // cannot drift between the two constants that used to guard selection and
 // refusal separately.
-const MinHisnVersion = "0.6.7"
+const MinHisnVersion = "0.7.2"
 
 // MinHisnReason is why MinHisnVersion is the minimum, in a form that follows
-// "need >= <version>" in a user-facing message. It names both floors the
-// upgrade enforces: the seat-role signing gate (the 0.6.7 change) and the
-// open-mode kernel floor (the 0.6.2+ change, enforced by the dedicated
-// kernel-floor error once the version check passes).
-const MinHisnReason = "signing is gated by seat role (owner/member sign, observer is refused); open network mode needs hisn 0.6.2+ (Landlock ABI v4 / kernel 6.7)"
+// "need >= <version>" in a user-facing message. It names the floors the
+// upgrade enforces: session recycling safety (--incarnation), scoped
+// runtime-root prune, zero-clobber SSH git signing, and strict masks;
+// seat-role signing gate (hisn 0.6.7+); open network mode needs hisn 0.6.2+
+// (Landlock ABI v4 / kernel 6.7).
+const MinHisnReason = "session recycling safety (--incarnation), scoped runtime-root prune (--runtime-root), zero-clobber SSH git signing (--git-sign), and strict masks enforcement (mounts.strict_masks); seat role signing gate (hisn 0.6.7+); open network mode needs hisn 0.6.2+ (Landlock ABI v4 / kernel 6.7)"
 
 // Sentinel errors shared by all backends.
 var (

@@ -215,7 +215,7 @@ func TestOutputSplitsStdoutStderr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("output: %v: %s", err, out)
 	}
-	if strings.TrimSpace(out) != "hisn 0.6.7" {
+	if strings.TrimSpace(out) != "hisn 0.7.2" {
 		t.Fatalf("stdout = %q, want clean version line (no stderr noise)", out)
 	}
 }

@@ -35,7 +35,7 @@ func TestPreflightRefusalNamesSecurityReason(t *testing.T) {
 	if err == nil {
 		t.Fatal("hisn 0.6.5 must be refused")
 	}
-	for _, want := range []string{"0.6.5", "need >= 0.6.7", "seat role", "open network mode needs hisn 0.6.2+", `Landlock ABI v4 / kernel 6.7`} {
+	for _, want := range []string{"0.6.5", "need >= 0.7.2", "seat role", "open network mode needs hisn 0.6.2+", `Landlock ABI v4 / kernel 6.7`} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal lacks %q: %v", want, err)
 		}

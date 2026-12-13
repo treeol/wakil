@@ -236,7 +236,7 @@ func TestStopUsesHisnStopAndKeepsTheDirectory(t *testing.T) {
 // use" failure.)
 func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -543,7 +543,7 @@ func TestListSessionsStillReadsV1(t *testing.T) {
 // (TestStartAfterStopReusesTheNameWithoutPruning).
 func TestStartAfterStopPrunesOn041(t *testing.T) {
 	fe := newFakeEnv(t)
-	_ = os.WriteFile(filepath.Join(fe.state, "version"), []byte("0.6.7"), 0o600)
+	_ = os.WriteFile(filepath.Join(fe.state, "version"), []byte("0.7.2"), 0o600)
 	b, err := Open(ctxT(t), fe.options())
 	if err != nil {
 		t.Fatal(err)

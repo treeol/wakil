@@ -37,7 +37,7 @@
 # Testbed (scripts/remote_test.sh host-verify, 0.8.15): this script runs
 # whole on the testbed inside a real clone of /home/valon/wakil/wakil.git.
 # Guarantees there: `hisn` resolves (on PATH, first) to the sha256-verified
-# /home/valon/wakil/bin/hisn-0.6.7; WAKIL_HISN_BIN points at the same binary;
+# /home/valon/wakil/bin/hisn-0.7.2; WAKIL_HISN_BIN points at the same binary;
 # shellcheck is present after the single `sudo dnf install -y ShellCheck`;
 # the signing config comes only from GIT_CONFIG_COUNT/KEY/VALUE env carrying
 # the PUBLIC allowed_signers (never ~/.gitconfig, ~/.ssh, ~/.gnupg, a private
@@ -493,7 +493,7 @@ else
   skip=$((skip+1))
 fi
 
-# --- 16. Real-hisn integration tests (hisn 0.6.7) ---
+# --- 16. Real-hisn integration tests (hisn 0.7.2) ---
 # Runs the TestIntegration* suite against the real hisn on PATH, with
 # a throwaway HOME (see below: the temp HOME stays in force, never the
 # real one). The check is:

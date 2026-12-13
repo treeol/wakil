@@ -48,7 +48,7 @@ func startChat(t *testing.T, b *Backend, fe *fakeEnv, id string) error {
 
 func TestProfileModeStartsWithProfile(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -87,11 +87,11 @@ func TestProfileModeStartsWithProfile(t *testing.T) {
 	}
 }
 
-// Below the 0.6.7 floor there is no bare --policy path any more: Open refuses
+// Below the 0.7.2 floor there is no bare --policy path any more: Open refuses
 // any older hisn and names the minimum. 0.6.0 is refused too: its network =
 // "open" did not fully enforce the network policy.
 func TestBelowFloorRefusedNamingMinimum(t *testing.T) {
-	for _, v := range []string{"0.2.2", "0.3.1", "0.3.2", "0.3.3", "0.4.0", "0.4.1", "0.4.2", "0.5.0", "0.5.1", "0.6.0"} {
+	for _, v := range []string{"0.2.2", "0.3.1", "0.3.2", "0.3.3", "0.4.0", "0.4.1", "0.4.2", "0.5.0", "0.5.1", "0.6.0", "0.6.7", "0.7.1"} {
 		fe := newFakeEnv(t)
 		setVersion(t, fe, v)
 		_, err := openWith(t, fe, nil)
@@ -256,11 +256,11 @@ func TestLateGPUApprovalRechecksCapability(t *testing.T) {
 	// GPU unapproved at Open → Surface.GPU nil → no capability check. Approval
 	// written later (separate `wakil sandbox trust` process) must NOT become
 	// effective without the capability re-check (Mashūra C3 blocking 1):
-	// on hisn 0.6.7 the first Start after approval must refuse with
+	// on hisn 0.7.2 the first Start after approval must refuse with
 	// ErrCapability, never start a GPU session.
 	resetCapsCache(t)
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	approved := false
 	b, err := openWith(t, fe, func(o *Options) {
 		o.Surface = Surface{
@@ -305,12 +305,12 @@ func TestLateGPUApprovalRechecksCapability(t *testing.T) {
 func TestLateGPURevokeStripsNextGeneration(t *testing.T) {
 	resetCapsCache(t)
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.7.1")
-	// The fake lists gpu-rocm only for a 0.7.1 report.
+	setVersion(t, fe, "0.7.2")
+	// The fake lists gpu-rocm only for a 0.7.1+ report.
 	if err := os.MkdirAll(filepath.Join(fe.state, "detached"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fe.state, "detached", "cap_ver"), []byte("0.7.1"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(fe.state, "detached", "cap_ver"), []byte("0.7.2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	approved := true
@@ -346,7 +346,7 @@ func TestLateGPURevokeStripsNextGeneration(t *testing.T) {
 
 func TestNamedProfile(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	pdir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(pdir, "deploy.toml"), []byte("version = \"hisn-profile/v1\"\n[policy]\nversion = \"hisn-policy/v1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -381,7 +381,7 @@ func TestNamedProfile(t *testing.T) {
 
 func TestNamedProfileNotFoundSurfacesHisn(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	// Caught at plan time, in Open, before any session: hisn's own error text.
 	_, err := openWith(t, fe, func(o *Options) { o.Surface = Surface{Profile: "nope"} })
 	if err == nil || !strings.Contains(err.Error(), "E_PROFILE_NOTFOUND") {
@@ -394,7 +394,7 @@ func TestNamedProfileNotFoundSurfacesHisn(t *testing.T) {
 
 func TestReconcileNamedUsesSupervisorHandle(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ var dockerFwd = []Forward{{Name: "docker", Socket: "/var/run/docker.sock", Expos
 func TestRiskRefusedBeforeAnySession(t *testing.T) {
 	for name, ack := range map[string]string{"missing": "", "mismatch": "signing"} {
 		fe := newFakeEnv(t)
-		setVersion(t, fe, "0.6.7")
+		setVersion(t, fe, "0.7.2")
 		_, err := openWith(t, fe, func(o *Options) { o.Surface = Surface{Forward: dockerFwd, RiskAck: ack} })
 		var re *RiskAckError
 		if !errors.As(err, &re) || !strings.Contains(err.Error(), "wakil sandbox trust") {
@@ -439,7 +439,7 @@ func TestRiskRefusedBeforeAnySession(t *testing.T) {
 
 func TestRiskAckAccepted(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, func(o *Options) { o.Surface = Surface{Forward: dockerFwd, RiskAck: "root-equivalent"} })
 	if err != nil {
 		t.Fatal(err)
@@ -464,12 +464,12 @@ func TestRiskAckAccepted(t *testing.T) {
 func TestDataLabelNeedsAckInWakil(t *testing.T) {
 	fwd := []Forward{{Name: "x", Socket: "/run/user/1/x.sock", Expose: "/run/x.sock", Risk: "data"}}
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	if _, err := openWith(t, fe, func(o *Options) { o.Surface = Surface{Forward: fwd} }); err == nil {
 		t.Fatal("a data label without hisn.risk_ack must be refused")
 	}
 	fe2 := newFakeEnv(t)
-	setVersion(t, fe2, "0.6.7")
+	setVersion(t, fe2, "0.7.2")
 	if _, err := openWith(t, fe2, func(o *Options) { o.Surface = Surface{Forward: fwd, RiskAck: "data"} }); err != nil {
 		t.Fatalf("data with matching ack: %v", err)
 	}
@@ -480,7 +480,7 @@ func TestDataLabelNeedsAckInWakil(t *testing.T) {
 // Open starts with no risk_ack, and the banner marks it "(wakil default)".
 func TestNoSurfaceSelfAckedHomePersist(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatalf("no surface must start without a risk_ack: %v", err)
@@ -508,7 +508,7 @@ func TestNamedProfileRiskExplainedByName(t *testing.T) {
 	}
 	for _, ack := range []string{"", "root-equivalent"} {
 		fe := newFakeEnv(t)
-		setVersion(t, fe, "0.6.7")
+		setVersion(t, fe, "0.7.2")
 		o := fe.options()
 		o.Env = append(o.Env, "HISN_PROFILES="+pdir)
 		o.Surface = Surface{Profile: "dk", RiskAck: ack}
@@ -533,7 +533,7 @@ func TestNamedProfileRiskExplainedByName(t *testing.T) {
 // If the running session turns out riskier than planned, it is stopped.
 func TestPostStartRiskMismatchStopsSession(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, func(o *Options) { o.Surface = Surface{Forward: dockerFwd, RiskAck: "root-equivalent"} })
 	if err != nil {
 		t.Fatal(err)
@@ -571,7 +571,7 @@ func TestExplainParsing(t *testing.T) {
 // from the sandbox, however the writable surface is configured.
 func TestStateDirNeverWritableFromSandbox(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	home := filepath.Dir(fe.sdir) // a prefix that CONTAINS the state dir
 	cases := map[string]func(*Options){
 		"grantable_rw containing it": func(o *Options) { o.GrantableRW = []string{home} },
@@ -588,7 +588,7 @@ func TestStateDirNeverWritableFromSandbox(t *testing.T) {
 	}
 	// Unrelated writable surfaces are untouched.
 	ok := t.TempDir()
-	if _, err := openWith(t, newFakeEnvVersioned(t, "0.6.7"), func(o *Options) { o.GrantableRW = []string{ok}; o.Surface = Surface{MountsRW: []string{ok}} }); err != nil {
+	if _, err := openWith(t, newFakeEnvVersioned(t, "0.7.2"), func(o *Options) { o.GrantableRW = []string{ok}; o.Surface = Surface{MountsRW: []string{ok}} }); err != nil {
 		t.Errorf("an unrelated rw surface must still work: %v", err)
 	}
 }
@@ -605,7 +605,7 @@ func newFakeEnvVersioned(t *testing.T, v string) *fakeEnv {
 // line).
 func TestDynamicRWGrantOverStateDirRefused(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
