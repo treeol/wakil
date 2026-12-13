@@ -178,6 +178,25 @@ func (b *Backend) sessionName(id string) string {
 	return sessionName(key, id)
 }
 
+// sessionPrefix is the prefix of every hisn session name for this workspace.
+func (b *Backend) sessionPrefix() string {
+	key := b.opts.ProjectKey
+	if key == "" {
+		sum := sha256.Sum256([]byte(b.opts.HostCwd))
+		key = hex.EncodeToString(sum[:8])
+	}
+	clean := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+				return r
+			}
+			return '-'
+		}, s)
+	}
+	return "wakil-" + clean(key) + "-"
+}
+
 // generationName makes the hisn name of ONE session generation: the chat's
 // plain name plus a suffix from the instance token of this start, so two
 // generations of one chat never share a name (hisn 0.6.7 never releases a
@@ -316,6 +335,7 @@ func (b *Backend) waitEnded(ctx context.Context, id string, d time.Duration) boo
 // record and the instance token were verified for.
 func (b *Backend) killSession(ctx context.Context, id, token string) error {
 	steps := [][]string{{"stop", "--session", id}, {"kill", "--session", id, "--signal", "KILL"}}
+	inc := b.sessionIncarnation(id)
 	for _, step := range steps {
 		ok, err := b.verifyInstance(ctx, id, token)
 		if err != nil {
@@ -328,7 +348,14 @@ func (b *Backend) killSession(ctx context.Context, id, token string) error {
 		if !ok {
 			return fmt.Errorf("hisn session %s is no longer the instance Wakil created; not signalling it", id)
 		}
-		_, _ = b.output(ctx, false, step...)
+		stepArgs := append([]string(nil), step...)
+		if inc != "" {
+			stepArgs = append(stepArgs, "--incarnation", inc)
+		}
+		out, err := b.output(ctx, false, stepArgs...)
+		if isIncarnationMismatch(out, err) {
+			return nil
+		}
 		if b.waitEnded(ctx, id, 5*time.Second) {
 			return nil
 		}
@@ -344,7 +371,14 @@ func (b *Backend) killSession(ctx context.Context, id, token string) error {
 func (b *Backend) killStaleDir(ctx context.Context, id string) error {
 	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, err := b.output(kctx, false, "kill", "--session", id)
+	args := []string{"kill", "--session", id}
+	if inc := b.sessionIncarnation(id); inc != "" {
+		args = append(args, "--incarnation", inc)
+	}
+	out, err := b.output(kctx, false, args...)
+	if isIncarnationMismatch(out, err) {
+		return nil
+	}
 	return err
 }
 
@@ -374,18 +408,13 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		return nil, err
 	}
 	name := b.sessionName(s.ID)
-	plainName := name
 	token := newToken()
-	name = generationName(plainName, token)
 	// A name is unique per user. A session that Wakil did not create (no owner
 	// record, checked above) and that is live OR being created/stopped holds
-	// the chat's plain name or this generation's name: refuse and say who
-	// is in it.
-	for _, n := range []string{plainName, name} {
-		for _, e := range byName(sessions, n) {
-			if e.ID != s.ID && (e.Live() || e.transitional()) {
-				return nil, fmt.Errorf("%w: hisn session name %q is held by the %s session %s%s", sandbox.ErrSessionInUse, n, e.heldDesc(), e.ID, clientsNote(e))
-			}
+	// the chat's name: refuse and say who is in it.
+	for _, e := range byName(sessions, name) {
+		if e.ID != s.ID && (e.Live() || e.transitional()) {
+			return nil, fmt.Errorf("%w: hisn session name %q is held by the %s session %s%s", sandbox.ErrSessionInUse, name, e.heldDesc(), e.ID, clientsNote(e))
 		}
 	}
 	var notes []string
@@ -409,7 +438,7 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		// remedy for anything else is `hisn kill`: `hisn stop` on an ended
 		// session is a no-op ("already stopped") and leaves the directory in
 		// place (hisn 0.6.7, measured).
-		if !b.dirIsWakilLeftoverOf(s.ID, plainName) {
+		if !b.dirIsWakilLeftoverOf(s.ID, name) {
 			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to remove the stopped session directory run: hisn kill --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
 		}
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
@@ -521,7 +550,8 @@ func (b *Backend) newLive(rec record, sup *supervisorProc) *live {
 			netMode = "host"
 		}
 	}
-	l := &live{id: rec.ID, token: rec.Token, runtimeRoot: b.primaryRuntimeRoot(), ctx: lctx, cancel: cancel, sup: sup,
+	inc := b.readSessionIncarnation(rec.ID)
+	l := &live{id: rec.ID, token: rec.Token, incarnation: inc, runtimeRoot: b.primaryRuntimeRoot(), ctx: lctx, cancel: cancel, sup: sup,
 		name: rec.Name, label: b.clientLabel(), inst: b.inst + "." + rec.Token[:6], network: netMode}
 	// When the supervisor dies the session is over: end every in-flight hisn
 	// client bound to it (they would otherwise be talking to a dead socket).
@@ -830,6 +860,45 @@ func parentExists(dir string) bool {
 // primaryRuntimeRoot is where THIS instance's session directory lives (the
 // first runtime root; hisn uses it for the run that just started).
 func (b *Backend) primaryRuntimeRoot() string { return b.runtimeRoots()[0] }
+
+func (b *Backend) readSessionIncarnation(id string) string {
+	if id == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(b.sessionJSONPath(id))
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Incarnation string `json:"incarnation"`
+	}
+	if err := json.Unmarshal(raw, &meta); err == nil {
+		return meta.Incarnation
+	}
+	return ""
+}
+
+func (b *Backend) sessionIncarnation(id string) string {
+	return b.readSessionIncarnation(id)
+}
+
+// pruneScopedRuntimeRoot runs `hisn ls --prune --runtime-root <dir> --name-prefix <prefix>`
+// to clean stopped or crashed sessions belonging to this workspace without touching foreign sessions.
+func (b *Backend) pruneScopedRuntimeRoot(ctx context.Context) error {
+	rt := b.primaryRuntimeRoot()
+	fi, err := os.Stat(rt)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
+		return nil
+	}
+	prefix := b.sessionPrefix()
+	if prefix == "" {
+		return nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = b.output(pctx, false, "ls", "--prune", "--runtime-root", rt, "--name-prefix", prefix)
+	return err
+}
 
 // sessionState classifies id as hisn itself does: "live" (something answers on
 // the control socket), "missing" (no directory), or the not-live state hisn
@@ -1263,11 +1332,18 @@ func (b *Backend) stopDetached(ctx context.Context, id, token string, sup *super
 			return nil // the id now belongs to another session: not ours to stop
 		}
 	}
+	args := []string{"stop", "--session", id}
+	if inc := b.sessionIncarnation(id); inc != "" {
+		args = append(args, "--incarnation", inc)
+	}
 	endStop := timeline.Begin("hisn stop (client round trip)")
 	kctx, cancel := context.WithTimeout(ctx, b.stopWait)
-	_, _ = b.output(kctx, false, "stop", "--session", id)
+	out, err := b.output(kctx, false, args...)
 	cancel()
 	endStop()
+	if err != nil && isIncarnationMismatch(out, err) {
+		return nil
+	}
 	if !tracked {
 		if !b.waitEnded(ctx, id, b.stopWait) {
 			return fmt.Errorf("hisn stop: session %s (supervisor not tracked) still running after `hisn stop`", id)

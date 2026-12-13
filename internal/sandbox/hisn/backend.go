@@ -150,6 +150,8 @@ type live struct {
 	name  string
 	label string
 	inst  string
+	// incarnation is the hisn 0.7.2 session incarnation (for guarded stop/kill).
+	incarnation string
 	// network is the network mode ("open" or "host") this live session was
 	// actually started with. SetNetworkMode changes only future starts; a
 	// running session keeps its original network mode until replaced.
@@ -760,9 +762,11 @@ func (b *Backend) Stop(ctx context.Context) error {
 // Close implements sandbox.Backend.
 func (b *Backend) Close(ctx context.Context) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.closed = true
-	return b.stopAllLocked(ctx)
+	err := b.stopAllLocked(ctx)
+	b.mu.Unlock()
+	_ = b.pruneScopedRuntimeRoot(ctx)
+	return err
 }
 
 // admit captures the current session for one operation. The caller must call

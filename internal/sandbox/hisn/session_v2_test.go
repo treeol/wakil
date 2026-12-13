@@ -108,16 +108,15 @@ func TestSessionIsCreatedByNameAndAddressedByID(t *testing.T) {
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "chat-1", HostCwd: fe.cwd}); err != nil {
 		t.Fatal(err)
 	}
-	// The name is the chat's plain name plus a per-generation suffix (0.8.19:
-	// hisn never releases a name, so each generation gets its own).
+	// In hisn 0.7.2, the session uses the stable deterministic name directly.
 	const plain = "wakil-projkey0123456789-chat-1"
 	c := calls(t, fe)
-	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+plain+"-") {
-		t.Fatalf("run lacks --name %s-<generation>:\n%s", plain, c)
+	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+plain) {
+		t.Fatalf("run lacks --name %s:\n%s", plain, c)
 	}
 	rec, err := b.readRecord("chat-1")
-	if err != nil || !strings.HasPrefix(rec.Name, plain+"-") || rec.Name == plain {
-		t.Fatalf("owner record name = %q (%v), want %s-<generation>", rec.Name, err, plain)
+	if err != nil || rec.Name != plain {
+		t.Fatalf("owner record name = %q (%v), want %s", rec.Name, err, plain)
 	}
 	name := rec.Name
 	// ExecCLI (the CLI exec path), grant and revoke address the session by ID;
@@ -241,7 +240,6 @@ func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := map[string]bool{}
 	for i := 0; i < 3; i++ {
 		if err := b.Start(ctxT(t), sandbox.Session{ID: "reuse", HostCwd: fe.cwd}); err != nil {
 			t.Fatalf("start %d: %v", i, err)
@@ -254,10 +252,9 @@ func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 		if !ok || !e.Live() {
 			t.Fatalf("cycle %d: session not live: %+v", i, e)
 		}
-		if names[e.Name] {
-			t.Fatalf("cycle %d reused the name %q (already used by an earlier generation)", i, e.Name)
+		if e.Name != b.sessionName("reuse") {
+			t.Fatalf("cycle %d: name = %q, want %q", i, e.Name, b.sessionName("reuse"))
 		}
-		names[e.Name] = true
 		if err := b.Stop(ctxT(t)); err != nil {
 			t.Fatal(err)
 		}
@@ -562,5 +559,28 @@ func TestStartAfterStopPrunesOn041(t *testing.T) {
 	}
 	if got := strings.Count(calls(t, fe), "ls --prune"); got != before {
 		t.Errorf("0.4.1 restart over a stopped directory pruned %d time(s), want 0", got-before)
+	}
+}
+
+func TestStopWithIncarnationMismatch(t *testing.T) {
+	fe := newFakeEnv(t)
+	b, _ := openFake(t)
+	_ = b.Start(ctxT(t), sandbox.Session{ID: "inc-stop", HostCwd: fe.cwd})
+	sDir := filepath.Join(sessRoot(fe.state), "inc-stop")
+	_ = os.WriteFile(filepath.Join(sDir, "session.json"), []byte(`{"id":"inc-stop","incarnation":"diff"}`), 0o600)
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatalf("incarnation mismatch on stop must succeed: %v", err)
+	}
+}
+
+func TestPruneScopedRuntimeRoot(t *testing.T) {
+	b, fe := openFake(t)
+	_ = os.MkdirAll(b.primaryRuntimeRoot(), 0o700)
+	if err := b.pruneScopedRuntimeRoot(context.Background()); err != nil {
+		t.Fatalf("pruneScopedRuntimeRoot failed: %v", err)
+	}
+	c := calls(t, fe)
+	if !strings.Contains(c, "ls --prune --runtime-root") || !strings.Contains(c, "--name-prefix") {
+		t.Fatalf("pruneScopedRuntimeRoot calls missing required flags: %s", c)
 	}
 }
