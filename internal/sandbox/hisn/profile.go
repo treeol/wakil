@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -503,7 +504,18 @@ func profileFor(pol policyFile, s Surface, homePersist string) profileFile {
 // homePersistFor for how the caller decides it.
 func buildProfile(p policyParams, s Surface, homePersist string) ([]byte, error) {
 	p.EnvSet = s.EnvSet
-	p.MountsRO, p.MountsRW, p.Mask = s.MountsRO, s.MountsRW, s.Mask
+	p.MountsRO, p.MountsRW = s.MountsRO, s.MountsRW
+	// hisn 0.7.2 strict_masks fail-closes on any mask path that cannot be
+	// bound. Filter absent optional masks via os.Lstat so absent default paths
+	// do not trigger E_MASK_ABSENT while existing sensitive paths remain strictly
+	// masked.
+	var existingMasks []string
+	for _, m := range s.Mask {
+		if _, err := os.Lstat(m); err == nil {
+			existingMasks = append(existingMasks, m)
+		}
+	}
+	p.Mask = existingMasks
 	// v0.8.23: inject ROCm env vars into GPU sessions with Image "rocm".
 	// The rootfs tree is at a fixed path; the user's env values for these
 	// four keys are overridden (the binary pins the path, not the user).
