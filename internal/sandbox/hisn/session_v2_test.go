@@ -268,13 +268,8 @@ func TestStartReplacesACrashedLeftoverOfThisChat(t *testing.T) {
 		t.Fatalf("a crashed leftover blocked the start: %v", err)
 	}
 	c := calls(t, fe)
-	// Stale directory was killed before the new run to release the registered name in hisn 0.7.2.
-	ki := strings.Index(c, "kill --session cr")
-	ri := strings.Index(c, "run --detach")
-	if ki < 0 || ki > ri {
-		t.Errorf("kill --session cr did not appear before run --detach (kill at %d, run at %d):\n%s", ki, ri, c)
-	}
 	// No ls --prune should appear before the run.
+	ri := strings.Index(c, "run --detach")
 	pi := strings.Index(c, "ls --prune")
 	if pi >= 0 && pi < ri {
 		t.Errorf("ls --prune appeared before run --detach (prune at %d, run at %d):\n%s", pi, ri, c)

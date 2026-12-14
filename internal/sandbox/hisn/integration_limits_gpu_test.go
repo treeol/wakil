@@ -13,7 +13,6 @@ package hisn
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -95,16 +94,6 @@ func TestIntegrationLimitsOn071(t *testing.T) {
 	if !VersionAtLeast(v, [3]int{0, 7, 0}) {
 		t.Skipf("needs hisn >= 0.7.0 for limits (got %q)", bin)
 	}
-	// Under an isolated XDG_RUNTIME_DIR testbed runner, systemd-run --user needs
-	// to reach the host user scope bus. If DBUS_SESSION_BUS_ADDRESS is unset, probe
-	// standard /run/user/<uid>/bus and set it for the test process if present.
-	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
-		hostBus := fmt.Sprintf("/run/user/%d/bus", os.Getuid())
-		if fi, err := os.Stat(hostBus); err == nil && fi.Mode()&os.ModeSocket != 0 {
-			t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+hostBus)
-		}
-	}
-
 	b, cwd := itBackend(t, bin, Surface{Limits: &Limits{PIDs: 32}})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	if err := b.Preflight(ctx); err != nil {
