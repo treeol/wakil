@@ -91,7 +91,7 @@ func resolveGitSigning(ctx context.Context, opts Options, cwd string) (gitSignin
 			}
 			return gitSigningPlan{}, nil
 		}
-		if mode == "auto" && commitGpgSign == "false" {
+		if mode == "auto" && commitGpgSign != "true" {
 			return gitSigningPlan{}, nil
 		}
 
@@ -103,6 +103,8 @@ func resolveGitSigning(ctx context.Context, opts Options, cwd string) (gitSignin
 			return gitSigningPlan{}, nil
 		}
 		spec = resolved
+	} else if mode == "auto" && commitGpgSign == "false" {
+		return gitSigningPlan{}, nil
 	}
 
 	// 4. Construct hisn run CLI flags.

@@ -253,7 +253,7 @@ here. Wakil requires **hisn >= 0.7.2** (`MinVersion`). 0.7.2 is the minimum
 because it provides session recycling safety (`--incarnation`), scoped
 runtime-root pruning (`--runtime-root`), zero-clobber SSH Git signing
 (`--git-sign`), and strict masks enforcement (`mounts.strict_masks`);
-i.e. kernel 6.7+, for `network = "open"`). No wire or protocol break
+open network mode needs kernel 6.7+ (Landlock ABI v4). No wire or protocol break
 (revision 4, unchanged): the floor is a policy floor, and there is no
 compatibility path for it ([ADR 0014](adr/0014-hisn-minimum-0.4.1.md)).
 The refusal names the found and required versions and both reasons.

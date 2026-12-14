@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 
@@ -513,6 +514,8 @@ func buildProfile(p policyParams, s Surface, homePersist string) ([]byte, error)
 	for _, m := range s.Mask {
 		if _, err := os.Lstat(m); err == nil {
 			existingMasks = append(existingMasks, m)
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("hisn mask check %s: %w", m, err)
 		}
 	}
 	p.Mask = existingMasks

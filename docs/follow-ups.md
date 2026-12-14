@@ -75,7 +75,7 @@ proposal and what remains.
 - **A.9: hisn policy configurability** — `buildPolicy`
   (`internal/sandbox/hisn/policy.go`) defaults `Shm: true`.
   In hisn 0.7.2, `sandbox.hisn.network_mode`, `git_sign`, `ssh_key`,
-  `ssh_agent_socket`, and `strict_masks = true` are implemented and configurable.
+  and `ssh_agent_socket` are configurable, and `strict_masks = true` is automatically emitted under `[mounts]`.
 
 ## hisn 0.3.1 integration (v0.4.0)
 

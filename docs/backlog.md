@@ -7,8 +7,8 @@ cited plan.
 
 ## Background writers
 
-- hisn: enforce masks inside private workspaces. **RESOLVED in hisn 0.7.2** — `mounts.strict_masks = true` under `[mounts]` with `os.Lstat` existence filtering in profile generation strictly fail-closes on unmaskable paths.
-- hisn: masks bypassable when the workspace lies under a default host bind. **RESOLVED in hisn 0.7.2** — audited; strict masks fail-close on any mask path that cannot be bound; no alias bypass found.
+- hisn: enforce masks inside private workspaces. Wakil currently excludes live masked content from the private copy and rejects changes to masked paths; the private hisn profile does not hide writer-created entries at those names.
+- hisn: masks bypassable when the workspace lies under a default host bind. Audit aliases in the main-session mount policy: hisn v0.6.7 applies masks after the workspace and toolchain mounts, at the declared destination, so a default bind does not itself defeat a same-path mask. Verify that a separate mount alias cannot expose the same bytes. Main-session policy is unchanged; no main-session bypass was demonstrated here.
 - host_verify: check checkout and TMPDIR path length up front and fail with a clear message. **RESOLVED in v0.8.29** — `hv_path_length_check` in `scripts/host_verify_hisn.sh` runs as step `1b` (`path-length`) in `scripts/host_verify.sh` and fails early with a clear diagnostic naming the offending path and Linux's 107-byte `sockaddr_un` limit.
 
 ## 0.8.26 Block 4 verdicts
@@ -72,7 +72,7 @@ cited plan.
 - Finding (2026-12-03, smaragd test): **`defaultConfigPath` ignores `XDG_CONFIG_HOME`** — **RESOLVED in v0.8.21 F3** (`defaultConfigPath` in `internal/config/config.go:2054` honors `XDG_CONFIG_HOME`; order is `WAKIL_CONFIG > XDG_CONFIG_HOME > ~/.config`).
 - Finding (2026-12-03, smaragd test): **unpinned dev sandbox image** — dev build warns `unpinned dev sandbox image (wakil-dev)`; GPU cases ran in `wakil-dev` (no ROCm userspace), not the pinned release image. Results are for that image. `docs/gpu.md`.
 - Finding (2026-12-03, smaragd test, C2 unanimous): GPU compute unproven — **recommend (A) a separate opt-in ROCm sandbox image**, pinned by digest, named in `.wakil/sandbox.json` and covered by the same GPU approval + hash; **reject (B)** read-only host `/opt/rocm` mount (no host `/opt/rocm`; distro/glibc mismatch). Optional (C): probe a PyTorch-ROCm venv (bundles its own libs) once, not a substitute for (A). Also enforcements: check sysfs topology (`/sys/class/kfd/kfd/topology` — not run in this test) + one real `rocminfo`/HIP job in the ROCm image before claiming compute works; VRAM pre-check should cover `renderD129` too (this test checked `renderD128` only); record preflight outputs (`getenforce`, `getfacl`, `rpm -qa | grep -iE 'rocm|hip'`, `ls /opt/rocm`); add a Wakil-level `renderD999` fail-closed case (hisn-level f0 exists); add a docker-fallback assertion (user is in `docker`, so assert no `--device` fallback); add an in-session tampering / approval-store-read test. `docs/gpu.md`, `docs/plans/gpu-smaragd-test.md` §3.
-- Finding (2026-12-03, smaragd test): **hisn runtime dir mode 0700** — `isol/runtime/hisn` 0755 → `hisn: session failed to start: … must be mode 0700`. **RESOLVED in hisn 0.7.2** (0700 enforced in `pruneScopedRuntimeRoot` before start/prune).
+- Finding (2026-12-03, smaragd test): **hisn runtime dir mode 0700** — `isol/runtime/hisn` 0755 → `hisn: session failed to start: … must be mode 0700`. `chmod 0700` required before session start. `docs/gpu.md`.
 
 ## 0.8.19
 
@@ -80,7 +80,7 @@ cited plan.
 
 ## 0.8.15
 
-- The socket-dir shape depends on hisn exposing a workspace subdir to services. **RESOLVED in hisn 0.7.2** — `kvr.sock` remains host-reachable at `<cwd>/.wakil/kvr.sock`, while internal sandbox IPC can leverage `/run/hisn/runtime`.
+- The socket-dir shape depends on hisn 0.6.7 exposing a workspace subdir to services (the fake and integration tests verify it on the testbed; nothing is guessed). `docs/plans/0.8.15.md:502-506`.
 - `XDG_RUNTIME_DIR` inside the sandbox is hisn-computed; if unset, the fallback `/tmp/wakil-$UID` is private (`backend.go:369`), so the runtime-dir half of Block 2 depends on hisn exposing the chosen dir. `docs/plans/0.8.15.md:507-512`.
 - `allowed_signers` travels via `GIT_CONFIG_*` env (public, one line, verified); if `%G?` still SKIPs it is reported as SKIP with the reason, never pulling private material. `docs/plans/0.8.15.md:513-517`.
 - Go 1.27.4 may flag new vet/lint findings (deadcode, govulncheck stdlib baseline, golangci-lint built with an older Go); they are fixed in Block 3, not waived; the Dockerfile digest must be the multi-arch index digest and the tag must exist. `docs/plans/0.8.15.md:518-524`.
@@ -108,9 +108,9 @@ cited plan.
 
 ## 0.8.18
 
-- The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry. **RESOLVED in hisn 0.7.2** — `ActiveExecCount` and `OldestExecAgeS` telemetry integrated.
+- The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry including plain ctl execs; a hisn change to that list would silently move probes to the "unknown" path. `docs/plans/0.8.18.md` (Block 1 plan, liveness rule) and Session 2 C1 (`:271` open risks).
 - A fleet of quiet live execs probes once per `waitIdle` interval each; the 10 s bound limits each probe, not the aggregate rate. `docs/plans/0.8.18.md:271` (open risks).
-- `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test). **RESOLVED in hisn 0.7.2** — race resolved, passes reliably under `-race -count=5`. `docs/plans/0.8.18.md` Session 2 test list.
+- `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test): whether the "lost" verdict crosses the normal-exit window needs hisn-side confirmation on the testbed (the fake holds the conn; the race is documented, not proven here). `docs/plans/0.8.18.md` Session 2 test list.
 
 ## Generic OAuth 2.0 (docs/plans/oauth2-auth.md)
 

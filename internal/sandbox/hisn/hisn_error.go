@@ -56,10 +56,10 @@ func isIncarnationMismatch(out string, err error) bool {
 	if he, ok := parseHisnError(out); ok && he.IsIncarnationMismatch() {
 		return true
 	}
-	if strings.Contains(out, "E_INCARNATION_MISMATCH") || strings.Contains(out, "incarnation mismatch") {
+	if strings.Contains(out, "E_INCARNATION_MISMATCH") {
 		return true
 	}
-	if err != nil && (strings.Contains(err.Error(), "E_INCARNATION_MISMATCH") || strings.Contains(err.Error(), "incarnation mismatch")) {
+	if err != nil && strings.Contains(err.Error(), "E_INCARNATION_MISMATCH") {
 		return true
 	}
 	return false

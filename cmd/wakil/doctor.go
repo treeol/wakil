@@ -56,9 +56,9 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 			}
 		}
 		if sockLive {
-			fmt.Fprintln(w, "[ ok ] hisn git signing: ready (ssh-agent socket detected)")
+			fmt.Fprintln(w, "[ ok ] ssh-agent socket detected (available for hisn git signing)")
 		} else {
-			fmt.Fprintln(w, "[info] hisn git signing: auto (dormant: no active ssh-agent socket)")
+			fmt.Fprintln(w, "[info] hisn git signing: dormant (no active ssh-agent socket)")
 		}
 	} else {
 		fmt.Fprintf(w, "[info] hisn is not the default sandbox backend: %s\n", hwhy)

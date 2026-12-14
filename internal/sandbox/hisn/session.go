@@ -197,21 +197,6 @@ func (b *Backend) sessionPrefix() string {
 	return "wakil-" + clean(key) + "-"
 }
 
-// generationName makes the hisn name of ONE session generation: the chat's
-// plain name plus a suffix from the instance token of this start, so two
-// generations of one chat never share a name (hisn 0.6.7 never releases a
-// name but through prune). The whole stays within maxSessionName: the suffix
-// replaces the tail, it is never appended past the cap.
-func generationName(plain, token string) string {
-	const suffixLen = 1 + 6 // "-" + 6 hex characters
-	sum := sha256.Sum256([]byte(token))
-	suffix := "-" + hex.EncodeToString(sum[:3])
-	if len(plain)+len(suffix) > maxSessionName {
-		return plain[:maxSessionName-suffixLen] + suffix
-	}
-	return plain + suffix
-}
-
 // clientLabel is how this Wakil appears in hisn's per-client audit.
 func (b *Backend) clientLabel() string {
 	if b.opts.ClientLabel != "" {
@@ -441,8 +426,6 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		if !b.dirIsWakilLeftoverOf(s.ID, name) {
 			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to remove the stopped session directory run: hisn kill --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
 		}
-		_ = b.killStaleDir(ctx, s.ID)
-		_ = b.pruneScopedRuntimeRoot(ctx)
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
@@ -486,6 +469,7 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		return nil, err
 	}
 	rec.Started = true
+	rec.Incarnation = b.readSessionIncarnation(rec.ID)
 	if b.opts.Surface.Profile != "" {
 		rec.Mode, rec.SupPid = "named", sup.pid()
 		rec.SupStart = procStart(rec.SupPid)
@@ -552,7 +536,10 @@ func (b *Backend) newLive(rec record, sup *supervisorProc) *live {
 			netMode = "host"
 		}
 	}
-	inc := b.readSessionIncarnation(rec.ID)
+	inc := rec.Incarnation
+	if inc == "" {
+		inc = b.readSessionIncarnation(rec.ID)
+	}
 	l := &live{id: rec.ID, token: rec.Token, incarnation: inc, runtimeRoot: b.primaryRuntimeRoot(), ctx: lctx, cancel: cancel, sup: sup,
 		name: rec.Name, label: b.clientLabel(), inst: b.inst + "." + rec.Token[:6], network: netMode}
 	// When the supervisor dies the session is over: end every in-flight hisn
@@ -886,6 +873,9 @@ func (b *Backend) readSessionIncarnation(id string) string {
 }
 
 func (b *Backend) sessionIncarnation(id string) string {
+	if r, err := b.readRecord(id); err == nil && r.Incarnation != "" {
+		return r.Incarnation
+	}
 	return b.readSessionIncarnation(id)
 }
 
@@ -893,8 +883,14 @@ func (b *Backend) sessionIncarnation(id string) string {
 // to clean stopped or crashed sessions belonging to this workspace without touching foreign sessions.
 func (b *Backend) pruneScopedRuntimeRoot(ctx context.Context) error {
 	rt := b.primaryRuntimeRoot()
-	fi, err := os.Stat(rt)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
+	if !filepath.IsAbs(rt) {
+		return nil
+	}
+	fi, err := os.Lstat(rt)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || fi.Mode().Perm() != 0o700 {
+		return nil
+	}
+	if stat, ok := fi.Sys().(*syscall.Stat_t); ok && int(stat.Uid) != os.Geteuid() {
 		return nil
 	}
 	prefix := b.sessionPrefix()
@@ -1254,14 +1250,28 @@ func (b *Backend) dirIsWakilLeftoverOf(id, plainName string) bool {
 // to another instance is left alone and reported. Idempotent: a session that
 // is already gone (supervisor exited, or `hisn kill` reporting "no such
 // session") is a finished stop.
+func (b *Backend) stopArgs(id, inc string) []string {
+	args := []string{"stop", "--session", id}
+	if inc != "" {
+		args = append(args, "--incarnation", inc)
+	} else if recorded := b.sessionIncarnation(id); recorded != "" {
+		args = append(args, "--incarnation", recorded)
+	}
+	return args
+}
+
 func (b *Backend) stopLocked(ctx context.Context, l *live) error {
 	if l.sup != nil && !l.sup.detachExited && !l.sup.hasExited() {
 		// 0.4.0: the run process IS the supervisor. Reap it.
 		endStop := timeline.Begin("hisn stop (client round trip)")
 		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.stopWait)
-		_, _ = b.output(kctx, false, "stop", "--session", l.id)
+		args := b.stopArgs(l.id, l.incarnation)
+		out, err := b.output(kctx, false, args...)
 		cancel()
 		endStop()
+		if err != nil && isIncarnationMismatch(out, err) {
+			return nil
+		}
 		endWait := timeline.Begin("supervisor exit wait")
 		exited := l.sup.waitExit(b.stopWait)
 		endWait()
