@@ -52,6 +52,19 @@ func TestMain(m *testing.M) {
 		// hisn 0.7.x's limits launcher creates its per-session lock under
 		// $XDG_RUNTIME_DIR/hisn/; that subdirectory must exist.
 		_ = os.MkdirAll(filepath.Join(rt, "hisn"), 0o700)
+		// Inherit host user bus sockets if present so systemd-run --user can
+		// reach the user scope bus even with an isolated XDG_RUNTIME_DIR.
+		hostRT := os.Getenv("XDG_RUNTIME_DIR")
+		if hostRT == "" {
+			hostRT = fmt.Sprintf("/run/user/%d", os.Getuid())
+		}
+		if fi, err := os.Stat(filepath.Join(hostRT, "bus")); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.Symlink(filepath.Join(hostRT, "bus"), filepath.Join(rt, "bus"))
+		}
+		if fi, err := os.Stat(filepath.Join(hostRT, "systemd", "private")); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.MkdirAll(filepath.Join(rt, "systemd"), 0o700)
+			_ = os.Symlink(filepath.Join(hostRT, "systemd", "private"), filepath.Join(rt, "systemd", "private"))
+		}
 		// Bus-reachable exemption: hisn 0.7.0's [limits] launcher needs the
 		// real user bus ($XDG_RUNTIME_DIR itself, not just DBUS_SESSION_BUS_
 		// ADDRESS — limits.rs/systemd-run), so a limits integration test must
