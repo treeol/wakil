@@ -433,7 +433,7 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), b.stopWait)
 			out, err := b.output(sctx, false, "stop", "--session", s.ID)
 			scancel()
-			diagf("hisn: stop on %s returned out=%q err=%v (rawState=%q)\n", s.ID, out, err, ent.rawState())
+			fmt.Fprintf(os.Stderr, "DEBUG_STOP: out=%q err=%v rawState=%q\n", out, err, ent.rawState())
 		}
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
