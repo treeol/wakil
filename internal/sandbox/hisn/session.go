@@ -429,6 +429,12 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
+		// On hisn 0.7.2, an ended session (specifically crashed after SIGKILL) retains its
+		// registered name until explicitly removed with `hisn kill --session <id>` or pruned.
+		// Explicitly kill the stale directory before spawning so hisn 0.7.2 releases the name.
+		if err := b.killStaleDir(ctx, s.ID); err != nil {
+			diagf("hisn: killStaleDir on %s: %v\n", s.ID, err)
+		}
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
 	// registry (hisn 0.6.7, measured: `hisn stop` and `hisn kill` both keep
@@ -877,10 +883,10 @@ func (b *Backend) readSessionIncarnation(id string) string {
 }
 
 func (b *Backend) sessionIncarnation(id string) string {
-	if r, err := b.readRecord(id); err == nil {
+	if r, err := b.readRecord(id); err == nil && r.Incarnation != "" {
 		return r.Incarnation
 	}
-	return ""
+	return b.readSessionIncarnation(id)
 }
 
 // pruneScopedRuntimeRoot runs `hisn ls --prune --runtime-root <dir> --name-prefix <prefix>`

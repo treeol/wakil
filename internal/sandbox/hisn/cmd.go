@@ -31,6 +31,8 @@ import (
 var clientEnvAllow = map[string]bool{
 	"PATH": true, "HOME": true, "XDG_RUNTIME_DIR": true, "XDG_STATE_HOME": true,
 	"LANG": true, "TZ": true, "TERM": true,
+	// systemd-run user scope bus address (needed for hisn cgroup limits when XDG_RUNTIME_DIR is relocated).
+	"DBUS_SESSION_BUS_ADDRESS": true,
 	// hisn's own trusted profile directory (a path, not a secret): needed to
 	// resolve a named hisn.profile.
 	"HISN_PROFILES": true,
