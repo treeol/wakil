@@ -48,6 +48,18 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	hisnUsable := hwhy == ""
 	if hisnUsable {
 		fmt.Fprintf(w, "[ ok ] hisn %s: `hisn check` passes — the default sandbox backend (set sandbox.backend: docker to opt out)\n", hv)
+		sock := os.Getenv("SSH_AUTH_SOCK")
+		sockLive := false
+		if sock != "" {
+			if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
+				sockLive = true
+			}
+		}
+		if sockLive {
+			fmt.Fprintln(w, "[ ok ] hisn git signing: ready (ssh-agent socket detected)")
+		} else {
+			fmt.Fprintln(w, "[info] hisn git signing: auto (dormant: no active ssh-agent socket)")
+		}
 	} else {
 		fmt.Fprintf(w, "[info] hisn is not the default sandbox backend: %s\n", hwhy)
 	}

@@ -54,6 +54,10 @@ type Options struct {
 	GitName    string
 	GitEmail   string
 	SigningKey string
+	// hisn 0.7.2 native zero-clobber SSH Git signing controls.
+	GitSign        string // "auto" (default) | "true" | "false"
+	SSHKey         string // explicit public key spec (SHA256:..., inline ssh-..., or .pub path)
+	SSHAgentSocket string // optional override for host SSH_AUTH_SOCK
 	// KnownHosts is the host known_hosts file, mounted read-only when the
 	// agent (ssh transport) is on. "" = none.
 	KnownHosts string

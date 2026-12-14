@@ -573,7 +573,7 @@ func (b *Backend) newLive(rec record, sup *supervisorProc) *live {
 // to fd 3 once the session is live — the write end of the readiness pipe,
 // passed as the child's fd 3 via ExtraFiles. Nothing weaker than that line
 // plus a `live` confirm passes.
-func sessionArgs(id, name, profile, cwd string, ro, rw []string) []string {
+func sessionArgs(id, name, profile, cwd string, ro, rw []string, extra ...string) []string {
 	a := []string{"run", "--detach", "-v", "--session-id", id,
 		"--profile", profile, "--cwd", cwd, "--ready-fd", "3", "--name", name}
 	for _, p := range ro {
@@ -582,6 +582,7 @@ func sessionArgs(id, name, profile, cwd string, ro, rw []string) []string {
 	for _, p := range rw {
 		a = append(a, "--grant", p+":rw")
 	}
+	a = append(a, extra...)
 	return a
 }
 
@@ -661,7 +662,11 @@ func (b *Backend) prepareLaunch(ctx context.Context, rec record) (launch, error)
 	if verr != nil {
 		return launch{}, rootfsError(validateError(verr, out), s.Rootfs)
 	}
-	return launch{args: sessionArgs(rec.ID, rec.Name, b.profilePath(rec.ID), rec.Cwd, nil, nil), dir: b.procCwd(), mode: "profile", persist: homeP}, nil
+	signPlan, err := resolveGitSigning(ctx, b.opts, rec.Cwd)
+	if err != nil {
+		return launch{}, err
+	}
+	return launch{args: sessionArgs(rec.ID, rec.Name, b.profilePath(rec.ID), rec.Cwd, nil, nil, signPlan.Args...), dir: b.procCwd(), mode: "profile", persist: homeP}, nil
 }
 
 // validateError turns `hisn profile validate` output into an error; the risk

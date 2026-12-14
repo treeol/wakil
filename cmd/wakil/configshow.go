@@ -188,6 +188,15 @@ func buildShowRows(argv []string, getenv func(string) string) ([]showRow, error)
 		backend = "automatic (hisn when usable, else docker)"
 	}
 	add("sandbox.backend", backend, bsrc)
+	if cfg.Sandbox.Hisn.GitSign != "" {
+		add("sandbox.hisn.git_sign", cfg.Sandbox.Hisn.GitSign, "file")
+	}
+	if cfg.Sandbox.Hisn.SSHKey != "" {
+		add("sandbox.hisn.ssh_key", cfg.Sandbox.Hisn.SSHKey, "file")
+	}
+	if cfg.Sandbox.Hisn.SSHAgentSocket != "" {
+		add("sandbox.hisn.ssh_agent_socket", cfg.Sandbox.Hisn.SSHAgentSocket, "file")
+	}
 
 	return rows, nil
 }

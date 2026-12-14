@@ -1642,6 +1642,19 @@ type HisnConfig struct {
 	// the 0.8.13 background path (setsid/nohup) for one release as a
 	// fallback. The resolved bool is passed to hisn.Options.DetachedExec.
 	DetachedExec *bool `json:"hisn_detached_exec,omitempty"`
+	// GitSign controls hisn 0.7.2 zero-clobber SSH Git commit signing:
+	// "auto" (default: probe agent socket + host repo git config),
+	// "true" (fail closed if agent socket or signing key is missing),
+	// or "false" (disabled).
+	GitSign string `json:"git_sign,omitempty"`
+	// SSHKey is an explicit allowlisted SSH signing key specification:
+	// "SHA256:...", inline OpenSSH public key ("ssh-ed25519 ...", "ssh-rsa ...",
+	// "ecdsa-..."), or an absolute path to a host .pub file. Private key paths
+	// are strictly forbidden and rejected at config validation.
+	SSHKey string `json:"ssh_key,omitempty"`
+	// SSHAgentSocket overrides the host SSH_AUTH_SOCK forwarded into hisn.
+	// When set, it must be an absolute path to a unix domain socket.
+	SSHAgentSocket string `json:"ssh_agent_socket,omitempty"`
 }
 
 // HisnDetachedExec reports the resolved detached-exec switch: nil → true.
@@ -4005,6 +4018,21 @@ func validateSandboxConfig(cfg *Config) error {
 			return fmt.Errorf("sandbox.hisn.env_pass[%d]: duplicate name %q", i, n)
 		}
 		seen[n] = true
+	}
+	switch h.GitSign {
+	case "", "auto", "true", "false":
+	default:
+		return fmt.Errorf("sandbox.hisn.git_sign %q: want \"auto\", \"true\", or \"false\"", h.GitSign)
+	}
+	if h.SSHAgentSocket != "" && !filepath.IsAbs(h.SSHAgentSocket) {
+		return fmt.Errorf("sandbox.hisn.ssh_agent_socket %q must be an absolute path", h.SSHAgentSocket)
+	}
+	if k := h.SSHKey; k != "" {
+		if strings.HasPrefix(k, "/") || strings.HasPrefix(k, "~") || strings.HasPrefix(k, ".") {
+			if !strings.HasSuffix(k, ".pub") {
+				return fmt.Errorf("sandbox.hisn.ssh_key %q: file path must have .pub extension (private keys are forbidden)", k)
+			}
+		}
 	}
 	return nil
 }
