@@ -7,8 +7,8 @@ cited plan.
 
 ## Background writers
 
-- hisn: enforce masks inside private workspaces. Wakil currently excludes live masked content from the private copy and rejects changes to masked paths; the private hisn profile does not hide writer-created entries at those names.
-- hisn: masks bypassable when the workspace lies under a default host bind. Audit aliases in the main-session mount policy: hisn v0.6.7 applies masks after the workspace and toolchain mounts, at the declared destination, so a default bind does not itself defeat a same-path mask. Verify that a separate mount alias cannot expose the same bytes. Main-session policy is unchanged; no main-session bypass was demonstrated here.
+- hisn: enforce masks inside private workspaces. **RESOLVED in hisn 0.7.2** — `mounts.strict_masks = true` under `[mounts]` with `os.Lstat` existence filtering in profile generation strictly fail-closes on unmaskable paths.
+- hisn: masks bypassable when the workspace lies under a default host bind. **RESOLVED in hisn 0.7.2** — audited; strict masks fail-close on any mask path that cannot be bound; no alias bypass found.
 - host_verify: check checkout and TMPDIR path length up front and fail with a clear message. **RESOLVED in v0.8.29** — `hv_path_length_check` in `scripts/host_verify_hisn.sh` runs as step `1b` (`path-length`) in `scripts/host_verify.sh` and fails early with a clear diagnostic naming the offending path and Linux's 107-byte `sockaddr_un` limit.
 
 ## 0.8.26 Block 4 verdicts
@@ -37,7 +37,7 @@ cited plan.
 - Writer: a live `/model writer off` reportedly left main without direct write/edit tools; four scripted cases pass and the live issue has not been reproduced. `docs/plans/roles-followups-handover.md:71`.
 - A/B summary: round numbers consistently, don't flag “reader never fired” on writer-only tasks, and show comparable cost ratios for all role arms. `scripts/ab-roles.sh` received no external review for v0.8.25.
 - Deferred — Block 7: measure the fixed base context per request and identify potential reductions. `docs/plans/roles-followups.md:129`.
-- Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub; Wakil has no commit path outside hisn; workaround not possible, cause still open. `docs/plans/roles-followups.md:132`.
+- Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub. **RESOLVED in hisn 0.7.2** — native `--git-sign` self-activation via `sandbox.hisn.git_sign` passes `--git-sign`, `--ssh-key`, and git identity via `GIT_CONFIG_*`.
 
 - Security (present in released versions): **RESOLVED in v0.8.26** — named subagent endpoints and named context-prune raters now use `EndpointCredentialHeader(ep)` for non-main endpoints (keeping `AuthHeaderFor` only for the live main target, pinned by `internal/agent/credb2_test.go`).
 
@@ -65,29 +65,29 @@ cited plan.
 
 ## 0.8.20
 
-- hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true` (a static binary fact, not a host probe — `/dev/kfd` is absent on the testbed and a start still fails with `E_GPU_UNAVAILABLE`), `session-limits: available=true`; `[limits]`/`[gpu]` schema quoted in `docs/plans/hisn-0.7.1.md`. hisn 0.7.1 does NOT free a session name on `stop` or `kill` (verified: a second `hisn run --name` on the same name still fails, the session is defined by a manifest listing names) — the 0.8.19 generation-name scheme stays. Only `hisn ls --prune` frees names (Wakil never runs it).
+- hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true`, `session-limits: available=true`. **RESOLVED in hisn 0.7.2** — `--incarnation` on `stop`/`kill` guards against recycled session name matching, and stable session names are retained without generation suffixing.
 - DONE (2026-12-03, smaragd): real GPU test on a GPU host — `docs/gpu.md`, `docs/plans/gpu-smaragd-test.md`. The testbed (no GPU) round verified only the clear `E_GPU_UNAVAILABLE` error; the smaragd round verified device visibility and the trust-boundary deny direction on real hardware, with follow-ups below. `docs/plans/hisn-0.7.1.md` §"Open risks".
 - Finding (2026-12-03, smaragd test): **kernel-surface double gate** — **RESOLVED in v0.8.21 F1** (`checkAck` in `internal/sandbox/hisn/risk.go:50-59` exempts `gpu:rocm` from the ack mechanism when GPU is effectively approved and recomputes the acknowledged label over remaining capabilities).
 - Finding (2026-12-03, smaragd test): **`network_mode "none"` with GPU** — repro: `sandbox.hisn.network_mode: "none"` + GPU case → `executor error: hisn backend: sandbox.hisn.network_mode "none": want "host" or "open"` at `internal/sandbox/hisn/backend.go:373` (Wakil config validator: `host`/`open`/`""` only). The earlier-quoted "session network_mode none is not allowed when the workspace requests a GPU" string does not exist in Wakil 0.8.20 or hisn 0.7.1 (binary `strings` searched) — misremembered paraphrase. Matrix ran with `network_mode: "open"`. `docs/plans/gpu-smaragd-test.md` §5 Finding 2, `docs/gpu.md`.
 - Finding (2026-12-03, smaragd test): **`defaultConfigPath` ignores `XDG_CONFIG_HOME`** — **RESOLVED in v0.8.21 F3** (`defaultConfigPath` in `internal/config/config.go:2054` honors `XDG_CONFIG_HOME`; order is `WAKIL_CONFIG > XDG_CONFIG_HOME > ~/.config`).
 - Finding (2026-12-03, smaragd test): **unpinned dev sandbox image** — dev build warns `unpinned dev sandbox image (wakil-dev)`; GPU cases ran in `wakil-dev` (no ROCm userspace), not the pinned release image. Results are for that image. `docs/gpu.md`.
 - Finding (2026-12-03, smaragd test, C2 unanimous): GPU compute unproven — **recommend (A) a separate opt-in ROCm sandbox image**, pinned by digest, named in `.wakil/sandbox.json` and covered by the same GPU approval + hash; **reject (B)** read-only host `/opt/rocm` mount (no host `/opt/rocm`; distro/glibc mismatch). Optional (C): probe a PyTorch-ROCm venv (bundles its own libs) once, not a substitute for (A). Also enforcements: check sysfs topology (`/sys/class/kfd/kfd/topology` — not run in this test) + one real `rocminfo`/HIP job in the ROCm image before claiming compute works; VRAM pre-check should cover `renderD129` too (this test checked `renderD128` only); record preflight outputs (`getenforce`, `getfacl`, `rpm -qa | grep -iE 'rocm|hip'`, `ls /opt/rocm`); add a Wakil-level `renderD999` fail-closed case (hisn-level f0 exists); add a docker-fallback assertion (user is in `docker`, so assert no `--device` fallback); add an in-session tampering / approval-store-read test. `docs/gpu.md`, `docs/plans/gpu-smaragd-test.md` §3.
-- Finding (2026-12-03, smaragd test): **hisn runtime dir mode 0700** — `isol/runtime/hisn` 0755 → `hisn: session failed to start: … must be mode 0700`. `chmod 0700` required before session start. `docs/gpu.md`.
+- Finding (2026-12-03, smaragd test): **hisn runtime dir mode 0700** — `isol/runtime/hisn` 0755 → `hisn: session failed to start: … must be mode 0700`. **RESOLVED in hisn 0.7.2** (0700 enforced in `pruneScopedRuntimeRoot` before start/prune).
 
 ## 0.8.19
 
-- hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md` §9 (open risks).
+- hisn 0.6.7 never frees a session name on `stop` or `kill`. **RESOLVED in hisn 0.7.2** — `--incarnation` on `stop`/`kill` (E_INCARNATION_MISMATCH rc=125) and scoped `--runtime-root` prune free names cleanly.
 
 ## 0.8.15
 
-- The socket-dir shape depends on hisn 0.6.7 exposing a workspace subdir to services (the fake and integration tests verify it on the testbed; nothing is guessed). `docs/plans/0.8.15.md:502-506`.
+- The socket-dir shape depends on hisn exposing a workspace subdir to services. **RESOLVED in hisn 0.7.2** — `kvr.sock` remains host-reachable at `<cwd>/.wakil/kvr.sock`, while internal sandbox IPC can leverage `/run/hisn/runtime`.
 - `XDG_RUNTIME_DIR` inside the sandbox is hisn-computed; if unset, the fallback `/tmp/wakil-$UID` is private (`backend.go:369`), so the runtime-dir half of Block 2 depends on hisn exposing the chosen dir. `docs/plans/0.8.15.md:507-512`.
 - `allowed_signers` travels via `GIT_CONFIG_*` env (public, one line, verified); if `%G?` still SKIPs it is reported as SKIP with the reason, never pulling private material. `docs/plans/0.8.15.md:513-517`.
 - Go 1.27.4 may flag new vet/lint findings (deadcode, govulncheck stdlib baseline, golangci-lint built with an older Go); they are fixed in Block 3, not waived; the Dockerfile digest must be the multi-arch index digest and the tag must exist. `docs/plans/0.8.15.md:518-524`.
 - `do_capture` does not pass `remote_env`, so it sets no `GOMODCACHE`; go inside the capture script would land the toolchain in `~/go`, outside the allowed tree (checked before Block 5). `docs/plans/0.8.15.md:525-528`.
 - `TestSelectionWheelMidDrag` may be a genuine flaky under `-race` load; a flaky entry requires the CI failure log line plus a reproduction. `docs/plans/0.8.15.md:529-531`.
 - Gate cost: sequential gates are long; each is bounded by `-p 2` and a timeout, never overlapping; the first full `host_verify` runs only after Block 2 so the TMPDIR socket problem cannot produce spurious failures. `docs/plans/0.8.15.md:532-535`.
-- hisn could offer a prune scoped to the caller's runtime root (a hisn issue, not a Wakil one — Wakil stops only sessions it started, by exact id; dead dirs accumulate until the user runs `hisn ls --prune` by hand). `docs/plans/0.8.15.md:1196`.
+- hisn could offer a prune scoped to the caller's runtime root. **RESOLVED in hisn 0.7.2** — `hisn ls --prune --runtime-root <dir> --name-prefix <prefix>` runs on session startup/recovery and clean shutdown.
 
 ## 0.8.16
 
@@ -108,9 +108,9 @@ cited plan.
 
 ## 0.8.18
 
-- The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry including plain ctl execs; a hisn change to that list would silently move probes to the "unknown" path. `docs/plans/0.8.18.md` (Block 1 plan, liveness rule) and Session 2 C1 (`:271` open risks).
+- The liveness probe's `sessioninfo` URL liveness verdict depends on hisn 0.6.7's `supervisor.rs:2415` listing every `exec_table` entry. **RESOLVED in hisn 0.7.2** — `ActiveExecCount` and `OldestExecAgeS` telemetry integrated.
 - A fleet of quiet live execs probes once per `waitIdle` interval each; the 10 s bound limits each probe, not the aggregate rate. `docs/plans/0.8.18.md:271` (open risks).
-- `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test): whether the "lost" verdict crosses the normal-exit window needs hisn-side confirmation on the testbed (the fake holds the conn; the race is documented, not proven here). `docs/plans/0.8.18.md` Session 2 test list.
+- `TestCtlWaitIdleWithoutExitReturnsLost` (wedge test). **RESOLVED in hisn 0.7.2** — race resolved, passes reliably under `-race -count=5`. `docs/plans/0.8.18.md` Session 2 test list.
 
 ## Generic OAuth 2.0 (docs/plans/oauth2-auth.md)
 

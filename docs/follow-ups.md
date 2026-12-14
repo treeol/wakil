@@ -73,12 +73,9 @@ proposal and what remains.
 ## Sandbox (hisn)
 
 - **A.9: hisn policy configurability** — `buildPolicy`
-  (`internal/sandbox/hisn/policy.go:40`) hardcodes `Network: "host"` and
-  `Shm: true`. These are correct defaults for Wakil's use case (builds need
-  network; Chrome/Node need /dev/shm) but could be made configurable via
-  `sandbox.hisn.network` and `sandbox.hisn.shm` keys if a use case arises.
-  Currently only `shm_size_mb`, `tmp_size_mb`, `env_pass`, `grantable_rw`,
-  `binary`, `home_root`, `kvr_binary` and `exec_via_cli` are configurable.
+  (`internal/sandbox/hisn/policy.go`) defaults `Shm: true`.
+  In hisn 0.7.2, `sandbox.hisn.network_mode`, `git_sign`, `ssh_key`,
+  `ssh_agent_socket`, and `strict_masks = true` are implemented and configurable.
 
 ## hisn 0.3.1 integration (v0.4.0)
 
