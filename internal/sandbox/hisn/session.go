@@ -441,6 +441,8 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		if !b.dirIsWakilLeftoverOf(s.ID, name) {
 			return nil, fmt.Errorf("%w: a %s hisn session %q already exists and was not created by this Wakil; to remove the stopped session directory run: hisn kill --session %s", sandbox.ErrSessionInUse, ent.rawState(), s.ID, s.ID)
 		}
+		_ = b.killStaleDir(ctx, s.ID)
+		_ = b.pruneScopedRuntimeRoot(ctx)
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
@@ -1203,11 +1205,19 @@ func (b *Backend) dirIsWakilLeftoverOf(id, plainName string) bool {
 	if !strings.Contains(string(pol), `hostname = "wakil-`) {
 		return false
 	}
-	nb, err := os.ReadFile(filepath.Join(dir, "name"))
-	if err != nil {
+	n := ""
+	if nb, err := os.ReadFile(filepath.Join(dir, "name")); err == nil {
+		n = strings.TrimSpace(string(nb))
+	} else if raw, err := os.ReadFile(filepath.Join(dir, "session.json")); err == nil {
+		var s struct {
+			Name *string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &s); err == nil && s.Name != nil {
+			n = *s.Name
+		}
+	} else {
 		return false
 	}
-	n := strings.TrimSpace(string(nb))
 	if n == plainName {
 		return true
 	}
