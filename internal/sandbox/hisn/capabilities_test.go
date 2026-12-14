@@ -21,7 +21,10 @@ func TestCheckCapabilitiesRefusesOldHisnForLimits(t *testing.T) {
 	setVersion(t, fe, "0.6.7")
 	// The fake's capabilities never list session-limits/gpu-rocm. The check
 	// runs at Open (Preflight, before plan()), so Open itself refuses.
-	_, err := openWith(t, fe, func(o *Options) { o.Surface.Limits = &Limits{Memory: "512M"} })
+	_, err := openWith(t, fe, func(o *Options) {
+		o.MinVersion = "0.6.7"
+		o.Surface.Limits = &Limits{Memory: "512M"}
+	})
 	if err == nil {
 		t.Fatal("limits on hisn 0.6.7 (no session-limits) must be refused at Open")
 	}
@@ -50,7 +53,7 @@ func assertCapabilityError(t *testing.T, err error, feature, capability, hisnVer
 func TestCheckCapabilitiesSkippedWithoutLimitsOrGPU(t *testing.T) {
 	resetCapsCache(t)
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +76,7 @@ func TestCheckCapabilitiesBothFeatures(t *testing.T) {
 	fe := newFakeEnv(t)
 	setVersion(t, fe, "0.6.7")
 	_, err := openWith(t, fe, func(o *Options) {
+		o.MinVersion = "0.6.7"
 		o.Surface.Limits = &Limits{Memory: "512M"}
 		o.Surface.GPU = &GPURequest{Vendor: "rocm"}
 	})

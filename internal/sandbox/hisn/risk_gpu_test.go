@@ -23,11 +23,11 @@ func gpu071Env(t *testing.T) *fakeEnv {
 	t.Helper()
 	resetCapsCache(t)
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.7.1")
+	setVersion(t, fe, "0.7.2")
 	if err := os.MkdirAll(filepath.Join(fe.state, "detached"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(fe.state, "detached", "cap_ver"), []byte("0.7.1"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(fe.state, "detached", "cap_ver"), []byte("0.7.2"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return fe

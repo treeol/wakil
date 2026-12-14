@@ -52,6 +52,19 @@ func TestMain(m *testing.M) {
 		// hisn 0.7.x's limits launcher creates its per-session lock under
 		// $XDG_RUNTIME_DIR/hisn/; that subdirectory must exist.
 		_ = os.MkdirAll(filepath.Join(rt, "hisn"), 0o700)
+		// Inherit host user bus sockets if present so systemd-run --user can
+		// reach the user scope bus even with an isolated XDG_RUNTIME_DIR.
+		hostRT := os.Getenv("XDG_RUNTIME_DIR")
+		if hostRT == "" {
+			hostRT = fmt.Sprintf("/run/user/%d", os.Getuid())
+		}
+		if fi, err := os.Stat(filepath.Join(hostRT, "bus")); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.Symlink(filepath.Join(hostRT, "bus"), filepath.Join(rt, "bus"))
+		}
+		if fi, err := os.Stat(filepath.Join(hostRT, "systemd", "private")); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			_ = os.MkdirAll(filepath.Join(rt, "systemd"), 0o700)
+			_ = os.Symlink(filepath.Join(hostRT, "systemd", "private"), filepath.Join(rt, "systemd", "private"))
+		}
 		// Bus-reachable exemption: hisn 0.7.0's [limits] launcher needs the
 		// real user bus ($XDG_RUNTIME_DIR itself, not just DBUS_SESSION_BUS_
 		// ADDRESS — limits.rs/systemd-run), so a limits integration test must
@@ -126,7 +139,7 @@ func fakeMain(state string, args []string) int {
 	case "--version":
 		v, err := os.ReadFile(filepath.Join(state, "version"))
 		if err != nil {
-			v = []byte("0.6.7")
+			v = []byte("0.7.2")
 		}
 		fmt.Printf("hisn %s\n", strings.TrimSpace(string(v)))
 		return 0
@@ -318,8 +331,9 @@ func fakeRun(state string, args []string) int {
 	// at main.rs:951-952). Wakil's cursor reads that id (journalWorkspace);
 	// the fake must record one or the cursor cannot find a workspace.
 	wsid := detRead(state, "workspace_id", "416c85513a7b6c88")
+	inc := detRead(state, "incarnation", "inc-"+id)
 	sj, _ := json.Marshal(map[string]any{
-		"id": id, "name": name,
+		"id": id, "name": name, "incarnation": inc,
 		"workspace": map[string]any{"id": wsid, "name": "fake"},
 	})
 	_ = os.WriteFile(filepath.Join(dir, "session.json"), sj, 0o600)
@@ -523,11 +537,10 @@ func fakeNameOwner(state, name string) string {
 	ents, _ := os.ReadDir(sessRoot(state))
 	for _, e := range ents {
 		d := filepath.Join(sessRoot(state), e.Name())
-		// hisn 0.6.7 (measured, docs/plans/session-resume-sandbox.md F2/F3):
-		// a stopped OR crashed session keeps its name registered until
-		// `hisn ls --prune`; only a pruned (removed) directory releases it.
-		// The fake used to skip stopped sessions here, which hid the
-		// restart bug (a resumed chat reused a name the registry held).
+		// hisn 0.7.2: a stopped directory releases its name immediately.
+		if exists(filepath.Join(d, "stopped")) {
+			continue
+		}
 		if n, _ := os.ReadFile(filepath.Join(d, "name")); strings.TrimSpace(string(n)) == name {
 			return e.Name()
 		}
@@ -578,10 +591,20 @@ func fakeLs(state string, args []string) int {
 		return 0
 	}
 	if hasFlag(args, "--prune") { // remove dead dirs (stopped/crashed: socket refused AND supervisor gone)
-		ents, _ := os.ReadDir(sessRoot(state))
+		root, pfx := sessRoot(state), flagVal(args, "--name-prefix")
+		if r := flagVal(args, "--runtime-root"); r != "" {
+			root = r
+		}
+		ents, _ := os.ReadDir(root)
 		for _, e := range ents {
-			d := filepath.Join(sessRoot(state), e.Name())
-			if exists(filepath.Join(d, "sup.pid")) && !dialable(d) {
+			d := filepath.Join(root, e.Name())
+			if pfx != "" {
+				nb, _ := os.ReadFile(filepath.Join(d, "name"))
+				if !strings.HasPrefix(strings.TrimSpace(string(nb)), pfx) {
+					continue
+				}
+			}
+			if (exists(filepath.Join(d, "sup.pid")) && !dialable(d)) || exists(filepath.Join(d, "stopped")) {
 				fmt.Fprintf(os.Stderr, "hisn: %s stale; archived and removed\n", e.Name())
 				_ = os.RemoveAll(d)
 			}
@@ -639,6 +662,18 @@ func fakeInspect(state string, args []string) int {
 	return 0
 }
 
+func fakeSessionIncarnation(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, "session.json"))
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Incarnation string `json:"incarnation"`
+	}
+	_ = json.Unmarshal(raw, &meta)
+	return meta.Incarnation
+}
+
 // fakeStop is `hisn stop`: mark the directory stopped, end the supervisor, keep
 // the directory and its name (0.4.0). A session whose supervisor is already
 // dead is reported stopped too (measured).
@@ -652,6 +687,12 @@ func fakeStop(state string, args []string) int {
 	if exists(filepath.Join(state, "stop_fail")) {
 		fmt.Fprintln(os.Stderr, "hisn: stop failed")
 		return 125
+	}
+	if wantInc := flagVal(args, "--incarnation"); wantInc != "" {
+		if curInc := fakeSessionIncarnation(dir); curInc != "" && curInc != wantInc {
+			fmt.Fprintln(os.Stderr, `{"schema":"hisn-error/v1","code":"E_INCARNATION_MISMATCH","message":"incarnation mismatch"}`)
+			return 125
+		}
 	}
 	_ = os.WriteFile(filepath.Join(dir, "stopped"), nil, 0o600)
 	if b, err := os.ReadFile(filepath.Join(dir, "sup.pid")); err == nil {
@@ -687,6 +728,12 @@ func fakeKill(state string, args []string) int {
 	if !exists(dir) {
 		fmt.Fprintln(os.Stderr, "hisn: no such session")
 		return 125
+	}
+	if wantInc := flagVal(args, "--incarnation"); wantInc != "" {
+		if curInc := fakeSessionIncarnation(dir); curInc != "" && curInc != wantInc {
+			fmt.Fprintln(os.Stderr, `{"schema":"hisn-error/v1","code":"E_INCARNATION_MISMATCH","message":"incarnation mismatch"}`)
+			return 125
+		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "sup.pid")); err == nil {
 		if !dialable(dir) {
@@ -982,8 +1029,8 @@ func TestNoAutomaticPrune(t *testing.T) {
 	}
 	calls = fakeCalls(t, fe.state)
 	for _, c := range calls {
-		if strings.Contains(c, "--prune") {
-			t.Errorf("Close issued ls --prune: %s", c)
+		if strings.Contains(c, "--prune") && (!strings.Contains(c, "--runtime-root") || !strings.Contains(c, "--name-prefix")) {
+			t.Errorf("Close issued unscoped ls --prune: %s", c)
 		}
 	}
 }

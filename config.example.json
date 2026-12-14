@@ -74,7 +74,10 @@
       "kvr_binary": "",
       "exec_via_cli": false,
       "network_mode": "host",
-      "hisn_detached_exec": true
+      "hisn_detached_exec": true,
+      "git_sign": "auto",
+      "ssh_key": "",
+      "ssh_agent_socket": ""
     },
     "docker": {
       "allow_userns": false

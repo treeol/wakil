@@ -112,6 +112,32 @@ func (b *Backend) output(ctx context.Context, withPass bool, args ...string) (st
 	return stdout.String(), nil
 }
 
+// gitConfigGet runs `git -C <cwd> config --get <key>` with scrubbed environment
+// (removing transient GIT_CONFIG_* overrides so command-scope config does not
+// shadow repo-local configuration).
+func gitConfigGet(ctx context.Context, cwd, key string) string {
+	cmd := osexec.CommandContext(ctx, "git", "-C", cwd, "config", "--get", key)
+	cmd.Env = gitConfigProbeEnv()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func gitConfigProbeEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if key == "GIT_CONFIG" || strings.HasPrefix(key, "GIT_CONFIG_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 // supervisorStderrCap bounds the in-memory copy of the supervisor's output.
 const supervisorStderrCap = 64 << 10
 

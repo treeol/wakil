@@ -38,6 +38,9 @@ type record struct {
 	// with, persisted so an adopted live session reports its actual mode even
 	// if SetNetworkMode changed the next-session mode before adoption.
 	Network string `json:"network,omitempty"`
+	// Incarnation is the hisn session incarnation (0.7.2), persisted so
+	// stop/kill and reconcile operations guard against name/id recycling.
+	Incarnation string `json:"incarnation,omitempty"`
 }
 
 func (b *Backend) sessionsDir() string         { return filepath.Join(b.opts.StateDir, "sessions") }

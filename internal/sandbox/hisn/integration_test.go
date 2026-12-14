@@ -363,11 +363,10 @@ func TestIntegrationSSHAgentForwarded(t *testing.T) {
 	cleanupSessions(t, b)
 	t.Cleanup(func() { _ = b.Close(context.Background()) })
 
-	// The resolved binary must be exactly 0.6.7: the seat-role gate and the
-	// ssh/sign journal records this test asserts on exist only there. A
-	// PATH-fallback run against an older hisn must fail here, never pass.
-	if got := b.ver; got != [3]int{0, 6, 7} {
-		t.Fatalf("the signing test requires hisn exactly 0.6.7 (got %d.%d.%d from %s)", got[0], got[1], got[2], bin)
+	// The resolved binary must be >= 0.6.7: the seat-role gate and the
+	// ssh/sign journal records this test asserts on exist there.
+	if got := b.ver; !VersionAtLeast(got, [3]int{0, 6, 7}) {
+		t.Fatalf("the signing test requires hisn >= 0.6.7 (got %d.%d.%d from %s)", got[0], got[1], got[2], bin)
 	}
 
 	if err := b.Start(ictx(t), sandbox.Session{ID: "wakil-it-ssh-agent", HostCwd: cwd}); err != nil {
@@ -2036,17 +2035,12 @@ func TestIntegrationResumeAfterRestart(t *testing.T) {
 	if out, info := irun(t, b, cwd, "cat", marker); info.Code != 0 || strings.TrimSpace(out) != "kept" {
 		t.Fatalf("workspace file lost across generations: %q %+v", out, info)
 	}
-	// The names of the three generations are all distinct (hisn never
-	// releases a name).
-	seen := map[string]bool{}
+	// In hisn 0.7.2, session names are stable across restarts.
+	wantName := b.sessionName("wakil-it-resume")
 	for _, n := range names {
-		if n == "" {
-			t.Fatal("a generation listed no name")
+		if n != wantName {
+			t.Fatalf("generation name = %q, want stable name %q", n, wantName)
 		}
-		if seen[n] {
-			t.Fatalf("two generations share the name %q (hisn keeps it registered)", n)
-		}
-		seen[n] = true
 	}
 }
 
@@ -2434,8 +2428,8 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 		t.Fatalf("listing after start: %+v err %v (want live)", g1[id], err)
 	}
 	name1 := g1[id].Name
-	if !strings.HasPrefix(name1, plain+"-") {
-		t.Fatalf("generation 1 name = %q, want %s-<generation>", name1, plain)
+	if name1 != plain {
+		t.Fatalf("generation 1 name = %q, want stable name %q", name1, plain)
 	}
 	if out, err := b.output(ictx(t), false, "ls", "--session", name1); err != nil {
 		t.Fatalf("ls --session %s: %v: %s", name1, err, out)
@@ -2455,8 +2449,8 @@ func TestIntegrationRestartAfterStop(t *testing.T) {
 		t.Fatalf("listing after restart: %+v err %v (want live)", g2[id], err)
 	}
 	name2 := g2[id].Name
-	if name2 == name1 {
-		t.Fatalf("generation 2 reused generation 1's name %q (hisn keeps it registered)", name2)
+	if name2 != plain {
+		t.Fatalf("generation 2 name = %q, want stable name %q", name2, plain)
 	}
 	if out, err := b.output(ictx(t), false, "ls", "--session", name2); err != nil {
 		t.Fatalf("ls --session %s: %v: %s", name2, err, out)

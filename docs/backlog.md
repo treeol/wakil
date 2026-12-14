@@ -37,7 +37,7 @@ cited plan.
 - Writer: a live `/model writer off` reportedly left main without direct write/edit tools; four scripted cases pass and the live issue has not been reproduced. `docs/plans/roles-followups-handover.md:71`.
 - A/B summary: round numbers consistently, don't flag “reader never fired” on writer-only tasks, and show comparable cost ratios for all role arms. `scripts/ab-roles.sh` received no external review for v0.8.25.
 - Deferred — Block 7: measure the fixed base context per request and identify potential reductions. `docs/plans/roles-followups.md:129`.
-- Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub; Wakil has no commit path outside hisn; workaround not possible, cause still open. `docs/plans/roles-followups.md:132`.
+- Deferred — Block 8: commits made inside the sandbox show as Unverified on GitHub. **RESOLVED in hisn 0.7.2** — native `--git-sign` self-activation via `sandbox.hisn.git_sign` passes `--git-sign`, `--ssh-key`, and git identity via `GIT_CONFIG_*`.
 
 - Security (present in released versions): **RESOLVED in v0.8.26** — named subagent endpoints and named context-prune raters now use `EndpointCredentialHeader(ep)` for non-main endpoints (keeping `AuthHeaderFor` only for the live main target, pinned by `internal/agent/credb2_test.go`).
 
@@ -65,7 +65,7 @@ cited plan.
 
 ## 0.8.20
 
-- hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true` (a static binary fact, not a host probe — `/dev/kfd` is absent on the testbed and a start still fails with `E_GPU_UNAVAILABLE`), `session-limits: available=true`; `[limits]`/`[gpu]` schema quoted in `docs/plans/hisn-0.7.1.md`. hisn 0.7.1 does NOT free a session name on `stop` or `kill` (verified: a second `hisn run --name` on the same name still fails, the session is defined by a manifest listing names) — the 0.8.19 generation-name scheme stays. Only `hisn ls --prune` frees names (Wakil never runs it).
+- hisn 0.7.1 verified on the testbed: `hisn-0.7.1 capabilities --json` reports `gpu-rocm: available=true`, `session-limits: available=true`. **RESOLVED in hisn 0.7.2** — `--incarnation` on `stop`/`kill` guards against recycled session name matching, and stable session names are retained without generation suffixing.
 - DONE (2026-12-03, smaragd): real GPU test on a GPU host — `docs/gpu.md`, `docs/plans/gpu-smaragd-test.md`. The testbed (no GPU) round verified only the clear `E_GPU_UNAVAILABLE` error; the smaragd round verified device visibility and the trust-boundary deny direction on real hardware, with follow-ups below. `docs/plans/hisn-0.7.1.md` §"Open risks".
 - Finding (2026-12-03, smaragd test): **kernel-surface double gate** — **RESOLVED in v0.8.21 F1** (`checkAck` in `internal/sandbox/hisn/risk.go:50-59` exempts `gpu:rocm` from the ack mechanism when GPU is effectively approved and recomputes the acknowledged label over remaining capabilities).
 - Finding (2026-12-03, smaragd test): **`network_mode "none"` with GPU** — repro: `sandbox.hisn.network_mode: "none"` + GPU case → `executor error: hisn backend: sandbox.hisn.network_mode "none": want "host" or "open"` at `internal/sandbox/hisn/backend.go:373` (Wakil config validator: `host`/`open`/`""` only). The earlier-quoted "session network_mode none is not allowed when the workspace requests a GPU" string does not exist in Wakil 0.8.20 or hisn 0.7.1 (binary `strings` searched) — misremembered paraphrase. Matrix ran with `network_mode: "open"`. `docs/plans/gpu-smaragd-test.md` §5 Finding 2, `docs/gpu.md`.
@@ -76,7 +76,7 @@ cited plan.
 
 ## 0.8.19
 
-- hisn 0.6.7 never frees a session name on `stop` or `kill` (only `ls --prune` does), so every Wakil session generation adds one name to the per-user registry. The hisn 0.7.1 update session must check whether 0.7.1 frees names on `stop`, and decide on cleanup then (per-generation names stay until that decision). `docs/plans/session-resume-sandbox.md` §9 (open risks).
+- hisn 0.6.7 never frees a session name on `stop` or `kill`. **RESOLVED in hisn 0.7.2** — `--incarnation` on `stop`/`kill` (E_INCARNATION_MISMATCH rc=125) and scoped `--runtime-root` prune free names cleanly.
 
 ## 0.8.15
 
@@ -87,7 +87,7 @@ cited plan.
 - `do_capture` does not pass `remote_env`, so it sets no `GOMODCACHE`; go inside the capture script would land the toolchain in `~/go`, outside the allowed tree (checked before Block 5). `docs/plans/0.8.15.md:525-528`.
 - `TestSelectionWheelMidDrag` may be a genuine flaky under `-race` load; a flaky entry requires the CI failure log line plus a reproduction. `docs/plans/0.8.15.md:529-531`.
 - Gate cost: sequential gates are long; each is bounded by `-p 2` and a timeout, never overlapping; the first full `host_verify` runs only after Block 2 so the TMPDIR socket problem cannot produce spurious failures. `docs/plans/0.8.15.md:532-535`.
-- hisn could offer a prune scoped to the caller's runtime root (a hisn issue, not a Wakil one — Wakil stops only sessions it started, by exact id; dead dirs accumulate until the user runs `hisn ls --prune` by hand). `docs/plans/0.8.15.md:1196`.
+- hisn could offer a prune scoped to the caller's runtime root. **RESOLVED in hisn 0.7.2** — `hisn ls --prune --runtime-root <dir> --name-prefix <prefix>` runs on session startup/recovery and clean shutdown.
 
 ## 0.8.16
 
@@ -123,4 +123,12 @@ cited plan.
 - Mid-session `/model` switching between `api_key` and `oauth` endpoints (re-attaching or clearing `proxy.Client.AuthSource`).
 - Sandbox environment isolation pin-test verifying `WAKIL_AUTH` and `ClientSecretEnv` values do not leak into container/direct sandbox subprocesses.
 - `wakil config show` Invariant I1 refinement: omit `oauth_profiles.*` rows when active endpoint is `api_key` unless explicitly requested.
+
+## hisn 0.7.2 follow-ups (non-blocking from release review)
+
+- hisn: sessioninfo extended exec counters and age telemetry integration in `ctl/ctl.go`.
+- hisn: verify sandbox socket mount against potential `/run/hisn/runtime` tmpfs collision in customized deployments.
+- hisn: dedicated CLI flag passthrough for `--git-sign`, `--ssh-key`, and `--ssh-agent-socket` on the root `wakil` binary.
+- hisn: private hisn workspace mask enforcement for writer subagents (hiding writer-created files at masked names).
+- hisn: mask alias audit across default host binds for foreign bind alias edge cases.
 

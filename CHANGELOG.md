@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.34] - 2026-12-14
+
+hisn 0.7.2 sandbox integration, instance-bound stop/kill, stable session names, scoped runtime root pruning, strict mounts masks, and self-activating zero-clobber SSH Git signing.
+
+### Changed
+- **hisn minimum floor bumped to 0.7.2.** Raised `MinHisnVersion` from 0.6.7 to 0.7.2 (`internal/sandbox/backend.go`). Older hisn binaries (< 0.7.2) are refused across probe, preflight, and CLI runs. Official hisn 0.7.2 binaries and SHA-256 checksums are pinned in `Dockerfile` (amd64/arm64 GNU), `install.sh`, and release scripts. Note for existing installations: if an older `hisn` binary (< 0.7.2) is already on `PATH`, the updated installer places `hisn 0.7.2` in the install prefix; ensure `hisn --version` reports `hisn 0.7.2` after upgrading.
+
+### Added
+- **Instance-bound stop and kill (`--incarnation`).** Passes `--incarnation <token>` on `hisn stop` and `hisn kill` using the recorded session incarnation captured at startup/adoption, closing the TOCTOU window where a session ID could be recycled before teardown signals. Handled `E_INCARNATION_MISMATCH` exit conditions as idempotent completions.
+- **Stable session names.** Uses deterministic, bounded session names (`wakil-<clean(key)>-<hash>`) based on the workspace identity. Immediate supervisor name release in hisn 0.7.2 allows safe restart and re-attachment without suffix sprawl or name collisions.
+- **Scoped runtime-root pruning (`--runtime-root` + `--name-prefix`).** Prunes stopped/crashed sessions strictly within the workspace's primary runtime root directory with permission (0700), non-symlink, and owner UID validation, preventing global session interference.
+- **Strict masks enforcement (`mounts.strict_masks`).** Emits `strict_masks = true` under `[mounts]` in hisn profiles to fail-close if a declared mask path cannot be bound, while filtering masks via `os.Lstat` against workspace `p.Cwd` so non-existent paths do not trigger startup failures.
+- **Self-activating zero-clobber SSH Git signing (`sandbox.hisn.git_sign`).** Automatically detects host Git signing configuration (`user.signingkey`, `gpg.format = ssh`, `commit.gpgsign = true`, active SSH agent socket). When eligible, passes `--git-sign` and SSH agent socket mounting into hisn, setting up container Git signing via ephemeral environment variables without modifying host gitconfig. Configurable via `sandbox.hisn.git_sign` (`"auto"` default | `"false"` | `"true"`), `ssh_key`, and `ssh_agent_socket`.
+- **Diagnostics and config inspection (`cmd/wakil`).** Added hisn Git signing display to `wakil config show` and non-destructive SSH agent socket detection to `wakil doctor`.
+
+### Documentation
+- Updated `docs/sandbox-backends.md`, `README.md`, `CONTRIBUTING.md`, `config.example.json`, and `docs/configuration.md` with hisn 0.7.2 features, configuration, and security guarantees.
+
 ## [0.8.33] - 2026-12-12
 
 Generic OAuth 2.0 + PKCE authentication with built-in Google preset, host-side token store, dynamic proxy auth, and `wakil auth` CLI.

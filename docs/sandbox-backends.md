@@ -4,7 +4,7 @@ Wakil runs every tool call inside a sandbox. Backends:
 
 | backend | selected by | notes |
 |---|---|---|
-| `hisn` | the **default when usable** (see [Choosing the backend](#choosing-the-backend)), or `sandbox.backend: "hisn"` | rootless, no daemon; needs hisn >= 0.6.7 (named sessions, `hisn-ls/v2`, the client record, `hisn stop`, the `run --detach` contract, `network = "open"` described [below](#supervisor-and-the-detach-contract)) |
+| `hisn` | the **default when usable** (see [Choosing the backend](#choosing-the-backend)), or `sandbox.backend: "hisn"` | rootless, no daemon; needs hisn >= 0.7.2 (named sessions, `hisn-ls/v2`, the client record, `hisn stop`, the `run --detach` contract, `network = "open"` described [below](#supervisor-and-the-detach-contract)) |
 | `docker` | `sandbox.backend: "docker"`, or the fallback when hisn is not usable | behaviour unchanged |
 | `direct` | `sandbox.backend: "direct"` (or the deprecated `exec_mode: "direct"`) | no sandbox at all: explicit opt-out |
 
@@ -17,13 +17,13 @@ Since v0.4.0 hisn is the default **only when all three hold**:
 1. nothing chose a backend — no `sandbox.backend` in the config file, no
    `WAKIL_SANDBOX_BACKEND`, no `--sandbox`/`--exec`, no `exec_mode`;
 2. `hisn check` passes;
-3. hisn >= 0.6.7 is in `PATH`.
+3. hisn >= 0.7.2 is in `PATH`.
 
 Otherwise the backend is docker, and the startup banner says why:
 
 ```
-sandbox: backend=docker · browser tools: on · default: docker (hisn 0.6.5 is older than 0.6.7 (signing is gated by seat role (owner/member sign, observer is refused); open network mode needs hisn 0.6.2+ (Landlock ABI v4 / kernel 6.7)))
-sandbox: backend=hisn · browser tools: on (inside hisn session) · default: hisn 0.6.7 (hisn check ok)
+sandbox: backend=docker · browser tools: on · default: docker (hisn 0.6.5 is older than 0.7.2 (session recycling safety (--incarnation), scoped runtime-root prune (--runtime-root), zero-clobber SSH git signing (--git-sign), and strict masks enforcement (mounts.strict_masks)))
+sandbox: backend=hisn · browser tools: on (inside hisn session) · default: hisn 0.7.2 (hisn check ok)
 ```
 
 A host without hisn therefore sees no behaviour change. Further reasons that
@@ -219,7 +219,7 @@ be safe for concurrent `Exec` calls.
 ### Preflight
 
 `Open` calls `Preflight`: `hisn --version` parses and is >= `MinVersion`
-("0.6.7"), and `hisn check` exits 0; when the session selects
+("0.7.2"), and `hisn check` exits 0; when the session selects
 `network = "open"`, the host kernel release is also checked against the
 6.7 / Landlock ABI v4 floor at preflight (host mode is never gated).
 Otherwise `Open` returns an error and
@@ -249,10 +249,11 @@ One session per chat, `session-id = chatID` (UUID, valid for hisn's
 ### Supervisor and the detach contract
 
 This section is the one description of the contract; other documents link
-here. Wakil requires **hisn >= 0.6.7** (`MinVersion`). 0.6.7 is the minimum
-because it gates signing by seat role (owner/member sign, observer refused
-`SSH_AGENT_FAILURE`); the open-mode floor stays 0.6.2+ (Landlock ABI v4,
-i.e. kernel 6.7+, for `network = "open"`). No wire or protocol break
+here. Wakil requires **hisn >= 0.7.2** (`MinVersion`). 0.7.2 is the minimum
+because it provides session recycling safety (`--incarnation`), scoped
+runtime-root pruning (`--runtime-root`), zero-clobber SSH Git signing
+(`--git-sign`), and strict masks enforcement (`mounts.strict_masks`);
+open network mode needs kernel 6.7+ (Landlock ABI v4). No wire or protocol break
 (revision 4, unchanged): the floor is a policy floor, and there is no
 compatibility path for it ([ADR 0014](adr/0014-hisn-minimum-0.4.1.md)).
 The refusal names the found and required versions and both reasons.
@@ -489,7 +490,7 @@ removed) and the new chat starts its own.
 
 ### Detached execs (background work)
 
-On the hisn backend (hisn 0.6.7+, `sandbox.hisn.hisn_detached_exec` on
+On the hisn backend (hisn 0.7.2+, `sandbox.hisn.hisn_detached_exec` on
 — the default), `run_background` and long-running `run_shell` start as
 detached hisn execs (`exec --detach`) owned by the session. Status,
 output and signal go through `exec-status`, `exec-output` and
@@ -708,7 +709,7 @@ Absent file = nothing extra. Unknown keys are errors (the message names the key)
 | `hisn.home` | `"persist"` or `"tmpfs"` | override `sandbox.hisn.home` for this project (name only; the persistent path is never set per project) |
 | `hisn.rootfs` | store name | rootfs for this project (store name only; the absolute-path form is global-only, `sandbox.hisn.rootfs`) |
 | `hisn.network` | `"open"` | narrow the session network to public TCP only (hisn 0.6.0). A project may narrow to `"open"`; `"host"` is not allowed (it would widen a user setting that is narrower). See [Network precedence](#network-precedence) |
-| `hisn.limits` | `{}` (hisn 0.7.0) | session resource limits, mapped 1:1 into hisn's `[limits]` table. Keys (exact hisn names, units): `memory` (string, e.g. `"512M"`), `swap` (string, `"0"` or e.g. `"128M"`), `cpus` (float, 0.01–1024), `pids` (int, >= 16). Limits only restrict and need no approval; they are still bound by the file approval above. hisn 0.7.0+ with the `session-limits` capability is required; on hisn 0.6.7 (or 0.7.0 without the capability) Wakil refuses at Preflight with `needs hisn >= 0.7.0 with session-limits` |
+| `hisn.limits` | `{}` (hisn 0.7.0) | session resource limits, mapped 1:1 into hisn's `[limits]` table. Keys (exact hisn names, units): `memory` (string, e.g. `"512M"`), `swap` (string, `"0"` or e.g. `"128M"`), `cpus` (float, 0.01–1024), `pids` (int, >= 16). Limits only restrict and need no approval; they are still bound by the file approval above. hisn 0.7.0+ with the `session-limits` capability is required; on hisn without the capability Wakil refuses at Preflight with `needs hisn >= 0.7.0 with session-limits` |
 | `hisn.gpu` | `{}` (hisn 0.7.1) | what the project *asks* for: `{vendor}` (vendor first-class, today only `"rocm"`), with optional `render_nodes[]` (hisn `renderDNNN` names, e.g. `"renderD128"`; empty/absent = all `renderD*`). **The project file alone never grants GPU access.** It takes a separate, explicit user approval stored in your own state (not the repo), keyed by workspace plus a hash of the exact GPU config, revocable via `wakil sandbox trust` (type `revoke` there). `/auto` (including destructive) never approves GPU. Without approval the session starts **without** GPU and Wakil tells you once, clearly, how to approve. hisn 0.7.1+ with the `gpu-rocm` capability is required; see the clear errors below |
 
 One complete example (a project that runs a database inside the sandbox, reads
@@ -752,10 +753,10 @@ profile as `[limits]` and `[gpu]`.
   version found:
 
   ```
-  hisn: capability unavailable: limits needs hisn >= 0.7.0 with session-limits (found hisn 0.6.7)
+  hisn: capability unavailable: limits needs hisn >= 0.7.0 with session-limits (found hisn 0.7.0)
   ```
 
-  On hisn 0.6.7 (the `capabilities` command exists but lists neither
+  On hisn without the required capability (the `capabilities` command exists but lists neither
   `session-limits` nor `gpu-rocm`) configs with `limits`/`gpu` get the same
   `needs hisn >= 0.7.x with <capability>` error (0.7.0 for limits, 0.7.1 for GPU).
   Durable: a project without `limits`/`gpu` never invokes the probe, so it
@@ -1024,8 +1025,8 @@ hisn itself inside the sandbox and are rejected in per-exec env.
   are not labelled by hisn. The banner shows what hisn labels.
 * The hisn integration tests skip when `hisn check` fails (no unprivileged
   user namespaces); they have not been run in the build sandbox. The profiles
-  Wakil generates ARE checked against a real hisn >= 0.6.7 wherever the binary
+  Wakil generates ARE checked against a real hisn >= 0.7.2 wherever the binary
   exists (`TestRealHisn*`: `profile validate`/`explain` are file checks and need
   no user namespaces), so the contract does not rest on the test fake alone.
-  Run the session tests on a host with hisn >= 0.6.7:
+  Run the session tests on a host with hisn >= 0.7.2:
   `go test -count=1 -v -timeout 10m -run TestIntegration ./internal/sandbox/hisn/`

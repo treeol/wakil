@@ -29,8 +29,9 @@ func realHisn071(t *testing.T) string {
 		}
 	}
 	out, err := osexec.Command(bin, "--version").Output()
-	if err != nil || !strings.Contains(string(out), "0.7.1") {
-		t.Skipf("need real hisn 0.7.1 (got %q %v)", strings.TrimSpace(string(out)), err)
+	v, perr := ParseVersion(string(out))
+	if err != nil || perr != nil || !VersionAtLeast(v, [3]int{0, 7, 1}) {
+		t.Skipf("need real hisn >= 0.7.1 (got %q %v)", strings.TrimSpace(string(out)), err)
 	}
 	// gpu-rocm must be listed as available (capabilities --json is the
 	// PREFLIGHT namespace — asserted separately as present, not conflated

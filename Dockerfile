@@ -203,12 +203,12 @@ RUN go install golang.org/x/tools/gopls@v0.22.0
 ARG TARGETARCH
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       amd64) HISN_ARCH=x86_64-linux-gnu; \
-             HISN_SHA256=d438caaedbd5b56d0b7e7cc34614fa36d5ff1eecf6b3cabd644a67b7be17cb0e ;; \
+             HISN_SHA256=d67000a643819a9b66b4a083f4d149685d0320d9ec4731bf166187124b6db28a ;; \
       arm64) HISN_ARCH=aarch64-linux-gnu; \
-             HISN_SHA256=e28b2342332b87269f3b03048dd9d49c16bd375632cec6735ea204b7d4fbe7cd ;; \
+             HISN_SHA256=f7ac2b98bd4a58ada3ff4973646a40ae9c88f0bea71ef4a47e7bbaaaf9b65ece ;; \
       *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
-    && HISN_VERSION=0.6.7 \
+    && HISN_VERSION=0.7.2 \
     && curl -fsSL -o /tmp/hisn \
        "https://github.com/treeol/hisn/releases/download/v${HISN_VERSION}/hisn-${HISN_ARCH}" \
     && echo "${HISN_SHA256}  /tmp/hisn" | sha256sum -c - \

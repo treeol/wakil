@@ -28,8 +28,8 @@ func realHisnOffline(t *testing.T) string {
 	if err != nil {
 		t.Skipf("hisn unusable: %v", err)
 	}
-	if v, err := ParseVersion(string(out)); err != nil || !VersionAtLeast(v, [3]int{0, 3, 1}) {
-		t.Skipf("hisn >= 0.3.1 required, got %q", strings.TrimSpace(string(out)))
+	if v, err := ParseVersion(string(out)); err != nil || !VersionAtLeast(v, minVersionTriple()) {
+		t.Skipf("hisn >= %s required, got %q", MinVersion, strings.TrimSpace(string(out)))
 	}
 	return bin
 }
@@ -257,7 +257,7 @@ func TestRealHisnAcceptsSSHTable(t *testing.T) {
 	d := realDirs(t, "ws", "home", "out")
 	prof, err := buildProfile(policyParams{Cwd: d[0], Home: d[1], Hostname: "wakil-0123456789abcdef",
 		GrantableRW: []string{d[2]}, EnvPass: []string{"CI"}, ShmSize: 64, TmpSize: 1024},
-		Surface{SSHAgent: true, SSHKeys: []string{"SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"}}, "")
+		Surface{SSHAgent: true, SSHKeys: []string{"SHA256:n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg"}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

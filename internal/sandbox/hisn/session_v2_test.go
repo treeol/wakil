@@ -52,19 +52,10 @@ func TestSessionNameIsValidDeterministicAndBounded(t *testing.T) {
 // reused).
 // generationName keeps the 64-character cap: a long chat id gets a shorter
 // tail, never a name past the cap (hisn refuses those).
-func TestGenerationNameStaysWithinTheCap(t *testing.T) {
+func TestSessionNameStaysWithinTheCap(t *testing.T) {
 	long := sessionName("projkey0123456789", "01234567-89ab-cdef-0123-456789abcdef-extra-long-chat-id")
-	for _, tok := range []string{"00000000000000000000000000000000", "ffffffffffffffffffffffffffffffff"} {
-		n := generationName(long, tok)
-		if len(n) != maxSessionName {
-			t.Fatalf("generation name length = %d, want %d: %q", len(n), maxSessionName, n)
-		}
-	}
-	if a, b := generationName("wakil-k-chat", "00000000000000000000000000000000"), generationName("wakil-k-chat", "ffffffffffffffffffffffffffffffff"); a == b {
-		t.Fatalf("two generations of one chat got the same name %q", a)
-	}
-	if !strings.HasPrefix(generationName("wakil-k-chat", "00000000000000000000000000000000"), "wakil-k-chat-") {
-		t.Fatal("generation name lost the chat's plain prefix")
+	if len(long) > maxSessionName {
+		t.Fatalf("session name length = %d, want <= %d: %q", len(long), maxSessionName, long)
 	}
 }
 
@@ -82,17 +73,18 @@ func TestWakilLeftoverMarkerMatchesTruncatedGenerationName(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	legacyGen := plain[:maxSessionName-7] + "-ffffff"
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte(`hostname = "wakil-0123456789abcdef"`), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(generationName(plain, "ffffffffffffffffffffffffffffffff")), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(legacyGen), 0o600)
 	if !b.dirIsWakilLeftoverOf("long-chat", plain) {
-		t.Fatalf("a Wakil generation name of this chat was not recognised: plain %q, dir name %q", plain, generationName(plain, "ffffffffffffffffffffffffffffffff"))
+		t.Fatalf("a legacy Wakil generation name was not recognised: plain %q, dir name %q", plain, legacyGen)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "name"), []byte("wakil-someone-else-abc123"), 0o600)
 	if b.dirIsWakilLeftoverOf("long-chat", plain) {
 		t.Fatal("a foreign name was taken for a Wakil leftover")
 	}
 	_ = os.WriteFile(filepath.Join(dir, "policy.resolved.toml"), []byte(`hostname = "someone-else"`), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(generationName(plain, "ffffffffffffffffffffffffffffffff")), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(legacyGen), 0o600)
 	if b.dirIsWakilLeftoverOf("long-chat", plain) {
 		t.Fatal("a foreign hostname was taken for a Wakil leftover")
 	}
@@ -108,16 +100,15 @@ func TestSessionIsCreatedByNameAndAddressedByID(t *testing.T) {
 	if err := b.Start(ctxT(t), sandbox.Session{ID: "chat-1", HostCwd: fe.cwd}); err != nil {
 		t.Fatal(err)
 	}
-	// The name is the chat's plain name plus a per-generation suffix (0.8.19:
-	// hisn never releases a name, so each generation gets its own).
+	// In hisn 0.7.2, the session uses the stable deterministic name directly.
 	const plain = "wakil-projkey0123456789-chat-1"
 	c := calls(t, fe)
-	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+plain+"-") {
-		t.Fatalf("run lacks --name %s-<generation>:\n%s", plain, c)
+	if !strings.Contains(c, "--session-id chat-1") || !strings.Contains(c, "--name "+plain) {
+		t.Fatalf("run lacks --name %s:\n%s", plain, c)
 	}
 	rec, err := b.readRecord("chat-1")
-	if err != nil || !strings.HasPrefix(rec.Name, plain+"-") || rec.Name == plain {
-		t.Fatalf("owner record name = %q (%v), want %s-<generation>", rec.Name, err, plain)
+	if err != nil || rec.Name != plain {
+		t.Fatalf("owner record name = %q (%v), want %s", rec.Name, err, plain)
 	}
 	name := rec.Name
 	// ExecCLI (the CLI exec path), grant and revoke address the session by ID;
@@ -236,12 +227,11 @@ func TestStopUsesHisnStopAndKeepsTheDirectory(t *testing.T) {
 // use" failure.)
 func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 	fe := newFakeEnv(t)
-	setVersion(t, fe, "0.6.7")
+	setVersion(t, fe, "0.7.2")
 	b, err := openWith(t, fe, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := map[string]bool{}
 	for i := 0; i < 3; i++ {
 		if err := b.Start(ctxT(t), sandbox.Session{ID: "reuse", HostCwd: fe.cwd}); err != nil {
 			t.Fatalf("start %d: %v", i, err)
@@ -254,10 +244,9 @@ func TestStartAfterStopUsesAFreshNameWithoutPruning(t *testing.T) {
 		if !ok || !e.Live() {
 			t.Fatalf("cycle %d: session not live: %+v", i, e)
 		}
-		if names[e.Name] {
-			t.Fatalf("cycle %d reused the name %q (already used by an earlier generation)", i, e.Name)
+		if e.Name != b.sessionName("reuse") {
+			t.Fatalf("cycle %d: name = %q, want %q", i, e.Name, b.sessionName("reuse"))
 		}
-		names[e.Name] = true
 		if err := b.Stop(ctxT(t)); err != nil {
 			t.Fatal(err)
 		}
@@ -543,7 +532,7 @@ func TestListSessionsStillReadsV1(t *testing.T) {
 // (TestStartAfterStopReusesTheNameWithoutPruning).
 func TestStartAfterStopPrunesOn041(t *testing.T) {
 	fe := newFakeEnv(t)
-	_ = os.WriteFile(filepath.Join(fe.state, "version"), []byte("0.6.7"), 0o600)
+	_ = os.WriteFile(filepath.Join(fe.state, "version"), []byte("0.7.2"), 0o600)
 	b, err := Open(ctxT(t), fe.options())
 	if err != nil {
 		t.Fatal(err)
@@ -562,5 +551,48 @@ func TestStartAfterStopPrunesOn041(t *testing.T) {
 	}
 	if got := strings.Count(calls(t, fe), "ls --prune"); got != before {
 		t.Errorf("0.4.1 restart over a stopped directory pruned %d time(s), want 0", got-before)
+	}
+}
+
+func TestStopWithIncarnationMismatch(t *testing.T) {
+	b, fe := openFake(t)
+	if err := b.Start(ctxT(t), sandbox.Session{ID: "inc-stop", HostCwd: fe.cwd}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	sDir := filepath.Join(fe.rt(), "inc-stop")
+	if err := os.WriteFile(filepath.Join(sDir, "session.json"), []byte(`{"id":"inc-stop","incarnation":"recycled-new"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Stop(ctxT(t)); err != nil {
+		t.Fatalf("incarnation mismatch on stop must succeed: %v", err)
+	}
+	if !strings.Contains(calls(t, fe), "--incarnation") {
+		t.Fatalf("stop call missing --incarnation flag: %s", calls(t, fe))
+	}
+}
+
+func TestPruneScopedRuntimeRoot(t *testing.T) {
+	b, fe := openFake(t)
+	_ = os.MkdirAll(b.primaryRuntimeRoot(), 0o700)
+	if err := b.pruneScopedRuntimeRoot(context.Background()); err != nil {
+		t.Fatalf("pruneScopedRuntimeRoot failed: %v", err)
+	}
+	c := calls(t, fe)
+	if !strings.Contains(c, "ls --prune --runtime-root") || !strings.Contains(c, "--name-prefix") {
+		t.Fatalf("pruneScopedRuntimeRoot calls missing required flags: %s", c)
+	}
+}
+
+func TestSessionIncarnationNeverReadsLiveDiskWhenRecordMissing(t *testing.T) {
+	b, fe := openFake(t)
+	sDir := filepath.Join(fe.rt(), "foreign-sess")
+	if err := os.MkdirAll(sDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sDir, "session.json"), []byte(`{"id":"foreign-sess","incarnation":"foreign-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if inc := b.sessionIncarnation("foreign-sess"); inc != "" {
+		t.Fatalf("sessionIncarnation must return empty string for unowned session, got %q", inc)
 	}
 }

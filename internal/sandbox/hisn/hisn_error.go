@@ -49,6 +49,22 @@ func parseHisnError(out string) (hisnError, bool) {
 // request exceeded the supervisor's line limit and was refused pre-send.
 func (e hisnError) IsTooLarge() bool { return e.Code == "E_TOO_LARGE" }
 
+// IsIncarnationMismatch reports the 0.7.2 session-recycled refusal (E_INCARNATION_MISMATCH).
+func (e hisnError) IsIncarnationMismatch() bool { return e.Code == "E_INCARNATION_MISMATCH" }
+
+func isIncarnationMismatch(out string, err error) bool {
+	if he, ok := parseHisnError(out); ok && he.IsIncarnationMismatch() {
+		return true
+	}
+	if strings.Contains(out, "E_INCARNATION_MISMATCH") {
+		return true
+	}
+	if err != nil && strings.Contains(err.Error(), "E_INCARNATION_MISMATCH") {
+		return true
+	}
+	return false
+}
+
 func (e hisnError) Error() string {
 	if e.Message == "" {
 		return fmt.Sprintf("hisn: %s", e.Code)

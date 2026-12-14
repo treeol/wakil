@@ -24,9 +24,10 @@ type policyMounts struct {
 	GrantableRW []string `toml:"grantable_rw"`
 	// Project additions (.wakil/sandbox.json); omitted when empty so a session
 	// without overrides renders exactly the policy Wakil always rendered.
-	RO   []string `toml:"ro,omitempty"`
-	RW   []string `toml:"rw,omitempty"`
-	Mask []string `toml:"mask,omitempty"`
+	RO          []string `toml:"ro,omitempty"`
+	RW          []string `toml:"rw,omitempty"`
+	Mask        []string `toml:"mask,omitempty"`
+	StrictMasks bool     `toml:"strict_masks,omitempty"`
 }
 
 type policyEnv struct {
@@ -59,7 +60,7 @@ func policyFor(p policyParams) policyFile {
 		Version: "hisn-policy/v1",
 		Session: policySession{Cwd: p.Cwd, Home: p.Home, Network: net, Hostname: p.Hostname,
 			Shm: true, ShmSize: p.ShmSize, TmpSize: p.TmpSize},
-		Mounts: policyMounts{GrantableRW: nonNil(p.GrantableRW), RO: p.MountsRO, RW: p.MountsRW, Mask: p.Mask},
+		Mounts: policyMounts{GrantableRW: nonNil(p.GrantableRW), RO: p.MountsRO, RW: p.MountsRW, Mask: p.Mask, StrictMasks: len(p.Mask) > 0},
 		Env:    policyEnv{Pass: nonNil(p.EnvPass), Set: p.EnvSet},
 	}
 	if len(pf.Env.Set) == 0 {

@@ -17,19 +17,13 @@ import (
 	"github.com/treeol/wakil/internal/timeline"
 )
 
-// MinVersion is the oldest supported hisn release: 0.6.7 (it gates signing
-// by seat role — owner/member sign, observer refused SSH_AGENT_FAILURE —
-// and keeps the protocol at revision 4 with no wire change; on top of 0.6.5,
-// 0.6.2 closed the open-mode timing gap — the supervisor executes every listen
-// and INET connect/bind itself — on top of 0.6.1's security release for the
-// `network = "open"` mode that 0.6.0 introduced, on top of 0.5.x's additive
-// ls --json and sessioninfo fields, and 0.4.2's `run --detach` contract that
-// returns once the session is up, supervisor.pid as "<pid> <starttime>",
-// `ls --prune --name-prefix`; on top of 0.4.0's named sessions, hisn-ls/v2
-// states running/stopped/crashed, the client record on control requests,
-// `hisn stop`, and 0.3.3's profiles, services, risk labels, [home]/[rootfs]/
-// [ssh] and "src:dst" known_hosts mounts). Older hisn is refused at startup
-// with a message naming this version; there is no fallback.
+// MinVersion is the oldest supported hisn release: 0.7.2 (with instance-bound
+// stop/kill --incarnation, immediate name release on stop, scoped runtime-root
+// prune, mounts.strict_masks, zero-clobber SSH git signing, and sessioninfo
+// telemetry; on top of 0.6.7's seat-role signing gate, 0.6.2's open-mode timing
+// fix, 0.4.x's named sessions/`ls --prune --name-prefix`, and 0.3.3's profiles).
+// Older hisn is refused at startup with a message naming this version; there is
+// no fallback.
 // It aliases sandbox.MinHisnVersion, the single definition this package and
 // internal/config share.
 const MinVersion = sandbox.MinHisnVersion
@@ -60,6 +54,10 @@ type Options struct {
 	GitName    string
 	GitEmail   string
 	SigningKey string
+	// hisn 0.7.2 native zero-clobber SSH Git signing controls.
+	GitSign        string // "auto" (default) | "true" | "false"
+	SSHKey         string // explicit public key spec (SHA256:..., inline ssh-..., or .pub path)
+	SSHAgentSocket string // optional override for host SSH_AUTH_SOCK
 	// KnownHosts is the host known_hosts file, mounted read-only when the
 	// agent (ssh transport) is on. "" = none.
 	KnownHosts string
@@ -156,6 +154,8 @@ type live struct {
 	name  string
 	label string
 	inst  string
+	// incarnation is the hisn 0.7.2 session incarnation (for guarded stop/kill).
+	incarnation string
 	// network is the network mode ("open" or "host") this live session was
 	// actually started with. SetNetworkMode changes only future starts; a
 	// running session keeps its original network mode until replaced.
@@ -766,9 +766,13 @@ func (b *Backend) Stop(ctx context.Context) error {
 // Close implements sandbox.Backend.
 func (b *Backend) Close(ctx context.Context) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.closed = true
-	return b.stopAllLocked(ctx)
+	err := b.stopAllLocked(ctx)
+	b.mu.Unlock()
+	if err == nil {
+		_ = b.pruneScopedRuntimeRoot(ctx)
+	}
+	return err
 }
 
 // admit captures the current session for one operation. The caller must call

@@ -297,3 +297,11 @@ func TestSandboxHisnSSHKeyFormat(t *testing.T) {
 		t.Fatalf("ssh_keys must be fingerprints, got %v", err)
 	}
 }
+
+func TestSandboxHisnSSHKeyRejectsPrivateKey(t *testing.T) {
+	ws := t.TempDir()
+	_, err := loadSandboxCfg(t, `{"sandbox":{"backend":"hisn","hisn":{"ssh_key":"relative_priv_key"}}}`, "--host-workdir", ws)
+	if err == nil || !strings.Contains(err.Error(), ".pub") {
+		t.Fatalf("want .pub requirement for relative key path, got: %v", err)
+	}
+}
