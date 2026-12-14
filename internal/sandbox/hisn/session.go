@@ -431,8 +431,9 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		notes = append(notes, note)
 		if ent.rawState() == "crashed" || ent.rawState() == "stale" {
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), b.stopWait)
-			_, _ = b.output(sctx, false, "stop", "--session", s.ID)
+			out, err := b.output(sctx, false, "stop", "--session", s.ID)
 			scancel()
+			diagf("hisn: stop on %s returned out=%q err=%v (rawState=%q)\n", s.ID, out, err, ent.rawState())
 		}
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
