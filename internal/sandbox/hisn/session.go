@@ -429,11 +429,8 @@ func (b *Backend) startLocked(ctx context.Context, s sandbox.Session) (*live, er
 		note := fmt.Sprintf("replacing stale session directory for %s (hisn %s removes it: nothing answered on its control socket)", s.ID, b.opts.Binary)
 		diagf("hisn: %s\n", note)
 		notes = append(notes, note)
-		if ent.rawState() == "crashed" || ent.rawState() == "stale" {
-			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), b.stopWait)
-			out, err := b.output(sctx, false, "stop", "--session", s.ID)
-			scancel()
-			fmt.Fprintf(os.Stderr, "DEBUG_STOP: out=%q err=%v rawState=%q\n", out, err, ent.rawState())
+		if (ent.rawState() == "crashed" || ent.rawState() == "stale") && ent.Name == name {
+			_ = b.killStaleDir(ctx, s.ID)
 		}
 	}
 	// A CRASHED or STOPPED leftover keeps its name reserved in hisn's name
