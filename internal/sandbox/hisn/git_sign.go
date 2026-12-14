@@ -103,8 +103,15 @@ func resolveGitSigning(ctx context.Context, opts Options, cwd string) (gitSignin
 			return gitSigningPlan{}, nil
 		}
 		spec = resolved
-	} else if mode == "auto" && commitGpgSign == "false" {
-		return gitSigningPlan{}, nil
+	} else if spec != "" {
+		resolved, err := normalizeSigningKeySpec(spec, cwd)
+		if err != nil {
+			if mode == "true" {
+				return gitSigningPlan{}, fmt.Errorf("hisn git signing: %w", err)
+			}
+			return gitSigningPlan{}, nil
+		}
+		spec = resolved
 	}
 
 	// 4. Construct hisn run CLI flags.
@@ -128,6 +135,9 @@ func resolveGitSigning(ctx context.Context, opts Options, cwd string) (gitSignin
 
 func normalizeSigningKeySpec(raw, cwd string) (string, error) {
 	k := strings.TrimSpace(raw)
+	if strings.Contains(k, "PRIVATE KEY") {
+		return "", fmt.Errorf("cannot use private key as signing key: %s", k)
+	}
 	if strings.HasPrefix(k, "key::") {
 		return strings.TrimPrefix(k, "key::"), nil
 	}

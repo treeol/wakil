@@ -622,3 +622,23 @@ func TestDynamicRWGrantOverStateDirRefused(t *testing.T) {
 		t.Error("hisn must never even be asked")
 	}
 }
+
+func TestBuildProfileStrictMasksResolvesRelativeToWorkspaceCwd(t *testing.T) {
+	ws := t.TempDir()
+	rel := "sub/mask.txt"
+	abs := filepath.Join(ws, rel)
+	_ = os.MkdirAll(filepath.Dir(abs), 0o700)
+	_ = os.WriteFile(abs, []byte("x"), 0o600)
+	pp := policyParams{Cwd: ws, Home: "/h", Hostname: "h", ShmSize: 64, TmpSize: 1024}
+	s := Surface{Mask: []string{rel, "missing.txt"}}
+	out, err := buildProfile(pp, s, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), rel) {
+		t.Fatalf("missing retained mask %q in profile:\n%s", rel, out)
+	}
+	if strings.Contains(string(out), "missing.txt") {
+		t.Fatalf("unexpected absent mask in profile:\n%s", out)
+	}
+}

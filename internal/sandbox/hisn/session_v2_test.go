@@ -582,3 +582,17 @@ func TestPruneScopedRuntimeRoot(t *testing.T) {
 		t.Fatalf("pruneScopedRuntimeRoot calls missing required flags: %s", c)
 	}
 }
+
+func TestSessionIncarnationNeverReadsLiveDiskWhenRecordMissing(t *testing.T) {
+	b, fe := openFake(t)
+	sDir := filepath.Join(fe.rt(), "foreign-sess")
+	if err := os.MkdirAll(sDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sDir, "session.json"), []byte(`{"id":"foreign-sess","incarnation":"foreign-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if inc := b.sessionIncarnation("foreign-sess"); inc != "" {
+		t.Fatalf("sessionIncarnation must return empty string for unowned session, got %q", inc)
+	}
+}

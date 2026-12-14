@@ -124,3 +124,11 @@ cited plan.
 - Sandbox environment isolation pin-test verifying `WAKIL_AUTH` and `ClientSecretEnv` values do not leak into container/direct sandbox subprocesses.
 - `wakil config show` Invariant I1 refinement: omit `oauth_profiles.*` rows when active endpoint is `api_key` unless explicitly requested.
 
+## hisn 0.7.2 follow-ups (non-blocking from release review)
+
+- hisn: sessioninfo extended exec counters and age telemetry integration in `ctl/ctl.go`.
+- hisn: verify sandbox socket mount against potential `/run/hisn/runtime` tmpfs collision in customized deployments.
+- hisn: dedicated CLI flag passthrough for `--git-sign`, `--ssh-key`, and `--ssh-agent-socket` on the root `wakil` binary.
+- hisn: private hisn workspace mask enforcement for writer subagents (hiding writer-created files at masked names).
+- hisn: mask alias audit across default host binds for foreign bind alias edge cases.
+

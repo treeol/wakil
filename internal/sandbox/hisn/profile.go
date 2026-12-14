@@ -512,7 +512,11 @@ func buildProfile(p policyParams, s Surface, homePersist string) ([]byte, error)
 	// masked.
 	var existingMasks []string
 	for _, m := range s.Mask {
-		if _, err := os.Lstat(m); err == nil {
+		target := m
+		if !filepath.IsAbs(m) && p.Cwd != "" {
+			target = filepath.Join(p.Cwd, m)
+		}
+		if _, err := os.Lstat(target); err == nil {
 			existingMasks = append(existingMasks, m)
 		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return nil, fmt.Errorf("hisn mask check %s: %w", m, err)

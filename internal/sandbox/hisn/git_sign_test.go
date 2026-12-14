@@ -121,3 +121,9 @@ func TestNormalizeSigningKeySpec(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeSigningKeySpecRejectsPrivateKeyContent(t *testing.T) {
+	if _, err := normalizeSigningKeySpec("-----BEGIN OPENSSH PRIVATE KEY-----", t.TempDir()); err == nil {
+		t.Fatal("normalizeSigningKeySpec must reject private key content")
+	}
+}

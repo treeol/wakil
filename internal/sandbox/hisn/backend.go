@@ -769,7 +769,9 @@ func (b *Backend) Close(ctx context.Context) error {
 	b.closed = true
 	err := b.stopAllLocked(ctx)
 	b.mu.Unlock()
-	_ = b.pruneScopedRuntimeRoot(ctx)
+	if err == nil {
+		_ = b.pruneScopedRuntimeRoot(ctx)
+	}
 	return err
 }
 

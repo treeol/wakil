@@ -4028,7 +4028,10 @@ func validateSandboxConfig(cfg *Config) error {
 		return fmt.Errorf("sandbox.hisn.ssh_agent_socket %q must be an absolute path", h.SSHAgentSocket)
 	}
 	if k := h.SSHKey; k != "" {
-		if strings.HasPrefix(k, "/") || strings.HasPrefix(k, "~") || strings.HasPrefix(k, ".") {
+		if strings.Contains(k, "PRIVATE KEY") {
+			return fmt.Errorf("sandbox.hisn.ssh_key %q: private keys are forbidden", k)
+		}
+		if !strings.HasPrefix(k, "ssh-") && !strings.HasPrefix(k, "sk-ssh-") && !strings.HasPrefix(k, "ecdsa-") && !strings.HasPrefix(k, "key::") && !strings.HasPrefix(k, "SHA256:") {
 			if !strings.HasSuffix(k, ".pub") {
 				return fmt.Errorf("sandbox.hisn.ssh_key %q: file path must have .pub extension (private keys are forbidden)", k)
 			}

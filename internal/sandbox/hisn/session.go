@@ -522,6 +522,10 @@ func (b *Backend) adoptLocked(ctx context.Context, r record) (*live, error) {
 	if err := b.trackSupervisor(ctx, sup, r.ID); err != nil {
 		return nil, err
 	}
+	if r.Incarnation == "" {
+		r.Incarnation = b.readSessionIncarnation(r.ID)
+		_ = b.rewriteRecord(r)
+	}
 	l := b.newLive(r, sup)
 	return l, nil
 }
@@ -873,10 +877,10 @@ func (b *Backend) readSessionIncarnation(id string) string {
 }
 
 func (b *Backend) sessionIncarnation(id string) string {
-	if r, err := b.readRecord(id); err == nil && r.Incarnation != "" {
+	if r, err := b.readRecord(id); err == nil {
 		return r.Incarnation
 	}
-	return b.readSessionIncarnation(id)
+	return ""
 }
 
 // pruneScopedRuntimeRoot runs `hisn ls --prune --runtime-root <dir> --name-prefix <prefix>`
