@@ -154,9 +154,19 @@ func TestManagerEnablesAsyncApproval(t *testing.T) {
 
 	// The session must be parked in awaiting_approval (the whole point of
 	// WithAsyncApproval: the turn goroutine blocks, the TUI answers).
-	g, err := wf.host.GetSession(ctx, managerPrincipal(), wf.sessionID)
-	if err != nil {
-		t.Fatalf("GetSession: %v", err)
+	var (
+		g      core.Session
+		getErr error
+	)
+	for time.Now().Before(deadline) {
+		g, getErr = wf.host.GetSession(ctx, managerPrincipal(), wf.sessionID)
+		if getErr != nil {
+			t.Fatalf("GetSession: %v", getErr)
+		}
+		if g.State == core.SessionAwaitingApproval {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if g.State != core.SessionAwaitingApproval {
 		t.Fatalf("session state = %v, want SessionAwaitingApproval", g.State)
