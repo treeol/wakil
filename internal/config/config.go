@@ -4247,7 +4247,7 @@ func validateRolesConfig(cfg *Config) error {
 	if r.Endpoint == "" && strings.Contains(r.Model, ":") {
 		if ep, m := SplitEndpointModel(*cfg, r.Model); ep != "" {
 			r.Endpoint = ep
-			r.Model = m
+			r.Model = strings.TrimSpace(m)
 		}
 	}
 	if r.ThresholdTokens < 0 {
@@ -4283,7 +4283,7 @@ func validateRolesConfig(cfg *Config) error {
 		if w.Endpoint == "" && strings.Contains(w.Model, ":") {
 			if ep, m := SplitEndpointModel(*cfg, w.Model); ep != "" {
 				w.Endpoint = ep
-				w.Model = m
+				w.Model = strings.TrimSpace(m)
 			}
 		}
 		if w.MaxRounds < 0 {

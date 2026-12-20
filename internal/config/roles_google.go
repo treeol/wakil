@@ -52,7 +52,7 @@ func validateGoogleToolRoles(cfg *Config) error {
 		if r.Endpoint == "" && strings.Contains(r.Model, ":") {
 			if ep, m := SplitEndpointModel(*cfg, r.Model); ep != "" {
 				r.Endpoint = ep
-				r.Model = m
+				r.Model = strings.TrimSpace(m)
 			}
 		}
 		if r.TimeoutSeconds < 0 {

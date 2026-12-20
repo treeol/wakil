@@ -56,12 +56,17 @@ const (
 	writerFSMaxBytes = 32 * 1024 * 1024
 )
 
+// writerBackgroundHintSuffix is the common suffix for writer role guidance
+// describing revision and background jobs.
+const writerBackgroundHintSuffix = "Use revise(notes) to request follow-up fixes on the active writer run. " +
+	"Use background:true only on an independent sandbox that supports the current workspace's masks; list disjoint, unmasked paths, collect via wait_for_completion/check_pending, and revise a completed job by job_id. If admission refuses, use the foreground explicitly. " +
+	"Do not write or overwrite workspace files via run_shell."
+
 // writerActiveHint is appended as a transient system message ONLY when the
 // writer role is on and direct edits are disabled. Unset writer → never added.
 const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly (roles.writer.direct_edit_max_lines=0). " +
-	"Use write(spec, files, checks) to request file changes and revise(notes) to request follow-up fixes on the active writer run. " +
-	"Use background:true only on an independent sandbox that supports the current workspace's masks; list disjoint, unmasked paths, collect via wait_for_completion/check_pending, and revise a completed job by job_id. If admission refuses, use the foreground explicitly. " +
-	"Do not write or overwrite workspace files via run_shell."
+	"Use write(spec, files, checks) to request file changes. " +
+	writerBackgroundHintSuffix
 
 const writerSystemPrompt = `You are the writer role for Wakil.
 Your job is to implement the requested file changes accurately in the current workspace according to the spec, listed files, and repository conventions/style guides.

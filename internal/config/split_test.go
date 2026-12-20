@@ -111,12 +111,18 @@ func TestValidateRolesConfig_EndpointModelNormalization(t *testing.T) {
 		},
 		Roles: RolesConfig{
 			Reader: RoleConfig{
-				Model: "fast-openai:gpt-4o-mini",
+				Model: "fast-openai:  gpt-4o-mini",
 			},
 			Writer: &WriterRoleConfig{
-				Model: "fast-openai:gpt-4o",
+				Model: "fast-openai: gpt-4o",
 			},
 			Search: &GoogleToolRoleConfig{
+				Model: "gemini-cloud:gemini-2.5-flash",
+			},
+			Maps: &GoogleToolRoleConfig{
+				Model: "gemini-cloud:gemini-2.5-flash",
+			},
+			URLContext: &GoogleToolRoleConfig{
 				Model: "gemini-cloud:gemini-2.5-flash",
 			},
 		},
@@ -134,6 +140,12 @@ func TestValidateRolesConfig_EndpointModelNormalization(t *testing.T) {
 	}
 	if cfg.Roles.Search.Endpoint != "gemini-cloud" || cfg.Roles.Search.Model != "gemini-2.5-flash" {
 		t.Errorf("Search normalized = (%q, %q), want (gemini-cloud, gemini-2.5-flash)", cfg.Roles.Search.Endpoint, cfg.Roles.Search.Model)
+	}
+	if cfg.Roles.Maps.Endpoint != "gemini-cloud" || cfg.Roles.Maps.Model != "gemini-2.5-flash" {
+		t.Errorf("Maps normalized = (%q, %q), want (gemini-cloud, gemini-2.5-flash)", cfg.Roles.Maps.Endpoint, cfg.Roles.Maps.Model)
+	}
+	if cfg.Roles.URLContext.Endpoint != "gemini-cloud" || cfg.Roles.URLContext.Model != "gemini-2.5-flash" {
+		t.Errorf("URLContext normalized = (%q, %q), want (gemini-cloud, gemini-2.5-flash)", cfg.Roles.URLContext.Endpoint, cfg.Roles.URLContext.Model)
 	}
 
 	// Idempotency: validate again, ensure values do not change.

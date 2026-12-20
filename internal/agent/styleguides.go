@@ -435,7 +435,7 @@ func (a *App) rolesActiveHint() string {
 		}
 		var hintText string
 		if limit := a.Cfg.EffectiveWriterDirectEditMaxLines(); limit > 0 {
-			hintText = fmt.Sprintf("Writer role is active: you are the orchestrator. Use edit_file directly for localized single-file edits (~%d lines); delegate larger, multi-hunk, or multi-file changes to write(spec, files, checks). Use revise(notes) to request follow-up fixes on the active writer run. Use background:true only on an independent sandbox that supports the current workspace's masks; list disjoint, unmasked paths, collect via wait_for_completion/check_pending, and revise a completed job by job_id. If admission refuses, use the foreground explicitly. Do not write or overwrite workspace files via run_shell.", limit)
+			hintText = fmt.Sprintf("Writer role is active: you are the orchestrator. Use edit_file directly for localized single-file edits (~%d lines); delegate larger, multi-hunk, or multi-file changes to write(spec, files, checks). %s", limit, writerBackgroundHintSuffix)
 		} else {
 			hintText = writerActiveHint
 		}

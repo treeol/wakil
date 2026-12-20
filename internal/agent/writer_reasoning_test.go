@@ -135,12 +135,12 @@ func TestReaderReasoningIndependentOfParentThinking(t *testing.T) {
 	app.ReasoningEffort = "high"
 	app.ReasoningMaxTokens = 8192
 
-	rc := roleReasoning(app.Cfg.Roles.Reader.Reasoning)
-	if rc == nil {
-		t.Fatal("roleReasoning returned nil")
+	client := app.readerBuildClient("reader-model")
+	if client == nil || client.Reasoning == nil {
+		t.Fatal("readerBuildClient returned nil client or nil reasoning")
 	}
-	if rc.Effort != "low" || rc.MaxTokens != 1024 {
-		t.Errorf("reader reasoning = %+v, want effort:low, max_tokens:1024", rc)
+	if client.Reasoning.Effort != "low" || client.Reasoning.MaxTokens != 1024 {
+		t.Errorf("reader client reasoning = %+v, want effort:low, max_tokens:1024", client.Reasoning)
 	}
 	// Verify parent session reasoning was not mutated.
 	if app.ReasoningEffort != "high" || app.ReasoningMaxTokens != 8192 {
