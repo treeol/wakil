@@ -4243,6 +4243,13 @@ func validateTimeouts(cfg Config) error {
 func validateRolesConfig(cfg *Config) error {
 	r := cfg.Roles.Reader
 	r.Model = strings.TrimSpace(r.Model)
+	r.Endpoint = strings.TrimSpace(r.Endpoint)
+	if r.Endpoint == "" && strings.Contains(r.Model, ":") {
+		if ep, m := SplitEndpointModel(*cfg, r.Model); ep != "" {
+			r.Endpoint = ep
+			r.Model = m
+		}
+	}
 	if r.ThresholdTokens < 0 {
 		return fmt.Errorf("roles.reader.threshold_tokens must be >= 0 (got %d)", r.ThresholdTokens)
 	}
@@ -4272,6 +4279,13 @@ func validateRolesConfig(cfg *Config) error {
 	if cfg.Roles.Writer != nil {
 		w := *cfg.Roles.Writer
 		w.Model = strings.TrimSpace(w.Model)
+		w.Endpoint = strings.TrimSpace(w.Endpoint)
+		if w.Endpoint == "" && strings.Contains(w.Model, ":") {
+			if ep, m := SplitEndpointModel(*cfg, w.Model); ep != "" {
+				w.Endpoint = ep
+				w.Model = m
+			}
+		}
 		if w.MaxRounds < 0 {
 			return fmt.Errorf("roles.writer.max_rounds must be >= 0 (got %d)", w.MaxRounds)
 		}

@@ -49,6 +49,12 @@ func validateGoogleToolRoles(cfg *Config) error {
 		}
 		r.Model = strings.TrimSpace(r.Model)
 		r.Endpoint = strings.TrimSpace(r.Endpoint)
+		if r.Endpoint == "" && strings.Contains(r.Model, ":") {
+			if ep, m := SplitEndpointModel(*cfg, r.Model); ep != "" {
+				r.Endpoint = ep
+				r.Model = m
+			}
+		}
 		if r.TimeoutSeconds < 0 {
 			return fmt.Errorf("roles.%s.timeout_seconds must be >= 0", entry.name)
 		}
