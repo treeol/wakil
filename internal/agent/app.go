@@ -3923,6 +3923,9 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	// write/revise instead.
 	if a.writerActive() && mainHiddenWhenWriterOn[name] &&
 		!(name == "edit_file" && a.Cfg.EffectiveWriterDirectEditMaxLines() > 0) {
+		if name == "edit_file" {
+			return errResult("ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks) or revise(notes)")
+		}
 		return errResult(fmt.Sprintf("ERROR: %s is disabled while the writer role is active — use write(spec, files, checks) or revise(notes)", name))
 	}
 
@@ -4420,9 +4423,11 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
 	}
 	// Direct-edit gate (Block 4): while the writer role is on, main may
-	// edit directly only up to direct_edit_max_lines changed lines per
-	// call; larger edits go through write.
+	// edit directly using edit_file. When direct_edit_max_lines == 0, direct
+	// edits are strictly disabled. When > 0 (default 20), direct edits
+	// succeed with soft threshold guidance.
 	writerActive := a.writerActive()
+	var softNote string
 	if writerActive {
 		limit := a.Cfg.EffectiveWriterDirectEditMaxLines()
 		if limit <= 0 {
@@ -4433,7 +4438,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 			changed *= count
 		}
 		if changed > limit {
-			return fmt.Sprintf("ERROR: edit changes %d lines, over the direct-edit limit of %d (roles.writer.direct_edit_max_lines) — use write(spec, files, checks) for larger edits", changed, limit)
+			softNote = fmt.Sprintf(" (note: edit changed %d lines, exceeding soft threshold of %d; consider write(...) for larger structural changes)", changed, limit)
 		}
 	}
 
@@ -4469,7 +4474,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if args.ReplaceAll {
 		n = count
 	}
-	return fmt.Sprintf("edited %s — %d replacement(s)", args.Path, n)
+	return fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote)
 }
 
 // editDiffPreview renders the confirm-gate detail for edit_file as a compact

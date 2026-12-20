@@ -57,8 +57,8 @@ const (
 )
 
 // writerActiveHint is appended as a transient system message ONLY when the
-// writer role is on. Unset writer → never added (golden byte-identical).
-const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly. " +
+// writer role is on and direct edits are disabled. Unset writer → never added.
+const writerActiveHint = "Writer role is active: you are the orchestrator and do not write or edit files directly (roles.writer.direct_edit_max_lines=0). " +
 	"Use write(spec, files, checks) to request file changes and revise(notes) to request follow-up fixes on the active writer run. " +
 	"Use background:true only on an independent sandbox that supports the current workspace's masks; list disjoint, unmasked paths, collect via wait_for_completion/check_pending, and revise a completed job by job_id. If admission refuses, use the foreground explicitly. " +
 	"Do not write or overwrite workspace files via run_shell."
