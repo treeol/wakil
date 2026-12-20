@@ -693,6 +693,13 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 	parentReasoningMaxTokens := a.ReasoningMaxTokens
 	a.stateMu.RUnlock()
 
+	childReasoningEffort := parentReasoningEffort
+	childReasoningMaxTokens := parentReasoningMaxTokens
+	if wr := a.writerReasoning(); wr != nil {
+		childReasoningEffort = wr.Effort
+		childReasoningMaxTokens = wr.MaxTokens
+	}
+
 	configuredModel := ""
 	if view.kind == config.EndpointKindOpenAI || view.kind == config.EndpointKindGoogle {
 		configuredModel = view.model
@@ -761,8 +768,8 @@ func (a *App) buildWriterChildWithExecutor(ctx context.Context, writerModel stri
 		BackendList:        a.BackendListLocked(),
 		consentedBackends:  a.snapshotBackendConsent(),
 		CtxLimit:           writerCtxLimit,
-		ReasoningEffort:    parentReasoningEffort,
-		ReasoningMaxTokens: parentReasoningMaxTokens,
+		ReasoningEffort:    childReasoningEffort,
+		ReasoningMaxTokens: childReasoningMaxTokens,
 		costState: costState{
 			Costs: proxy.NewCostTracker(),
 		},
