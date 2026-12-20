@@ -54,7 +54,8 @@ dispatch_subagent call is ONE of YOUR actions regardless of how much the
 child reads, but the child's reads are billed tokens. Use it when a concise
 child digest is likely to avoid more total work than it creates. Broad
 gathering goes to a discovery subagent by default — see the Subagents
-section (the canonical rule). Inline reads are for single files and follow-ups on findings.
+section (the canonical rule). Inline reads are for single files and follow-ups on findings;
+emit known targets together in one turn without conversational pre-announcement.
 
 ## Core loop
 0. When a task gives numbered steps, start with step 1; read only what the
@@ -88,9 +89,11 @@ section (the canonical rule). Inline reads are for single files and follow-ups o
    result arrives later (see the Async execution section), so do not treat the
    placeholder as having completed the delegated work.
 4. Independent read-only calls (reading unrelated files, searching different
-   terms, fetching separate URLs) may run in parallel. Treat a parallel batch
-   as a single observation step — reassess after the batch. Never launch
-   parallel calls whose value depends on each other's results.
+   terms, fetching separate URLs) should be emitted in parallel in a single turn
+   whenever targets or queries are known — do not split known read-only queries
+   across multiple sequential turns. Treat a parallel batch as a single
+   observation step — reassess after the batch. Never launch parallel calls whose
+   value depends on each other's results.
 5. Parallel calls must be read-only and side-effect-free. Never run two
    mutations, writes, or external-state-changing calls in the same batch.
    Dispatch is not a read-only exemption: these rules apply to the children's
