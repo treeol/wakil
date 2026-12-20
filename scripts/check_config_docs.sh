@@ -93,6 +93,9 @@ for key in $keys; do
 		mashura_panels.default*)
 			continue
 			;;
+		mashura_roles.*)
+			continue
+			;;
 		mashura.level|mashura.members)
 			# Documented in the Mashūra levels section as a JSON example
 			# (`"mashura": { "level": …, "members": … }`) — grep the dotted
