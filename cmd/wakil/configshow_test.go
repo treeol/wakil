@@ -41,13 +41,13 @@ func TestConfigShowRedactsAndShowsSources(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"endpoint.auth_header  set (27 chars)  [file]",
-		"api_key               set (20 chars)  [file]",
-		"endpoint.model        m2  [flag]",
-		"endpoint.base_url     http://x:1  [file]",
-		"approval              auto  [file]",
-		"sandbox.backend       direct  [flag]",
-		"endpoint.api_key_env  MY_K (set)  [file]",
+		"endpoint.auth_header   set (27 chars)  [file]",
+		"api_key                set (20 chars)  [file]",
+		"endpoint.model         m2  [flag]",
+		"endpoint.base_url      http://x:1  [file]",
+		"approval               auto  [file]",
+		"sandbox.backend        direct  [flag]",
+		"endpoint.api_key_env   MY_K (set)  [file]",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
@@ -197,4 +197,83 @@ func TestConfigShowGoogleEndpoint(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, s)
 		}
 	}
+}
+
+// TestConfigShowRolesAndGitSign pins the always-emitted git_sign default and
+// the deterministic roles/mashura_roles rows.
+func TestConfigShowRolesAndGitSign(t *testing.T) {
+	t.Run("minimal", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("WAKIL_CONFIG", "")
+		t.Setenv("ILM_BASE_URL", "")
+		t.Setenv("WAKIL_BASE_URL", "")
+		t.Setenv("ILM_MODEL", "")
+		t.Setenv("WAKIL_MODEL", "")
+		p := writeTestCfg(t, `{"endpoints":{"e":{"kind":"openai","base_url":"http://x:1","model":"m1"}},"default_endpoint":"e"}`)
+		rows, err := buildShowRows([]string{"--config", p, "--sandbox", "direct"}, envOf(nil))
+		if err != nil {
+			t.Fatalf("buildShowRows() error = %v, want nil", err)
+		}
+		got := map[string]showRow{}
+		for _, r := range rows {
+			got[r.Key] = r
+		}
+		for _, key := range []string{"roles.search", "roles.maps", "roles.url_context", "mashura_roles.check", "mashura_roles.reviewer"} {
+			if r, ok := got[key]; ok {
+				t.Errorf("minimal config emitted %q = %+v, want omitted", key, r)
+			}
+		}
+		if r := got["sandbox.hisn.git_sign"]; r.Value != "auto" || r.Source != "default" {
+			t.Errorf("sandbox.hisn.git_sign = %+v, want value %q source %q", r, "auto", "default")
+		}
+	})
+
+	t.Run("explicit", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("WAKIL_CONFIG", "")
+		t.Setenv("ILM_BASE_URL", "")
+		t.Setenv("WAKIL_BASE_URL", "")
+		t.Setenv("ILM_MODEL", "")
+		t.Setenv("WAKIL_MODEL", "")
+		p := writeTestCfg(t, `{"sandbox":{"hisn":{"git_sign":"true"}},
+		 "roles":{"search":{"model":"gemini-search-model"},"maps":{"model":"gemini-maps-model"},"url_context":{"model":"gemini-url-model"}},
+		 "mashura_roles":{"reviewer":{"reasoning":{"effort":"high","max_tokens":8192}},"check":{"reasoning":{"effort":"low"}}},
+		 "endpoints":{"e":{"kind":"openai","base_url":"http://x:1","model":"m1"}},"default_endpoint":"e"}`)
+		rows, err := buildShowRows([]string{"--config", p, "--sandbox", "direct"}, envOf(nil))
+		if err != nil {
+			t.Fatalf("buildShowRows() error = %v, want nil", err)
+		}
+		got := map[string]showRow{}
+		index := map[string]int{}
+		for i, r := range rows {
+			got[r.Key] = r
+			index[r.Key] = i
+		}
+		want := map[string]showRow{
+			"sandbox.hisn.git_sign":  {Key: "sandbox.hisn.git_sign", Value: "true", Source: "file"},
+			"roles.search":           {Key: "roles.search", Value: "gemini-search-model", Source: "file"},
+			"roles.maps":             {Key: "roles.maps", Value: "gemini-maps-model", Source: "file"},
+			"roles.url_context":      {Key: "roles.url_context", Value: "gemini-url-model", Source: "file"},
+			"mashura_roles.check":    {Key: "mashura_roles.check", Value: "reasoning=low", Source: "file"},
+			"mashura_roles.reviewer": {Key: "mashura_roles.reviewer", Value: "reasoning=high/8192", Source: "file"},
+		}
+		for key, w := range want {
+			if got[key] != w {
+				t.Errorf("row %q = %+v, want %+v (all rows: %+v)", key, got[key], w, rows)
+			}
+		}
+		order := []string{"sandbox.hisn.git_sign", "roles.search", "roles.maps", "roles.url_context", "mashura_roles.check", "mashura_roles.reviewer"}
+		prev := -1
+		for _, key := range order {
+			idx, ok := index[key]
+			if !ok {
+				t.Errorf("missing row %q in %+v", key, rows)
+				continue
+			}
+			if idx <= prev {
+				t.Errorf("row %q at index %d, want after index %d (order %v, rows %+v)", key, idx, prev, order, rows)
+			}
+			prev = idx
+		}
+	})
 }

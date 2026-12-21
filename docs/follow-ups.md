@@ -33,10 +33,7 @@ proposal and what remains.
   on `RunHandoffPipeline` → `ConversationManager` interface change →
   stale-stage guard. Deferred — the pulsing indicator conveys ~90% of the
   value; revisit only if "frozen" reports persist.
-- **Rotation timeout**: `beginRotate` (internal/tui/tui.go) passes
-  `context.Background()` and `RunHandoffPipeline` does not add the 120s
-  timeout its legacy path had — a hung backend can block rotation
-  indefinitely. Fix is a separate change.
+- **Rotation timeout**: **RESOLVED** — `beginRotation` (`internal/tui/tui_view.go`) now delegates to `beginRotationWithTimeout(req, 120*time.Second)` and cancels the context on return inside the async `tea.Cmd` closure, pinned by `TestBeginRotationTimeout` (`internal/tui/rotation_timeout_test.go`).
 
 ## Long-session mode
 

@@ -1557,15 +1557,15 @@ const (
 	SandboxBackendDirect = "direct"
 )
 
-// MinHisnVersion is the oldest hisn release the backend supports: 0.6.1
-// (a security release for the `network = "open"` mode that 0.6.0 introduced,
-// on top of 0.5.x's additive ls --json and
-// sessioninfo fields, and 0.4.2's `run --detach` contract, supervisor.pid,
-// `ls --prune --name-prefix`, named sessions, hisn-ls/v2 states, the client
-// record on control requests, `hisn stop`, and 0.3.3's profiles, risk labels,
-// [home]/[rootfs]/[ssh] and "src:dst" read-only mounts). It aliases
-// sandbox.MinHisnVersion, the single definition both this package and the
-// hisn backend share.
+// MinHisnVersion is the oldest hisn release the backend supports: 0.7.2
+// (native --git-sign, --incarnation on stop/kill, and scoped --runtime-root
+// prune, building on 0.6.x's `network = "open"` mode, 0.5.x's additive
+// ls --json and sessioninfo fields, 0.4.2's `run --detach` contract,
+// supervisor.pid, `ls --prune --name-prefix`, named sessions, hisn-ls/v2
+// states, the client record on control requests, `hisn stop`, and 0.3.3's
+// profiles, risk labels, [home]/[rootfs]/[ssh] and "src:dst" read-only
+// mounts). It aliases sandbox.MinHisnVersion, the single definition both this
+// package and the hisn backend share.
 const MinHisnVersion = sandbox.MinHisnVersion
 
 // DefaultHisnEnvPass is the set of variable names allowed through into hisn
@@ -2483,6 +2483,16 @@ func LoadConfig(argv []string) (Config, error) {
 		fmt.Fprintln(out, "Usage: wakil [flags] [workspace-path]")
 		fmt.Fprintln(out, "\n  workspace-path  directory to mount into the sandbox (docker mode)")
 		fmt.Fprintln(out, "                  or work in (direct mode); defaults to the current directory.")
+		fmt.Fprintln(out, "\nSubcommands:")
+		fmt.Fprintln(out, "  init             Create or update configuration")
+		fmt.Fprintln(out, "  auth             Manage OAuth authentication")
+		fmt.Fprintln(out, "  config show      Show effective configuration with sources")
+		fmt.Fprintln(out, "  doctor           Check sandbox runtime and configuration health")
+		fmt.Fprintln(out, "  run              Run a task headlessly")
+		fmt.Fprintln(out, "  plan gc          List or remove stale plan memory entries")
+		fmt.Fprintln(out, "  state            Manage project state migrations")
+		fmt.Fprintln(out, "  sandbox trust    Approve a project's .wakil/sandbox.json")
+		fmt.Fprintln(out, "  version          Print version information")
 		fmt.Fprintln(out, "\nFlags:")
 		fs.PrintDefaults()
 	}
