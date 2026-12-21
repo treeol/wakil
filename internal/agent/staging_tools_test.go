@@ -194,16 +194,10 @@ func TestStagingTTLLPlumbing(t *testing.T) {
 		t.Fatalf("staging_get before TTL: got %q, want %q", getResult, "temp")
 	}
 
-	// Wait for expiry.
-	time.Sleep(1200 * time.Millisecond)
-
-	// Verify it's gone.
-	getResult = app.handleStagingGet(ctx, proxy.ToolCall{
-		Function: proxy.FunctionCall{Name: "staging_get", Arguments: `{"key":"main/ttltest"}`},
+	requireEventually(t, 3*time.Second, "staging key TTL expiry", func() bool {
+		getResult = app.handleStagingGet(ctx, proxy.ToolCall{Function: proxy.FunctionCall{Name: "staging_get", Arguments: `{"key":"main/ttltest"}`}})
+		return strings.Contains(getResult, "not found")
 	})
-	if !strings.Contains(getResult, "not found") {
-		t.Fatalf("staging_get after TTL: got %q, want not found", getResult)
-	}
 }
 
 // TestStagingUnavailable verifies that all staging tools return

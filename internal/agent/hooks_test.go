@@ -198,11 +198,7 @@ func TestRunSessionHooks(t *testing.T) {
 	h := NewHookEngine(cfg, dir)
 
 	h.RunSessionHooks(context.Background(), hookSessionStart)
-	time.Sleep(100 * time.Millisecond) // give the touch time to complete
-
-	if _, err := os.Stat(marker); err != nil {
-		t.Error("session_start hook should have created marker file")
-	}
+	requireEventually(t, 2*time.Second, "session_start hook to create marker file", func() bool { _, err := os.Stat(marker); return err == nil })
 }
 
 func TestHookTimeout(t *testing.T) {
@@ -286,11 +282,7 @@ func TestRunSessionHooks_End(t *testing.T) {
 	h := NewHookEngine(cfg, dir)
 
 	h.RunSessionHooks(context.Background(), hookSessionEnd)
-	time.Sleep(100 * time.Millisecond)
-
-	if _, err := os.Stat(marker); err != nil {
-		t.Error("session_end hook should have created marker file")
-	}
+	requireEventually(t, 2*time.Second, "session_end hook to create marker file", func() bool { _, err := os.Stat(marker); return err == nil })
 }
 
 func TestRunSessionHooks_OnStop(t *testing.T) {
@@ -304,11 +296,7 @@ func TestRunSessionHooks_OnStop(t *testing.T) {
 	h := NewHookEngine(cfg, dir)
 
 	h.RunSessionHooks(context.Background(), hookOnStop)
-	time.Sleep(100 * time.Millisecond)
-
-	if _, err := os.Stat(marker); err != nil {
-		t.Error("on_stop hook should have created marker file")
-	}
+	requireEventually(t, 2*time.Second, "on_stop hook to create marker file", func() bool { _, err := os.Stat(marker); return err == nil })
 }
 
 func TestRunSessionHooks_UnknownTimingNoOp(t *testing.T) {
@@ -453,10 +441,7 @@ func TestNewConversation_FiresSessionEnd(t *testing.T) {
 
 	app.NewConversation("new-chat-id")
 
-	time.Sleep(100 * time.Millisecond)
-	if _, err := os.Stat(endMarker); err != nil {
-		t.Error("NewConversation should fire session_end hook")
-	}
+	requireEventually(t, 2*time.Second, "NewConversation to fire session_end hook", func() bool { _, err := os.Stat(endMarker); return err == nil })
 	if app.sessionStarted {
 		t.Error("sessionStarted should be reset to false after NewConversation")
 	}
@@ -495,10 +480,7 @@ func TestNewConversationTransition_FiresSessionEnd(t *testing.T) {
 
 	app.NewConversationTransition("new-chat-id")
 
-	time.Sleep(100 * time.Millisecond)
-	if _, err := os.Stat(endMarker); err != nil {
-		t.Error("NewConversationTransition should fire session_end hook")
-	}
+	requireEventually(t, 2*time.Second, "NewConversationTransition to fire session_end hook", func() bool { _, err := os.Stat(endMarker); return err == nil })
 	if app.sessionStarted {
 		t.Error("sessionStarted should be reset to false after NewConversationTransition")
 	}

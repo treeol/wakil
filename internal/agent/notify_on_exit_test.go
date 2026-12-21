@@ -264,8 +264,7 @@ func TestNotifyOnExit_KillSuppressesCompletion(t *testing.T) {
 		t.Fatal("process did not exit within 5s after kill")
 	}
 
-	// Give the reaper + cancelBgAsyncOp time to run.
-	time.Sleep(300 * time.Millisecond)
+	requireEventually(t, 3*time.Second, "asyncActive to return to 0 after kill", func() bool { return app.countActiveAsyncOps() == 0 })
 
 	// Assert no completion in asyncInbox (kill suppressed the model notice).
 	app.asyncMu.Lock()

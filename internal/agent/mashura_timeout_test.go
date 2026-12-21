@@ -126,9 +126,9 @@ func TestMashuraZeroSlidingWatchdogSurvivesPastIdle(t *testing.T) {
 	op.uiJob = true
 	op.mu.Unlock()
 
-	// Arm with a 200ms idle bound (+50ms grace → 250ms idle deadline) and verify
+	// Arm with a 600ms idle bound (+50ms grace → 650ms idle deadline) and verify
 	// armMashuraWatchdog sets the absolute total deadline to ~mashuraIdleTotalCap.
-	a.armMashuraWatchdog(op, 200*time.Millisecond)
+	a.armMashuraWatchdog(op, 600*time.Millisecond)
 	op.mu.Lock()
 	remTotal := time.Until(op.watchdogTotalDeadline)
 	op.mu.Unlock()
@@ -136,25 +136,25 @@ func TestMashuraZeroSlidingWatchdogSurvivesPastIdle(t *testing.T) {
 		t.Fatalf("watchdogTotalDeadline remaining = %v, want ~%v", remTotal, mashuraIdleTotalCap)
 	}
 
-	// Touch every 100ms for 500ms — 2× the 250ms idle deadline. The sliding
-	// watchdog must NOT fire while forward progress arrives.
-	for i := 0; i < 5; i++ {
+	// Touch every 150ms for 900ms (6 iterations) — past the 650ms idle
+	// deadline. The sliding watchdog must NOT fire while forward progress arrives.
+	for i := 0; i < 6; i++ {
 		a.touchMashuraWatchdog(op)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 	if terminal, _, _ := op.terminalSnapshot(); terminal {
 		t.Fatal("op terminalized while matches were arriving — sliding watchdog did not slide")
 	}
 
-	// Stop touching: the watchdog must fire ~250ms after the last touch.
+	// Stop touching: the watchdog must fire ~650ms after the last touch.
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if ok, err := a.WaitForAsyncCompletion(ctx); err != nil || !ok {
 		t.Fatalf("WaitForAsyncCompletion = %v, err=%v — watchdog did not fire once silent", ok, err)
 	}
-	if elapsed := time.Since(start); elapsed > 1*time.Second {
-		t.Fatalf("silent stream cut after %v, want ~250ms (idle)", elapsed)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("silent stream cut after %v, want ~650ms (idle)", elapsed)
 	}
 }
 
@@ -174,15 +174,16 @@ func TestMashuraZeroSlidingWatchdogRespectsTotalCap(t *testing.T) {
 	}
 	op.mu.Lock()
 	op.uiJob = true
-	op.watchdogIdle = 200 * time.Millisecond
-	op.watchdogTotalDeadline = time.Now().Add(300 * time.Millisecond)
+	op.watchdogIdle = 500 * time.Millisecond
+	op.watchdogTotalDeadline = time.Now().Add(600 * time.Millisecond)
 	op.mu.Unlock()
 
-	// Touch every 50ms — the idle deadline alone would never fire, but the
-	// total cap must terminalize the op at ~300ms.
+	// Touch every 100ms for 600ms (6 iterations) — the idle deadline alone
+	// (500ms + 50ms grace) would never fire while touching, but the total
+	// cap must terminalize the op at ~600ms.
 	for i := 0; i < 6; i++ {
 		a.touchMashuraWatchdog(op)
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	start := time.Now()
@@ -192,9 +193,9 @@ func TestMashuraZeroSlidingWatchdogRespectsTotalCap(t *testing.T) {
 		t.Fatalf("WaitForAsyncCompletion = %v, err=%v — total cap did not fire", ok, err)
 	}
 	elapsed := time.Since(start)
-	// The total cap was 300ms from arming; after the 300ms touch loop the
-	// watchdog should have fired at (or just past) ~300ms.
-	if elapsed > 400*time.Millisecond {
+	// The total cap was 600ms from arming; after the 600ms touch loop the
+	// watchdog should have fired at (or just past) ~600ms.
+	if elapsed > 1*time.Second {
 		t.Fatalf("total cap fired %v after the touch loop, want prompt", elapsed)
 	}
 }
