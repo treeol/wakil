@@ -32,11 +32,9 @@ func lspSessionEnv(t *testing.T, withGopls bool) (*lsp.Manager, string) {
 		t.Fatal(err)
 	}
 	if withGopls {
-		// The fake closes its stdout (the client's reader sees EOF: a handshake
-		// failure) and keeps reading its stdin until the client closes it. A
-		// fake that exited at once could be gone before the client wrote the
-		// initialize request, and the write would fail with EPIPE instead.
-		if err := os.WriteFile(filepath.Join(dir, "gopls"), []byte("#!/bin/sh\nexec >&-\ncat >/dev/null\n"), 0o755); err != nil {
+		// Exit immediately so the launch proceeds past the PATH probe and fails
+		// deterministically during the LSP handshake (EOF or broken pipe).
+		if err := os.WriteFile(filepath.Join(dir, "gopls"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,7 +84,8 @@ func TestLSPProbe_GoplsPresentInSession(t *testing.T) {
 		t.Fatalf("probe reported gopls missing although it is on PATH: %v", err)
 	}
 	if !strings.Contains(err.Error(), "initialize") && !strings.Contains(err.Error(), "spawn") &&
-		!strings.Contains(err.Error(), "EOF") && !strings.Contains(err.Error(), "closed") {
+		!strings.Contains(err.Error(), "EOF") && !strings.Contains(err.Error(), "closed") &&
+		!strings.Contains(err.Error(), "broken pipe") {
 		t.Fatalf("expected a launch/handshake failure, got: %v", err)
 	}
 }

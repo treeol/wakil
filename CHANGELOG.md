@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.35] - 2026-12-21
+
+Writer role reasoning fix, soft `direct_edit_max_lines` guidance, shared endpoint/model normalization, bounded TUI rotation context, `/mashura level` alias, CLI diagnostics polish, and agent test de-flaking.
+
+### Fixed
+- **Writer role reasoning inheritance (`internal/agent/writer.go`).** Prevented parent session reasoning settings from clobbering explicit `roles.writer.reasoning` overrides while keeping reader thinking independent.
+- **Bounded TUI conversation rotation context (`internal/tui/tui_view.go`).** Added a cooperative 120s timeout (`context.WithTimeout` + `defer cancel()` inside the returned `tea.Cmd` closure) for `beginRotation` and verified concrete `NewConversation` rotation does not retain `ctx` past return (`internal/wiring/rotation_ctx_test.go`).
+- **Agent test de-flaking (`internal/agent/*_test.go`).** Added `requireEventually` polling helper and replaced brittle fixed sleeps with bounded condition polling (mutex-guarded for `bgProcs`), plus non-racy watchdog total-cap margins (`watchdogIdle = 2s`).
+
+### Changed
+- **Soft `roles.writer.direct_edit_max_lines` guidance (`internal/agent`, `prompts/`).** Positive `direct_edit_max_lines` values are now advisory rather than an enforced ceiling on `edit_file`; set `0` to disable direct `edit_file` calls while the writer is active. Tightened prompt turn-economy and parallel batching instructions.
+- **Shared `<endpoint>:<model>` normalization (`internal/config/split.go`).** Extracted `config.SplitEndpointModel` to normalize role endpoint/model specs consistently across validation and `/model` commands.
+- **Deadcode allowlist & code hygiene.** Removed 4 stale/unused entries from `scripts/deadcode_allow.txt`, deleted unused `availableMembers` test helper, delegated `DerefStr`/`Indent` in `internal/agent/helpers.go` to `internal/core/format`, and marked ignored `resp.Body.Close()` explicitly.
+
+### Added
+- **`/mashura level <off|low|medium|high>` alias (`internal/agent/mashura_command.go`).** Added `level` subcommand alias normalizing into the existing level-setting path with strict arity and value validation.
+- **CLI diagnostics & `--help` polish (`cmd/wakil`, `internal/config`).** `wakil config show` now always emits `sandbox.hisn.git_sign` (default `"auto"`), adds deterministic `roles.search`/`roles.maps`/`roles.url_context` rows, and sorted `mashura_roles.*` reasoning summaries. `wakil doctor` aligns `git_sign` parity (`~/` expansion, key prefixes, `PRIVATE KEY` rejection, `.pub`-only `os.Stat`, `auto` vs `true`, gated on active `hisn`) and reports configured Google grounding roles. `wakil --help` now lists the exact public subcommands.
+
+### Documentation
+- Updated stale `hisn` minimum-version floor references in `internal/config/config.go`, `config.example.json`, and `docs/configuration.md` to `0.7.2`, aligned reasoning docs across `README.md` / `docs/roles-writer.md` / `docs/configuration.md`, and marked `/mashura level` and rotation timeout resolved in `docs/backlog.md` / `docs/follow-ups.md`.
+
 ## [0.8.34] - 2026-12-14
 
 hisn 0.7.2 sandbox integration, instance-bound stop/kill, stable session names, scoped runtime root pruning, strict mounts masks, and self-activating zero-clobber SSH Git signing.
