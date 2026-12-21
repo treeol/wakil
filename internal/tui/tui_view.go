@@ -992,6 +992,10 @@ type rotationMsg struct {
 	kind   rotateKind
 }
 
+// rotationTimeout bounds a rotation command. HandoffConversation runs a
+// summarizer pipeline — up to 120s — so the timeout matches that ceiling.
+const rotationTimeout = 120 * time.Second
+
 // beginRotation returns a tea.Cmd that performs the rotation off the event
 // loop (HandoffConversation runs a summarizer pipeline — up to 120s). The
 // model's rotating flag must already be set by the caller; the Cmd swaps
@@ -1001,6 +1005,13 @@ type rotationMsg struct {
 // replacement) — closing before would make HandoffConversation unable to read
 // the old conversation (review finding: build-new-first, then dispose old).
 func (m tuiModel) beginRotation(req rotationRequest) tea.Cmd {
+	return m.beginRotationWithTimeout(req, rotationTimeout)
+}
+
+// beginRotationWithTimeout is beginRotation with an explicit timeout, bound
+// to the context inside the returned Cmd closure (never in the outer scope,
+// so it is not canceled prematurely) and canceled when the Cmd returns.
+func (m tuiModel) beginRotationWithTimeout(req rotationRequest, timeout time.Duration) tea.Cmd {
 	mgr, principal, old := m.manager, m.principal, m.facade
 	return func() tea.Msg {
 		// No manager bound (unit tests constructing the model directly):
@@ -1008,7 +1019,8 @@ func (m tuiModel) beginRotation(req rotationRequest) tea.Cmd {
 		if mgr == nil {
 			return rotationMsg{err: errors.New("no conversation manager bound"), failed: true, kind: req.kind}
 		}
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 		var (
 			f   sessionclient.Facade
 			err error

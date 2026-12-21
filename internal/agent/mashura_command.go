@@ -47,11 +47,12 @@ func handleMashuraCommand(fields []string, app *App) (handled, quit bool, cmd Cm
 
 	switch fields[1] {
 	case config.MashuraLevelOff, config.MashuraLevelLow, config.MashuraLevelMedium, config.MashuraLevelHigh:
-		level := fields[1]
-		prev := app.MashuraLevelOverride
-		app.MashuraLevelOverride = level
-		app.saveRepoState(func(s *RepoState) { s.MashuraLevel = level })
-		return true, false, note(mashuraLevelSetNote(app, prev, level))
+		return setMashuraLevel(fields[1], app, note)
+	case "level":
+		if len(fields) != 3 {
+			return true, false, note("usage: /mashura level <off|low|medium|high>")
+		}
+		return setMashuraLevel(fields[2], app, note)
 	case "reset":
 		prev := app.MashuraLevelOverride
 		app.MashuraLevelOverride = ""
@@ -127,6 +128,22 @@ func handleMashuraCommand(fields []string, app *App) (handled, quit bool, cmd Cm
 	default:
 		return true, false, note(mashuraHelpText)
 	}
+}
+
+// setMashuraLevel validates level and, when valid, records it as the
+// per-repo override for both /mashura <level> and /mashura level <level>.
+// An invalid level is rejected without mutating app.MashuraLevelOverride
+// or calling saveRepoState.
+func setMashuraLevel(level string, app *App, note func(string) Cmd) (handled, quit bool, cmd Cmd) {
+	switch level {
+	case config.MashuraLevelOff, config.MashuraLevelLow, config.MashuraLevelMedium, config.MashuraLevelHigh:
+	default:
+		return true, false, note(fmt.Sprintf("invalid mashura level %q (valid levels: off, low, medium, high)", level))
+	}
+	prev := app.MashuraLevelOverride
+	app.MashuraLevelOverride = level
+	app.saveRepoState(func(s *RepoState) { s.MashuraLevel = level })
+	return true, false, note(mashuraLevelSetNote(app, prev, level))
 }
 
 // mashuraStatus renders the current mashura configuration as a readable string.
@@ -417,7 +434,7 @@ func handleMashuraMap(fields []string, app *App) (handled, quit bool, cmd Cmd) {
 
 const mashuraHelpText = `/mashura commands:
   /mashura                        Show status (level, members, per-tool table)
-  /mashura off|low|medium|high    Set the per-repo level
+  /mashura [level] off|low|medium|high    Set the per-repo level
   /mashura reset                  Remove the per-repo level
   /mashura panel add <name> <models> [--mode panel|fallback|debate]  (legacy)
   /mashura panel rm <name>         Remove a named panel (legacy)
