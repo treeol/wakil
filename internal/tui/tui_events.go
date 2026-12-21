@@ -562,9 +562,15 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// prebuilt plain text from the event — no ANSI, no markdown.
 		ok := p.Status == "" || p.Status == "ok"
 		m.turnToolTrail = append(m.turnToolTrail, completedToolLine{
-			name: p.Name,
-			line: p.ToolLine,
-			ok:   ok,
+			name:         p.Name,
+			line:         p.ToolLine,
+			ok:           ok,
+			class:        classifyTool(p.Name),
+			target:       p.Target,
+			addedLines:   p.AddedLines,
+			removedLines: p.RemovedLines,
+			durationMs:   p.DurationMs,
+			errSnippet:   p.ErrorSnippet,
 		})
 		if !ok {
 			m.pendingToolErrs++
@@ -869,7 +875,8 @@ func (m *tuiModel) commitToolTrailSummary() {
 	} else if errs > 0 {
 		summary += sprint(" — %d failed", errs)
 	}
-	m.addItem(iDiag, dim2(summary))
+	ledger := &turnLedger{entries: trail}
+	m.addItemWithLedger(iDiag, dim2(summary), ledger)
 }
 
 // clearWiringTurnState resets the per-turn display state at turn end.

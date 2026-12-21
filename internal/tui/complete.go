@@ -95,6 +95,7 @@ var allTUICommands = []candidate{
 	{name: "/prune", hasArgs: true},
 	{name: "/model", hasArgs: true},
 	{name: "/new"},
+	{name: "/output", hasArgs: true},
 	{name: "/plan", hasArgs: true},
 	{name: "/prompt", hasArgs: true},
 	{name: "/queue", hasArgs: true},
@@ -352,6 +353,8 @@ func computeSlashCompletion(ta textarea.Model, src compSources, fetchSessions fu
 		cands = listNameCandidates(argLeaf, []string{"clear", "drop"})
 	case "/image":
 		cands = listNameCandidates(argLeaf, []string{"clipboard"})
+	case "/output":
+		cands = listNameCandidates(argLeaf, []string{"debug", "simple"})
 	default:
 		return completionState{} // no argument completion for other commands
 	}

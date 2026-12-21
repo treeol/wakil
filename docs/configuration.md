@@ -358,7 +358,7 @@ reference covering every section below.
 | `shell_timeout_sec` | `10` | Detach threshold in seconds after which a blocking `run_shell` command is auto-backgrounded and returns a "still running as bgN" pointer; unset = 10s (shipped default); an explicit `0` in the file means never auto-background (always blocking); a negative value also never auto-backgrounds; a positive value is its own threshold |
 | `hooks` | — | Lifecycle hooks block (pre_tool, post_tool, session_start, session_end, on_stop) — see [features](features.md#lifecycle-hooks) |
 | `verify` | — | Commands for `/verify` workflow verification (auto-detected from manifests if unset) |
-| `output_mode` | `"debug"` | TUI verbosity: `debug` shows all conversation items; `simple` hides transient diagnostics and the live reasoning body *(env `WAKIL_OUTPUT_MODE`, flag `--output-mode`)* |
+| `output_mode` | `"debug"` | TUI verbosity: `debug` shows all conversation items; `simple` renders a compact Grouped Phase Ledger and hides transient diagnostics and the live reasoning body (toggled live via `Alt+V`, `F3`, or `/output`) *(env `WAKIL_OUTPUT_MODE`, flag `--output-mode`)* |
 | `clipboard_mode` | `"auto"` | TUI copy transport: `auto` tries native clipboard tools (`wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe`) then OSC 52; `native` never emits OSC 52; `osc52` never runs a local tool *(env `WAKIL_CLIPBOARD_MODE`)*. Note: OSC 52 delivery depends on the terminal/tmux (`set -g set-clipboard on`) and cannot be verified by the app — the status hint says "unverified" |
 
 The absolute byte fields (`keep_bytes`, `summary_bytes`, `hard_max_bytes`, `compact_at`,
