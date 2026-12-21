@@ -7,17 +7,6 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
-// TestLedger runs the per-tool line-ledger checks under one name so that
-// `go test ./internal/agent -run TestLedger` exercises all of them. The
-// individual TestCountLines/TestParseDiffStat/... tests below are the
-// canonical entry points when run selectively.
-func TestLedger(t *testing.T) {
-	t.Run("CountLines", TestCountLines)
-	t.Run("ParseDiffStat", TestParseDiffStat)
-	t.Run("ToolLineDeltas", TestToolLineDeltas)
-	t.Run("ToolErrorSnippet", TestToolErrorSnippet)
-}
-
 func TestCountLines(t *testing.T) {
 	tests := []struct {
 		name string

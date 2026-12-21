@@ -1827,8 +1827,11 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			return m, nil, true
 		}
 
-		if strings.HasPrefix(input, "/output") {
+		outputFields := strings.Fields(input)
+		if len(outputFields) > 0 && outputFields[0] == "/output" {
 			m = m.handleOutputCommand(input)
+			m.ta.Reset()
+			m.comp = completionState{}
 			return m, nil, true
 		}
 
@@ -2426,7 +2429,7 @@ func (m *tuiModel) refreshViewport() {
 					content.WriteByte('\n')
 				}
 				first = false
-				if item.cache == "" || item.cacheW != innerW || item.cacheMode != m.outputMode {
+				if item.cache == "" || item.cacheW != innerW || (item.ledger != nil && item.cacheMode != m.outputMode) {
 					item.cache = renderItem(*item, innerW, m.outputMode)
 					item.cacheW = innerW
 					item.cacheMode = m.outputMode

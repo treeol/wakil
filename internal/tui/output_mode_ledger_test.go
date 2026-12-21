@@ -260,3 +260,182 @@ func TestClassifyTool(t *testing.T) {
 		})
 	}
 }
+
+func TestExploreAndEditFailuresVisible(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "do work")
+
+	// Failed read_file
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "missing.go",
+		DurationMs:   10,
+		ErrorSnippet: "no such file or directory",
+	}, f.sid))
+
+	// Failed edit_file
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "edit_file",
+		Status:       "error",
+		Target:       "main.go",
+		DurationMs:   20,
+		ErrorSnippet: "old_string not found",
+	}, f.sid))
+
+	// Turn completed commits
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Failures must be explicitly shown with ✗ and error snippets, not counted as successful
+	if !strings.Contains(view, "✗ missing.go") {
+		t.Errorf("expected failed explore tool with ✗, view was:\n%s", view)
+	}
+	if !strings.Contains(view, "no such file or directory") {
+		t.Errorf("expected explore error snippet, view was:\n%s", view)
+	}
+	if !strings.Contains(view, "✗ main.go") {
+		t.Errorf("expected failed edit tool with ✗, view was:\n%s", view)
+	}
+	if !strings.Contains(view, "old_string not found") {
+		t.Errorf("expected edit error snippet, view was:\n%s", view)
+	}
+	if strings.Contains(view, "explored 1 file") {
+		t.Errorf("failed read_file must not be counted as successfully explored file")
+	}
+}
+
+func TestOutputModeSlashCommandRealEnterDispatch(t *testing.T) {
+	m, _ := modelWithOutputMode(config.OutputModeSimple)
+
+	// 1. Submit "/output debug" via real Enter key in idle state
+	m.ta.SetValue("/output debug")
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.outputMode != config.OutputModeDebug {
+		t.Errorf("after Enter on /output debug, outputMode = %q, want debug", m.outputMode)
+	}
+	if m.ta.Value() != "" {
+		t.Errorf("textarea should be cleared after slash command, got %q", m.ta.Value())
+	}
+
+	// 2. Submit "/output simple" via real Enter key in idle state
+	m.ta.SetValue("/output simple")
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.outputMode != config.OutputModeSimple {
+		t.Errorf("after Enter on /output simple, outputMode = %q, want simple", m.outputMode)
+	}
+	if m.ta.Value() != "" {
+		t.Errorf("textarea should be cleared, got %q", m.ta.Value())
+	}
+
+	// 3. Submit "/output" (toggle)
+	m.ta.SetValue("/output")
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.outputMode != config.OutputModeDebug {
+		t.Errorf("after Enter on bare /output, outputMode = %q, want debug", m.outputMode)
+	}
+
+	// 4. Invalid subcommand "/output invalid_arg"
+	m.ta.SetValue("/output invalid_arg")
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.outputMode != config.OutputModeDebug {
+		t.Errorf("invalid arg must not change outputMode, got %q", m.outputMode)
+	}
+	lastItem := (*m.items)[len(*m.items)-1].text
+	if !strings.Contains(lastItem, "usage is /output") {
+		t.Errorf("expected usage message, got %q", lastItem)
+	}
+
+	// 5. Unknown command prefix like "/outputfoo" should NOT be intercepted by /output
+	prevLen := len(*m.items)
+	m.ta.SetValue("/outputfoo")
+	m = step(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(*m.items) > prevLen {
+		lastItem = (*m.items)[len(*m.items)-1].text
+		if strings.Contains(lastItem, "usage is /output") {
+			t.Errorf("/outputfoo must not be treated as /output command, got %q", lastItem)
+		}
+	}
+}
+
+func TestStateConfirmBlocksToggleKeys(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+
+	// Simulate approval request -> enters stateConfirm
+	m = step(m, evt(event.KindApprovalRequested, event.ApprovalRequested{
+		ApprovalID: "apr_1",
+		ToolName:   "run_shell",
+		Headline:   "run rm -rf /",
+	}, f.sid))
+
+	if m.state != stateConfirm {
+		t.Fatalf("expected stateConfirm, got %v", m.state)
+	}
+
+	// Pressing alt+v during approval confirm gate must NOT toggle outputMode
+	m = step(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	if m.outputMode != config.OutputModeSimple {
+		t.Errorf("stateConfirm should block alt+v, but outputMode changed to %q", m.outputMode)
+	}
+
+	// Pressing f3 during approval confirm gate must NOT toggle outputMode
+	m = step(m, tea.KeyMsg{Type: tea.KeyF3})
+	if m.outputMode != config.OutputModeSimple {
+		t.Errorf("stateConfirm should block f3, but outputMode changed to %q", m.outputMode)
+	}
+}
+
+func TestNonLedgerItemCachePreservedOnToggle(t *testing.T) {
+	m, _ := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "user query")
+	m.addItem(iAsst, "assistant answer")
+
+	// Trigger initial prefix render to populate item cache
+	m.refreshViewport()
+
+	userCache := (*m.items)[0].cache
+	asstCache := (*m.items)[1].cache
+	if userCache == "" || asstCache == "" {
+		t.Fatalf("caches should be populated after refreshViewport")
+	}
+
+	// Toggle output mode
+	m, _ = m.toggleOutputMode()
+
+	// Re-render
+	m.refreshViewport()
+
+	// Non-ledger items (iUser, iAsst) must preserve their cache across toggles
+	if (*m.items)[0].cache != userCache {
+		t.Errorf("user item cache invalidated unexpectedly")
+	}
+	if (*m.items)[1].cache != asstCache {
+		t.Errorf("assistant item cache invalidated unexpectedly")
+	}
+}
+
+func TestLiveLedgerTailBoundedHeight(t *testing.T) {
+	trail := make([]completedToolLine, 0, 20)
+	for i := 0; i < 20; i++ {
+		trail = append(trail, completedToolLine{
+			name:       "run_shell",
+			class:      "shell",
+			target:     "echo hi",
+			durationMs: 10,
+			ok:         true,
+		})
+	}
+
+	tail := renderLiveLedgerTail(trail, 100)
+	lines := strings.Split(plain(tail), "\n")
+	if len(lines) > 3 {
+		t.Errorf("live ledger tail must be bounded to at most 3 lines, got %d lines:\n%s", len(lines), tail)
+	}
+}

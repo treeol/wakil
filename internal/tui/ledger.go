@@ -3,6 +3,8 @@ package tui
 import (
 	"fmt"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 var toolClassByName = map[string]string{
@@ -75,21 +77,60 @@ func plural(n int, singular, plural string) string {
 	return plural
 }
 
+func sanitizeErrorSnippet(raw string) []string {
+	stripped := ansi.Strip(raw)
+	normalized := strings.ReplaceAll(stripped, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	rawLines := strings.Split(normalized, "\n")
+	var cleaned []string
+	for _, l := range rawLines {
+		t := strings.TrimRight(l, " \t")
+		if t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	if len(cleaned) == 0 {
+		return []string{"(no detail)"}
+	}
+	if len(cleaned) > 6 {
+		cleaned = cleaned[len(cleaned)-6:]
+	}
+	return cleaned
+}
+
+func toolEntryLabel(e completedToolLine) string {
+	if e.target != "" {
+		return e.target
+	}
+	if e.line != "" {
+		return strings.TrimPrefix(e.line, "· ")
+	}
+	return e.name
+}
+
 func renderLedger(ledger *turnLedger, w int) string {
 	if ledger == nil || len(ledger.entries) == 0 {
 		return ""
 	}
 
-	var exploreEntries []completedToolLine
-	var editEntries []completedToolLine
+	var exploreOk, exploreFail []completedToolLine
+	var editOk, editFail []completedToolLine
 	var shellEntries []completedToolLine
 
 	for _, e := range ledger.entries {
 		switch e.class {
 		case "explore":
-			exploreEntries = append(exploreEntries, e)
+			if e.ok {
+				exploreOk = append(exploreOk, e)
+			} else {
+				exploreFail = append(exploreFail, e)
+			}
 		case "edit":
-			editEntries = append(editEntries, e)
+			if e.ok {
+				editOk = append(editOk, e)
+			} else {
+				editFail = append(editFail, e)
+			}
 		default:
 			shellEntries = append(shellEntries, e)
 		}
@@ -97,22 +138,19 @@ func renderLedger(ledger *turnLedger, w int) string {
 
 	var lines []string
 
-	// 1. Explore group
-	if len(exploreEntries) > 0 {
+	// 1. Explore group (successes grouped, failures shown with ✗ and snippet)
+	if len(exploreOk) > 0 {
 		fileSeen := make(map[string]bool)
 		searchCount := 0
 		var totalDur int64
 
-		for _, e := range exploreEntries {
+		for _, e := range exploreOk {
 			totalDur += e.durationMs
 			switch e.name {
 			case "search_files", "find_files", "searxng_search", "google_search":
 				searchCount++
 			default:
-				target := e.target
-				if target == "" {
-					target = e.name
-				}
+				target := toolEntryLabel(e)
 				fileSeen[target] = true
 			}
 		}
@@ -125,7 +163,7 @@ func renderLedger(ledger *turnLedger, w int) string {
 			parts = append(parts, fmt.Sprintf("%d %s", searchCount, plural(searchCount, "search", "searches")))
 		}
 		if len(parts) == 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", len(exploreEntries), plural(len(exploreEntries), "call", "calls")))
+			parts = append(parts, fmt.Sprintf("%d %s", len(exploreOk), plural(len(exploreOk), "call", "calls")))
 		}
 
 		line := "· explored " + strings.Join(parts, ", ")
@@ -134,9 +172,20 @@ func renderLedger(ledger *turnLedger, w int) string {
 		}
 		lines = append(lines, dim2(line))
 	}
+	for _, e := range exploreFail {
+		label := toolEntryLabel(e)
+		durStr := ""
+		if e.durationMs > 0 {
+			durStr = fmt.Sprintf(" (%s)", formatDuration(e.durationMs))
+		}
+		lines = append(lines, dim2(fmt.Sprintf("✗ %s%s", label, durStr)))
+		for _, el := range sanitizeErrorSnippet(e.errSnippet) {
+			lines = append(lines, dim2("  "+el))
+		}
+	}
 
-	// 2. Edit group
-	if len(editEntries) > 0 {
+	// 2. Edit group (successes deduplicated by target, failures shown with ✗ and snippet)
+	if len(editOk) > 0 {
 		type fileDelta struct {
 			path    string
 			added   int
@@ -145,11 +194,8 @@ func renderLedger(ledger *turnLedger, w int) string {
 		var orderedFiles []string
 		fileDeltas := make(map[string]*fileDelta)
 
-		for _, e := range editEntries {
-			target := e.target
-			if target == "" {
-				target = e.name
-			}
+		for _, e := range editOk {
+			target := toolEntryLabel(e)
 			fd, exists := fileDeltas[target]
 			if !exists {
 				orderedFiles = append(orderedFiles, target)
@@ -181,6 +227,17 @@ func renderLedger(ledger *turnLedger, w int) string {
 
 		lines = append(lines, dim2("✎ "+strings.Join(fileStrs, ", ")))
 	}
+	for _, e := range editFail {
+		label := toolEntryLabel(e)
+		durStr := ""
+		if e.durationMs > 0 {
+			durStr = fmt.Sprintf(" (%s)", formatDuration(e.durationMs))
+		}
+		lines = append(lines, dim2(fmt.Sprintf("✗ %s%s", label, durStr)))
+		for _, el := range sanitizeErrorSnippet(e.errSnippet) {
+			lines = append(lines, dim2("  "+el))
+		}
+	}
 
 	// 3. Shell / check / other group
 	for _, e := range shellEntries {
@@ -188,10 +245,7 @@ func renderLedger(ledger *turnLedger, w int) string {
 		if !e.ok {
 			icon = "✗"
 		}
-		target := e.target
-		if target == "" {
-			target = e.name
-		}
+		target := toolEntryLabel(e)
 		durStr := ""
 		if e.durationMs > 0 {
 			durStr = fmt.Sprintf(" (%s)", formatDuration(e.durationMs))
@@ -199,12 +253,9 @@ func renderLedger(ledger *turnLedger, w int) string {
 		head := fmt.Sprintf("%s %s%s", icon, target, durStr)
 		lines = append(lines, dim2(head))
 
-		if !e.ok && e.errSnippet != "" {
-			errLines := strings.Split(e.errSnippet, "\n")
-			for _, el := range errLines {
-				if strings.TrimSpace(el) != "" {
-					lines = append(lines, dim2("  "+el))
-				}
+		if !e.ok {
+			for _, el := range sanitizeErrorSnippet(e.errSnippet) {
+				lines = append(lines, dim2("  "+el))
 			}
 		}
 	}
@@ -217,11 +268,144 @@ func renderLiveLedgerTail(trail []completedToolLine, w int) string {
 	if len(trail) == 0 {
 		return ""
 	}
-	// For mid-turn streaming live tail: render the same compact lines without error snippets
-	ledger := &turnLedger{entries: make([]completedToolLine, len(trail))}
-	for i, e := range trail {
-		ledger.entries[i] = e
-		ledger.entries[i].errSnippet = ""
+
+	var exploreEntries []completedToolLine
+	var editEntries []completedToolLine
+	var shellEntries []completedToolLine
+
+	for _, e := range trail {
+		switch e.class {
+		case "explore":
+			exploreEntries = append(exploreEntries, e)
+		case "edit":
+			editEntries = append(editEntries, e)
+		default:
+			shellEntries = append(shellEntries, e)
+		}
 	}
-	return renderLedger(ledger, w)
+
+	var lines []string
+
+	// 1. Live explore line (at most 1 line)
+	if len(exploreEntries) > 0 {
+		fileSeen := make(map[string]bool)
+		searchCount := 0
+		failed := 0
+		var totalDur int64
+		for _, e := range exploreEntries {
+			totalDur += e.durationMs
+			if !e.ok {
+				failed++
+			}
+			switch e.name {
+			case "search_files", "find_files", "searxng_search", "google_search":
+				searchCount++
+			default:
+				fileSeen[toolEntryLabel(e)] = true
+			}
+		}
+		var parts []string
+		if len(fileSeen) > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", len(fileSeen), plural(len(fileSeen), "file", "files")))
+		}
+		if searchCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", searchCount, plural(searchCount, "search", "searches")))
+		}
+		if len(parts) == 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", len(exploreEntries), plural(len(exploreEntries), "call", "calls")))
+		}
+		line := "· explored " + strings.Join(parts, ", ")
+		if totalDur > 0 {
+			line += fmt.Sprintf(" (%s)", formatDuration(totalDur))
+		}
+		if failed > 0 {
+			line += fmt.Sprintf(" — %d failed", failed)
+		}
+		lines = append(lines, dim2(line))
+	}
+
+	// 2. Live edit line (at most 1 line)
+	if len(editEntries) > 0 {
+		type fileDelta struct {
+			path    string
+			added   int
+			removed int
+		}
+		var orderedFiles []string
+		fileDeltas := make(map[string]*fileDelta)
+		failed := 0
+		for _, e := range editEntries {
+			if !e.ok {
+				failed++
+			}
+			target := toolEntryLabel(e)
+			fd, exists := fileDeltas[target]
+			if !exists {
+				orderedFiles = append(orderedFiles, target)
+				fd = &fileDelta{path: target}
+				fileDeltas[target] = fd
+			}
+			fd.added += e.addedLines
+			fd.removed += e.removedLines
+		}
+		var fileStrs []string
+		for i, path := range orderedFiles {
+			if i >= 3 {
+				more := len(orderedFiles) - 3
+				fileStrs = append(fileStrs, fmt.Sprintf("+%d more", more))
+				break
+			}
+			fd := fileDeltas[path]
+			var deltaStr string
+			if fd.added > 0 && fd.removed > 0 {
+				deltaStr = fmt.Sprintf(" (+%d -%d)", fd.added, fd.removed)
+			} else if fd.added > 0 {
+				deltaStr = fmt.Sprintf(" (+%d)", fd.added)
+			} else if fd.removed > 0 {
+				deltaStr = fmt.Sprintf(" (-%d)", fd.removed)
+			}
+			fileStrs = append(fileStrs, fd.path+deltaStr)
+		}
+		line := "✎ " + strings.Join(fileStrs, ", ")
+		if failed > 0 {
+			line += fmt.Sprintf(" — %d failed", failed)
+		}
+		lines = append(lines, dim2(line))
+	}
+
+	// 3. Live shell line (at most 1 line)
+	if len(shellEntries) > 0 {
+		failed := 0
+		var totalDur int64
+		for _, e := range shellEntries {
+			totalDur += e.durationMs
+			if !e.ok {
+				failed++
+			}
+		}
+		durStr := ""
+		if totalDur > 0 {
+			durStr = fmt.Sprintf(" (%s)", formatDuration(totalDur))
+		}
+		var line string
+		if failed == 0 {
+			if len(shellEntries) == 1 {
+				line = fmt.Sprintf("✓ %s%s", toolEntryLabel(shellEntries[0]), durStr)
+			} else {
+				line = fmt.Sprintf("✓ %d checks%s", len(shellEntries), durStr)
+			}
+		} else if failed == len(shellEntries) {
+			if len(shellEntries) == 1 {
+				line = fmt.Sprintf("✗ %s%s", toolEntryLabel(shellEntries[0]), durStr)
+			} else {
+				line = fmt.Sprintf("✗ %d checks failed%s", failed, durStr)
+			}
+		} else {
+			line = fmt.Sprintf("✓ %d ok, ✗ %d failed%s", len(shellEntries)-failed, failed, durStr)
+		}
+		lines = append(lines, dim2(line))
+	}
+
+	result := strings.Join(lines, "\n")
+	return wrapAnsi(result, w)
 }
