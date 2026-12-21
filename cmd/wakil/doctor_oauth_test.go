@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"os"
 	"path/filepath"
@@ -137,6 +138,23 @@ func TestDoctorHisnGitSign(t *testing.T) {
 	emptyGetenv := func(string) string { return "" }
 	liveGetenv := func(string) string { return sockPath }
 
+	// Hermetic HOME for the ~/ cases: a temp dir holding one public key, so
+	// no case ever stats the real ~/.ssh.
+	homeDir := t.TempDir()
+	sshDir := filepath.Join(homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_test.pub"), []byte("ssh-ed25519 AAAA test\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile .pub: %v", err)
+	}
+	homeGetenv := func(key string) string {
+		if key == "HOME" {
+			return homeDir
+		}
+		return ""
+	}
+
 	tests := []struct {
 		name         string
 		cfg          config.HisnConfig
@@ -190,6 +208,83 @@ func TestDoctorHisnGitSign(t *testing.T) {
 			want:         false,
 			wantContains: "[FAIL]",
 		},
+		{
+			name: "auto mode with ~/ missing .pub is dormant",
+			cfg: config.HisnConfig{
+				GitSign:        "auto",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "~/.ssh/id_missing",
+			},
+			getenv:       homeGetenv,
+			want:         true,
+			wantContains: "dormant",
+		},
+		{
+			name: "true mode with ~/ existing .pub succeeds",
+			cfg: config.HisnConfig{
+				GitSign:        "true",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "~/.ssh/id_test",
+			},
+			getenv:       homeGetenv,
+			want:         true,
+			wantContains: "[ ok ]",
+		},
+		{
+			name: "true mode with ~/ missing .pub fails",
+			cfg: config.HisnConfig{
+				GitSign:        "true",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "~/.ssh/id_missing",
+			},
+			getenv:       homeGetenv,
+			want:         false,
+			wantContains: "[FAIL]",
+		},
+		{
+			name: "auto mode with PRIVATE KEY marker is dormant",
+			cfg: config.HisnConfig{
+				GitSign:        "auto",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+			},
+			getenv:       emptyGetenv,
+			want:         true,
+			wantContains: "dormant",
+		},
+		{
+			name: "true mode with PRIVATE KEY marker fails",
+			cfg: config.HisnConfig{
+				GitSign:        "true",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+			},
+			getenv:       emptyGetenv,
+			want:         false,
+			wantContains: "[FAIL]",
+		},
+		{
+			name: "auto mode with SHA256 fingerprint and live socket succeeds",
+			cfg: config.HisnConfig{
+				GitSign:        "auto",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "SHA256:1a2b3c4d5e6f",
+			},
+			getenv:       emptyGetenv,
+			want:         true,
+			wantContains: "[ ok ]",
+		},
+		{
+			name: "true mode with key:: inline spec and live socket succeeds",
+			cfg: config.HisnConfig{
+				GitSign:        "true",
+				SSHAgentSocket: sockPath,
+				SSHKey:         "key::ssh-ed25519 AAAA test",
+			},
+			getenv:       emptyGetenv,
+			want:         true,
+			wantContains: "[ ok ]",
+		},
 	}
 
 	for _, tc := range tests {
@@ -203,6 +298,33 @@ func TestDoctorHisnGitSign(t *testing.T) {
 				t.Errorf("output = %q, want containing %q", buf.String(), tc.wantContains)
 			}
 		})
+	}
+}
+
+func TestRunDoctorExplicitDockerIgnoresHisnGitSign(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile docker stub: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+	for _, k := range []string{"WAKIL_SANDBOX_BACKEND", "WAKIL_EXEC_MODE", "ILM_EXEC_MODE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("SSH_AUTH_SOCK", "")
+
+	cfgFile := filepath.Join(t.TempDir(), "c.json")
+	cfgBody := []byte(`{"base_url":"http://x:1","sandbox":{"backend":"docker","hisn":{"git_sign":"true"}}}`)
+	if err := os.WriteFile(cfgFile, cfgBody, 0o600); err != nil {
+		t.Fatalf("WriteFile config: %v", err)
+	}
+
+	var buf bytes.Buffer
+	run := func(context.Context, string, ...string) (string, error) { return "id", nil }
+	if rc := runDoctor(&buf, []string{"--config", cfgFile}, run); rc != 0 {
+		t.Fatalf("explicit docker backend must ignore hisn git_sign, rc=%d:\n%s", rc, buf.String())
+	}
+	if strings.Contains(buf.String(), "hisn git signing") {
+		t.Errorf("explicit docker backend must not run the hisn git-sign check:\n%s", buf.String())
 	}
 }
 

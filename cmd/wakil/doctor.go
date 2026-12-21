@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -119,6 +120,33 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	return 0
 }
 
+// expandDoctorHome expands a leading "~/" (or a bare "~") in path using
+// getenv("HOME") when non-empty, falling back to os.UserHomeDir(). Paths
+// without a leading "~" are returned unchanged.
+func expandDoctorHome(path string, getenv func(string) string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path, nil
+	}
+	home := ""
+	if getenv != nil {
+		home = getenv("HOME")
+	}
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return path, err
+		}
+	}
+	if home == "" {
+		return path, nil
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, path[len("~/"):]), nil
+}
+
 // checkDoctorHisnGitSign reports the hisn SSH git-signing state. It only stats
 // the agent socket and, for a file-path ssh_key, its .pub sibling; it never
 // reads or lists ~/.ssh and never opens a private key file.
@@ -139,6 +167,41 @@ func checkDoctorHisnGitSign(w io.Writer, cfg config.HisnConfig, getenv func(stri
 	if sock == "" && getenv != nil {
 		sock = getenv("SSH_AUTH_SOCK")
 	}
+	if expanded, err := expandDoctorHome(sock, getenv); err == nil {
+		sock = expanded
+	}
+	if sshKey := strings.TrimSpace(cfg.SSHKey); sshKey != "" {
+		if strings.Contains(sshKey, "PRIVATE KEY") {
+			if mode == "true" {
+				fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but configured ssh_key contains a private key")
+				return false
+			}
+			fmt.Fprintln(w, "[info] hisn git signing: dormant (configured ssh_key contains a private key)")
+			return true
+		}
+		if !strings.HasPrefix(sshKey, "key::") &&
+			!strings.HasPrefix(sshKey, "SHA256:") &&
+			!strings.HasPrefix(sshKey, "ssh-") &&
+			!strings.HasPrefix(sshKey, "sk-ssh-") &&
+			!strings.HasPrefix(sshKey, "ecdsa-") {
+			keyPath, err := expandDoctorHome(sshKey, getenv)
+			if err != nil {
+				keyPath = sshKey
+			}
+			pubPath := filepath.Clean(keyPath)
+			if !strings.HasSuffix(pubPath, ".pub") {
+				pubPath += ".pub"
+			}
+			if _, err := os.Stat(pubPath); err != nil {
+				if mode == "true" {
+					fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but configured public key file is not found")
+					return false
+				}
+				fmt.Fprintln(w, "[info] hisn git signing: dormant (configured public key file not found)")
+				return true
+			}
+		}
+	}
 	sockLive := false
 	if sock != "" {
 		if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
@@ -152,20 +215,6 @@ func checkDoctorHisnGitSign(w io.Writer, cfg config.HisnConfig, getenv func(stri
 		}
 		fmt.Fprintln(w, "[info] hisn git signing: dormant (no active ssh-agent socket)")
 		return true
-	}
-	if cfg.SSHKey != "" &&
-		!strings.HasPrefix(cfg.SSHKey, "SHA256:") &&
-		!strings.HasPrefix(cfg.SSHKey, "ssh-") &&
-		!strings.HasPrefix(cfg.SSHKey, "ecdsa-") &&
-		!strings.HasPrefix(cfg.SSHKey, "sk-") {
-		pubPath := cfg.SSHKey
-		if !strings.HasSuffix(pubPath, ".pub") {
-			pubPath += ".pub"
-		}
-		if _, err := os.Stat(pubPath); err != nil && mode == "true" {
-			fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but configured public key file is not found")
-			return false
-		}
 	}
 	fmt.Fprintln(w, "[ ok ] ssh-agent socket detected (available for hisn git signing)")
 	return true
