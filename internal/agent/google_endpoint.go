@@ -63,7 +63,7 @@ func fetchGoogleModelList(ctx context.Context, httpc *http.Client, baseURL, auth
 			return nil, false
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
+		_ = resp.Body.Close() // read error and status handled below
 		if rerr != nil || resp.StatusCode != http.StatusOK {
 			return nil, false
 		}
