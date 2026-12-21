@@ -633,13 +633,13 @@ session, memory or history data is deleted or rewritten.
 `sandbox.backend` selects where tool calls run: two sandbox backends exist, plus
 `direct` (no sandbox, explicit opt-out). `docker`
 is the fallback when hisn is not usable, and the production sandbox otherwise. `hisn`
-([github.com/treeol/hisn](https://github.com/treeol/hisn) >= 0.6.7) is a
+([github.com/treeol/hisn](https://github.com/treeol/hisn) >= 0.7.2) is a
 rootless, daemonless alternative. Design, path model, lifecycle and known
 limits: [sandbox-backends.md](sandbox-backends.md).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `sandbox.backend` | *unset* → **hisn when usable, else docker** | `docker` \| `hisn` \| `direct`. Unset means: hisn if no backend is chosen anywhere (file, env, flag, `exec_mode`), `hisn check` passes and hisn >= 0.6.7 is in `PATH`; otherwise docker, with the reason in the startup banner. Setting it pins the choice. Flag `--sandbox`, env `WAKIL_SANDBOX_BACKEND`. Replaces the deprecated top-level `exec_mode` |
+| `sandbox.backend` | *unset* → **hisn when usable, else docker** | `docker` \| `hisn` \| `direct`. Unset means: hisn if no backend is chosen anywhere (file, env, flag, `exec_mode`), `hisn check` passes and hisn >= 0.7.2 is in `PATH`; otherwise docker, with the reason in the startup banner. Setting it pins the choice. Flag `--sandbox`, env `WAKIL_SANDBOX_BACKEND`. Replaces the deprecated top-level `exec_mode` |
 | `sandbox.hisn.binary` | `hisn` | hisn executable (name on `PATH` or absolute path) |
 | `sandbox.hisn.home_root` | `<state dir>/hisn-home/<workspace-hash>` | persistent host directory used as the sandbox `$HOME` *(absolute path)* |
 | `sandbox.hisn.home` | `persist` | `persist`: the home directory is kept across chats (`[home]`). `tmpfs`: a fresh tmpfs `$HOME` per session. Project override: `.wakil/sandbox.json` `"hisn": {"home": "tmpfs"}` |

@@ -51,7 +51,7 @@ func listGoogleModels(ctx context.Context, httpc *http.Client, baseURL, authHead
 			return nil, err
 		}
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
+		_ = resp.Body.Close() // read error and status handled below
 		if rerr != nil {
 			return nil, rerr
 		}

@@ -100,7 +100,7 @@ cited plan.
 - The harness must install the pinned golangci-lint user-local under `/home/valon/wakil/bin` (the item shipped in 0.8.17; re-confirm the pin version matches everywhere). `docs/plans/0.8.17.md:89`.
 - Last-measurement review is an open point (A.10). `docs/plans/0.8.17.md:301`.
 - A.10 open points (the section's list; per-item state is in the plan). `docs/plans/0.8.17.md:317`.
-- `/mashura level` as a literal subcommand (e.g. `/mashura level <level>`) is not implemented and not requested by any spec; the shipped semantics are `/mashura <level>` (if the operator wants the alias, it is one `case "level":` in `mashura_command.go`). `docs/plans/0.8.17.md:418`, `:493-496`.
+- `/mashura level <off|low|medium|high>` alias: **RESOLVED** — added `case "level":` delegating to `setMashuraLevel` in `internal/agent/mashura_command.go` with unit tests in `internal/agent/mashura_command_test.go`. `docs/plans/0.8.17.md:418`, `:493-496`.
 - The burned v3 bench key remains in git history at `b8295798` (deleted from HEAD at 0.8.17, seed rotated, so it no longer scores); history is not rewritten. If the threat model includes repo-clone readers, that is an operator call. `docs/plans/0.8.17.md:497`.
 - The v2.15.0 docker build has still not run (`[inferred — confirm]` in §A.11); the release's sandbox-image job is the first build of that digest. `docs/plans/0.8.17.md:499`.
 - Rotated-total reading feature (the runner-side `180d467` commit): staying OUT of 0.8.17 on the operator's call, and the 0.8.17 plan carries it as a future-block candidate with no decision. `docs/plans/0.8.17.md:463-464`, `:748`.

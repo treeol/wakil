@@ -237,7 +237,6 @@ func TestMashuraLevelsBehaviourMatrix(t *testing.T) {
 			// the count is >0 even at off; the behavioural gate is the
 			// mashuraAvailable/tool-offering predicate (column 7), not the
 			// raw member count.
-			_ = availableMembers
 			if got := config.LevelReasoning("review", c.level).Effort; got != c.reviewEff {
 				t.Errorf("review reasoning = %q, want %q", got, c.reviewEff)
 			}
@@ -277,13 +276,6 @@ func TestMashuraLevelsBehaviourMatrix(t *testing.T) {
 			}
 		})
 	}
-}
-
-// availableMembers returns the effective member count (fallback counts when
-// the block is present).
-func availableMembers(a *App) int {
-	_, members, _ := a.effectiveMashura("review")
-	return len(members)
 }
 
 // struggleFrames builds the scripted model frames for one struggle sequence:

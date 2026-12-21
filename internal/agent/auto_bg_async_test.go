@@ -33,16 +33,16 @@ func startAutoBGShell(t *testing.T, app *App, command string) string {
 		t.Fatalf("expected auto-background, got: %s", res.text)
 	}
 	// Wait for the auto-bg to register the entry.
-	time.Sleep(500 * time.Millisecond)
-	app.bgMu.RLock()
 	var bgID string
-	for id := range app.bgProcs {
-		bgID = id
-	}
-	app.bgMu.RUnlock()
-	if bgID == "" {
-		t.Fatal("no bg entry found after auto-background")
-	}
+	requireEventually(t, 3*time.Second, "bgProcs registration after auto-background", func() bool {
+		app.bgMu.RLock()
+		defer app.bgMu.RUnlock()
+		for id := range app.bgProcs {
+			bgID = id
+			return true
+		}
+		return false
+	})
 	return bgID
 }
 

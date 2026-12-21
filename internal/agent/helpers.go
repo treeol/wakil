@@ -4,18 +4,15 @@ import (
 	"crypto/rand"
 	"fmt"
 	"strings"
+
+	"github.com/treeol/wakil/internal/core/format"
 )
 
-// strPtr returns a pointer to s. Used when a *string field must hold a non-nil value.
+// StrPtr returns a pointer to s. Used when a *string field must hold a non-nil value.
 func StrPtr(s string) *string { return &s }
 
-// derefStr returns the string pointed to by p, or "" if p is nil.
-func DerefStr(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
-}
+// DerefStr returns the string pointed to by p, or "" if p is nil.
+func DerefStr(p *string) string { return format.DerefStr(p) }
 
 // --- UUID v4 ---
 
@@ -42,13 +39,7 @@ func ShortID(s string) string {
 
 // --- text utils ---
 
-func Indent(s string) string {
-	var out []string
-	for _, l := range strings.Split(s, "\n") {
-		out = append(out, "  "+l)
-	}
-	return strings.Join(out, "\n")
-}
+func Indent(s string) string { return format.Indent(s) }
 
 // --- ANSI helpers (used by app.go status lines written to progWriter) ---
 // These emit raw ANSI; they're fine for text that goes into the viewport

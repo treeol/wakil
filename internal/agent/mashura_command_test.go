@@ -766,3 +766,60 @@ func TestMashuraLevelWithoutBlock(t *testing.T) {
 		t.Errorf("status should mention 'no mashura block': %q", status)
 	}
 }
+
+// TestMashuraLevelAlias covers the /mashura level <level> alias: each valid
+// level sets MashuraLevelOverride identically to /mashura <level>, while a
+// missing, invalid, or extra argument leaves the override unchanged.
+func TestMashuraLevelAlias(t *testing.T) {
+	const usage = "usage: /mashura level <off|low|medium|high>"
+	tests := []struct {
+		name         string
+		fields       []string
+		initial      string
+		wantOverride string
+		directLevel  string
+		wantNote     []string
+	}{
+		{name: "alias off", fields: []string{"/mashura", "level", "off"}, initial: "high", wantOverride: config.MashuraLevelOff, directLevel: config.MashuraLevelOff},
+		{name: "alias low", fields: []string{"/mashura", "level", "low"}, initial: "high", wantOverride: config.MashuraLevelLow, directLevel: config.MashuraLevelLow},
+		{name: "alias medium", fields: []string{"/mashura", "level", "medium"}, initial: "high", wantOverride: config.MashuraLevelMedium, directLevel: config.MashuraLevelMedium},
+		{name: "alias high", fields: []string{"/mashura", "level", "high"}, initial: "off", wantOverride: config.MashuraLevelHigh, directLevel: config.MashuraLevelHigh},
+		{name: "missing arg", fields: []string{"/mashura", "level"}, initial: "medium", wantOverride: "medium", wantNote: []string{usage}},
+		{name: "invalid arg", fields: []string{"/mashura", "level", "bogus"}, initial: "medium", wantOverride: "medium", wantNote: []string{"bogus", "off", "low", "medium", "high"}},
+		{name: "extra arg", fields: []string{"/mashura", "level", "high", "extra"}, initial: "medium", wantOverride: "medium", wantNote: []string{usage}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			app := mashuraCmdApp(t)
+			app.MashuraLevelOverride = tc.initial
+			handled, quit, cmd := handleMashuraCommand(tc.fields, app)
+			if !handled || quit {
+				t.Fatalf("handled=%v quit=%v, want true/false", handled, quit)
+			}
+			note := cmdNote(t, cmd)
+			if app.MashuraLevelOverride != tc.wantOverride {
+				t.Fatalf("fields=%v: MashuraLevelOverride=%q, want %q (initial %q)", tc.fields, app.MashuraLevelOverride, tc.wantOverride, tc.initial)
+			}
+			for _, want := range tc.wantNote {
+				if !strings.Contains(note, want) {
+					t.Errorf("fields=%v: note %q missing %q", tc.fields, note, want)
+				}
+			}
+			if tc.directLevel != "" {
+				direct := mashuraCmdApp(t)
+				direct.MashuraLevelOverride = tc.initial
+				dHandled, dQuit, dCmd := handleMashuraCommand([]string{"/mashura", tc.directLevel}, direct)
+				if !dHandled || dQuit {
+					t.Fatalf("direct: handled=%v quit=%v, want true/false", dHandled, dQuit)
+				}
+				directNote := cmdNote(t, dCmd)
+				if direct.MashuraLevelOverride != app.MashuraLevelOverride {
+					t.Errorf("alias override %q != direct override %q", app.MashuraLevelOverride, direct.MashuraLevelOverride)
+				}
+				if directNote != note {
+					t.Errorf("alias note %q != direct note %q", note, directNote)
+				}
+			}
+		})
+	}
+}

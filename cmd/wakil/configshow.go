@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -190,12 +191,50 @@ func buildShowRows(argv []string, getenv func(string) string) ([]showRow, error)
 	add("sandbox.backend", backend, bsrc)
 	if cfg.Sandbox.Hisn.GitSign != "" {
 		add("sandbox.hisn.git_sign", cfg.Sandbox.Hisn.GitSign, "file")
+	} else {
+		add("sandbox.hisn.git_sign", "auto", "default")
 	}
 	if cfg.Sandbox.Hisn.SSHKey != "" {
 		add("sandbox.hisn.ssh_key", cfg.Sandbox.Hisn.SSHKey, "file")
 	}
 	if cfg.Sandbox.Hisn.SSHAgentSocket != "" {
 		add("sandbox.hisn.ssh_agent_socket", cfg.Sandbox.Hisn.SSHAgentSocket, "file")
+	}
+
+	// Google grounding roles, deterministic order.
+	for _, gr := range []struct {
+		name string
+		role *config.GoogleToolRoleConfig
+	}{
+		{"search", cfg.Roles.Search},
+		{"maps", cfg.Roles.Maps},
+		{"url_context", cfg.Roles.URLContext},
+	} {
+		if gr.role != nil && gr.role.Model != "" {
+			add("roles."+gr.name, gr.role.Model, "file")
+		}
+	}
+	if len(cfg.MashuraRoles) > 0 {
+		roleNames := make([]string, 0, len(cfg.MashuraRoles))
+		for k := range cfg.MashuraRoles {
+			roleNames = append(roleNames, k)
+		}
+		sort.Strings(roleNames)
+		for _, name := range roleNames {
+			rc := cfg.MashuraRoles[name]
+			summary := "default"
+			if rc.Reasoning != nil && !rc.Reasoning.IsZero() {
+				switch {
+				case rc.Reasoning.Effort != "" && rc.Reasoning.MaxTokens > 0:
+					summary = fmt.Sprintf("reasoning=%s/%d", rc.Reasoning.Effort, rc.Reasoning.MaxTokens)
+				case rc.Reasoning.Effort != "":
+					summary = "reasoning=" + rc.Reasoning.Effort
+				default:
+					summary = fmt.Sprintf("reasoning=%d", rc.Reasoning.MaxTokens)
+				}
+			}
+			add("mashura_roles."+name, summary, "file")
+		}
 	}
 
 	return rows, nil

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -48,18 +49,6 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	hisnUsable := hwhy == ""
 	if hisnUsable {
 		fmt.Fprintf(w, "[ ok ] hisn %s: `hisn check` passes — the default sandbox backend (set sandbox.backend: docker to opt out)\n", hv)
-		sock := os.Getenv("SSH_AUTH_SOCK")
-		sockLive := false
-		if sock != "" {
-			if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
-				sockLive = true
-			}
-		}
-		if sockLive {
-			fmt.Fprintln(w, "[ ok ] ssh-agent socket detected (available for hisn git signing)")
-		} else {
-			fmt.Fprintln(w, "[info] hisn git signing: dormant (no active ssh-agent socket)")
-		}
 	} else {
 		fmt.Fprintf(w, "[info] hisn is not the default sandbox backend: %s\n", hwhy)
 	}
@@ -103,6 +92,14 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 		hasCfg = true
 	}
 
+	gitSignOK := true
+	if hisnWillRun || (hisnUsable && activeCfg.Sandbox.Backend == config.SandboxBackendHisn) {
+		gitSignOK = checkDoctorHisnGitSign(w, activeCfg.Sandbox.Hisn, os.Getenv)
+	}
+	if hasCfg {
+		checkDoctorGoogleRoles(w, activeCfg)
+	}
+
 	// Non-destructive OAuth check when the active endpoint selects auth_mode: "oauth".
 	oauthOK := true
 	if hasCfg && activeCfg.Endpoint.AuthMode == config.AuthModeOAuth {
@@ -112,15 +109,134 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	// 3. Sandbox image present locally (never pulls; prints the command).
 	if runtime != "" {
 		if _, err := run(ctx, runtime, "image", "inspect", image); err != nil {
-			fmt.Fprintf(w, "[warn] sandbox image not present locally: %s\n       pull it with: %s pull %s\n", image, runtime, image)
+			fmt.Fprintf(w, "[warn] sandbox image not present locally: %s\n  pull it with: %s pull %s\n", image, runtime, image)
 		} else {
 			fmt.Fprintf(w, "[ ok ] sandbox image present: %s\n", image)
 		}
 	}
-	if (runtime == "" && !hisnWillRun) || !oauthOK {
+	if (runtime == "" && !hisnWillRun) || !oauthOK || !gitSignOK {
 		return 1
 	}
 	return 0
+}
+
+// expandDoctorHome expands a leading "~/" (or a bare "~") in path using
+// getenv("HOME") when non-empty, falling back to os.UserHomeDir(). Paths
+// without a leading "~" are returned unchanged.
+func expandDoctorHome(path string, getenv func(string) string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path, nil
+	}
+	home := ""
+	if getenv != nil {
+		home = getenv("HOME")
+	}
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return path, err
+		}
+	}
+	if home == "" {
+		return path, nil
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, path[len("~/"):]), nil
+}
+
+// checkDoctorHisnGitSign reports the hisn SSH git-signing state. It only stats
+// the agent socket and, for a file-path ssh_key, its .pub sibling; it never
+// reads or lists ~/.ssh and never opens a private key file.
+func checkDoctorHisnGitSign(w io.Writer, cfg config.HisnConfig, getenv func(string) string) bool {
+	mode := cfg.GitSign
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode == "false" {
+		fmt.Fprintln(w, "[info] hisn git signing: disabled (sandbox.hisn.git_sign=false)")
+		return true
+	}
+	if mode != "auto" && mode != "true" {
+		fmt.Fprintf(w, "[FAIL] hisn git signing: invalid sandbox.hisn.git_sign=%q (want auto|true|false)\n", mode)
+		return false
+	}
+	sock := cfg.SSHAgentSocket
+	if sock == "" && getenv != nil {
+		sock = getenv("SSH_AUTH_SOCK")
+	}
+	if expanded, err := expandDoctorHome(sock, getenv); err == nil {
+		sock = expanded
+	}
+	if sshKey := strings.TrimSpace(cfg.SSHKey); sshKey != "" {
+		if strings.Contains(sshKey, "PRIVATE KEY") {
+			if mode == "true" {
+				fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but configured ssh_key contains a private key")
+				return false
+			}
+			fmt.Fprintln(w, "[info] hisn git signing: dormant (configured ssh_key contains a private key)")
+			return true
+		}
+		if !strings.HasPrefix(sshKey, "key::") &&
+			!strings.HasPrefix(sshKey, "SHA256:") &&
+			!strings.HasPrefix(sshKey, "ssh-") &&
+			!strings.HasPrefix(sshKey, "sk-ssh-") &&
+			!strings.HasPrefix(sshKey, "ecdsa-") {
+			keyPath, err := expandDoctorHome(sshKey, getenv)
+			if err != nil {
+				keyPath = sshKey
+			}
+			pubPath := filepath.Clean(keyPath)
+			if !strings.HasSuffix(pubPath, ".pub") {
+				pubPath += ".pub"
+			}
+			if _, err := os.Stat(pubPath); err != nil {
+				if mode == "true" {
+					fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but configured public key file is not found")
+					return false
+				}
+				fmt.Fprintln(w, "[info] hisn git signing: dormant (configured public key file not found)")
+				return true
+			}
+		}
+	}
+	sockLive := false
+	if sock != "" {
+		if fi, err := os.Stat(sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			sockLive = true
+		}
+	}
+	if !sockLive {
+		if mode == "true" {
+			fmt.Fprintln(w, "[FAIL] hisn git signing required (git_sign=true), but ssh-agent socket is unavailable")
+			return false
+		}
+		fmt.Fprintln(w, "[info] hisn git signing: dormant (no active ssh-agent socket)")
+		return true
+	}
+	fmt.Fprintln(w, "[ ok ] ssh-agent socket detected (available for hisn git signing)")
+	return true
+}
+
+// checkDoctorGoogleRoles reports configured Google grounding roles in
+// deterministic order. It is silent when no role is configured and makes no
+// network calls.
+func checkDoctorGoogleRoles(w io.Writer, cfg config.Config) {
+	roles := []struct {
+		name string
+		role *config.GoogleToolRoleConfig
+	}{
+		{"search", cfg.Roles.Search},
+		{"maps", cfg.Roles.Maps},
+		{"url_context", cfg.Roles.URLContext},
+	}
+	for _, entry := range roles {
+		if entry.role != nil && entry.role.Model != "" {
+			fmt.Fprintf(w, "[info] google grounding role %s: %s\n", entry.name, entry.role.Model)
+		}
+	}
 }
 
 // checkDoctorOAuth inspects the OAuth store without mutating state.
