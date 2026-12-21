@@ -68,7 +68,7 @@ cd your-project && wakil
 Wakil supports two optional model roles that run on cheaper or specialized models:
 
 - **Reader.** Condenses large tool results before they reach the main model, with `read_raw` for exact line-window readback and `read_with_reader` for on-demand questions over files or commands. Set `roles.reader.model` in config or `/model reader <model>` in the TUI. Runs on the active endpoint or a named endpoint of its own.
-- **Writer.** Delegates larger file edits and new files to a writer model (while main stays orchestrator and can still make small direct edits up to `direct_edit_max_lines`, default 20); on supported hisn workspaces it can also run isolated parallel background jobs (`background: true`). Set `roles.writer.model` in config or `/model writer <model>` in the TUI.
+- **Writer.** Delegates larger file edits and new files to a writer model (while main stays orchestrator and can still make localized direct edits guided by `direct_edit_max_lines`, default 20, or `0` to strictly disallow); on supported hisn workspaces it can also run isolated parallel background jobs (`background: true`). Set `roles.writer.model` in config or `/model writer <model>` in the TUI.
 
 Both are off by default — with them unset, Wakil is byte-identical to having no roles configured. Example config:
 

@@ -57,8 +57,9 @@ produce and whether a reasoning/thinking budget is sent with it:
   value (and the proxy's own fallback when the endpoint leaves it unset).
 - `roles.writer.reasoning` — the reasoning/thinking spec, same shape as
   `mashura_roles.<name>.reasoning` (e.g. `"reasoning": {"effort": "medium",
-  "max_tokens": 4096}`). Unset (nil) = provider default: no reasoning
-  field is sent, which is today's behaviour.
+  "max_tokens": 4096}`). Unset (nil) inherits parent session reasoning
+  (/thinking), defaulting to medium when parent is unset; explicit `"none"` or
+  `"off"` disables reasoning.
 
 A role budget above the model context can 400 (some servers reject a
 request whose `max_tokens` exceeds the context window) — lower it.

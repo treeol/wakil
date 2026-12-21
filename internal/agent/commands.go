@@ -230,38 +230,9 @@ func ShellCmdFromDetail(detail string) string {
 // response message. All messages are returned as Cmds — never via EventSink —
 // because this function is called from within Update, and calling Send from
 // inside the event loop risks a deadlock.
-// splitRoleEndpointModel splits "<endpoint>:<model>" only when the prefix
-// before the first colon is a configured endpoint name; otherwise the whole
-// string is the model (model ids may contain colons, e.g. qwen2.5-coder:32b).
+// splitRoleEndpointModel delegates to config.SplitEndpointModel.
 func splitRoleEndpointModel(cfg config.Config, s string) (string, string) {
-	i := strings.Index(s, ":")
-	if i <= 0 {
-		return "", s
-	}
-	prefix, rest := s[:i], s[i+1:]
-	if _, ok := cfg.Endpoints[prefix]; ok {
-		return prefix, rest
-	}
-	if ep := resolveProviderAliasEndpoint(cfg, prefix); ep != "" {
-		return ep, rest
-	}
-	return "", s
-}
-
-func resolveProviderAliasEndpoint(cfg config.Config, alias string) string {
-	names := make([]string, 0, len(cfg.Endpoints))
-	for n := range cfg.Endpoints {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	a := strings.ToLower(alias)
-	for _, n := range names {
-		ep := cfg.Endpoints[n]
-		if (a == "openrouter" && config.IsOpenRouterHost(ep.BaseURL)) || ((a == "google" || a == "gemini") && ep.Kind == config.EndpointKindGoogle) {
-			return n
-		}
-	}
-	return ""
+	return config.SplitEndpointModel(cfg, s)
 }
 
 // rolePriceNote returns " (unpriced)" when the role's endpoint is a local

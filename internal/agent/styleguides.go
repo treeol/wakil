@@ -433,9 +433,11 @@ func (a *App) rolesActiveHint() string {
 		if ep := a.EffectiveWriterEndpoint(); ep != "" {
 			disp = ep + ":" + disp
 		}
-		hintText := writerActiveHint
+		var hintText string
 		if limit := a.Cfg.EffectiveWriterDirectEditMaxLines(); limit > 0 {
-			hintText += fmt.Sprintf(" Small direct edits of up to %d changed lines per edit_file call are allowed; larger edits and new files go through write.", limit)
+			hintText = fmt.Sprintf("Writer role is active: you are the orchestrator. Use edit_file directly for localized single-file edits (~%d lines); delegate larger, multi-hunk, or multi-file changes to write(spec, files, checks). %s", limit, writerBackgroundHintSuffix)
+		} else {
+			hintText = writerActiveHint
 		}
 		fmt.Fprintf(&b, "\n- writer (%s): %s", disp, hintText)
 	}

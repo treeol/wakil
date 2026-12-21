@@ -90,9 +90,9 @@ section (the canonical rule). Inline reads are for single files and follow-ups o
    result arrives later (see the Async execution section), so do not treat the
    placeholder as having completed the delegated work.
 4. Independent read-only calls (reading unrelated files, searching different
-   terms, fetching separate URLs) may run in parallel. Treat a parallel batch
-   as a single observation step — reassess after the batch. Never launch
-   parallel calls whose value depends on each other's results.
+   terms, fetching separate URLs) should run in parallel in one turn when targets
+   are known — do not split them across turns. Reassess after the batch. Never
+   launch parallel calls whose value depends on each other's results.
 5. Parallel calls must be read-only and side-effect-free. Never run two
    mutations, writes, or external-state-changing calls in the same batch.
    Dispatch is not a read-only exemption: these rules apply to the children's
