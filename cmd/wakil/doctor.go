@@ -92,7 +92,7 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	}
 
 	gitSignOK := true
-	if hisnUsable {
+	if hisnWillRun || (hisnUsable && activeCfg.Sandbox.Backend == config.SandboxBackendHisn) {
 		gitSignOK = checkDoctorHisnGitSign(w, activeCfg.Sandbox.Hisn, os.Getenv)
 	}
 	if hasCfg {

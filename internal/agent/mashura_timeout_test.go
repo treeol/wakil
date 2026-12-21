@@ -174,29 +174,32 @@ func TestMashuraZeroSlidingWatchdogRespectsTotalCap(t *testing.T) {
 	}
 	op.mu.Lock()
 	op.uiJob = true
-	op.watchdogIdle = 500 * time.Millisecond
+	// Keep the idle bound much longer than the total cap so ordinary idle
+	// expiry cannot satisfy the test even if total-cap enforcement breaks.
+	op.watchdogIdle = 2 * time.Second
 	op.watchdogTotalDeadline = time.Now().Add(600 * time.Millisecond)
 	op.mu.Unlock()
 
-	// Touch every 100ms for 600ms (6 iterations) — the idle deadline alone
-	// (500ms + 50ms grace) would never fire while touching, but the total
-	// cap must terminalize the op at ~600ms.
-	for i := 0; i < 6; i++ {
+	// Keep touching every 100ms past the 600ms total cap until the op
+	// terminalizes; the total cap must fire while touches are still arriving.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
 		a.touchMashuraWatchdog(op)
-		time.Sleep(100 * time.Millisecond)
+		if terminal, _, _ := op.terminalSnapshot(); terminal {
+			break
+		}
+		<-ticker.C
+	}
+	if terminal, _, _ := op.terminalSnapshot(); !terminal {
+		t.Fatal("total cap did not terminalize op while touches continued past 600ms")
 	}
 
-	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if ok, err := a.WaitForAsyncCompletion(ctx); err != nil || !ok {
-		t.Fatalf("WaitForAsyncCompletion = %v, err=%v — total cap did not fire", ok, err)
-	}
-	elapsed := time.Since(start)
-	// The total cap was 600ms from arming; after the 600ms touch loop the
-	// watchdog should have fired at (or just past) ~600ms.
-	if elapsed > 1*time.Second {
-		t.Fatalf("total cap fired %v after the touch loop, want prompt", elapsed)
+		t.Fatalf("WaitForAsyncCompletion = %v, err=%v — total cap did not publish completion", ok, err)
 	}
 }
 
