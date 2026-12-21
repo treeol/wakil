@@ -43,10 +43,10 @@ cat > "$tmp/bin/deadcode-finding" <<'EOF'
 echo "internal/agent/mashura_levels_test.go:284:6: unreachable func: someNewHelper"
 exit 0
 EOF
-# Allow-listed finding only (availableMembers is in deadcode_allow.txt).
+# Allow-listed finding only (ParseContextLimitJSONForTest is in deadcode_allow.txt).
 cat > "$tmp/bin/deadcode-allowed" <<'EOF'
 #!/bin/sh
-echo "internal/agent/mashura_levels_test.go:284:6: unreachable func: availableMembers"
+echo "internal/tui/ctxlimit.go:375:6: unreachable func: ParseContextLimitJSONForTest"
 exit 0
 EOF
 # Clean report.
