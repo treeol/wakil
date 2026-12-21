@@ -115,6 +115,15 @@ type ToolCallCompleted struct {
 	// the live in-process emitter carries it) — replay/rebuild paths derive
 	// their own view from the transcript instead.
 	ToolLine string
+
+	// Target is the primary target path or command.
+	Target string
+	// AddedLines is the count of added lines for edit tools.
+	AddedLines int
+	// RemovedLines is the count of removed lines for edit tools.
+	RemovedLines int
+	// ErrorSnippet is a bounded failure snippet (<= 6 lines) for error/declined calls.
+	ErrorSnippet string
 }
 
 func (p ToolCallCompleted) Validate() error {
@@ -131,6 +140,12 @@ func (p ToolCallCompleted) Validate() error {
 	}
 	if p.DurationMs < 0 {
 		return fmt.Errorf("ToolCallCompleted: negative duration_ms")
+	}
+	if p.AddedLines < 0 {
+		return fmt.Errorf("ToolCallCompleted: negative added_lines")
+	}
+	if p.RemovedLines < 0 {
+		return fmt.Errorf("ToolCallCompleted: negative removed_lines")
 	}
 	return nil
 }

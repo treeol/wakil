@@ -628,7 +628,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		// goroutine: progress line, breaker check, cap/stub, trace, budget, Conv
 		// append.
 		// hint for the first result of this message when prev was missing
-		finalizeToolResult := func(tc proxy.ToolCall, result toolResult) {
+		finalizeToolResult := func(tc proxy.ToolCall, result toolResult, durMs int64) {
 			turnToolCount++
 			if strings.HasPrefix(result.text, "ERROR:") {
 				turnErrorCount++
@@ -655,12 +655,18 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			// Truncate the result at emission — the full result goes into the
 			// transcript for the model; the event only needs enough text for
 			// the indicator-clear match, not the full payload.
+			addedLines, removedLines := toolLineDeltas(tc, result)
 			a.sendEvent(ToolResultMsg{
-				ToolCallID: tc.ID,
-				Name:       tc.Function.Name,
-				Result:     Truncate(result.text, 2000),
-				ToolLine:   toolLine(tc, result),
-				Status:     toolResultStatus(result),
+				ToolCallID:   tc.ID,
+				Name:         tc.Function.Name,
+				Result:       Truncate(result.text, 2000),
+				ToolLine:     toolLine(tc, result),
+				Status:       toolResultStatus(result),
+				DurationMs:   durMs,
+				Target:       toolPrimaryArg(tc),
+				AddedLines:   addedLines,
+				RemovedLines: removedLines,
+				ErrorSnippet: toolErrorSnippet(result),
 			})
 
 			// Count declined calls for the --result-json summary. A decline
@@ -775,25 +781,35 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			}
 			if tj-ti >= 2 {
 				block := msg.ToolCalls[ti:tj]
+				startBlock := time.Now()
 				// Phase 1: runParallelSubagentBlock routes pure-discovery
 				// blocks through the async funnel and runs mixed/non-discovery blocks
 				// synchronously. Returns one result per call in block order.
 				blockResults := a.runParallelSubagentBlock(ctx, block)
+				durBlock := time.Since(startBlock).Milliseconds()
+				if durBlock < 0 {
+					durBlock = 0
+				}
 				for bi, btc := range block {
 					br := stringToToolResult(blockResults[bi])
 					a.captureToolTrace(btc, br)
 					a.recordRecentTrace(btc, br)
-					finalizeToolResult(btc, br)
+					finalizeToolResult(btc, br, durBlock)
 				}
 				ti = tj
 				continue
 			}
+			startSingle := time.Now()
 			result := a.handleToolCall(ctx, tc)
+			durSingle := time.Since(startSingle).Milliseconds()
+			if durSingle < 0 {
+				durSingle = 0
+			}
 			if result.text == waitForCompletionToken {
 				wantsSuspend = true
 			}
 			endTurn = endTurn || result.endTurn
-			finalizeToolResult(tc, result)
+			finalizeToolResult(tc, result, durSingle)
 			ti++
 			if endTurn {
 				if ti < len(msg.ToolCalls) {

@@ -323,7 +323,18 @@ func TestProjectToolEventsOnTurnEmitter(t *testing.T) {
 	}
 
 	done := &fakeSessionEmitter{}
-	projectAgentEvent(done, "trn_1", agent.ToolResultMsg{ToolCallID: "call_9", Name: "run_shell", Result: "file1\nfile2", ToolLine: "· run_shell ls -la → 2 lines · 12B", Status: "ok"})
+	projectAgentEvent(done, "trn_1", agent.ToolResultMsg{
+		ToolCallID:   "call_9",
+		Name:         "run_shell",
+		Result:       "file1\nfile2",
+		ToolLine:     "· run_shell ls -la → 2 lines · 12B",
+		Status:       "ok",
+		DurationMs:   120,
+		Target:       "ls -la",
+		AddedLines:   10,
+		RemovedLines: 2,
+		ErrorSnippet: "err",
+	})
 	emitted = done.emitList()
 	if len(emitted) != 1 || emitted[0].kind != event.KindToolCallCompleted {
 		t.Fatalf("want 1 tool_call_completed, got %v", emitted)
@@ -334,6 +345,9 @@ func TestProjectToolEventsOnTurnEmitter(t *testing.T) {
 	}
 	if completed.ToolLine != "· run_shell ls -la → 2 lines · 12B" {
 		t.Errorf("ToolLine not projected; got %q", completed.ToolLine)
+	}
+	if completed.DurationMs != 120 || completed.Target != "ls -la" || completed.AddedLines != 10 || completed.RemovedLines != 2 || completed.ErrorSnippet != "err" {
+		t.Errorf("extended fields not projected; got %+v", completed)
 	}
 
 	// Empty Status (legacy caller) normalizes to "ok" so the payload still
