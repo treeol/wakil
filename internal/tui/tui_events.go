@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core/event"
 	"github.com/treeol/wakil/internal/core/sessionclient"
 
@@ -629,8 +630,13 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// (which commits the tool summary), but a standalone session error
 		// still ends the turn — flush and commit the trail so its line
 		// cannot outlive the turn state clear below.
-		m.flushStreaming()
-		m.commitToolTrailSummary()
+		if m.outputMode == config.OutputModeSimple {
+			m.commitToolTrailSummary()
+			m.flushStreaming()
+		} else {
+			m.flushStreaming()
+			m.commitToolTrailSummary()
+		}
 		m.addItem(iSys, styleErr("error: "+p.Err))
 		before := m.effectiveStatusRows()
 		m = m.clearWiringTurnState()
@@ -766,11 +772,16 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 // deferred-grant and queue-flush gates key off Outcome/WorkflowWillContinue.
 func (m tuiModel) finishWiringTurn(p event.TurnCompleted, cmds []tea.Cmd) (tuiModel, []tea.Cmd) {
 	before := m.effectiveStatusRows()
-	m.flushStreaming()
-	// Commit the turn's tool activity as ONE collapsed summary line (the
-	// live in-place trail line disappears with the tail; this is what
-	// remains in the committed viewport).
-	m.commitToolTrailSummary()
+	if m.outputMode == config.OutputModeSimple {
+		// In simple mode, place the compact phase ledger above the assistant's
+		// final markdown response (User Prompt -> Phase Ledger -> Assistant Text).
+		m.commitToolTrailSummary()
+		m.flushStreaming()
+	} else {
+		// In debug mode, preserve existing item order (streaming text committed first).
+		m.flushStreaming()
+		m.commitToolTrailSummary()
+	}
 	// Edge case: turn ended during/after reasoning but before any content.
 	if m.reasoning.Len() > 0 {
 		toks := m.reasoning.Len() / 4
