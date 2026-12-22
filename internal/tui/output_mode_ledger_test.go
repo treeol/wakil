@@ -652,3 +652,153 @@ func TestExploratoryMissFolding_DebugModePreserved(t *testing.T) {
 		t.Errorf("debug mode view missing debug tool call line, got:\n%s", view)
 	}
 }
+
+func TestLedgerPlacement_AboveAssistantResponse(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run task")
+
+	// 1. Tool call
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 50,
+	}, f.sid))
+
+	// 2. Stream assistant response
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{
+		Text: "Here is the summary of changes.",
+	}, f.sid))
+
+	// 3. Complete turn
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Phase ledger must appear BEFORE the assistant's final response text
+	ledgerIdx := strings.Index(view, "· explored 1 file")
+	asstIdx := strings.Index(view, "Here is the summary of changes.")
+
+	if ledgerIdx < 0 {
+		t.Fatalf("view missing phase ledger line, got:\n%s", view)
+	}
+	if asstIdx < 0 {
+		t.Fatalf("view missing assistant response, got:\n%s", view)
+	}
+	if ledgerIdx > asstIdx {
+		t.Errorf("ledger (%d) must appear before assistant response (%d), view was:\n%s", ledgerIdx, asstIdx, view)
+	}
+}
+
+func TestShellGroup_FoldingAndSupersededRetry(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run tests")
+
+	// Earlier failed shell command
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "run_shell",
+		Status:       "error",
+		Target:       "go test ./...",
+		DurationMs:   1200,
+		ErrorSnippet: "FAIL: TestFoo",
+	}, f.sid))
+
+	// Intermediate edit
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "edit_file",
+		Status:     "ok",
+		Target:     "foo.go",
+		DurationMs: 30,
+	}, f.sid))
+
+	// Subsequent successful shell command (re-run passed!)
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t3",
+		Name:       "run_shell",
+		Status:     "ok",
+		Target:     "go test ./...",
+		DurationMs: 1100,
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Succeeded shell group should note recovered retry and not emit stale ✗ block
+	if !strings.Contains(view, "✓ go test ./... (1 retry recovered, 2.3s)") {
+		t.Errorf("view missing expected recovered shell summary, got:\n%s", view)
+	}
+	if strings.Contains(view, "✗ go test ./...") || strings.Contains(view, "FAIL: TestFoo") {
+		t.Errorf("resolved failure must not expand stale failure block, got:\n%s", view)
+	}
+}
+
+func TestOtherGroup_OrchestrationPlumbingFolded(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "plumbing test")
+
+	// wait_for_completion (zero-op noise on ok, should be omitted)
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "wait_for_completion",
+		Status:     "ok",
+		Target:     "",
+		DurationMs: 10,
+	}, f.sid))
+
+	// memory_put
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "memory_put",
+		Status:     "ok",
+		Target:     "plan/current",
+		DurationMs: 15,
+	}, f.sid))
+
+	// mashura__review
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t3",
+		Name:       "mashura__review",
+		Status:     "ok",
+		Target:     "plan",
+		DurationMs: 800,
+	}, f.sid))
+
+	// Non-fatal memory_forget not found
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t4",
+		Name:         "memory_forget",
+		Status:       "error",
+		Target:       "plan/current",
+		DurationMs:   5,
+		ErrorSnippet: "ERROR: memory forget: not found",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Internal orchestration folded into single summary line
+	if !strings.Contains(view, "· ran mashura__review, 1 memory op") {
+		t.Errorf("view missing folded orchestration line, got:\n%s", view)
+	}
+	// Zero-op wait_for_completion and non-fatal memory_forget must not emit failure mark
+	if strings.Contains(view, "✗") {
+		t.Errorf("view must not contain failure mark for plumbing, got:\n%s", view)
+	}
+}
