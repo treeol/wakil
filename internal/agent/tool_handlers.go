@@ -1270,6 +1270,17 @@ func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 	return formatResult(out, err)
 }
 
+// pathExists reports whether a path exists in the workspace.
+func (a *App) pathExists(ctx context.Context, canonical string) bool {
+	if _, err := a.Exec.StatFile(ctx, canonical); err == nil {
+		return true
+	}
+	if _, err := a.Exec.ListDir(ctx, canonical); err == nil {
+		return true
+	}
+	return false
+}
+
 // handleSearchFiles searches file contents with a controlled grep command.
 func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	var args struct {
@@ -1307,6 +1318,9 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
+	if searchPath != "." && searchPath != "" && !a.pathExists(ctx, canonical) {
+		return a.formatFileNotFound(ctx, searchPath)
+	}
 	// Build a controlled grep command. All model-supplied values are
 	// single-quoted so the model cannot inject shell metacharacters.
 	// -I skips binary files so build artifacts and images do not flood
@@ -1337,6 +1351,21 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	// *exec.ExitError never carries 0) must not be trusted as success.
 	if code := shellExitCode(err); code == 1 && strings.TrimSpace(out) == "" {
 		return "(no matches)"
+	}
+	// If grep exited with code 2 (e.g. invalid regex like unescaped '[' or '('),
+	// retry once with fixed-string matching (grep -F).
+	if code := shellExitCode(err); code == 2 {
+		cmdF := strings.Replace(cmd, "grep -rn -I", "grep -rn -I -F", 1)
+		outF, errF := a.Exec.RunShell(ctx, cmdF)
+		if errF == nil && strings.TrimSpace(outF) != "" {
+			return "(matched literally via -F)\n" + formatResult(outF, nil)
+		}
+		if shellExitCode(errF) == 1 && strings.TrimSpace(outF) == "" {
+			return "(no matches)"
+		}
+		if errF != nil && strings.TrimSpace(outF) == "" {
+			return formatResult(out, fmt.Errorf("invalid regular expression: %w", err))
+		}
 	}
 	return incompleteSearchResult(out, err)
 }

@@ -17,6 +17,9 @@ import (
 func findSearchPruneCmd(t *testing.T, tool, pattern, path string) string {
 	t.Helper()
 	fakeExec := newFakeExecutor()
+	if path != "." && path != "" {
+		fakeExec.dirs[path] = true
+	}
 	app := &App{Exec: fakeExec, Out: io.Discard}
 	args := fmt.Sprintf(`{"pattern":%q,"path":%q}`, pattern, path)
 	res := app.handleToolCall(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{
