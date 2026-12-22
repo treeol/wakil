@@ -129,14 +129,16 @@ func TestReadFile_StemAndExtensionRanking(t *testing.T) {
 func TestReadFile_WalkUpOneLevel(t *testing.T) {
 	fe := newFakeExecutor()
 	fe.dirs["internal"] = true
+	fe.dirs["internal/agent"] = true
 	seedReadFileHintFiles(fe, "internal/app.go", "internal/notes.md")
 	app := newReadFileHintApp(fe)
 
 	// The immediate subdirectory "agnet" does not exist, so the hint
-	// falls back to listing its parent directory, one level up.
+	// falls back to listing its parent directory, one level up, and
+	// prioritizes "agent/" matching the misspelled directory name.
 	const path = "internal/agnet/missing.go"
 	got := app.handleReadFile(context.Background(), readFileHintToolCall("read_file", path))
-	assertReadFileHint(t, got, path, "internal", []string{"app.go", "notes.md"})
+	assertReadFileHint(t, got, path, "internal", []string{"agent/", "app.go", "notes.md"})
 
 	// A directory missing two levels deep must not walk up to the
 	// grandparent: only the single parent level is probed.
@@ -145,6 +147,25 @@ func TestReadFile_WalkUpOneLevel(t *testing.T) {
 	if want := "ERROR: file not found: " + deepPath; deepGot != want {
 		t.Errorf("got %q, want bare %q without grandparent walk-up", deepGot, want)
 	}
+}
+
+func TestReadFile_DotfileEmptyStemNotTierTwo(t *testing.T) {
+	fe := newFakeExecutor()
+	fe.dirs["internal/agent"] = true
+	seedReadFileHintFiles(fe,
+		"internal/agent/.gitignore",
+		"internal/agent/helper.go",
+		"internal/agent/notes.txt",
+	)
+	app := newReadFileHintApp(fe)
+
+	const path = "internal/agent/agent.go"
+	got := app.handleReadFile(context.Background(), readFileHintToolCall("read_file", path))
+	// helper.go has matching .go extension (tier 3).
+	// .gitignore has empty stem, so it must not qualify as tier 2 substring match;
+	// it should rank in tier 4 after helper.go.
+	assertReadFileHint(t, got, path, "internal/agent",
+		[]string{"helper.go", ".gitignore", "notes.txt"})
 }
 
 func TestReadFile_RootLevelMissingFile(t *testing.T) {

@@ -206,11 +206,11 @@ func walkLevel(ctx context.Context, exe fileLister, dirPath string, depth int, o
 		if strings.HasSuffix(line, "/") {
 			name := strings.TrimSuffix(line, "/")
 			if !repoMapNoiseDirs[name] && !strings.HasPrefix(name, ".") {
-				dirs = append(dirs, sanitizeEntryName(name))
+				dirs = append(dirs, name)
 			}
 		} else {
 			if !isNoiseFile(line) {
-				files = append(files, sanitizeEntryName(line))
+				files = append(files, line)
 			}
 		}
 	}
@@ -322,10 +322,39 @@ func formatCompactOutline(compactDirs []compactDirEntry, budget int) string {
 
 	var lines []string
 
-	// 1. Root files first (depth 0)
+	// 1. Root files first (depth 0), prioritizing key build and metadata files.
+	keyFileOrder := map[string]int{
+		"AGENTS.md":    1,
+		"README.md":    2,
+		"Makefile":     3,
+		"go.mod":       4,
+		"go.sum":       5,
+		"package.json": 6,
+		"Cargo.toml":   7,
+	}
+
 	for _, entry := range compactDirs {
 		if entry.depth == 0 && len(entry.files) > 0 {
-			shown := entry.files
+			files := append([]string(nil), entry.files...)
+			sort.Slice(files, func(i, j int) bool {
+				ki, oki := keyFileOrder[files[i]]
+				kj, okj := keyFileOrder[files[j]]
+				if oki && okj {
+					return ki < kj
+				}
+				if oki {
+					return true
+				}
+				if okj {
+					return false
+				}
+				return files[i] < files[j]
+			})
+
+			var shown []string
+			for _, f := range files {
+				shown = append(shown, sanitizeEntryName(f))
+			}
 			suffix := ""
 			if len(shown) > 8 {
 				suffix = fmt.Sprintf(" (+%d more)", len(shown)-8)
@@ -336,42 +365,79 @@ func formatCompactOutline(compactDirs []compactDirEntry, budget int) string {
 		}
 	}
 
-	// 2. Depth 1 and depth 2 directories sorted lexicographically
-	var dirs []compactDirEntry
+	// 2. Balanced directory selection across top-level roots.
+	// Group entries by primary root (e.g. "cmd", "internal", "docs").
+	type rootGroup struct {
+		name    string
+		entries []compactDirEntry
+	}
+	groups := make(map[string]*rootGroup)
+	var rootNames []string
+
 	for _, entry := range compactDirs {
 		if entry.depth >= 1 && entry.depth <= 2 && len(entry.files) > 0 {
-			dirs = append(dirs, entry)
+			rel := strings.TrimSuffix(entry.relPath, "/")
+			parts := strings.Split(rel, "/")
+			root := parts[0]
+			if _, ok := groups[root]; !ok {
+				groups[root] = &rootGroup{name: root}
+				rootNames = append(rootNames, root)
+			}
+			groups[root].entries = append(groups[root].entries, entry)
 		}
 	}
-	sort.Slice(dirs, func(i, j int) bool {
-		return dirs[i].relPath < dirs[j].relPath
-	})
+	sort.Strings(rootNames)
 
-	for _, entry := range dirs {
-		shown := entry.files
+	for _, g := range groups {
+		sort.Slice(g.entries, func(i, j int) bool {
+			return g.entries[i].relPath < g.entries[j].relPath
+		})
+	}
+
+	// Interleave entries round-robin across roots so wide directories do not starve others.
+	var orderedDirs []compactDirEntry
+	hasMore := true
+	for round := 0; hasMore; round++ {
+		hasMore = false
+		for _, name := range rootNames {
+			g := groups[name]
+			if round < len(g.entries) {
+				orderedDirs = append(orderedDirs, g.entries[round])
+				if round+1 < len(g.entries) {
+					hasMore = true
+				}
+			}
+		}
+	}
+
+	for _, entry := range orderedDirs {
+		var shown []string
+		for _, f := range entry.files {
+			shown = append(shown, sanitizeEntryName(f))
+		}
 		suffix := ""
 		if len(shown) > 4 {
 			suffix = fmt.Sprintf(", … %d more", len(shown)-4)
 			shown = shown[:4]
 		}
-		line := fmt.Sprintf("%s (%s%s)", entry.relPath, strings.Join(shown, ", "), suffix)
+		line := fmt.Sprintf("%s (%s%s)", sanitizeEntryName(entry.relPath), strings.Join(shown, ", "), suffix)
 		lines = append(lines, line)
 	}
 
 	// 3. Assemble within budget
 	var out strings.Builder
-	for i, line := range lines {
+	for _, line := range lines {
 		needed := len(line)
 		if out.Len() > 0 {
 			needed++ // for '\n'
 		}
 		if out.Len()+needed > budget {
-			if out.Len()+len("\n…") <= budget {
+			if out.Len() > 0 && out.Len()+len("\n…") <= budget {
 				out.WriteString("\n…")
 			}
 			break
 		}
-		if i > 0 {
+		if out.Len() > 0 {
 			out.WriteString("\n")
 		}
 		out.WriteString(line)

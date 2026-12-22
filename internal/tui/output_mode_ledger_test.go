@@ -621,3 +621,34 @@ func TestExploratoryMissFolding_WithRealErrors(t *testing.T) {
 		t.Errorf("view missing error detail for real error, got:\n%s", view)
 	}
 }
+
+func TestExploratoryMissFolding_DebugModePreserved(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeDebug)
+	m.addItem(iUser, "explore in debug mode")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "missing.go",
+		DurationMs:   25,
+		ErrorSnippet: "ERROR: file not found: missing.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Debug mode must NOT render simple-mode folded ledger lines
+	if strings.Contains(view, "· probed") || strings.Contains(view, "· explored") {
+		t.Errorf("debug mode view unexpectedly rendered folded ledger line, got:\n%s", view)
+	}
+	// In debug mode, tool completion line with error status is preserved
+	if !strings.Contains(view, "1 tool call: read_file") {
+		t.Errorf("debug mode view missing debug tool call line, got:\n%s", view)
+	}
+}

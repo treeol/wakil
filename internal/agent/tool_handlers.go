@@ -886,7 +886,12 @@ func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) stri
 	if dir == "" || dir == "." {
 		dir = "."
 	}
-	displayDir := dir
+	displayDir := filepath.Clean(dir)
+	if filepath.IsAbs(displayDir) {
+		if rel, err := filepath.Rel(a.Exec.WorkspaceRoot(), displayDir); err == nil && !strings.HasPrefix(rel, "..") {
+			displayDir = rel
+		}
+	}
 
 	confinedDir, err := a.Exec.ConfinePath(ctx, dir)
 	if err != nil {
@@ -894,22 +899,27 @@ func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) stri
 	}
 
 	listing, err := a.Exec.ListDir(ctx, confinedDir)
-	if err != nil && stderrors.Is(err, exec.ErrFileNotFound) && dir != "." && dir != "/" {
-		// Fallback at most 1 ancestor level if the directory itself was misnamed.
-		parent := filepath.Dir(dir)
-		if parent == "" {
-			parent = "."
-		}
-		if parent != dir {
-			if confinedParent, perr := a.Exec.ConfinePath(ctx, parent); perr == nil {
-				if plist, plerr := a.Exec.ListDir(ctx, confinedParent); plerr == nil {
-					listing = plist
-					displayDir = parent
+	targetName := filepath.Base(requestedPath)
+	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) && dir != "." && dir != "/" {
+			// Fallback at most 1 ancestor level if the directory itself was misnamed.
+			parent := filepath.Dir(dir)
+			if parent == "" {
+				parent = "."
+			}
+			if parent != dir {
+				if confinedParent, perr := a.Exec.ConfinePath(ctx, parent); perr == nil {
+					if plist, plerr := a.Exec.ListDir(ctx, confinedParent); plerr == nil {
+						listing = plist
+						displayDir = parent
+						targetName = filepath.Base(dir) // rank against the missing directory name!
+						err = nil                       // cleared only on successful fallback
+					}
 				}
 			}
 		}
 	}
-	if strings.TrimSpace(listing) == "" {
+	if err != nil || strings.TrimSpace(listing) == "" {
 		return baseErr
 	}
 
@@ -929,9 +939,8 @@ func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) stri
 		return baseErr
 	}
 
-	targetBase := filepath.Base(requestedPath)
-	targetExt := filepath.Ext(targetBase)
-	targetStem := strings.TrimSuffix(targetBase, targetExt)
+	targetExt := filepath.Ext(targetName)
+	targetStem := strings.TrimSuffix(targetName, targetExt)
 	targetStemLower := strings.ToLower(targetStem)
 	targetExtLower := strings.ToLower(targetExt)
 
@@ -951,8 +960,8 @@ func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) stri
 		tier := 4
 		if targetStemLower != "" && stemLower == targetStemLower {
 			tier = 1 // exact case-insensitive stem match
-		} else if len(targetStemLower) >= 3 && (strings.Contains(stemLower, targetStemLower) || strings.Contains(targetStemLower, stemLower)) {
-			tier = 2 // substring stem match
+		} else if len(targetStemLower) >= 3 && len(stemLower) >= 3 && (strings.Contains(stemLower, targetStemLower) || strings.Contains(targetStemLower, stemLower)) {
+			tier = 2 // substring stem match (both stems >= 3 chars)
 		} else if targetExtLower != "" && extLower == targetExtLower {
 			tier = 3 // matching extension
 		}
@@ -972,14 +981,16 @@ func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) stri
 		shown = shown[:maxShow]
 	}
 
+	const maxHintBytes = 500
 	var formatted []string
 	totalBytes := 0
-	const maxHintBytes = 500
 	omitted := len(ranked) - len(shown)
 
 	for i, r := range shown {
 		entryStr := r.entry
-		if totalBytes+len(entryStr)+2 > maxHintBytes && i > 0 {
+		// Reserve 25 bytes for potential ", … +%d more" suffix
+		reservedSuffix := 25
+		if totalBytes+len(entryStr)+2+reservedSuffix > maxHintBytes && i > 0 {
 			omitted = len(ranked) - i
 			break
 		}

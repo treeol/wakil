@@ -62,6 +62,53 @@ func TestEditFile_CRLFResilience_LFSearchText(t *testing.T) {
 	assertNoBareLineFeed(t, exe.writeCalls["diag.go"])
 }
 
+// TestEditFile_CRLFResilience_LeadingLFReplacement verifies that an old_string with
+// leading LF on a CRLF file does not split CRLF boundaries or create double carriage returns.
+func TestEditFile_CRLFResilience_LeadingLFReplacement(t *testing.T) {
+	exe := newFakeExecutor()
+	exe.files["diag.go"] = "header\r\ntarget line\r\nfooter\r\n"
+	app := newEditFileDiagnosticsApp(exe)
+
+	got := app.handleEditFile(context.Background(), editFileDiagnosticsCall(t, "diag.go",
+		"\ntarget line",
+		"\nreplacement line",
+	))
+	if !strings.Contains(got, "edited diag.go") || !strings.Contains(got, "1 replacement") {
+		t.Fatalf("expected successful edit, got: %s", got)
+	}
+	want := "header\r\nreplacement line\r\nfooter\r\n"
+	if written := exe.writeCalls["diag.go"]; written != want {
+		t.Errorf("written content = %q, want %q", written, want)
+	}
+	assertNoBareLineFeed(t, exe.writeCalls["diag.go"])
+	if strings.Contains(exe.writeCalls["diag.go"], "\r\r\n") {
+		t.Errorf("content contains double carriage return: %q", exe.writeCalls["diag.go"])
+	}
+}
+
+// TestEditFile_LFFile_CRLFReplacement verifies that editing a uniform LF file with
+// a replacement containing CRLF normalizes the inserted lines to uniform LF.
+func TestEditFile_LFFile_CRLFReplacement(t *testing.T) {
+	exe := newFakeExecutor()
+	exe.files["diag.go"] = "line one\nline two\nline three\n"
+	app := newEditFileDiagnosticsApp(exe)
+
+	got := app.handleEditFile(context.Background(), editFileDiagnosticsCall(t, "diag.go",
+		"line two",
+		"line two changed\r\nextra line",
+	))
+	if !strings.Contains(got, "edited diag.go") || !strings.Contains(got, "1 replacement") {
+		t.Fatalf("expected successful edit, got: %s", got)
+	}
+	want := "line one\nline two changed\nextra line\nline three\n"
+	if written := exe.writeCalls["diag.go"]; written != want {
+		t.Errorf("written content = %q, want %q", written, want)
+	}
+	if strings.Contains(exe.writeCalls["diag.go"], "\r") {
+		t.Errorf("LF file must not contain carriage returns after replacement: %q", exe.writeCalls["diag.go"])
+	}
+}
+
 // TestEditFile_CRLFResilience_SingleLineExactMatchMultilineReplacement verifies that
 // a single-line exact match on a CRLF file with a multiline LF replacement applies
 // CRLF endings to the inserted lines.

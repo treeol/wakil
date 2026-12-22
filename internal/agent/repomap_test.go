@@ -400,3 +400,35 @@ func TestInjectRepoMapDeterministicOrdering(t *testing.T) {
 		t.Errorf("expected 'internal/agent/' in outline: %s", r1)
 	}
 }
+
+// TestInjectRepoMapBalancedDirectories verifies that a wide early directory
+// does not starve subsequent core packages from appearing in the compact outline.
+func TestInjectRepoMapBalancedDirectories(t *testing.T) {
+	exec := newFakeExecutor()
+	exec.dirs["."] = true
+	exec.dirs["assets"] = true
+	// Create 20 subdirectories under assets
+	for i := 0; i < 20; i++ {
+		d := fmt.Sprintf("assets/dir_%02d", i)
+		exec.dirs[d] = true
+		exec.files[fmt.Sprintf("%s/file.png", d)] = "data"
+	}
+	// Create core directories
+	exec.dirs["cmd"] = true
+	exec.dirs["cmd/wakil"] = true
+	exec.files["cmd/wakil/main.go"] = "package main"
+	exec.dirs["internal"] = true
+	exec.dirs["internal/agent"] = true
+	exec.files["internal/agent/app.go"] = "package agent"
+
+	result := injectRepoMap(context.Background(), exec, "test-balance")
+	if !strings.Contains(result, "cmd/wakil/") {
+		t.Errorf("expected 'cmd/wakil/' in balanced outline, got:\n%s", result)
+	}
+	if !strings.Contains(result, "internal/agent/") {
+		t.Errorf("expected 'internal/agent/' in balanced outline, got:\n%s", result)
+	}
+	if len(result) > 1200 {
+		t.Errorf("result exceeds 1200 bytes: %d", len(result))
+	}
+}

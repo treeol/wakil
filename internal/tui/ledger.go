@@ -118,9 +118,7 @@ func isExploratoryMiss(e completedToolLine) bool {
 		if strings.HasPrefix(s, "error: file not found:") ||
 			strings.HasPrefix(s, "file not found:") ||
 			strings.HasPrefix(s, "error: no such file or directory") ||
-			strings.HasPrefix(s, "no such file or directory") ||
-			strings.Contains(s, "file not found") ||
-			strings.Contains(s, "no such file or directory") {
+			strings.HasPrefix(s, "no such file or directory") {
 			return true
 		}
 	}

@@ -4412,33 +4412,16 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return "ERROR: could not read " + args.Path + ": " + err.Error()
 	}
-	count := strings.Count(cur, args.OldString)
-	if count == 0 {
-		// Attempt line ending normalization if the file uses uniform CRLF or uniform LF.
-		if isUniformCRLF(cur) || isUniformLF(cur) {
-			normCur := strings.ReplaceAll(cur, "\r\n", "\n")
-			normOld := strings.ReplaceAll(args.OldString, "\r\n", "\n")
-			normNew := strings.ReplaceAll(args.NewString, "\r\n", "\n")
-			if strings.Count(normCur, normOld) > 0 {
-				var effOld, effNew string
-				if isUniformCRLF(cur) {
-					effOld = strings.ReplaceAll(normOld, "\n", "\r\n")
-					effNew = strings.ReplaceAll(normNew, "\n", "\r\n")
-				} else {
-					effOld = normOld
-					effNew = normNew
-				}
-				if effCount := strings.Count(cur, effOld); effCount > 0 {
-					args.OldString = effOld
-					args.NewString = effNew
-					count = effCount
-				}
-			}
-		}
-	} else if count > 0 && isUniformCRLF(cur) {
-		// If exact match succeeded on uniform CRLF file, idempotently ensure replacement uses CRLF.
-		args.NewString = strings.ReplaceAll(strings.ReplaceAll(args.NewString, "\r\n", "\n"), "\n", "\r\n")
+	// In uniform CRLF or uniform LF files, normalize both oldString and newString
+	// to the file's line-ending convention before counting and replacing.
+	if isUniformCRLF(cur) {
+		args.OldString = toCRLF(args.OldString)
+		args.NewString = toCRLF(args.NewString)
+	} else if isUniformLF(cur) {
+		args.OldString = toLF(args.OldString)
+		args.NewString = toLF(args.NewString)
 	}
+	count := strings.Count(cur, args.OldString)
 
 	if count == 0 {
 		hint := ""
@@ -4453,7 +4436,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	if count > 1 && !args.ReplaceAll {
 		locs := findOccurrenceStartLines(cur, args.OldString)
-		locStr := formatOccurrenceLines(locs)
+		locStr := formatOccurrenceLines(locs, count)
 		if locStr != "" {
 			locStr = " (" + locStr + ")"
 		}
@@ -4514,6 +4497,16 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	return fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote)
 }
 
+// toCRLF converts newlines in s to \r\n idempotently.
+func toCRLF(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
+}
+
+// toLF converts newlines in s to \n.
+func toLF(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
 // isUniformCRLF returns true if the content contains \r\n and no bare \n.
 func isUniformCRLF(s string) bool {
 	return strings.Contains(s, "\r\n") && !strings.Contains(strings.ReplaceAll(s, "\r\n", ""), "\n")
@@ -4524,45 +4517,42 @@ func isUniformLF(s string) bool {
 	return strings.Contains(s, "\n") && !strings.Contains(s, "\r\n")
 }
 
-// findOccurrenceStartLines returns the 1-based start line numbers of all occurrences of sub in s.
+// findOccurrenceStartLines returns the 1-based start line numbers of up to the first 8 occurrences of sub in s.
 func findOccurrenceStartLines(s, sub string) []int {
 	if sub == "" {
 		return nil
 	}
+	const maxMatches = 8
 	var lines []int
 	offset := 0
-	for {
+	lastMatch := 0
+	lineNum := 1
+	for len(lines) < maxMatches {
 		idx := strings.Index(s[offset:], sub)
 		if idx < 0 {
 			break
 		}
 		matchPos := offset + idx
-		lineNum := 1 + strings.Count(s[:matchPos], "\n")
+		lineNum += strings.Count(s[lastMatch:matchPos], "\n")
 		lines = append(lines, lineNum)
+		lastMatch = matchPos
 		offset = matchPos + len(sub)
 	}
 	return lines
 }
 
 // formatOccurrenceLines formats up to 8 line numbers into "at lines 42, 108" or "at lines 42, 108, … +K more".
-func formatOccurrenceLines(lines []int) string {
+func formatOccurrenceLines(lines []int, totalCount int) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	maxShow := 8
-	shown := lines
-	omitted := 0
-	if len(shown) > maxShow {
-		omitted = len(shown) - maxShow
-		shown = shown[:maxShow]
-	}
 	var parts []string
-	for _, l := range shown {
+	for _, l := range lines {
 		parts = append(parts, strconv.Itoa(l))
 	}
 	res := "at lines " + strings.Join(parts, ", ")
-	if omitted > 0 {
-		res += fmt.Sprintf(", … +%d more", omitted)
+	if totalCount > len(lines) {
+		res += fmt.Sprintf(", … +%d more", totalCount-len(lines))
 	}
 	return res
 }
@@ -4573,11 +4563,10 @@ func findNearestContextHint(cur, oldString string) (int, string) {
 	if cur == "" || oldString == "" {
 		return 0, ""
 	}
-	// Extract non-empty trimmed lines from oldString with length >= 6
 	var candidates []string
 	for _, line := range strings.Split(oldString, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if len(trimmed) >= 6 {
+		if len([]rune(trimmed)) >= 6 {
 			candidates = append(candidates, trimmed)
 		}
 	}
@@ -4588,49 +4577,67 @@ func findNearestContextHint(cur, oldString string) (int, string) {
 	curLines := strings.Split(cur, "\n")
 	totalLines := len(curLines)
 
-	// Look for first unique exact match of a candidate line in cur
-	bestLine := 0
-	for _, cand := range candidates {
-		matchCount := 0
-		lastMatch := 0
-		for i, cl := range curLines {
-			if strings.TrimSpace(cl) == cand {
-				matchCount++
-				lastMatch = i + 1 // 1-based
-			}
-		}
-		if matchCount == 1 {
-			bestLine = lastMatch
-			break
+	// Single pass over curLines to index line counts and positions
+	counts := make(map[string]int)
+	lastLine := make(map[string]int)
+	for i, cl := range curLines {
+		t := strings.TrimSpace(cl)
+		if len([]rune(t)) >= 6 {
+			counts[t]++
+			lastLine[t] = i + 1 // 1-based
 		}
 	}
 
+	bestLine := 0
+	for _, cand := range candidates {
+		if counts[cand] == 1 {
+			bestLine = lastLine[cand]
+			break
+		}
+	}
 	if bestLine == 0 {
 		return 0, ""
 	}
 
-	start := bestLine - 3
-	if start < 1 {
-		start = 1
+	const maxWindowBytes = 600
+	const truncNotice = "   ...\t[window truncated]\n"
+
+	// Guarantee the anchor line itself fits
+	anchorText := strings.TrimRight(curLines[bestLine-1], "\r")
+	anchorRunes := []rune(anchorText)
+	if len(anchorRunes) > 120 {
+		anchorText = string(anchorRunes[:119]) + "…"
 	}
-	end := bestLine + 3
-	if end > totalLines {
-		end = totalLines
+
+	start := bestLine
+	end := bestLine
+	for i := 0; i < 3; i++ {
+		if start > 1 {
+			start--
+		}
+		if end < totalLines {
+			end++
+		}
 	}
 
 	var sb strings.Builder
-	const maxWindowBytes = 600
 	for i := start; i <= end; i++ {
-		lineText := curLines[i-1]
-		lineText = strings.TrimRight(lineText, "\r")
-		// Cap individual line width at 120 runes
+		lineText := strings.TrimRight(curLines[i-1], "\r")
 		runes := []rune(lineText)
 		if len(runes) > 120 {
-			lineText = string(runes[:120]) + "…"
+			lineText = string(runes[:119]) + "…"
 		}
 		formatted := fmt.Sprintf("%6d\t%s\n", i, lineText)
-		if sb.Len()+len(formatted) > maxWindowBytes {
-			sb.WriteString("   ...\t[window truncated]\n")
+		if sb.Len()+len(formatted)+len(truncNotice) > maxWindowBytes {
+			if i <= bestLine {
+				sb.Reset()
+				avail := maxWindowBytes - len(fmt.Sprintf("%6d\t", bestLine)) - len(truncNotice) - 2
+				if avail > 0 && len(anchorRunes) > avail {
+					anchorText = string(anchorRunes[:avail]) + "…"
+				}
+				sb.WriteString(fmt.Sprintf("%6d\t%s\n", bestLine, anchorText))
+			}
+			sb.WriteString(truncNotice)
 			break
 		}
 		sb.WriteString(formatted)
