@@ -59,9 +59,9 @@ func singleLine(s string) string {
 
 // infoDrawerLines renders the expanded Ctrl+O / F2 drawer in OutputModeSimple
 // as aligned, warm-styled key-value rows strictly clamped to w columns.
-// Rows: models, runtime, context, and costs/tools (when present).
+// Rows: models, runtime, context, tools, and pricing (when present).
 func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []string {
-	const labelW = 9 // fits "runtime  " / "context  "
+	const labelW = 9 // fits "runtime  " / "context  " / "pricing  "
 	labelStyle := styleUserText
 	valStyle := lipgloss.NewStyle().Foreground(tokenPaper)
 	sep := styleTextFaint.Render(" · ")
@@ -78,6 +78,19 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 			return ansi.Truncate(line, w, "…")
 		}
 		return line
+	}
+
+	var (
+		costRows       []proxy.CostRow
+		billedTotal    float64
+		estimatedTotal float64
+		anyBilled      bool
+		anyEstimated   bool
+		costDetail     proxy.CategoryTotals
+	)
+	if info.Costs != nil {
+		billedTotal, estimatedTotal, anyBilled, anyEstimated, costRows = info.Costs.SnapshotSplit()
+		costDetail, _ = info.Costs.SnapshotDetail()
 	}
 
 	var rows []string
@@ -144,8 +157,7 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 		valStyle.Render(ctxText),
 		dim2(fmt.Sprintf("hist %d (%dk)", info.ConvLen, info.TranscriptSize/1000)),
 	}
-	if info.Costs != nil {
-		_, _, _, _, costRows := info.Costs.SnapshotSplit()
+	if len(costRows) > 0 {
 		if cacheLine := formatCacheStats(costRows); cacheLine != "" {
 			ctxParts = append(ctxParts, dim2("cache ")+valStyle.Render(cacheLine))
 		}
@@ -154,23 +166,8 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 		rows = append(rows, r)
 	}
 
-	// Row 4: costs & tools (billing first so MCP lists never truncate it)
+	// Row 4: tools (MCP and search tools)
 	var tc []string
-	if info.Costs != nil {
-		billedTotal, estimatedTotal, anyBilled, anyEstimated, costRows := info.Costs.SnapshotSplit()
-		if len(costRows) > 0 {
-			if anyBilled {
-				cell := "—"
-				if billedTotal > 0 {
-					cell = styleOK(proxy.FmtUSDSplit(billedTotal))
-				}
-				tc = append(tc, dim2("billed ")+cell)
-			}
-			if anyEstimated && estimatedTotal > 0 {
-				tc = append(tc, dim2("est ")+styleState.Render(proxy.FmtUSDCompact(estimatedTotal)))
-			}
-		}
-	}
 	for _, srv := range info.MCPServers {
 		glyph := styleOK("✓")
 		label := sprint("%d", srv.ToolN)
@@ -185,6 +182,43 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 		tc = append(tc, styleOK("✓")+" "+valStyle.Render("searxng")+" "+dim2(sprint("%d", len(info.SearxngTools))))
 	}
 	if r := row("tools", tc); r != "" {
+		rows = append(rows, r)
+	}
+
+	// Row 5: pricing (billed, est, unpriced, breakdown per endpoint/source, grounding)
+	var pc []string
+	if anyBilled {
+		cell := dim2("—")
+		if billedTotal > 0 {
+			cell = styleOK(proxy.FmtUSDSplit(billedTotal))
+		}
+		pc = append(pc, dim2("billed ")+cell)
+	}
+	if anyEstimated && estimatedTotal > 0 {
+		pc = append(pc, dim2("est ")+styleState.Render(proxy.FmtUSDCompact(estimatedTotal)))
+	}
+	if costDetail.Unpriced > 0 {
+		pc = append(pc, dim2("unpriced ")+styleState.Render(fmt.Sprintf("%d", costDetail.Unpriced)))
+	}
+	for _, r := range costRows {
+		glyph := dim2("○")
+		if r.Confidence == proxy.ConfExact {
+			glyph = styleOK("●")
+		} else if r.Confidence == proxy.ConfModeled {
+			glyph = styleState.Render("○")
+		}
+		displayName := shortSourceName(singleLine(r.Source))
+		name := valStyle.Render(displayName)
+		costSeg := dim2("—")
+		if r.Priced {
+			costSeg = valStyle.Render(proxy.CostCell(r))
+		}
+		pc = append(pc, glyph+" "+name+" "+costSeg+dim2(fmt.Sprintf("·%d", r.Calls)))
+	}
+	if len(pc) > 0 && len(info.Grounding) > 0 {
+		pc = append(pc, dim2("grounded ")+valStyle.Render(fmt.Sprintf("%d", len(info.Grounding))))
+	}
+	if r := row("pricing", pc); r != "" {
 		rows = append(rows, r)
 	}
 

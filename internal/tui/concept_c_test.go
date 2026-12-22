@@ -9,6 +9,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core/event"
+	"github.com/treeol/wakil/internal/core/sessionclient"
+	"github.com/treeol/wakil/internal/proxy"
 )
 
 // TestHeaderBarEmojiMarginAndFallback verifies the single-row header bar:
@@ -623,6 +625,230 @@ func TestDotTick_MultiTurnLifecycle(t *testing.T) {
 		}
 		if m.dotPhase != i {
 			t.Fatalf("turn 3 tick %d: dotPhase=%d, want %d", i, m.dotPhase, i)
+		}
+	}
+}
+
+// TestInfoDrawerPricingAndToolsSplit verifies that the expanded Ctrl+O / F2
+// drawer in simple mode separates tools and pricing into distinct rows,
+// places pricing directly after tools, strips billing from tools, and orders
+// pricing telemetry as: billed < est < unpriced < endpoints < grounded.
+func TestInfoDrawerPricingAndToolsSplit(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 160, Height: 30})
+	m.infoPanel.active = true
+	m.hadTurn = true
+
+	// Populate tools / MCP.
+	f.info.MCPServers = []sessionclient.MCPServerInfo{
+		{Name: "context7", Status: "up", ToolN: 2},
+		{Name: "invoicely", Status: "failed", ToolN: 11},
+	}
+	f.info.SearXngURL = "http://searxng.local"
+	f.info.SearxngTools = []string{"search", "query"}
+
+	// Populate cost tracker.
+	costs := proxy.NewCostTracker()
+	costs.Record("inference·openrouter/gpt-4o", 500, 200, 0.40, true, proxy.ConfExact)
+	costs.Record("inference·local", 200, 100, 0.05, true, proxy.ConfModeled)
+	costs.Record("search", 0, 0, 0, false, proxy.ConfModeled) // unpriced
+	f.info.Costs = costs
+
+	// Populate grounding.
+	f.info.Grounding = []sessionclient.GroundingEntry{
+		{Type: "web", Label: "example.com"},
+	}
+
+	lines := m.statusLines()
+	if got := m.statusRows(); got != len(lines) {
+		t.Fatalf("statusRows() = %d, want len(statusLines()) = %d", got, len(lines))
+	}
+
+	toolsIdx, pricingIdx := -1, -1
+	var toolsLine, pricingLine string
+	for i, ln := range lines {
+		stripped := ansi.Strip(ln)
+		if strings.HasPrefix(stripped, "tools") {
+			toolsIdx = i
+			toolsLine = stripped
+		}
+		if strings.HasPrefix(stripped, "pricing") {
+			pricingIdx = i
+			pricingLine = stripped
+		}
+	}
+
+	if toolsIdx == -1 {
+		t.Fatalf("tools row not found in status lines:\n%s", strings.Join(lines, "\n"))
+	}
+	if pricingIdx == -1 {
+		t.Fatalf("pricing row not found in status lines:\n%s", strings.Join(lines, "\n"))
+	}
+	if pricingIdx != toolsIdx+1 {
+		t.Errorf("pricing row index = %d, want tools row index (%d) + 1", pricingIdx, toolsIdx)
+	}
+
+	// Verify tools row contains tools and no pricing fields.
+	for _, want := range []string{"context7 2", "invoicely failed", "searxng 2"} {
+		if !strings.Contains(toolsLine, want) {
+			t.Errorf("tools line missing %q; got: %q", want, toolsLine)
+		}
+	}
+	for _, bad := range []string{"billed", "est", "unpriced", "$0.40", "$0.05"} {
+		if strings.Contains(toolsLine, bad) {
+			t.Errorf("tools line contains pricing data %q; got: %q", bad, toolsLine)
+		}
+	}
+
+	// Verify pricing row contains all telemetry items in order.
+	for _, want := range []string{"billed $0.40", "est $0.05", "unpriced 1", "inf·open…", "inf·local", "search", "grounded 1"} {
+		if !strings.Contains(pricingLine, want) {
+			t.Errorf("pricing line missing %q; got: %q", want, pricingLine)
+		}
+	}
+
+	// Telemetry order: billed < est < unpriced < endpoints < grounded.
+	billedPos := strings.Index(pricingLine, "billed")
+	estPos := strings.Index(pricingLine, "est")
+	unpricedPos := strings.Index(pricingLine, "unpriced")
+	endpointORPos := strings.Index(pricingLine, "inf·open…")
+	endpointLocalPos := strings.Index(pricingLine, "inf·local")
+	searchPos := strings.Index(pricingLine, "search")
+	groundedPos := strings.Index(pricingLine, "grounded")
+
+	if !(billedPos < estPos && estPos < unpricedPos &&
+		unpricedPos < endpointORPos && unpricedPos < endpointLocalPos && unpricedPos < searchPos &&
+		endpointORPos < groundedPos && endpointLocalPos < groundedPos && searchPos < groundedPos) {
+		t.Errorf("pricing telemetry ordering violation: billed=%d, est=%d, unpriced=%d, OR=%d, local=%d, search=%d, grounded=%d; line: %q",
+			billedPos, estPos, unpricedPos, endpointORPos, endpointLocalPos, searchPos, groundedPos, pricingLine)
+	}
+}
+
+// TestInfoDrawerIndependentOmission verifies that tools and pricing rows are
+// independently omitted when their respective backing data is empty.
+func TestInfoDrawerIndependentOmission(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.infoPanel.active = true
+	m.hadTurn = true
+
+	findRow := func(prefix string) (string, bool) {
+		for _, ln := range m.statusLines() {
+			s := ansi.Strip(ln)
+			if strings.HasPrefix(s, prefix) {
+				return s, true
+			}
+		}
+		return "", false
+	}
+
+	// Scenario A: Costs only -> pricing present, tools absent.
+	costs := proxy.NewCostTracker()
+	costs.Record("inference·local", 100, 50, 0.05, true, proxy.ConfModeled)
+	f.info.Costs = costs
+	f.info.MCPServers = nil
+	f.info.SearXngURL = ""
+	f.info.Grounding = nil
+
+	if _, ok := findRow("tools"); ok {
+		t.Errorf("costs-only: expected tools row omitted; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+	if _, ok := findRow("pricing"); !ok {
+		t.Errorf("costs-only: expected pricing row present; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+
+	// Scenario B: Tools only -> tools present, pricing absent.
+	f.info.Costs = nil
+	f.info.MCPServers = []sessionclient.MCPServerInfo{{Name: "context7", Status: "up", ToolN: 1}}
+	if _, ok := findRow("tools"); !ok {
+		t.Errorf("tools-only: expected tools row present; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+	if _, ok := findRow("pricing"); !ok {
+		// pricing should be absent
+	} else {
+		t.Errorf("tools-only: expected pricing row omitted; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+
+	// Scenario C: Neither -> both omitted.
+	f.info.MCPServers = nil
+	if _, ok := findRow("tools"); ok {
+		t.Errorf("neither: expected tools row omitted; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+	if _, ok := findRow("pricing"); ok {
+		t.Errorf("neither: expected pricing row omitted; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+
+	// Scenario D: Grounding only (no costs) -> pricing omitted (grounding alone does not create pricing row).
+	f.info.Grounding = []sessionclient.GroundingEntry{{Type: "web", Label: "example.com"}}
+	if _, ok := findRow("pricing"); ok {
+		t.Errorf("grounding-only without costs: expected pricing row omitted; lines:\n%s", strings.Join(m.statusLines(), "\n"))
+	}
+
+	// Scenario E: Zero billed total with exact source -> renders "billed —".
+	f.info.Costs = proxy.NewCostTracker()
+	f.info.Costs.Record("inference·openrouter", 100, 50, 0, false, proxy.ConfExact)
+	if row, ok := findRow("pricing"); !ok {
+		t.Errorf("zero-billed exact: expected pricing row present")
+	} else if !strings.Contains(row, "billed —") {
+		t.Errorf("zero-billed exact: expected 'billed —', got: %q", row)
+	}
+}
+
+// TestInfoDrawerPricingWidthClampingAndSingleLine verifies that the pricing row
+// never exceeds width w, contains no newlines even when source names or labels
+// contain CR/LF, and preserves viewport height invariants.
+func TestInfoDrawerPricingWidthClampingAndSingleLine(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	f.info.EffectiveModel = "claude-sonnet-4-turbo"
+	f.info.SubagentModel = "claude-haiku-3-fast"
+
+	costs := proxy.NewCostTracker()
+	costs.Record("inference·openrouter/very-long-model-name-here", 100, 50, 1.25, true, proxy.ConfExact)
+	costs.Record("inference·local\r\nembedded", 200, 100, 0.05, true, proxy.ConfModeled)
+	costs.Record("mashura·claude-opus\nnewline", 50, 20, 0.80, true, proxy.ConfExact)
+	costs.Record("search", 0, 0, 0, false, proxy.ConfModeled)
+	f.info.Costs = costs
+	f.info.Grounding = []sessionclient.GroundingEntry{
+		{Type: "web", Label: "https://example.com/very/long/path/with\r\nnewlines"},
+	}
+	f.info.MCPServers = []sessionclient.MCPServerInfo{
+		{Name: "srv1", Status: "up", ToolN: 5},
+	}
+
+	for _, w := range []int{40, 60, 80, 100, 120} {
+		m = step(m, tea.WindowSizeMsg{Width: w, Height: 30})
+		m.infoPanel.active = true
+		m.hadTurn = true
+		m = m.reflow()
+
+		lines := m.statusLines()
+		foundPricing := false
+		for i, ln := range lines {
+			if strings.ContainsAny(ln, "\r\n") {
+				t.Errorf("width %d: status line %d contains embedded newline: %q", w, i, ln)
+			}
+			if gotW := lipgloss.Width(ln); gotW > w {
+				t.Errorf("width %d: status line %d width %d exceeds max %d: %q", w, i, gotW, w, ansi.Strip(ln))
+			}
+			if strings.HasPrefix(ansi.Strip(ln), "pricing") {
+				foundPricing = true
+			}
+		}
+
+		if !foundPricing {
+			t.Errorf("width %d: pricing row missing from status lines", w)
+		}
+
+		vpW, vpH, _ := m.sizesWithStatusHeight(len(lines))
+		if vpW <= 0 || vpH <= 0 {
+			t.Errorf("width %d: sizesWithStatusHeight(%d) returned non-positive dimensions: vpW=%d, vpH=%d",
+				w, len(lines), vpW, vpH)
+		}
+
+		// Exact terminal height (30 rows) must be preserved.
+		view := m.View()
+		if gotLines := len(strings.Split(view, "\n")); gotLines != 30 {
+			t.Errorf("width %d: View() row count = %d, want 30", w, gotLines)
 		}
 	}
 }
