@@ -137,18 +137,6 @@ var (
 	styleInputBorder = lipgloss.NewStyle().
 				Border(lipgloss.HiddenBorder())
 
-	styleState = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-
-	// styleTurnBox wraps each turn-pair (user prompt + assistant response +
-	// intervening system/diagnostic notes) in a rounded border. The border
-	// visually separates turns so the conversation reads as discrete blocks.
-	// Note: mouse selection still drops styling viewport-wide via
-	// highlightedContent(); the boxes provide visual separation, not
-	// per-box selection isolation.
-	styleTurnBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("238"))
-
 	// turnBoxBorderW is the total horizontal border cost of a turn box:
 	// 1 col left + 1 col right = 2 cols. lipgloss's Style.Width sets the
 	// inner content width, so Width(vpW - turnBoxBorderW) produces a box
@@ -156,15 +144,6 @@ var (
 	turnBoxBorderW = 2
 )
 
-func styleOK(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render(s)
-}
-func styleErr(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render(s)
-}
-func dim2(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(s)
-}
 func sprint(f string, a ...interface{}) string { return fmt.Sprintf(f, a...) }
 
 // brailleMeter renders a horizontal fill gauge out of braille cells with the
