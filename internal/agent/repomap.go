@@ -456,32 +456,22 @@ func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 	}
 
 	// Spill the full outline to a stable path (workspace+content hash, no
-	// chatID and no random suffix) and name that path in the preamble line.
-	// Unlike SpillToCache's per-chat random suffix, the stable path depends
-	// only on workspace and outline content, so the line stays byte-identical
-	// for two sessions started in the same directory with the same repo
-	// state (v0.8.26 Block 3) while the model can still reach the outline
+	// chatID and no random suffix) so the model can still reach the outline
 	// via read_file (served by the toolcache host intercept). Writing is
-	// best-effort and atomic via temp+rename: on failure the path is not
-	// advertised.
+	// best-effort and atomic via temp+rename.
 	stablePath := repoMapStablePath(repoMapToolCacheDir(), exe, result.Outline)
 	if stablePath != "" {
-		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err != nil {
-			stablePath = ""
-		} else if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err != nil {
-			stablePath = ""
-		} else {
-			tmpName := tmp.Name()
-			if _, err := tmp.Write([]byte(result.Outline)); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpName)
-				stablePath = ""
-			} else if err := tmp.Close(); err != nil {
-				_ = os.Remove(tmpName)
-				stablePath = ""
-			} else if err := os.Rename(tmpName, stablePath); err != nil {
-				_ = os.Remove(tmpName)
-				stablePath = ""
+		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err == nil {
+			if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err == nil {
+				tmpName := tmp.Name()
+				if _, err := tmp.Write([]byte(result.Outline)); err != nil {
+					_ = tmp.Close()
+					_ = os.Remove(tmpName)
+				} else if err := tmp.Close(); err != nil {
+					_ = os.Remove(tmpName)
+				} else if err := os.Rename(tmpName, stablePath); err != nil {
+					_ = os.Remove(tmpName)
+				}
 			}
 		}
 	}
