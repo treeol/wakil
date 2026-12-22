@@ -67,7 +67,7 @@ const repoMapMaxEntriesPerDir = 1000
 var repoMapNoiseDirs = map[string]bool{
 	"node_modules": true, "vendor": true, "__pycache__": true,
 	"dist": true, "build": true, "target": true,
-	"tmp": true, "coverage": true,
+	"tmp": true, "coverage": true, ".tmp": true,
 }
 
 // repoMapNoiseSuffixes are file suffixes skipped in the outline.
@@ -76,12 +76,22 @@ var repoMapNoiseSuffixes = []string{
 	".exe", ".bin", ".dat", ".db", ".sqlite", ".lock",
 }
 
+// compactDirEntry captures representative files for a directory at depth ≤2.
+type compactDirEntry struct {
+	relPath string   // "" for root, "cmd/wakil/", "internal/agent/", etc.
+	files   []string // non-noise files, sanitized, sorted
+	depth   int
+}
+
 // RepoMapResult holds the built repo map.
 type RepoMapResult struct {
-	Outline   string // full outline (spilled to cache for read_file access)
-	DirCount  int
-	FileCount int
-	Partial   bool // true if the walk was cut short by timeout or visit cap
+	Outline        string // full outline (spilled to cache for read_file access)
+	CompactOutline string // compact inline outline capped at <= 1200 bytes
+	DirCount       int
+	FileCount      int
+	Partial        bool // true if the walk was cut short by timeout or visit cap
+
+	compactDirs []compactDirEntry // unexported: used to build compact outline
 }
 
 // BuildRepoMap walks the workspace directory tree and builds a compact
@@ -107,8 +117,9 @@ func BuildRepoMap(ctx context.Context, exe fileLister) (*RepoMapResult, error) {
 	fileCount := 0
 	visits := 0
 	partial := false
+	var compactDirs []compactDirEntry
 
-	err := walkLevel(ctx, exe, ".", 0, &outline, &dirCount, &fileCount, &visits, &partial)
+	err := walkLevel(ctx, exe, ".", 0, &outline, &dirCount, &fileCount, &visits, &partial, &compactDirs)
 	if err != nil {
 		return nil, fmt.Errorf("walk repo: %w", err)
 	}
@@ -125,18 +136,35 @@ func BuildRepoMap(ctx context.Context, exe fileLister) (*RepoMapResult, error) {
 		outlineStr += fmt.Sprintf("\n… [repo map truncated at %d bytes]", repoMapMaxBytes)
 	}
 
+	compactOutline := formatCompactOutline(compactDirs, 1200-80)
+
 	return &RepoMapResult{
-		Outline:   outlineStr,
-		DirCount:  dirCount,
-		FileCount: fileCount,
-		Partial:   partial,
+		Outline:        outlineStr,
+		CompactOutline: compactOutline,
+		DirCount:       dirCount,
+		FileCount:      fileCount,
+		Partial:        partial,
+		compactDirs:    compactDirs,
 	}, nil
+}
+
+// sanitizeEntryName sanitizes entry names by replacing control characters.
+func sanitizeEntryName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // walkLevel lists one directory, writes its files, and recurses into subdirs.
 // Depth 0 = root. Stops when depth exceeds repoMapMaxDepth, visit cap is
 // reached, or context is cancelled.
-func walkLevel(ctx context.Context, exe fileLister, dirPath string, depth int, out *strings.Builder, dirCount, fileCount, visits *int, partial *bool) error {
+func walkLevel(ctx context.Context, exe fileLister, dirPath string, depth int, out *strings.Builder, dirCount, fileCount, visits *int, partial *bool, compactDirs *[]compactDirEntry) error {
 	if depth > repoMapMaxDepth {
 		return nil
 	}
@@ -189,6 +217,20 @@ func walkLevel(ctx context.Context, exe fileLister, dirPath string, depth int, o
 	sort.Strings(dirs)
 	sort.Strings(files)
 
+	if depth == 0 && len(files) > 0 {
+		*compactDirs = append(*compactDirs, compactDirEntry{
+			relPath: "",
+			files:   append([]string(nil), files...),
+			depth:   0,
+		})
+	} else if depth >= 1 && depth <= 2 && len(files) > 0 {
+		*compactDirs = append(*compactDirs, compactDirEntry{
+			relPath: dirPath + "/",
+			files:   append([]string(nil), files...),
+			depth:   depth,
+		})
+	}
+
 	indent := strings.Repeat("  ", depth)
 
 	// Write files at this level.
@@ -220,7 +262,7 @@ func walkLevel(ctx context.Context, exe fileLister, dirPath string, depth int, o
 		if dirPath != "." {
 			subPath = dirPath + "/" + dir
 		}
-		if err := walkLevel(ctx, exe, subPath, depth+1, out, dirCount, fileCount, visits, partial); err != nil {
+		if err := walkLevel(ctx, exe, subPath, depth+1, out, dirCount, fileCount, visits, partial, compactDirs); err != nil {
 			return err
 		}
 	}
@@ -272,6 +314,138 @@ func repoMapWorkspace(exe fileLister) string {
 	return ""
 }
 
+// formatCompactOutline formats a deterministic, compact outline from collected directory entries.
+func formatCompactOutline(compactDirs []compactDirEntry, budget int) string {
+	if budget <= 0 || len(compactDirs) == 0 {
+		return ""
+	}
+
+	var lines []string
+
+	// 1. Root files first (depth 0), prioritizing key build and metadata files.
+	keyFileOrder := map[string]int{
+		"AGENTS.md":    1,
+		"README.md":    2,
+		"Makefile":     3,
+		"go.mod":       4,
+		"go.sum":       5,
+		"package.json": 6,
+		"Cargo.toml":   7,
+	}
+
+	for _, entry := range compactDirs {
+		if entry.depth == 0 && len(entry.files) > 0 {
+			files := append([]string(nil), entry.files...)
+			sort.Slice(files, func(i, j int) bool {
+				ki, oki := keyFileOrder[files[i]]
+				kj, okj := keyFileOrder[files[j]]
+				if oki && okj {
+					return ki < kj
+				}
+				if oki {
+					return true
+				}
+				if okj {
+					return false
+				}
+				return files[i] < files[j]
+			})
+
+			var shown []string
+			for _, f := range files {
+				shown = append(shown, sanitizeEntryName(f))
+			}
+			suffix := ""
+			if len(shown) > 8 {
+				suffix = fmt.Sprintf(" (+%d more)", len(shown)-8)
+				shown = shown[:8]
+			}
+			lines = append(lines, strings.Join(shown, ", ")+suffix)
+			break
+		}
+	}
+
+	// 2. Balanced directory selection across top-level roots.
+	// Group entries by primary root (e.g. "cmd", "internal", "docs").
+	type rootGroup struct {
+		name    string
+		entries []compactDirEntry
+	}
+	groups := make(map[string]*rootGroup)
+	var rootNames []string
+
+	for _, entry := range compactDirs {
+		if entry.depth >= 1 && entry.depth <= 2 && len(entry.files) > 0 {
+			rel := strings.TrimSuffix(entry.relPath, "/")
+			parts := strings.Split(rel, "/")
+			root := parts[0]
+			if _, ok := groups[root]; !ok {
+				groups[root] = &rootGroup{name: root}
+				rootNames = append(rootNames, root)
+			}
+			groups[root].entries = append(groups[root].entries, entry)
+		}
+	}
+	sort.Strings(rootNames)
+
+	for _, g := range groups {
+		sort.Slice(g.entries, func(i, j int) bool {
+			return g.entries[i].relPath < g.entries[j].relPath
+		})
+	}
+
+	// Interleave entries round-robin across roots so wide directories do not starve others.
+	var orderedDirs []compactDirEntry
+	hasMore := true
+	for round := 0; hasMore; round++ {
+		hasMore = false
+		for _, name := range rootNames {
+			g := groups[name]
+			if round < len(g.entries) {
+				orderedDirs = append(orderedDirs, g.entries[round])
+				if round+1 < len(g.entries) {
+					hasMore = true
+				}
+			}
+		}
+	}
+
+	for _, entry := range orderedDirs {
+		var shown []string
+		for _, f := range entry.files {
+			shown = append(shown, sanitizeEntryName(f))
+		}
+		suffix := ""
+		if len(shown) > 4 {
+			suffix = fmt.Sprintf(", … %d more", len(shown)-4)
+			shown = shown[:4]
+		}
+		line := fmt.Sprintf("%s (%s%s)", sanitizeEntryName(entry.relPath), strings.Join(shown, ", "), suffix)
+		lines = append(lines, line)
+	}
+
+	// 3. Assemble within budget
+	var out strings.Builder
+	for _, line := range lines {
+		needed := len(line)
+		if out.Len() > 0 {
+			needed++ // for '\n'
+		}
+		if out.Len()+needed > budget {
+			if out.Len() > 0 && out.Len()+len("\n…") <= budget {
+				out.WriteString("\n…")
+			}
+			break
+		}
+		if out.Len() > 0 {
+			out.WriteString("\n")
+		}
+		out.WriteString(line)
+	}
+
+	return out.String()
+}
+
 // injectRepoMap builds the repo map and injects a summary line into the
 // preamble parts. The full outline is spilled to cache at a stable path.
 // Returns the summary line (or "" if no map could be built).
@@ -282,45 +456,46 @@ func injectRepoMap(ctx context.Context, exe fileLister, chatID string) string {
 	}
 
 	// Spill the full outline to a stable path (workspace+content hash, no
-	// chatID and no random suffix) and name that path in the preamble line.
-	// Unlike SpillToCache's per-chat random suffix, the stable path depends
-	// only on workspace and outline content, so the line stays byte-identical
-	// for two sessions started in the same directory with the same repo
-	// state (v0.8.26 Block 3) while the model can still reach the outline
+	// chatID and no random suffix) so the model can still reach the outline
 	// via read_file (served by the toolcache host intercept). Writing is
-	// best-effort and atomic via temp+rename: on failure the path is not
-	// advertised.
+	// best-effort and atomic via temp+rename.
 	stablePath := repoMapStablePath(repoMapToolCacheDir(), exe, result.Outline)
 	if stablePath != "" {
-		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err != nil {
-			stablePath = ""
-		} else if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err != nil {
-			stablePath = ""
-		} else {
-			tmpName := tmp.Name()
-			if _, err := tmp.Write([]byte(result.Outline)); err != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpName)
-				stablePath = ""
-			} else if err := tmp.Close(); err != nil {
-				_ = os.Remove(tmpName)
-				stablePath = ""
-			} else if err := os.Rename(tmpName, stablePath); err != nil {
-				_ = os.Remove(tmpName)
-				stablePath = ""
+		if err := os.MkdirAll(filepath.Dir(stablePath), 0o700); err == nil {
+			if tmp, err := os.CreateTemp(filepath.Dir(stablePath), ".repo-map-*.tmp"); err == nil {
+				tmpName := tmp.Name()
+				if _, err := tmp.Write([]byte(result.Outline)); err != nil {
+					_ = tmp.Close()
+					_ = os.Remove(tmpName)
+				} else if err := tmp.Close(); err != nil {
+					_ = os.Remove(tmpName)
+				} else if err := os.Rename(tmpName, stablePath); err != nil {
+					_ = os.Remove(tmpName)
+				}
 			}
 		}
 	}
 
-	line := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
+	header := fmt.Sprintf("Repo map: %d files in %d directories (depth ≤%d).",
 		result.FileCount, result.DirCount, repoMapMaxDepth)
 	if result.Partial {
-		line += " (partial — some directories skipped)"
+		header += " (partial — some directories skipped)"
 	}
-	if stablePath != "" {
-		line += " Full outline at: " + stablePath
+
+	const maxTotalBytes = 1200
+	budget := maxTotalBytes - len(header) - 1 // 1 for newline
+	if budget <= 0 {
+		if len(header) > maxTotalBytes {
+			return header[:maxTotalBytes]
+		}
+		return header
 	}
-	return line
+
+	compact := formatCompactOutline(result.compactDirs, budget)
+	if compact != "" {
+		return header + "\n" + compact
+	}
+	return header
 }
 
 // handleRepoMapCommand handles the /repomap slash command. It rebuilds the

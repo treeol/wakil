@@ -23,6 +23,7 @@ import (
 	"fmt"
 	osexec "os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -871,6 +872,140 @@ func (a *App) handleOpenURL(ctx context.Context, tc proxy.ToolCall) string {
 	return result
 }
 
+// formatFileNotFound returns an actionable error message when a requested file
+// does not exist. It inspects the workspace-relative parent directory (or walks up
+// at most 1 level if the directory itself is missing) and suggests up to 12 existing
+// sibling entries, prioritizing stem and extension matches.
+func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) string {
+	baseErr := fmt.Sprintf("ERROR: file not found: %s", requestedPath)
+	if a == nil || a.Exec == nil {
+		return baseErr
+	}
+
+	dir := filepath.Dir(requestedPath)
+	if dir == "" || dir == "." {
+		dir = "."
+	}
+	displayDir := filepath.Clean(dir)
+	if filepath.IsAbs(displayDir) {
+		if rel, err := filepath.Rel(a.Exec.WorkspaceRoot(), displayDir); err == nil && !strings.HasPrefix(rel, "..") {
+			displayDir = rel
+		}
+	}
+
+	confinedDir, err := a.Exec.ConfinePath(ctx, dir)
+	if err != nil {
+		return baseErr
+	}
+
+	listing, err := a.Exec.ListDir(ctx, confinedDir)
+	targetName := filepath.Base(requestedPath)
+	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) && dir != "." && dir != "/" {
+			// Fallback at most 1 ancestor level if the directory itself was misnamed.
+			parent := filepath.Dir(dir)
+			if parent == "" {
+				parent = "."
+			}
+			if parent != dir {
+				if confinedParent, perr := a.Exec.ConfinePath(ctx, parent); perr == nil {
+					if plist, plerr := a.Exec.ListDir(ctx, confinedParent); plerr == nil {
+						listing = plist
+						displayDir = parent
+						targetName = filepath.Base(dir) // rank against the missing directory name!
+						err = nil                       // cleared only on successful fallback
+					}
+				}
+			}
+		}
+	}
+	if err != nil || strings.TrimSpace(listing) == "" {
+		return baseErr
+	}
+
+	var rawEntries []string
+	for _, l := range strings.Split(listing, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		name := strings.TrimSuffix(l, "/")
+		if repoMapNoiseDirs[name] || name == ".git" {
+			continue
+		}
+		rawEntries = append(rawEntries, l)
+	}
+	if len(rawEntries) == 0 {
+		return baseErr
+	}
+
+	targetExt := filepath.Ext(targetName)
+	targetStem := strings.TrimSuffix(targetName, targetExt)
+	targetStemLower := strings.ToLower(targetStem)
+	targetExtLower := strings.ToLower(targetExt)
+
+	type rankedEntry struct {
+		entry string
+		tier  int
+	}
+
+	var ranked []rankedEntry
+	for _, e := range rawEntries {
+		name := strings.TrimSuffix(e, "/")
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		stemLower := strings.ToLower(stem)
+		extLower := strings.ToLower(ext)
+
+		tier := 4
+		if targetStemLower != "" && stemLower == targetStemLower {
+			tier = 1 // exact case-insensitive stem match
+		} else if len(targetStemLower) >= 3 && len(stemLower) >= 3 && (strings.Contains(stemLower, targetStemLower) || strings.Contains(targetStemLower, stemLower)) {
+			tier = 2 // substring stem match (both stems >= 3 chars)
+		} else if targetExtLower != "" && extLower == targetExtLower {
+			tier = 3 // matching extension
+		}
+		ranked = append(ranked, rankedEntry{entry: e, tier: tier})
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].tier != ranked[j].tier {
+			return ranked[i].tier < ranked[j].tier
+		}
+		return ranked[i].entry < ranked[j].entry
+	})
+
+	maxShow := 12
+	shown := ranked
+	if len(shown) > maxShow {
+		shown = shown[:maxShow]
+	}
+
+	const maxHintBytes = 500
+	var formatted []string
+	totalBytes := 0
+	omitted := len(ranked) - len(shown)
+
+	for i, r := range shown {
+		entryStr := r.entry
+		// Reserve 25 bytes for potential ", … +%d more" suffix
+		reservedSuffix := 25
+		if totalBytes+len(entryStr)+2+reservedSuffix > maxHintBytes && i > 0 {
+			omitted = len(ranked) - i
+			break
+		}
+		formatted = append(formatted, entryStr)
+		totalBytes += len(entryStr) + 2
+	}
+
+	hint := strings.Join(formatted, ", ")
+	if omitted > 0 {
+		hint += fmt.Sprintf(", … +%d more", omitted)
+	}
+
+	return fmt.Sprintf("ERROR: file not found: %s (entries in %s: %s)", requestedPath, displayDir, hint)
+}
+
 // handleReadFile reads a file with optional line-range, size guard, and
 // toolcache spill-path interception.
 func (a *App) handleReadFile(ctx context.Context, tc proxy.ToolCall) string {
@@ -946,6 +1081,9 @@ func (a *App) handleReadFile(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: %q is a directory, not a file — use list_dir to see its contents or search_files to search within it.", args.Path)
 	}
 	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) {
+			return a.formatFileNotFound(ctx, args.Path)
+		}
 		return formatResult(out, err)
 	}
 	if strings.ContainsRune(out, 0) {
@@ -1018,6 +1156,9 @@ func (a *App) handleReadFileFull(ctx context.Context, tc proxy.ToolCall) string 
 		return fmt.Sprintf("ERROR: %q is a directory, not a file — use list_dir to see its contents or search_files to search within it.", args.Path)
 	}
 	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) {
+			return a.formatFileNotFound(ctx, args.Path)
+		}
 		return formatResult(out, err)
 	}
 	// Guard 1b: refuse binary content detected via null-byte sniff.
@@ -1067,6 +1208,20 @@ func (a *App) handleListDir(ctx context.Context, tc proxy.ToolCall) string {
 	return formatResult(out, err)
 }
 
+// isAtOrUnderPrunedDir reports whether relPath points at or under one of the
+// standard noise directories (.git, node_modules, vendor, .tmp).
+func isAtOrUnderPrunedDir(relPath string) bool {
+	clean := filepath.Clean(relPath)
+	parts := strings.Split(clean, string(filepath.Separator))
+	for _, p := range parts {
+		switch p {
+		case ".git", "node_modules", "vendor", ".tmp":
+			return true
+		}
+	}
+	return false
+}
+
 // handleFindFiles finds files by name pattern under a confined path.
 func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 	var args struct {
@@ -1092,11 +1247,19 @@ func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: " + err.Error()
 	}
 	// Constrained find: model-supplied values are single-quoted so no shell
-	// metacharacters leak. Errors (permission denied) are dropped and the
-	// list is capped so a huge tree can't flood ctx.
+	// metacharacters leak. Errors (permission denied) are dropped, standard
+	// noise directories are pruned unless explicitly targeted, and the list
+	// is deterministically sorted and capped so a huge tree can't flood ctx.
 	const findCap = 200
-	cmd := "find " + shellQuote(canonical) + " -type f -name " + shellQuote(args.Pattern) +
-		fmt.Sprintf(" 2>/dev/null | head -n %d", findCap)
+	var cmd string
+	if isAtOrUnderPrunedDir(findPath) {
+		cmd = "find " + shellQuote(canonical) + " -type f -name " + shellQuote(args.Pattern) +
+			fmt.Sprintf(" 2>/dev/null | LC_ALL=C sort | head -n %d", findCap)
+	} else {
+		cmd = "find " + shellQuote(canonical) +
+			" \\( -type d \\( -name .git -o -name node_modules -o -name vendor -o -name .tmp \\) \\) -prune -o -type f -name " +
+			shellQuote(args.Pattern) + fmt.Sprintf(" -print 2>/dev/null | LC_ALL=C sort | head -n %d", findCap)
+	}
 	out, err := a.Exec.RunShell(ctx, cmd)
 	if err == nil && strings.TrimSpace(out) == "" {
 		return "(no files found)"
@@ -1105,6 +1268,28 @@ func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 		out = strings.TrimRight(out, "\n") + fmt.Sprintf("\n… [capped at %d files — narrow the pattern or path]", findCap)
 	}
 	return formatResult(out, err)
+}
+
+// pathExists reports whether a path exists in the workspace. It returns false
+// only when the path is positively confirmed not to exist (exec.ErrFileNotFound).
+// Any other error (e.g. permission denied or timeout) returns true so the
+// subsequent grep run can surface the genuine operational error.
+func (a *App) pathExists(ctx context.Context, canonical string) bool {
+	_, statErr := a.Exec.StatFile(ctx, canonical)
+	if statErr == nil {
+		return true
+	}
+	_, listErr := a.Exec.ListDir(ctx, canonical)
+	if listErr == nil {
+		return true
+	}
+	if stderrors.Is(statErr, exec.ErrFileNotFound) || stderrors.Is(listErr, exec.ErrFileNotFound) {
+		if !stderrors.Is(statErr, context.Canceled) && !stderrors.Is(statErr, context.DeadlineExceeded) &&
+			!stderrors.Is(listErr, context.Canceled) && !stderrors.Is(listErr, context.DeadlineExceeded) {
+			return false
+		}
+	}
+	return true
 }
 
 // handleSearchFiles searches file contents with a controlled grep command.
@@ -1144,11 +1329,17 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return "ERROR: " + err.Error()
 	}
+	if searchPath != "." && searchPath != "" && !a.pathExists(ctx, canonical) {
+		return a.formatFileNotFound(ctx, searchPath)
+	}
 	// Build a controlled grep command. All model-supplied values are
 	// single-quoted so the model cannot inject shell metacharacters.
 	// -I skips binary files so build artifacts and images do not flood
 	// the result with unreadable matches.
 	cmd := "grep -rn -I"
+	if !isAtOrUnderPrunedDir(searchPath) {
+		cmd += " --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=vendor --exclude-dir=.tmp"
+	}
 	if args.CaseInsensitive {
 		cmd += " -i"
 	}
@@ -1171,6 +1362,27 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	// *exec.ExitError never carries 0) must not be trusted as success.
 	if code := shellExitCode(err); code == 1 && strings.TrimSpace(out) == "" {
 		return "(no matches)"
+	}
+	// If grep exited with code 2, check whether the pattern itself is an invalid
+	// regular expression (testing pattern against /dev/null). If it is, retry once
+	// with fixed-string matching (grep -F). If the regex is valid, the exit status 2
+	// is an operational error (permission, broken symlink, etc.) and is kept as incomplete.
+	if code := shellExitCode(err); code == 2 {
+		checkCmd := "grep -q -e " + shellQuote(args.Pattern) + " /dev/null"
+		_, checkErr := a.Exec.RunShell(ctx, checkCmd)
+		if shellExitCode(checkErr) == 2 {
+			cmdF := strings.Replace(cmd, "grep -rn -I", "grep -rn -I -F", 1)
+			outF, errF := a.Exec.RunShell(ctx, cmdF)
+			if errF == nil && strings.TrimSpace(outF) != "" {
+				return "(matched literally via -F)\n" + formatResult(outF, nil)
+			}
+			if shellExitCode(errF) == 1 && strings.TrimSpace(outF) == "" {
+				return "(no matches; original regex was invalid, searched literally via -F)"
+			}
+			if errF != nil && strings.TrimSpace(outF) == "" {
+				return formatResult(out, fmt.Errorf("invalid regular expression: %w", err))
+			}
+		}
 	}
 	return incompleteSearchResult(out, err)
 }

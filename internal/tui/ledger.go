@@ -108,37 +108,80 @@ func toolEntryLabel(e completedToolLine) string {
 	return e.name
 }
 
+// isExploratoryMiss reports whether a failed tool call represents an exploratory
+// "file/directory not found" miss (e.g. speculative read_file or list_dir probe)
+// rather than an operational failure (permission denied, syntax error, etc.).
+func isExploratoryMiss(e completedToolLine) bool {
+	switch e.name {
+	case "read_file", "read_file_full", "list_dir":
+		s := strings.ToLower(e.errSnippet)
+		if strings.HasPrefix(s, "error: file not found:") ||
+			strings.HasPrefix(s, "file not found:") ||
+			strings.HasPrefix(s, "error: no such file or directory") ||
+			strings.HasPrefix(s, "no such file or directory") {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonFatalOtherMiss(e completedToolLine) bool {
+	if e.name == "memory_forget" {
+		s := strings.ToLower(e.errSnippet)
+		if strings.Contains(s, "not found") {
+			return true
+		}
+	}
+	return false
+}
+
 func renderLedger(ledger *turnLedger, w int) string {
 	if ledger == nil || len(ledger.entries) == 0 {
 		return ""
 	}
 
-	var exploreOk, exploreFail []completedToolLine
-	var editOk, editFail []completedToolLine
+	var exploreOk, exploreMiss, exploreFail []completedToolLine
+	var editEntries []completedToolLine
 	var shellEntries []completedToolLine
+	var otherOk, otherFail []completedToolLine
 
 	for _, e := range ledger.entries {
 		switch e.class {
 		case "explore":
 			if e.ok {
 				exploreOk = append(exploreOk, e)
+			} else if isExploratoryMiss(e) {
+				exploreMiss = append(exploreMiss, e)
 			} else {
 				exploreFail = append(exploreFail, e)
 			}
 		case "edit":
-			if e.ok {
-				editOk = append(editOk, e)
-			} else {
-				editFail = append(editFail, e)
-			}
-		default:
+			editEntries = append(editEntries, e)
+		case "shell":
 			shellEntries = append(shellEntries, e)
+		default: // "other"
+			if e.name == "wait_for_completion" || e.name == "check_pending" {
+				if !e.ok {
+					otherFail = append(otherFail, e)
+				}
+				// Successful wait_for_completion / check_pending is zero-op noise; drop completely
+				continue
+			}
+			if isNonFatalOtherMiss(e) {
+				// Speculative memory_forget not found is non-fatal noise; drop completely
+				continue
+			}
+			if e.ok {
+				otherOk = append(otherOk, e)
+			} else {
+				otherFail = append(otherFail, e)
+			}
 		}
 	}
 
 	var lines []string
 
-	// 1. Explore group (successes grouped, failures shown with ✗ and snippet)
+	// 1. Explore group (successes and exploratory misses grouped, genuine failures shown with ✗ and snippet)
 	if len(exploreOk) > 0 {
 		fileSeen := make(map[string]bool)
 		searchCount := 0
@@ -154,6 +197,9 @@ func renderLedger(ledger *turnLedger, w int) string {
 				fileSeen[target] = true
 			}
 		}
+		for _, e := range exploreMiss {
+			totalDur += e.durationMs
+		}
 
 		var parts []string
 		if len(fileSeen) > 0 {
@@ -167,11 +213,29 @@ func renderLedger(ledger *turnLedger, w int) string {
 		}
 
 		line := "· explored " + strings.Join(parts, ", ")
-		if totalDur > 0 {
+		if len(exploreMiss) > 0 {
+			durStr := ""
+			if totalDur > 0 {
+				durStr = ", " + formatDuration(totalDur)
+			}
+			line += fmt.Sprintf(" (%d not found%s)", len(exploreMiss), durStr)
+		} else if totalDur > 0 {
 			line += fmt.Sprintf(" (%s)", formatDuration(totalDur))
 		}
 		lines = append(lines, dim2(line))
+	} else if len(exploreMiss) > 0 {
+		var totalDur int64
+		for _, e := range exploreMiss {
+			totalDur += e.durationMs
+		}
+		durStr := ""
+		if totalDur > 0 {
+			durStr = ", " + formatDuration(totalDur)
+		}
+		line := fmt.Sprintf("· probed %d %s (none found%s)", len(exploreMiss), plural(len(exploreMiss), "path", "paths"), durStr)
+		lines = append(lines, dim2(line))
 	}
+
 	for _, e := range exploreFail {
 		label := toolEntryLabel(e)
 		durStr := ""
@@ -184,7 +248,47 @@ func renderLedger(ledger *turnLedger, w int) string {
 		}
 	}
 
-	// 2. Edit group (successes deduplicated by target, failures shown with ✗ and snippet)
+	// 2. Edit group (target-correlated recoveries quieted, unresolved failures visible)
+	type editState struct {
+		lastOk    bool
+		hadFail   bool
+		failCount int
+		lastFail  completedToolLine
+	}
+	targetEditState := make(map[string]*editState)
+	var editTargetOrder []string
+	var editOk []completedToolLine
+
+	for _, e := range editEntries {
+		target := toolEntryLabel(e)
+		st, exists := targetEditState[target]
+		if !exists {
+			st = &editState{}
+			targetEditState[target] = st
+			editTargetOrder = append(editTargetOrder, target)
+		}
+		if e.ok {
+			st.lastOk = true
+			editOk = append(editOk, e)
+		} else {
+			st.lastOk = false
+			st.hadFail = true
+			st.failCount++
+			st.lastFail = e
+		}
+	}
+
+	editRecovered := 0
+	var unresolvedEditFails []completedToolLine
+	for _, target := range editTargetOrder {
+		st := targetEditState[target]
+		if st.hadFail && st.lastOk {
+			editRecovered += st.failCount
+		} else if !st.lastOk {
+			unresolvedEditFails = append(unresolvedEditFails, st.lastFail)
+		}
+	}
+
 	if len(editOk) > 0 {
 		type fileDelta struct {
 			path    string
@@ -225,9 +329,13 @@ func renderLedger(ledger *turnLedger, w int) string {
 			fileStrs = append(fileStrs, fd.path+deltaStr)
 		}
 
-		lines = append(lines, dim2("✎ "+strings.Join(fileStrs, ", ")))
+		line := "✎ " + strings.Join(fileStrs, ", ")
+		if editRecovered > 0 && len(unresolvedEditFails) == 0 {
+			line += fmt.Sprintf(" (%d %s recovered)", editRecovered, plural(editRecovered, "retry", "retries"))
+		}
+		lines = append(lines, dim2(line))
 	}
-	for _, e := range editFail {
+	for _, e := range unresolvedEditFails {
 		label := toolEntryLabel(e)
 		durStr := ""
 		if e.durationMs > 0 {
@@ -239,24 +347,160 @@ func renderLedger(ledger *turnLedger, w int) string {
 		}
 	}
 
-	// 3. Shell / check / other group
-	for _, e := range shellEntries {
-		icon := "✓"
-		if !e.ok {
-			icon = "✗"
+	// 3. Shell group (target-correlated recoveries quieted, unresolved failures visible)
+	if len(shellEntries) > 0 {
+		type shellState struct {
+			lastOk    bool
+			hadFail   bool
+			failCount int
+			lastFail  completedToolLine
 		}
-		target := toolEntryLabel(e)
+		targetShellState := make(map[string]*shellState)
+		var shellTargetOrder []string
+		var shellOk []completedToolLine
+		var totalDur int64
+
+		for _, e := range shellEntries {
+			totalDur += e.durationMs
+			target := toolEntryLabel(e)
+			st, exists := targetShellState[target]
+			if !exists {
+				st = &shellState{}
+				targetShellState[target] = st
+				shellTargetOrder = append(shellTargetOrder, target)
+			}
+			if e.ok {
+				st.lastOk = true
+				shellOk = append(shellOk, e)
+			} else {
+				st.lastOk = false
+				st.hadFail = true
+				st.failCount++
+				st.lastFail = e
+			}
+		}
+
+		shellRecovered := 0
+		var unresolvedShellFails []completedToolLine
+		for _, target := range shellTargetOrder {
+			st := targetShellState[target]
+			if st.hadFail && st.lastOk {
+				shellRecovered += st.failCount
+			} else if !st.lastOk {
+				unresolvedShellFails = append(unresolvedShellFails, st.lastFail)
+			}
+		}
+
+		durStr := ""
+		if totalDur > 0 {
+			durStr = formatDuration(totalDur)
+		}
+
+		if len(shellOk) > 0 {
+			if len(shellOk) == 1 {
+				target := toolEntryLabel(shellOk[0])
+				var noteParts []string
+				if shellRecovered > 0 {
+					noteParts = append(noteParts, fmt.Sprintf("%d %s recovered", shellRecovered, plural(shellRecovered, "retry", "retries")))
+				}
+				cmdDur := shellOk[0].durationMs
+				if shellRecovered > 0 && totalDur > 0 {
+					cmdDur = totalDur
+				}
+				if cmdDur > 0 {
+					noteParts = append(noteParts, formatDuration(cmdDur))
+				}
+				note := ""
+				if len(noteParts) > 0 {
+					note = " (" + strings.Join(noteParts, ", ") + ")"
+				}
+				lines = append(lines, dim2(fmt.Sprintf("✓ %s%s", target, note)))
+			} else {
+				lastTarget := toolEntryLabel(shellOk[len(shellOk)-1])
+				var items []string
+				if shellRecovered > 0 {
+					items = append(items, fmt.Sprintf("%d %s recovered", shellRecovered, plural(shellRecovered, "retry", "retries")))
+				}
+				items = append(items, "last: "+lastTarget)
+				if durStr != "" {
+					items = append(items, durStr)
+				}
+				lines = append(lines, dim2(fmt.Sprintf("✓ ran %d shell commands (%s)", len(shellOk), strings.Join(items, ", "))))
+			}
+		}
+		for _, e := range unresolvedShellFails {
+			label := toolEntryLabel(e)
+			dStr := ""
+			if e.durationMs > 0 {
+				dStr = fmt.Sprintf(" (%s)", formatDuration(e.durationMs))
+			}
+			lines = append(lines, dim2(fmt.Sprintf("✗ %s%s", label, dStr)))
+			for _, el := range sanitizeErrorSnippet(e.errSnippet) {
+				lines = append(lines, dim2("  "+el))
+			}
+		}
+	}
+
+	// 4. Other / internal orchestration group (mashura, memory, modules, etc.)
+	if len(otherOk) > 0 {
+		var totalDur int64
+		var mashuraCalls []string
+		memoryCalls := 0
+		stagingCalls := 0
+		moduleCalls := 0
+		otherCalls := 0
+
+		for _, e := range otherOk {
+			totalDur += e.durationMs
+			if strings.HasPrefix(e.name, "mashura__") {
+				mashuraCalls = append(mashuraCalls, e.name)
+			} else if strings.HasPrefix(e.name, "memory_") {
+				memoryCalls++
+			} else if strings.HasPrefix(e.name, "staging_") {
+				stagingCalls++
+			} else if e.name == "load_module" {
+				moduleCalls++
+			} else {
+				otherCalls++
+			}
+		}
+
+		var parts []string
+		if len(mashuraCalls) == 1 {
+			parts = append(parts, mashuraCalls[0])
+		} else if len(mashuraCalls) > 1 {
+			parts = append(parts, fmt.Sprintf("%d mashura ops", len(mashuraCalls)))
+		}
+		if memoryCalls > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", memoryCalls, plural(memoryCalls, "memory op", "memory ops")))
+		}
+		if stagingCalls > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", stagingCalls, plural(stagingCalls, "staging op", "staging ops")))
+		}
+		if moduleCalls > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", moduleCalls, plural(moduleCalls, "module", "modules")))
+		}
+		if otherCalls > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", otherCalls, plural(otherCalls, "tool op", "tool ops")))
+		}
+
+		if len(parts) > 0 {
+			line := "· ran " + strings.Join(parts, ", ")
+			if totalDur > 0 {
+				line += fmt.Sprintf(" (%s)", formatDuration(totalDur))
+			}
+			lines = append(lines, dim2(line))
+		}
+	}
+	for _, e := range otherFail {
+		label := toolEntryLabel(e)
 		durStr := ""
 		if e.durationMs > 0 {
 			durStr = fmt.Sprintf(" (%s)", formatDuration(e.durationMs))
 		}
-		head := fmt.Sprintf("%s %s%s", icon, target, durStr)
-		lines = append(lines, dim2(head))
-
-		if !e.ok {
-			for _, el := range sanitizeErrorSnippet(e.errSnippet) {
-				lines = append(lines, dim2("  "+el))
-			}
+		lines = append(lines, dim2(fmt.Sprintf("✗ %s%s", label, durStr)))
+		for _, el := range sanitizeErrorSnippet(e.errSnippet) {
+			lines = append(lines, dim2("  "+el))
 		}
 	}
 

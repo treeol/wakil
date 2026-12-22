@@ -4412,16 +4412,35 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if err != nil {
 		return "ERROR: could not read " + args.Path + ": " + err.Error()
 	}
+	// In uniform CRLF or uniform LF files, normalize both oldString and newString
+	// to the file's line-ending convention before counting and replacing.
+	if isUniformCRLF(cur) {
+		args.OldString = toCRLF(args.OldString)
+		args.NewString = toCRLF(args.NewString)
+	} else if isUniformLF(cur) {
+		args.OldString = toLF(args.OldString)
+		args.NewString = toLF(args.NewString)
+	}
 	count := strings.Count(cur, args.OldString)
+
 	if count == 0 {
 		hint := ""
 		if a.readerSchemaAdvertised() {
 			hint = " If you used a reader digest, use read_raw with its reference to fetch exact text before retrying."
 		}
+		lineNum, contextSnippet := findNearestContextHint(cur, args.OldString)
+		if contextSnippet != "" {
+			return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s Nearest match around line %d:\n%s", args.Path, hint, lineNum, contextSnippet)
+		}
 		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint)
 	}
 	if count > 1 && !args.ReplaceAll {
-		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
+		locs := findOccurrenceStartLines(cur, args.OldString)
+		locStr := formatOccurrenceLines(locs, count)
+		if locStr != "" {
+			locStr = " (" + locStr + ")"
+		}
+		return fmt.Sprintf("ERROR: old_string appears %d times in %s%s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path, locStr)
 	}
 	// Direct-edit gate (Block 4): while the writer role is on, main may
 	// edit directly using edit_file. When direct_edit_max_lines == 0, direct
@@ -4476,6 +4495,155 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		n = count
 	}
 	return fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote)
+}
+
+// toCRLF converts newlines in s to \r\n idempotently.
+func toCRLF(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
+}
+
+// toLF converts newlines in s to \n.
+func toLF(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+// isUniformCRLF returns true if the content contains \r\n and no bare \n.
+func isUniformCRLF(s string) bool {
+	return strings.Contains(s, "\r\n") && !strings.Contains(strings.ReplaceAll(s, "\r\n", ""), "\n")
+}
+
+// isUniformLF returns true if the content contains \n and no \r\n.
+func isUniformLF(s string) bool {
+	return strings.Contains(s, "\n") && !strings.Contains(s, "\r\n")
+}
+
+// findOccurrenceStartLines returns the 1-based start line numbers of up to the first 8 occurrences of sub in s.
+func findOccurrenceStartLines(s, sub string) []int {
+	if sub == "" {
+		return nil
+	}
+	const maxMatches = 8
+	var lines []int
+	offset := 0
+	lastMatch := 0
+	lineNum := 1
+	for len(lines) < maxMatches {
+		idx := strings.Index(s[offset:], sub)
+		if idx < 0 {
+			break
+		}
+		matchPos := offset + idx
+		lineNum += strings.Count(s[lastMatch:matchPos], "\n")
+		lines = append(lines, lineNum)
+		lastMatch = matchPos
+		offset = matchPos + len(sub)
+	}
+	return lines
+}
+
+// formatOccurrenceLines formats up to 8 line numbers into "at lines 42, 108" or "at lines 42, 108, … +K more".
+func formatOccurrenceLines(lines []int, totalCount int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, l := range lines {
+		parts = append(parts, strconv.Itoa(l))
+	}
+	res := "at lines " + strings.Join(parts, ", ")
+	if totalCount > len(lines) {
+		res += fmt.Sprintf(", … +%d more", totalCount-len(lines))
+	}
+	return res
+}
+
+// findNearestContextHint finds the best non-trivial anchor line in oldString and
+// returns a compact numbered context window (±3 lines, capped to <= 600 bytes) around that locus in cur.
+func findNearestContextHint(cur, oldString string) (int, string) {
+	if cur == "" || oldString == "" {
+		return 0, ""
+	}
+	var candidates []string
+	for _, line := range strings.Split(oldString, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if len([]rune(trimmed)) >= 6 {
+			candidates = append(candidates, trimmed)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, ""
+	}
+
+	curLines := strings.Split(cur, "\n")
+	totalLines := len(curLines)
+
+	// Single pass over curLines to index line counts and positions
+	counts := make(map[string]int)
+	lastLine := make(map[string]int)
+	for i, cl := range curLines {
+		t := strings.TrimSpace(cl)
+		if len([]rune(t)) >= 6 {
+			counts[t]++
+			lastLine[t] = i + 1 // 1-based
+		}
+	}
+
+	bestLine := 0
+	for _, cand := range candidates {
+		if counts[cand] == 1 {
+			bestLine = lastLine[cand]
+			break
+		}
+	}
+	if bestLine == 0 {
+		return 0, ""
+	}
+
+	const maxWindowBytes = 600
+	const truncNotice = "   ...\t[window truncated]\n"
+
+	// Guarantee the anchor line itself fits
+	anchorText := strings.TrimRight(curLines[bestLine-1], "\r")
+	anchorRunes := []rune(anchorText)
+	if len(anchorRunes) > 120 {
+		anchorText = string(anchorRunes[:119]) + "…"
+	}
+
+	start := bestLine
+	end := bestLine
+	for i := 0; i < 3; i++ {
+		if start > 1 {
+			start--
+		}
+		if end < totalLines {
+			end++
+		}
+	}
+
+	var sb strings.Builder
+	for i := start; i <= end; i++ {
+		lineText := strings.TrimRight(curLines[i-1], "\r")
+		runes := []rune(lineText)
+		if len(runes) > 120 {
+			lineText = string(runes[:119]) + "…"
+		}
+		formatted := fmt.Sprintf("%6d\t%s\n", i, lineText)
+		if sb.Len()+len(formatted)+len(truncNotice) > maxWindowBytes {
+			if i <= bestLine {
+				sb.Reset()
+				avail := maxWindowBytes - len(fmt.Sprintf("%6d\t", bestLine)) - len(truncNotice) - 2
+				if avail > 0 && len(anchorRunes) > avail {
+					anchorText = string(anchorRunes[:avail]) + "…"
+				}
+				sb.WriteString(fmt.Sprintf("%6d\t%s\n", bestLine, anchorText))
+			}
+			sb.WriteString(truncNotice)
+			break
+		}
+		sb.WriteString(formatted)
+	}
+
+	return bestLine, strings.TrimRight(sb.String(), "\n")
 }
 
 // editDiffPreview renders the confirm-gate detail for edit_file as a compact

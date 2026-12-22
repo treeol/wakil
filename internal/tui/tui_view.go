@@ -50,14 +50,74 @@ func markdownRenderer(w int) *glamour.TermRenderer {
 	return r
 }
 
+// ensureUntaggedCodeBlocksText ensures fenced code blocks without a language tag
+// specify "text" so that Chroma does not attempt heuristic language detection.
+func ensureUntaggedCodeBlocksText(s string) string {
+	// Fast path: if s contains neither fence marker, return unchanged.
+	if !strings.Contains(s, "```") && !strings.Contains(s, "~~~") {
+		return s
+	}
+
+	lines := strings.Split(s, "\n")
+	inCodeBlock := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " ")
+		indentLen := len(line) - len(trimmed)
+
+		if !inCodeBlock {
+			// In CommonMark, a code fence can be indented at most 3 spaces.
+			// 4+ spaces indicates an indented code block, not a fenced block.
+			if indentLen > 3 {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				rest := strings.TrimSpace(trimmed[n:])
+				// In CommonMark, backtick fences cannot contain backticks in the info string.
+				// A line like ```foo``` is an inline code span, not a block fence opener.
+				if ch == '`' && strings.Contains(rest, "`") {
+					continue
+				}
+				inCodeBlock = true
+				fenceChar = ch
+				fenceLen = n
+				if rest == "" {
+					indent := line[:indentLen]
+					lines[i] = indent + strings.Repeat(string(ch), n) + "text"
+				}
+			}
+		} else {
+			// In CommonMark, closing fences can have at most 3 leading spaces,
+			// at least fenceLen matching fence characters, and NO info string (only trailing whitespace).
+			if indentLen <= 3 && strings.HasPrefix(trimmed, strings.Repeat(string(fenceChar), fenceLen)) {
+				rem := strings.TrimLeft(trimmed, string(fenceChar))
+				if strings.TrimSpace(rem) == "" {
+					inCodeBlock = false
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // renderMarkdown formats s as markdown wrapped to w columns. On any failure it
-// falls back to the plain ANSI-aware wrapper so output is never lost.
+// falls back to the plain ANSI-aware wrapper on the original text so output is never lost.
 func renderMarkdown(s string, w int) string {
 	r := markdownRenderer(w)
 	if r == nil {
 		return wrapAnsi(s, w)
 	}
-	out, err := r.Render(s)
+	normalized := ensureUntaggedCodeBlocksText(s)
+	out, err := r.Render(normalized)
 	if err != nil {
 		return wrapAnsi(s, w)
 	}

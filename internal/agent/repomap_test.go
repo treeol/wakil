@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -329,5 +330,105 @@ func TestInjectRepoMapPartial(t *testing.T) {
 	result := injectRepoMap(context.Background(), exec, "test-partial")
 	if !strings.Contains(result, "partial") {
 		t.Errorf("expected 'partial' in summary for cut-short walk, got: %s", result)
+	}
+}
+
+// TestInjectRepoMapNoHostPath verifies that the preamble never advertises the
+// host toolcache path.
+func TestInjectRepoMapNoHostPath(t *testing.T) {
+	exec := newFakeExecutor()
+	exec.dirs["."] = true
+	exec.dirs["cmd"] = true
+	exec.files["main.go"] = "package main"
+	exec.files["cmd/main.go"] = "package main"
+
+	result := injectRepoMap(context.Background(), exec, "test-no-host")
+	if strings.Contains(result, "Full outline at:") {
+		t.Errorf("preamble should not contain 'Full outline at:', got: %s", result)
+	}
+	if strings.Contains(result, "toolcache") {
+		t.Errorf("preamble should not mention 'toolcache', got: %s", result)
+	}
+}
+
+// TestInjectRepoMapByteCap verifies that injectRepoMap strictly enforces the
+// 1200-byte cap even with many directories and long filenames.
+func TestInjectRepoMapByteCap(t *testing.T) {
+	exec := newFakeExecutor()
+	exec.dirs["."] = true
+	for i := 0; i < 20; i++ {
+		exec.files[fmt.Sprintf("root_file_%03d_with_long_name.go", i)] = "code"
+	}
+	for i := 0; i < 50; i++ {
+		dir := fmt.Sprintf("pkg_%02d", i)
+		exec.dirs[dir] = true
+		for j := 0; j < 10; j++ {
+			exec.files[fmt.Sprintf("%s/file_%02d_with_lengthy_identifier.go", dir, j)] = "code"
+		}
+	}
+
+	result := injectRepoMap(context.Background(), exec, "test-cap")
+	if len(result) > 1200 {
+		t.Errorf("injectRepoMap length = %d bytes, want <= 1200 bytes", len(result))
+	}
+	if !strings.Contains(result, "Repo map:") {
+		t.Errorf("expected header 'Repo map:' in result: %s", result)
+	}
+}
+
+// TestInjectRepoMapDeterministicOrdering verifies deterministic output across
+// runs with identical workspace contents.
+func TestInjectRepoMapDeterministicOrdering(t *testing.T) {
+	exec := newFakeExecutor()
+	exec.dirs["."] = true
+	exec.dirs["internal"] = true
+	exec.dirs["internal/agent"] = true
+	exec.dirs["cmd"] = true
+	exec.dirs["cmd/wakil"] = true
+	exec.files["main.go"] = "code"
+	exec.files["go.mod"] = "code"
+	exec.files["cmd/wakil/main.go"] = "code"
+	exec.files["internal/agent/app.go"] = "code"
+	exec.files["internal/agent/commands.go"] = "code"
+
+	r1 := injectRepoMap(context.Background(), exec, "test-det-1")
+	r2 := injectRepoMap(context.Background(), exec, "test-det-2")
+	if r1 != r2 {
+		t.Errorf("non-deterministic output:\nr1:\n%s\nr2:\n%s", r1, r2)
+	}
+	if !strings.Contains(r1, "internal/agent/") {
+		t.Errorf("expected 'internal/agent/' in outline: %s", r1)
+	}
+}
+
+// TestInjectRepoMapBalancedDirectories verifies that a wide early directory
+// does not starve subsequent core packages from appearing in the compact outline.
+func TestInjectRepoMapBalancedDirectories(t *testing.T) {
+	exec := newFakeExecutor()
+	exec.dirs["."] = true
+	exec.dirs["assets"] = true
+	// Create 20 subdirectories under assets
+	for i := 0; i < 20; i++ {
+		d := fmt.Sprintf("assets/dir_%02d", i)
+		exec.dirs[d] = true
+		exec.files[fmt.Sprintf("%s/file.png", d)] = "data"
+	}
+	// Create core directories
+	exec.dirs["cmd"] = true
+	exec.dirs["cmd/wakil"] = true
+	exec.files["cmd/wakil/main.go"] = "package main"
+	exec.dirs["internal"] = true
+	exec.dirs["internal/agent"] = true
+	exec.files["internal/agent/app.go"] = "package agent"
+
+	result := injectRepoMap(context.Background(), exec, "test-balance")
+	if !strings.Contains(result, "cmd/wakil/") {
+		t.Errorf("expected 'cmd/wakil/' in balanced outline, got:\n%s", result)
+	}
+	if !strings.Contains(result, "internal/agent/") {
+		t.Errorf("expected 'internal/agent/' in balanced outline, got:\n%s", result)
+	}
+	if len(result) > 1200 {
+		t.Errorf("result exceeds 1200 bytes: %d", len(result))
 	}
 }

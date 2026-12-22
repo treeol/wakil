@@ -265,14 +265,14 @@ func TestExploreAndEditFailuresVisible(t *testing.T) {
 	m, f := modelWithOutputMode(config.OutputModeSimple)
 	m.addItem(iUser, "do work")
 
-	// Failed read_file
+	// Failed read_file with operational error (permission denied)
 	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
 		ToolCallID:   "t1",
 		Name:         "read_file",
 		Status:       "error",
-		Target:       "missing.go",
+		Target:       "secret.key",
 		DurationMs:   10,
-		ErrorSnippet: "no such file or directory",
+		ErrorSnippet: "permission denied",
 	}, f.sid))
 
 	// Failed edit_file
@@ -295,10 +295,10 @@ func TestExploreAndEditFailuresVisible(t *testing.T) {
 	view := plain(m.View())
 
 	// Failures must be explicitly shown with ✗ and error snippets, not counted as successful
-	if !strings.Contains(view, "✗ missing.go") {
+	if !strings.Contains(view, "✗ secret.key") {
 		t.Errorf("expected failed explore tool with ✗, view was:\n%s", view)
 	}
-	if !strings.Contains(view, "no such file or directory") {
+	if !strings.Contains(view, "permission denied") {
 		t.Errorf("expected explore error snippet, view was:\n%s", view)
 	}
 	if !strings.Contains(view, "✗ main.go") {
@@ -437,5 +437,493 @@ func TestLiveLedgerTailBoundedHeight(t *testing.T) {
 	lines := strings.Split(plain(tail), "\n")
 	if len(lines) > 3 {
 		t.Errorf("live ledger tail must be bounded to at most 3 lines, got %d lines:\n%s", len(lines), tail)
+	}
+}
+
+func TestIsExploratoryMiss(t *testing.T) {
+	tests := []struct {
+		name string
+		line completedToolLine
+		want bool
+	}{
+		{
+			name: "read_file file not found",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: file not found: foo.go"},
+			want: true,
+		},
+		{
+			name: "read_file_full file not found with hint",
+			line: completedToolLine{name: "read_file_full", class: "explore", ok: false, errSnippet: "ERROR: file not found: bar.go (entries in .: baz.go)"},
+			want: true,
+		},
+		{
+			name: "list_dir no such file",
+			line: completedToolLine{name: "list_dir", class: "explore", ok: false, errSnippet: "ERROR: no such file or directory"},
+			want: true,
+		},
+		{
+			name: "read_file permission denied",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: open /root/secret: permission denied"},
+			want: false,
+		},
+		{
+			name: "read_file outside workspace",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: path escapes workspace: /etc/passwd"},
+			want: false,
+		},
+		{
+			name: "edit_file file not found is not explore",
+			line: completedToolLine{name: "edit_file", class: "edit", ok: false, errSnippet: "ERROR: could not read foo.go: file not found"},
+			want: false,
+		},
+		{
+			name: "run_shell not found is not explore",
+			line: completedToolLine{name: "run_shell", class: "shell", ok: false, errSnippet: "bash: foo: command not found"},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isExploratoryMiss(tc.line); got != tc.want {
+				t.Errorf("isExploratoryMiss(%+v) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExploratoryMissFolding_WithSuccesses(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "explore files")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 100,
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "agent.go",
+		DurationMs:   50,
+		ErrorSnippet: "ERROR: file not found: agent.go (entries in .: main.go)",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Exploratory miss folded into single explore line
+	if !strings.Contains(view, "· explored 1 file (1 not found, 150ms)") {
+		t.Errorf("view missing folded explore line with miss count, got:\n%s", view)
+	}
+
+	// Must NOT contain failure mark ✗ for exploratory miss
+	if strings.Contains(view, "✗ agent.go") {
+		t.Errorf("view must not render failure ✗ for exploratory miss, got:\n%s", view)
+	}
+}
+
+func TestExploratoryMissFolding_OnlyMisses(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "probe paths")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "missing1.go",
+		DurationMs:   20,
+		ErrorSnippet: "ERROR: file not found: missing1.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file_full",
+		Status:       "error",
+		Target:       "missing2.go",
+		DurationMs:   25,
+		ErrorSnippet: "ERROR: file not found: missing2.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	if !strings.Contains(view, "· probed 2 paths (none found, 45ms)") {
+		t.Errorf("view missing probed line for only-misses turn, got:\n%s", view)
+	}
+
+	if strings.Contains(view, "✗") {
+		t.Errorf("view must not render failure ✗ for exploratory misses, got:\n%s", view)
+	}
+}
+
+func TestExploratoryMissFolding_WithRealErrors(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "mixed explore")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 80,
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "speculative.go",
+		DurationMs:   20,
+		ErrorSnippet: "ERROR: file not found: speculative.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t3",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "/forbidden/file.txt",
+		DurationMs:   15,
+		ErrorSnippet: "ERROR: open /forbidden/file.txt: permission denied",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Exploratory miss folded with success
+	if !strings.Contains(view, "· explored 1 file (1 not found, 100ms)") {
+		t.Errorf("view missing folded explore line with miss count, got:\n%s", view)
+	}
+
+	// Genuine error rendered with ✗ and snippet
+	if !strings.Contains(view, "✗ /forbidden/file.txt (15ms)") {
+		t.Errorf("view missing failure mark for real error, got:\n%s", view)
+	}
+	if !strings.Contains(view, "permission denied") {
+		t.Errorf("view missing error detail for real error, got:\n%s", view)
+	}
+}
+
+func TestExploratoryMissFolding_DebugModePreserved(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeDebug)
+	m.addItem(iUser, "explore in debug mode")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "missing.go",
+		DurationMs:   25,
+		ErrorSnippet: "ERROR: file not found: missing.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Debug mode must NOT render simple-mode folded ledger lines
+	if strings.Contains(view, "· probed") || strings.Contains(view, "· explored") {
+		t.Errorf("debug mode view unexpectedly rendered folded ledger line, got:\n%s", view)
+	}
+	// In debug mode, tool completion line with error status is preserved
+	if !strings.Contains(view, "1 tool call: read_file") {
+		t.Errorf("debug mode view missing debug tool call line, got:\n%s", view)
+	}
+}
+
+func TestLedgerPlacement_AboveAssistantResponse(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run task")
+
+	// 1. Tool call
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 50,
+	}, f.sid))
+
+	// 2. Stream assistant response
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{
+		Text: "Here is the summary of changes.",
+	}, f.sid))
+
+	// 3. Complete turn
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Phase ledger must appear BEFORE the assistant's final response text
+	ledgerIdx := strings.Index(view, "· explored 1 file")
+	asstIdx := strings.Index(view, "Here is the summary of changes.")
+
+	if ledgerIdx < 0 {
+		t.Fatalf("view missing phase ledger line, got:\n%s", view)
+	}
+	if asstIdx < 0 {
+		t.Fatalf("view missing assistant response, got:\n%s", view)
+	}
+	if ledgerIdx > asstIdx {
+		t.Errorf("ledger (%d) must appear before assistant response (%d), view was:\n%s", ledgerIdx, asstIdx, view)
+	}
+}
+
+func TestShellGroup_FoldingAndSupersededRetry(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run tests")
+
+	// Earlier failed shell command
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "run_shell",
+		Status:       "error",
+		Target:       "go test ./...",
+		DurationMs:   1200,
+		ErrorSnippet: "FAIL: TestFoo",
+	}, f.sid))
+
+	// Intermediate edit
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "edit_file",
+		Status:     "ok",
+		Target:     "foo.go",
+		DurationMs: 30,
+	}, f.sid))
+
+	// Subsequent successful shell command (re-run passed!)
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t3",
+		Name:       "run_shell",
+		Status:     "ok",
+		Target:     "go test ./...",
+		DurationMs: 1100,
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Succeeded shell group should note recovered retry and not emit stale ✗ block
+	if !strings.Contains(view, "✓ go test ./... (1 retry recovered, 2.3s)") {
+		t.Errorf("view missing expected recovered shell summary, got:\n%s", view)
+	}
+	if strings.Contains(view, "✗ go test ./...") || strings.Contains(view, "FAIL: TestFoo") {
+		t.Errorf("resolved failure must not expand stale failure block, got:\n%s", view)
+	}
+}
+
+func TestOtherGroup_OrchestrationPlumbingFolded(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "plumbing test")
+
+	// wait_for_completion (zero-op noise on ok, should be omitted)
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "wait_for_completion",
+		Status:     "ok",
+		Target:     "",
+		DurationMs: 10,
+	}, f.sid))
+
+	// memory_put
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "memory_put",
+		Status:     "ok",
+		Target:     "plan/current",
+		DurationMs: 15,
+	}, f.sid))
+
+	// mashura__review
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t3",
+		Name:       "mashura__review",
+		Status:     "ok",
+		Target:     "plan",
+		DurationMs: 800,
+	}, f.sid))
+
+	// Non-fatal memory_forget not found
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t4",
+		Name:         "memory_forget",
+		Status:       "error",
+		Target:       "plan/current",
+		DurationMs:   5,
+		ErrorSnippet: "ERROR: memory forget: not found",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Internal orchestration folded into single summary line
+	if !strings.Contains(view, "· ran mashura__review, 1 memory op") {
+		t.Errorf("view missing folded orchestration line, got:\n%s", view)
+	}
+	// Zero-op wait_for_completion and non-fatal memory_forget must not emit failure mark
+	if strings.Contains(view, "✗") {
+		t.Errorf("view must not contain failure mark for plumbing, got:\n%s", view)
+	}
+}
+
+func TestEditGroup_TargetCorrelatedRecovery(t *testing.T) {
+	t.Run("same file retry recovered", func(t *testing.T) {
+		m, f := modelWithOutputMode(config.OutputModeSimple)
+		m.addItem(iUser, "edit file")
+
+		// First edit failed on main.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID:   "t1",
+			Name:         "edit_file",
+			Status:       "error",
+			Target:       "main.go",
+			DurationMs:   20,
+			ErrorSnippet: "old_string not found",
+		}, f.sid))
+
+		// Subsequent edit on main.go succeeded
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID: "t2",
+			Name:       "edit_file",
+			Status:     "ok",
+			Target:     "main.go",
+			DurationMs: 25,
+			AddedLines: 5,
+		}, f.sid))
+
+		m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+			TurnID:  "trn_1",
+			Outcome: "complete",
+		}, f.sid))
+
+		m.refreshViewport()
+		view := plain(m.View())
+
+		if !strings.Contains(view, "✎ main.go (+5) (1 retry recovered)") {
+			t.Errorf("view missing recovered edit line, got:\n%s", view)
+		}
+		if strings.Contains(view, "✗ main.go") {
+			t.Errorf("recovered edit must not emit failure mark, got:\n%s", view)
+		}
+	})
+
+	t.Run("unrelated edit success does not hide failure", func(t *testing.T) {
+		m, f := modelWithOutputMode(config.OutputModeSimple)
+		m.addItem(iUser, "edit files")
+
+		// Edit failed on foo.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID:   "t1",
+			Name:         "edit_file",
+			Status:       "error",
+			Target:       "foo.go",
+			DurationMs:   20,
+			ErrorSnippet: "old_string not found in foo.go",
+		}, f.sid))
+
+		// Edit succeeded on bar.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID: "t2",
+			Name:       "edit_file",
+			Status:     "ok",
+			Target:     "bar.go",
+			DurationMs: 25,
+			AddedLines: 8,
+		}, f.sid))
+
+		m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+			TurnID:  "trn_1",
+			Outcome: "complete",
+		}, f.sid))
+
+		m.refreshViewport()
+		view := plain(m.View())
+
+		if !strings.Contains(view, "✎ bar.go (+8)") {
+			t.Errorf("view missing bar.go edit, got:\n%s", view)
+		}
+		if !strings.Contains(view, "✗ foo.go") || !strings.Contains(view, "old_string not found in foo.go") {
+			t.Errorf("unrelated success must NOT hide foo.go failure, got:\n%s", view)
+		}
+	})
+}
+
+func TestShellGroup_UnrelatedSuccessDoesNotHideFailure(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run checks")
+
+	// go test failed
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "run_shell",
+		Status:       "error",
+		Target:       "go test ./...",
+		DurationMs:   1500,
+		ErrorSnippet: "FAIL: TestFlaky",
+	}, f.sid))
+
+	// git status succeeded
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "run_shell",
+		Status:     "ok",
+		Target:     "git status",
+		DurationMs: 30,
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// git status succeeded, but go test failure must NOT be hidden!
+	if !strings.Contains(view, "✓ git status") {
+		t.Errorf("view missing git status success, got:\n%s", view)
+	}
+	if !strings.Contains(view, "✗ go test ./...") || !strings.Contains(view, "FAIL: TestFlaky") {
+		t.Errorf("unrelated shell success must NOT hide go test failure, got:\n%s", view)
+	}
+	if strings.Contains(view, "retry recovered") {
+		t.Errorf("unrelated command must NOT claim retry recovered, got:\n%s", view)
 	}
 }

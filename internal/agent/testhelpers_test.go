@@ -80,14 +80,14 @@ func (f *fakeExecutor) ReadFile(_ context.Context, p string) (string, error) {
 	if v, ok := f.files[p]; ok {
 		return v, nil
 	}
-	return "", fmt.Errorf("no such file: %s", p)
+	return "", fmt.Errorf("%w: %s", exec.ErrFileNotFound, p)
 }
 func (f *fakeExecutor) ListDir(_ context.Context, p string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// Only succeed for "." (list all) or explicitly registered dirs.
 	if p != "." && !f.dirs[p] {
-		return "", fmt.Errorf("no such directory: %s", p)
+		return "", fmt.Errorf("%w: %s", exec.ErrFileNotFound, p)
 	}
 	var names []string
 	// When listing ".", also include registered directories (with trailing /).

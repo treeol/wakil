@@ -220,3 +220,144 @@ func TestIncompleteSearchResultSurvivesTruncation(t *testing.T) {
 		t.Fatalf("incompleteness warning lost under ToolResultCap: %q", capped)
 	}
 }
+
+// TestSearchFilesMissingPath_ReturnsFileNotFound verifies that searching a missing
+// directory path returns actionable sibling hints rather than an opaque exit status 2.
+func TestSearchFilesMissingPath_ReturnsFileNotFound(t *testing.T) {
+	ex := newFakeExecutor()
+	ex.dirs["."] = true
+	ex.files["main.go"] = "package main"
+	app := &App{Exec: ex, Out: io.Discard}
+
+	res := app.handleToolCall(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{
+		Name: "search_files", Arguments: `{"pattern":"needle","path":"missing_dir"}`,
+	}})
+	if !strings.HasPrefix(res.text, "ERROR: file not found: missing_dir") {
+		t.Fatalf("expected file not found prefix, got: %s", res.text)
+	}
+	if !strings.Contains(res.text, "(entries in .:") {
+		t.Fatalf("expected sibling hint segment in error, got: %s", res.text)
+	}
+	if !strings.Contains(res.text, "main.go") {
+		t.Fatalf("expected sibling file main.go in hint, got: %s", res.text)
+	}
+}
+
+// TestSearchFilesInvalidRegex_RetriesWithF verifies that when grep exits 2 due to an
+// invalid regular expression in pattern, search_files automatically retries with -F.
+func TestSearchFilesInvalidRegex_RetriesWithF(t *testing.T) {
+	t.Run("retry matches literally", func(t *testing.T) {
+		ex := newFakeExecutor()
+		callCount := 0
+		ex.shellErr = nil
+		// Script shell calls:
+		// 1. main grep exits 2
+		// 2. regex check against /dev/null exits 2 (confirmed invalid regex)
+		// 3. retry with -F returns match
+		app := &App{
+			Exec: &scriptedSearchExecutor{
+				fakeExecutor: ex,
+				runFn: func(cmd string) (string, error) {
+					callCount++
+					if callCount == 1 {
+						return "", exitErr(t, 2)
+					}
+					if strings.Contains(cmd, "/dev/null") {
+						return "", exitErr(t, 2)
+					}
+					if !strings.Contains(cmd, "-F") {
+						t.Errorf("expected retry command to contain -F, got: %s", cmd)
+					}
+					return "file.go:10:array[i]", nil
+				},
+			},
+			Out: io.Discard,
+		}
+
+		res := app.handleToolCall(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{
+			Name: "search_files", Arguments: `{"pattern":"[","path":"."}`,
+		}})
+		if !strings.Contains(res.text, "(matched literally via -F)") {
+			t.Errorf("expected (matched literally via -F) prefix, got: %s", res.text)
+		}
+		if !strings.Contains(res.text, "file.go:10:array[i]") {
+			t.Errorf("expected match output, got: %s", res.text)
+		}
+	})
+
+	t.Run("retry no matches via -F notes regex was invalid", func(t *testing.T) {
+		ex := newFakeExecutor()
+		callCount := 0
+		app := &App{
+			Exec: &scriptedSearchExecutor{
+				fakeExecutor: ex,
+				runFn: func(cmd string) (string, error) {
+					callCount++
+					if callCount == 1 {
+						return "", exitErr(t, 2)
+					}
+					if strings.Contains(cmd, "/dev/null") {
+						return "", exitErr(t, 2)
+					}
+					return " \n", exitErr(t, 1)
+				},
+			},
+			Out: io.Discard,
+		}
+
+		res := app.handleToolCall(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{
+			Name: "search_files", Arguments: `{"pattern":"[","path":"."}`,
+		}})
+		want := "(no matches; original regex was invalid, searched literally via -F)"
+		if res.text != want {
+			t.Errorf("got %q, want %q", res.text, want)
+		}
+	})
+
+	t.Run("valid regex with operational exit 2 does not retry with -F", func(t *testing.T) {
+		ex := newFakeExecutor()
+		callCount := 0
+		app := &App{
+			Exec: &scriptedSearchExecutor{
+				fakeExecutor: ex,
+				runFn: func(cmd string) (string, error) {
+					callCount++
+					if callCount == 1 {
+						return "", exitErr(t, 2)
+					}
+					if strings.Contains(cmd, "/dev/null") {
+						// Valid regex on empty input exits 1 (no match)
+						return "", exitErr(t, 1)
+					}
+					t.Fatalf("unexpected third command: %s", cmd)
+					return "", nil
+				},
+			},
+			Out: io.Discard,
+		}
+
+		res := app.handleToolCall(context.Background(), proxy.ToolCall{Function: proxy.FunctionCall{
+			Name: "search_files", Arguments: `{"pattern":"valid.*regex","path":"."}`,
+		}})
+		// Must not claim it retried via -F or was an invalid regex
+		if strings.Contains(res.text, "-F") || strings.Contains(res.text, "invalid regular expression") {
+			t.Errorf("valid regex must not trigger -F retry or invalid regex message, got: %s", res.text)
+		}
+		if !strings.HasPrefix(res.text, "ERROR:") {
+			t.Errorf("expected ERROR: prefix on operational exit 2, got: %s", res.text)
+		}
+	})
+}
+
+// scriptedSearchExecutor allows custom RunShell execution for search_files retry tests.
+type scriptedSearchExecutor struct {
+	*fakeExecutor
+	runFn func(cmd string) (string, error)
+}
+
+func (s *scriptedSearchExecutor) RunShell(ctx context.Context, cmd string) (string, error) {
+	if s.runFn != nil {
+		return s.runFn(cmd)
+	}
+	return s.fakeExecutor.RunShell(ctx, cmd)
+}
