@@ -1197,6 +1197,20 @@ func (a *App) handleListDir(ctx context.Context, tc proxy.ToolCall) string {
 	return formatResult(out, err)
 }
 
+// isAtOrUnderPrunedDir reports whether relPath points at or under one of the
+// standard noise directories (.git, node_modules, vendor, .tmp).
+func isAtOrUnderPrunedDir(relPath string) bool {
+	clean := filepath.Clean(relPath)
+	parts := strings.Split(clean, string(filepath.Separator))
+	for _, p := range parts {
+		switch p {
+		case ".git", "node_modules", "vendor", ".tmp":
+			return true
+		}
+	}
+	return false
+}
+
 // handleFindFiles finds files by name pattern under a confined path.
 func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 	var args struct {
@@ -1222,11 +1236,19 @@ func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 		return "ERROR: " + err.Error()
 	}
 	// Constrained find: model-supplied values are single-quoted so no shell
-	// metacharacters leak. Errors (permission denied) are dropped and the
-	// list is capped so a huge tree can't flood ctx.
+	// metacharacters leak. Errors (permission denied) are dropped, standard
+	// noise directories are pruned unless explicitly targeted, and the list
+	// is deterministically sorted and capped so a huge tree can't flood ctx.
 	const findCap = 200
-	cmd := "find " + shellQuote(canonical) + " -type f -name " + shellQuote(args.Pattern) +
-		fmt.Sprintf(" 2>/dev/null | head -n %d", findCap)
+	var cmd string
+	if isAtOrUnderPrunedDir(findPath) {
+		cmd = "find " + shellQuote(canonical) + " -type f -name " + shellQuote(args.Pattern) +
+			fmt.Sprintf(" 2>/dev/null | LC_ALL=C sort | head -n %d", findCap)
+	} else {
+		cmd = "find " + shellQuote(canonical) +
+			" \\( -type d \\( -name .git -o -name node_modules -o -name vendor -o -name .tmp \\) \\) -prune -o -type f -name " +
+			shellQuote(args.Pattern) + fmt.Sprintf(" -print 2>/dev/null | LC_ALL=C sort | head -n %d", findCap)
+	}
 	out, err := a.Exec.RunShell(ctx, cmd)
 	if err == nil && strings.TrimSpace(out) == "" {
 		return "(no files found)"
@@ -1279,6 +1301,9 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	// -I skips binary files so build artifacts and images do not flood
 	// the result with unreadable matches.
 	cmd := "grep -rn -I"
+	if !isAtOrUnderPrunedDir(searchPath) {
+		cmd += " --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=vendor --exclude-dir=.tmp"
+	}
 	if args.CaseInsensitive {
 		cmd += " -i"
 	}
