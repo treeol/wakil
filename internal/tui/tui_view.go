@@ -966,7 +966,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		rotating:                m.rotating,
 		rotationKind:            m.rotationKind,
 		useNib:                  m.outputMode == config.OutputModeSimple,
-		compactRoles: m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
+		compactRoles:            m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
