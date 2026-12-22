@@ -78,6 +78,16 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 	case teaErrorMsg:
 		m.addItem(iSys, styleErr("subscription error: "+lm.err.Error()))
 		return m, cmds, true
+	case streamPaceTickMsg:
+		chunk, next := m.pacer.acceptTick(lm.seq)
+		if chunk != "" {
+			m.streaming.WriteString(chunk)
+			m.refreshViewport()
+		}
+		if next != nil {
+			cmds = append(cmds, next)
+		}
+		return m, cmds, true
 	case dotTickMsg:
 		// Re-arm only while busy, a rotation is in flight, OR an async-job tab
 		// is still running. The dotArmed flag keeps exactly one recurring tick
@@ -499,8 +509,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if strings.ContainsRune(p.Text, '\x1b') {
 			p.Text = ansi.Strip(p.Text)
 		}
-		m.streaming.WriteString(p.Text)
-		if cmd := m.refreshViewportThrottled(); cmd != nil {
+		m.pacer.enqueue(p.Text)
+		if cmd := m.pacer.arm(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 
@@ -921,6 +931,7 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	m.refreshArmed = false
 	m.refreshDirty = false
 	m.refreshSeq++
+	m.pacer.reset()
 	// Cancel any running side question at turn end (same policy as the old
 	// path); its Done event renders the output and cleans up.
 	if m.sideQuestionCancel != nil {

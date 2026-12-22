@@ -84,6 +84,7 @@ func TestUpdateRotationClearsViewport(t *testing.T) {
 func TestUpdateStreamingAndTokRate(t *testing.T) {
 	m, f := newTestTUI(t)
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "partial answer"}, f.sid))
+	m.drainPacer()
 	if m.streaming.String() != "partial answer" {
 		t.Errorf("stream chunk should accumulate; got %q", m.streaming.String())
 	}

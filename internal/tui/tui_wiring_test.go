@@ -183,6 +183,7 @@ func TestWiringTurnLifecycle(t *testing.T) {
 	}
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "hello "}, f.sid))
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "world"}, f.sid))
+	m.drainPacer()
 	if !m.reasoningDone {
 		t.Fatal("first MessageDelta should collapse the reasoning block")
 	}

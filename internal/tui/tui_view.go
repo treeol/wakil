@@ -475,7 +475,7 @@ func (m tuiModel) statusVisible() bool {
 func (m tuiModel) splashShowing() bool {
 	return !m.splashGone && m.subCur < 0 && !m.hadTurn && m.state == stateIdle &&
 		(m.reasoning == nil || m.reasoning.Len() == 0) &&
-		(m.streaming == nil || m.streaming.Len() == 0)
+		!m.hasStreaming()
 }
 
 // overlayBootStatus draws the start-up status on the last row of the splash

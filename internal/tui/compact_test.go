@@ -96,7 +96,7 @@ func TestPromptBarRedWhenAuto(t *testing.T) {
 	m := newWiringModel(f)
 	m = step(m, tea.WindowSizeMsg{Width: 120, Height: 40})
 
-	const red, bar = "\x1b[38;5;196m", "┃"
+	const red, bar = "\x1b[38;5;167m", "❯"
 	off := m.renderInputRows()
 	if strings.Contains(off, red) {
 		t.Error("prompt bar is red with AUTO off")
@@ -170,7 +170,7 @@ func TestInputLayout(t *testing.T) {
 			t.Errorf("line %d width = %d, want %d", i, w, m.width)
 		}
 	}
-	if !strings.Contains(ansi.Strip(lines[1]), "┃") {
+	if !strings.Contains(ansi.Strip(lines[1]), "❯") {
 		t.Error("prompt bar missing from input box")
 	}
 	if h := lipgloss.Height(m.View()); h > 40 {

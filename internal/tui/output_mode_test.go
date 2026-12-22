@@ -122,6 +122,7 @@ func TestOutputModeSimpleHidesCommittedThought(t *testing.T) {
 	// Reasoning, then answer content — collapses reasoning to a committed iDiag.
 	m = step(m, evt(event.KindReasoningDelta, event.ReasoningDelta{Text: "internal thinking"}, f.sid))
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "the final answer here"}, f.sid))
+	m.drainPacer()
 	m.refreshViewport()
 	view := plain(m.View())
 	if strings.Contains(view, "thought") || strings.Contains(view, "tokens") {

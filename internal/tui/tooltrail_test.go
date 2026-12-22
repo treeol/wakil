@@ -143,6 +143,7 @@ func TestMessageDeltaStripsRawANSI(t *testing.T) {
 	m, f := newTestTUI(t)
 	m.state = stateStreaming
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "\x1b[2mdim note\x1b[0m"}, f.sid))
+	m.drainPacer()
 	if s := m.streaming.String(); strings.Contains(s, "\x1b") {
 		t.Errorf("streaming buffer must be ANSI-free; got %q", s)
 	}

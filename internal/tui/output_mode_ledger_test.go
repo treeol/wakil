@@ -406,18 +406,17 @@ func TestNonLedgerItemCachePreservedOnToggle(t *testing.T) {
 		t.Fatalf("caches should be populated after refreshViewport")
 	}
 
-	// Toggle output mode
+	// Toggle output mode: simple (borderless, width w) and debug (boxed, width
+	// innerW = w-2) use different framing and widths, so iUser and iAsst
+	// re-render cleanly at their new mode's width without stale borders.
 	m, _ = m.toggleOutputMode()
-
-	// Re-render
 	m.refreshViewport()
 
-	// Non-ledger items (iUser, iAsst) must preserve their cache across toggles
-	if (*m.items)[0].cache != userCache {
-		t.Errorf("user item cache invalidated unexpectedly")
+	if (*m.items)[0].cache == "" || (*m.items)[1].cache == "" {
+		t.Errorf("caches should remain populated after toggle and refreshViewport")
 	}
-	if (*m.items)[1].cache != asstCache {
-		t.Errorf("assistant item cache invalidated unexpectedly")
+	if (*m.items)[0].cacheW != m.vp.Width-turnBoxBorderW {
+		t.Errorf("debug user cacheW = %d, want %d", (*m.items)[0].cacheW, m.vp.Width-turnBoxBorderW)
 	}
 }
 

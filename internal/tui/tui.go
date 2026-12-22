@@ -406,6 +406,9 @@ type tuiModel struct {
 
 	// In-flight SSE content; committed to items on turn end or confirm gate.
 	streaming *strings.Builder
+	// pacer smoothly drains incoming assistant deltas into streaming on a
+	// steady Bubble Tea tick cadence; zero delay on flushStreaming boundaries.
+	pacer streamPacer
 
 	// reasoning accumulation state (reasoning, reasoningDone, reasoningExpanded).
 	// Extracted to reasoning_model.go (WP-6.6); embedded so selector access is
@@ -2342,7 +2345,20 @@ func (m *tuiModel) addStartupItem(text string, routine bool) {
 	m.refreshViewport()
 }
 
+// drainPacer moves all pending pacer bytes into m.streaming synchronously
+// without committing m.streaming to *m.items.
+func (m *tuiModel) drainPacer() {
+	if rem := m.pacer.drainAll(); rem != "" && m.streaming != nil {
+		m.streaming.WriteString(rem)
+	}
+}
+
+func (m tuiModel) hasStreaming() bool {
+	return (m.streaming != nil && m.streaming.Len() > 0) || m.pacer.pendingLen() > 0
+}
+
 func (m *tuiModel) flushStreaming() {
+	m.drainPacer()
 	if m.streaming.Len() == 0 {
 		return
 	}
@@ -2542,7 +2558,12 @@ func (m *tuiModel) refreshViewport() {
 					switch {
 					case item.kind == iUser && !hasUser:
 						hasUser = true
-						userBlock = renderSimpleUserPrompt(item.text, w)
+						if item.cache == "" || item.cacheW != w {
+							item.cache = renderSimpleUserPrompt(item.text, w)
+							item.cacheW = w
+							item.cacheMode = m.outputMode
+						}
+						userBlock = item.cache
 					case item.approvalReceipt != "":
 						activityLines = append(activityLines, renderApprovalReceiptText(item.approvalReceipt, item.approvalStatus))
 					case item.kind == iDiag && item.ledger != nil:

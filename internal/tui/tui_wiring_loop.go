@@ -214,6 +214,7 @@ func (m tuiModel) applyRotation(rm rotationMsg, cmds []tea.Cmd) (tuiModel, []tea
 	m.sideQuestion = nil
 	m.clearArm()
 	*m.items = (*m.items)[:0]
+	m.pacer.reset()
 	m.streaming.Reset()
 	m.reasoning.Reset()
 	m.reasoningDone = false
