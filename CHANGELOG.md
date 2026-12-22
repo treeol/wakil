@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.36] - 2026-12-22
+
+Concept C ("Warm Obsidian & Sand Notebook") TUI visual refurbish, simple-mode grouped phase ledger with live toggle, core tools ergonomics (compact inline repo outline without host-path leak, ENOENT sibling hints, edit_file CRLF resilience, noise pruning), and dedicated pricing drawer row.
+
+### Added
+- **Concept C TUI visual refurbish ("Warm Obsidian & Sand Notebook", `internal/tui/`).** Introduced warm obsidian palette, sand text, muted hairline borders, tokenSage/tokenAmber status colors, regenerated feather splash, capability-aware `supportsEmojiFeather` (GNOME/VTE/tmux aware with `⡠⣴` fallback), zero-shift row-0 header with startup status pills, 6-frame animated braille writing nib, borderless `▍` prompts with tree-connected activity, hairline `❯` composer, and in-place 1-line approval collapse.
+- **Dedicated `pricing` row in expanded `Ctrl+O` / `F2` info drawer (`internal/tui/info_panel.go`).** Separated tools and pricing into distinct rows, placing a dedicated `pricing` row immediately after `tools` detailing billed costs, estimated totals, unpriced calls, per-provider/endpoint breakdown, and grounded search calls, strictly clamped to terminal width.
+- **Presentation-only smooth token pacer (`internal/tui/stream_pacer.go`).** Adaptive 30ms streaming cadence with UTF-8/CRLF-safe slicing, instant zero-loss flush on tool calls, approvals, turn completions, errors, and cancellations.
+- **Simple-mode grouped phase ledger & live toggle (`internal/tui/ledger.go`, `internal/agent/turn_phases.go`).** Grouped consecutive tools by semantic category (`read`, `explore`, `edit`, `verify`, `shell`, `task`) with compact `+A −R` line deltas, durations, live tail, failure snippets, and placement above the assistant response. Switched live via `Alt+V`, `F3`, or `/output [simple|debug]` without session restart.
+- **Core tools ergonomics (`internal/agent/`).** Added compact inline repo outline within a 1200-byte budget without leaking host toolcache paths into prompts; actionable `ENOENT` sibling hints on `read_file` / `read_file_full`; `edit_file` CRLF resilience and contextual anchor diagnostics; and automatic noise-directory pruning in `find_files` / `search_files` with fixed-strings `-F` fallback on regex errors.
+
+### Fixed
+- **Explorer miss folding and failure recovery in simple mode (`internal/tui/ledger.go`).** Routine file probe misses fold into a compact summary line while genuine operational failures remain visible with `✗`; shell and edit failures recover cleanly when followed by successful retries.
+- **Untagged code fence Chroma highlighting bleed (`internal/tui/tui_view.go`).** Rewrites untagged markdown code fences to `text` to prevent false keyword syntax highlighting in terminal output.
+- **Repo map ineffectual assignments & test harness timing (`internal/agent/repomap.go`, `internal/tui/select_raw_test.go`).** Removed unused assignments to `stablePath` in `injectRepoMap`; completed turns in synthetic raw terminal test harnesses so large transcript benchmarks drain immediately without timeout under load.
+
 ## [0.8.35] - 2026-12-21
 
 Writer role reasoning fix, soft `direct_edit_max_lines` guidance, shared endpoint/model normalization, bounded TUI rotation context, `/mashura level` alias, CLI diagnostics polish, and agent test de-flaking.
