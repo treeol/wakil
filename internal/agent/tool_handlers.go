@@ -23,6 +23,7 @@ import (
 	"fmt"
 	osexec "os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -871,6 +872,129 @@ func (a *App) handleOpenURL(ctx context.Context, tc proxy.ToolCall) string {
 	return result
 }
 
+// formatFileNotFound returns an actionable error message when a requested file
+// does not exist. It inspects the workspace-relative parent directory (or walks up
+// at most 1 level if the directory itself is missing) and suggests up to 12 existing
+// sibling entries, prioritizing stem and extension matches.
+func (a *App) formatFileNotFound(ctx context.Context, requestedPath string) string {
+	baseErr := fmt.Sprintf("ERROR: file not found: %s", requestedPath)
+	if a == nil || a.Exec == nil {
+		return baseErr
+	}
+
+	dir := filepath.Dir(requestedPath)
+	if dir == "" || dir == "." {
+		dir = "."
+	}
+	displayDir := dir
+
+	confinedDir, err := a.Exec.ConfinePath(ctx, dir)
+	if err != nil {
+		return baseErr
+	}
+
+	listing, err := a.Exec.ListDir(ctx, confinedDir)
+	if err != nil && stderrors.Is(err, exec.ErrFileNotFound) && dir != "." && dir != "/" {
+		// Fallback at most 1 ancestor level if the directory itself was misnamed.
+		parent := filepath.Dir(dir)
+		if parent == "" {
+			parent = "."
+		}
+		if parent != dir {
+			if confinedParent, perr := a.Exec.ConfinePath(ctx, parent); perr == nil {
+				if plist, plerr := a.Exec.ListDir(ctx, confinedParent); plerr == nil {
+					listing = plist
+					displayDir = parent
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(listing) == "" {
+		return baseErr
+	}
+
+	var rawEntries []string
+	for _, l := range strings.Split(listing, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		name := strings.TrimSuffix(l, "/")
+		if repoMapNoiseDirs[name] || name == ".git" {
+			continue
+		}
+		rawEntries = append(rawEntries, l)
+	}
+	if len(rawEntries) == 0 {
+		return baseErr
+	}
+
+	targetBase := filepath.Base(requestedPath)
+	targetExt := filepath.Ext(targetBase)
+	targetStem := strings.TrimSuffix(targetBase, targetExt)
+	targetStemLower := strings.ToLower(targetStem)
+	targetExtLower := strings.ToLower(targetExt)
+
+	type rankedEntry struct {
+		entry string
+		tier  int
+	}
+
+	var ranked []rankedEntry
+	for _, e := range rawEntries {
+		name := strings.TrimSuffix(e, "/")
+		ext := filepath.Ext(name)
+		stem := strings.TrimSuffix(name, ext)
+		stemLower := strings.ToLower(stem)
+		extLower := strings.ToLower(ext)
+
+		tier := 4
+		if targetStemLower != "" && stemLower == targetStemLower {
+			tier = 1 // exact case-insensitive stem match
+		} else if len(targetStemLower) >= 3 && (strings.Contains(stemLower, targetStemLower) || strings.Contains(targetStemLower, stemLower)) {
+			tier = 2 // substring stem match
+		} else if targetExtLower != "" && extLower == targetExtLower {
+			tier = 3 // matching extension
+		}
+		ranked = append(ranked, rankedEntry{entry: e, tier: tier})
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].tier != ranked[j].tier {
+			return ranked[i].tier < ranked[j].tier
+		}
+		return ranked[i].entry < ranked[j].entry
+	})
+
+	maxShow := 12
+	shown := ranked
+	if len(shown) > maxShow {
+		shown = shown[:maxShow]
+	}
+
+	var formatted []string
+	totalBytes := 0
+	const maxHintBytes = 500
+	omitted := len(ranked) - len(shown)
+
+	for i, r := range shown {
+		entryStr := r.entry
+		if totalBytes+len(entryStr)+2 > maxHintBytes && i > 0 {
+			omitted = len(ranked) - i
+			break
+		}
+		formatted = append(formatted, entryStr)
+		totalBytes += len(entryStr) + 2
+	}
+
+	hint := strings.Join(formatted, ", ")
+	if omitted > 0 {
+		hint += fmt.Sprintf(", … +%d more", omitted)
+	}
+
+	return fmt.Sprintf("ERROR: file not found: %s (entries in %s: %s)", requestedPath, displayDir, hint)
+}
+
 // handleReadFile reads a file with optional line-range, size guard, and
 // toolcache spill-path interception.
 func (a *App) handleReadFile(ctx context.Context, tc proxy.ToolCall) string {
@@ -946,6 +1070,9 @@ func (a *App) handleReadFile(ctx context.Context, tc proxy.ToolCall) string {
 		return fmt.Sprintf("ERROR: %q is a directory, not a file — use list_dir to see its contents or search_files to search within it.", args.Path)
 	}
 	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) {
+			return a.formatFileNotFound(ctx, args.Path)
+		}
 		return formatResult(out, err)
 	}
 	if strings.ContainsRune(out, 0) {
@@ -1018,6 +1145,9 @@ func (a *App) handleReadFileFull(ctx context.Context, tc proxy.ToolCall) string 
 		return fmt.Sprintf("ERROR: %q is a directory, not a file — use list_dir to see its contents or search_files to search within it.", args.Path)
 	}
 	if err != nil {
+		if stderrors.Is(err, exec.ErrFileNotFound) {
+			return a.formatFileNotFound(ctx, args.Path)
+		}
 		return formatResult(out, err)
 	}
 	// Guard 1b: refuse binary content detected via null-byte sniff.
