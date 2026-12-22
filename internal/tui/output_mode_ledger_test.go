@@ -265,14 +265,14 @@ func TestExploreAndEditFailuresVisible(t *testing.T) {
 	m, f := modelWithOutputMode(config.OutputModeSimple)
 	m.addItem(iUser, "do work")
 
-	// Failed read_file
+	// Failed read_file with operational error (permission denied)
 	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
 		ToolCallID:   "t1",
 		Name:         "read_file",
 		Status:       "error",
-		Target:       "missing.go",
+		Target:       "secret.key",
 		DurationMs:   10,
-		ErrorSnippet: "no such file or directory",
+		ErrorSnippet: "permission denied",
 	}, f.sid))
 
 	// Failed edit_file
@@ -295,10 +295,10 @@ func TestExploreAndEditFailuresVisible(t *testing.T) {
 	view := plain(m.View())
 
 	// Failures must be explicitly shown with ✗ and error snippets, not counted as successful
-	if !strings.Contains(view, "✗ missing.go") {
+	if !strings.Contains(view, "✗ secret.key") {
 		t.Errorf("expected failed explore tool with ✗, view was:\n%s", view)
 	}
-	if !strings.Contains(view, "no such file or directory") {
+	if !strings.Contains(view, "permission denied") {
 		t.Errorf("expected explore error snippet, view was:\n%s", view)
 	}
 	if !strings.Contains(view, "✗ main.go") {
