@@ -78,6 +78,10 @@ type pendingApprovalState struct {
 	detail        string
 	readAction    bool
 	grantEligible bool // agent-computed; the [g] choice renders from this
+	// itemIndex is a hint into *m.items for the confirm block appended when
+	// ApprovalRequested arrived; always verified against convItem.approvalID.
+	// -1 when unset or not appended.
+	itemIndex int
 }
 
 // sideQuestionState tracks a running side-question stream for the TUI.
@@ -198,6 +202,15 @@ type convItem struct {
 	// row-0 header bar; hidden in OutputModeSimple at render time so Alt+V
 	// toggles preserve the original transcript line verbatim.
 	routineStartup bool
+
+	// Approval collapse identity and structured receipt (untruncated).
+	// approvalID tags the confirm item appended by KindApprovalRequested.
+	// When resolved, approvalReceipt/approvalStatus are populated in place so
+	// OutputModeSimple renders a 1-line tree-connected receipt while
+	// OutputModeDebug can keep the original text or render the receipt.
+	approvalID      string
+	approvalReceipt string
+	approvalStatus  string
 
 	// Render cache: committed items are immutable, so the (formatted, wrapped)
 	// output is reused across refreshViewport calls and recomputed only when the
@@ -1310,7 +1323,27 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			before := m.effectiveStatusRows()
 			m.pendApproval = nil
 			m.state = stateStreaming
-			m.addItem(iSys, note)
+			summary := approvalReceiptSummary(pa.toolName, pa.headline)
+			collapsed := false
+			if m.outputMode == config.OutputModeSimple {
+				status := "declined"
+				switch choice {
+				case sessionclient.ChoiceApprove:
+					status = "approved"
+				case sessionclient.ChoiceAllowReads:
+					status = "reads allowed"
+				case sessionclient.ChoiceGrantTool:
+					status = "granted"
+				default:
+					if strings.Contains(note, "cancelled") {
+						status = "declined + cancelled"
+					}
+				}
+				collapsed = m.collapseApprovalItem(pa.approvalID, pa.itemIndex, summary, status)
+			}
+			if !collapsed {
+				m.addItem(iSys, note)
+			}
 			// RespondToApproval is non-blocking; an already-resolved approval
 			// (ctx-cancel race — cancellation forced a decline first) is
 			// tolerated silently: the turn is already unwinding.
@@ -2249,6 +2282,60 @@ func (m *tuiModel) addItemWithLedger(k itemKind, text string, ledger *turnLedger
 	m.refreshViewport()
 }
 
+func (m *tuiModel) addApprovalItem(approvalID, text string) int {
+	*m.items = append(*m.items, convItem{kind: iSys, text: text, approvalID: approvalID})
+	idx := len(*m.items) - 1
+	m.prefixDirty = true
+	m.refreshViewport()
+	return idx
+}
+
+// collapseApprovalItem replaces a pending confirm block in place with a
+// structured 1-line receipt. It verifies convItem.approvalID (using hintIdx
+// as a fast path, falling back to a reverse scan) so stale indices after
+// /clear or session switch never mutate unrelated items. Idempotent: once
+// approvalReceipt is set it is not overwritten.
+func (m *tuiModel) collapseApprovalItem(approvalID string, hintIdx int, summary, status string) bool {
+	if m.items == nil || approvalID == "" {
+		return false
+	}
+	idx := -1
+	if hintIdx >= 0 && hintIdx < len(*m.items) && (*m.items)[hintIdx].approvalID == approvalID {
+		idx = hintIdx
+	} else {
+		for i := len(*m.items) - 1; i >= 0; i-- {
+			if (*m.items)[i].approvalID == approvalID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	it := &(*m.items)[idx]
+	if it.approvalReceipt != "" {
+		return true
+	}
+	it.approvalReceipt = summary
+	it.approvalStatus = status
+	it.cache = ""
+	m.prefixDirty = true
+	m.refreshViewport()
+	return true
+}
+
+func approvalReceiptSummary(toolName, headline string) string {
+	h := strings.TrimSpace(headline)
+	if h != "" {
+		return h
+	}
+	if toolName != "" {
+		return toolName
+	}
+	return "action"
+}
+
 func (m *tuiModel) addStartupItem(text string, routine bool) {
 	*m.items = append(*m.items, convItem{kind: iSys, text: text, routineStartup: routine})
 	m.prefixDirty = true
@@ -2428,10 +2515,108 @@ func (m *tuiModel) refreshViewport() {
 			groups = append(groups, itemRange{groupStart, len(*m.items)})
 		}
 
-		var sb strings.Builder      // styled output (with boxes)
+		var sb strings.Builder      // styled output (with boxes in debug, borderless in simple)
 		var plainSB strings.Builder // plain mirror (no boxes, for copy)
+		simpleNotebook := m.outputMode == config.OutputModeSimple
 		for gi, gr := range groups {
 			var content strings.Builder
+			if simpleNotebook {
+				// Concept C borderless notebook framing: ▍ user prompt,
+				// dynamic 5-col ├─/└─ tree-connected activity lines
+				// (collapsed approval receipts + ledger), blank line, then
+				// assistant Markdown prose.
+				var activityLines []string
+				var afterActivity []int
+				var hasUser bool
+				var userBlock string
+				var preItems []int
+
+				for i := gr.start; i < gr.end; i++ {
+					item := &(*m.items)[i]
+					if hideDiag && item.kind == iDiag && item.ledger == nil {
+						continue
+					}
+					if hideDiag && item.routineStartup {
+						continue
+					}
+					switch {
+					case item.kind == iUser && !hasUser:
+						hasUser = true
+						userBlock = renderSimpleUserPrompt(item.text, w)
+					case item.approvalReceipt != "":
+						activityLines = append(activityLines, renderApprovalReceiptText(item.approvalReceipt, item.approvalStatus))
+					case item.kind == iDiag && item.ledger != nil:
+						actW := w - treeGutterW
+						if actW < 1 {
+							actW = 1
+						}
+						if item.cache == "" || item.cacheW != actW || item.cacheMode != m.outputMode {
+							item.cache = renderLedger(item.ledger, actW)
+							item.cacheW = actW
+							item.cacheMode = m.outputMode
+						}
+						for _, ln := range strings.Split(item.cache, "\n") {
+							if strings.TrimSpace(ansi.Strip(ln)) != "" {
+								activityLines = append(activityLines, ln)
+							}
+						}
+					case !hasUser:
+						preItems = append(preItems, i)
+					default:
+						afterActivity = append(afterActivity, i)
+					}
+				}
+
+				first := true
+				appendBlock := func(block string) {
+					if block == "" {
+						return
+					}
+					if !first {
+						content.WriteString("\n\n")
+					}
+					first = false
+					content.WriteString(block)
+				}
+				for _, i := range preItems {
+					item := &(*m.items)[i]
+					if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
+						item.cache = renderItem(*item, w, m.outputMode)
+						item.cacheW = w
+						item.cacheMode = m.outputMode
+					}
+					appendBlock(item.cache)
+				}
+				if hasUser {
+					appendBlock(userBlock)
+				}
+				if len(activityLines) > 0 {
+					treeBlock := renderTreeLines(activityLines, w)
+					if !first {
+						content.WriteByte('\n')
+					}
+					first = false
+					content.WriteString(treeBlock)
+				}
+				for _, i := range afterActivity {
+					item := &(*m.items)[i]
+					if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
+						item.cache = renderItem(*item, w, m.outputMode)
+						item.cacheW = w
+						item.cacheMode = m.outputMode
+					}
+					appendBlock(item.cache)
+				}
+				if gi > 0 {
+					sb.WriteString("\n\n")
+					plainSB.WriteString("\n\n")
+				}
+				rendered := content.String()
+				sb.WriteString(rendered)
+				plainSB.WriteString(ansi.Strip(rendered))
+				continue
+			}
+
 			first := true
 			for i := gr.start; i < gr.end; i++ {
 				item := &(*m.items)[i]
@@ -2449,7 +2634,7 @@ func (m *tuiModel) refreshViewport() {
 						if sepW > 40 {
 							sepW = 40
 						}
-						sep := lipgloss.NewStyle().Foreground(lipgloss.Color("237")).Render(strings.Repeat("─", sepW))
+						sep := styleHairline.Render(strings.Repeat("─", sepW))
 						content.WriteByte('\n')
 						content.WriteString(sep)
 					}
@@ -2523,26 +2708,42 @@ func (m *tuiModel) refreshViewport() {
 	}
 
 	if showLiveReasoning || m.streaming.Len() > 0 || toolTailLine != "" {
-		innerW := w - turnBoxBorderW
-		if innerW < 1 {
-			innerW = 1
+		if m.outputMode == config.OutputModeSimple {
+			var sb strings.Builder
+			if toolTailLine != "" {
+				sb.WriteString(renderTreeLines([]string{toolTailLine}, w))
+				if m.streaming.Len() > 0 {
+					sb.WriteString("\n\n")
+				}
+			}
+			if m.streaming.Len() > 0 {
+				sb.WriteString(renderStreaming(m.streaming.String(), w))
+			}
+			tailStyled = sb.String()
+			tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
+			tailPlainNoBox = tailPlain
+		} else {
+			innerW := w - turnBoxBorderW
+			if innerW < 1 {
+				innerW = 1
+			}
+			var sb strings.Builder
+			if toolTailLine != "" {
+				sb.WriteString(toolTailLine + "\n")
+			}
+			if showLiveReasoning {
+				sb.WriteString(renderReasoning(m.reasoning.String(), innerW, m.reasoningExpanded))
+			}
+			if m.streaming.Len() > 0 {
+				sb.WriteString(renderStreaming(m.streaming.String(), innerW))
+			}
+			rawPlain := ansi.Strip(sb.String())
+			// Wrap the streaming tail in a turn box so live content is visually
+			// grouped with the same border as committed turns.
+			tailStyled = styleTurnBox.Width(w - turnBoxBorderW).Render(sb.String())
+			tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
+			tailPlainNoBox = strings.Split(rawPlain, "\n")
 		}
-		var sb strings.Builder
-		if toolTailLine != "" {
-			sb.WriteString(toolTailLine + "\n")
-		}
-		if showLiveReasoning {
-			sb.WriteString(renderReasoning(m.reasoning.String(), innerW, m.reasoningExpanded))
-		}
-		if m.streaming.Len() > 0 {
-			sb.WriteString(renderStreaming(m.streaming.String(), innerW))
-		}
-		rawPlain := ansi.Strip(sb.String())
-		// Wrap the streaming tail in a turn box so live content is visually
-		// grouped with the same border as committed turns.
-		tailStyled = styleTurnBox.Width(w - turnBoxBorderW).Render(sb.String())
-		tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
-		tailPlainNoBox = strings.Split(rawPlain, "\n")
 	}
 
 	// Merge plain lines for selection hit-testing. Avoid a trailing empty line
@@ -2718,6 +2919,71 @@ func (m *tuiModel) refreshViewport() {
 			m.vp.SetYOffset(oldOffset) // == settleOffset (plainLines space)
 		}
 	}
+}
+
+const (
+	// treeGutterW is the uniform display-column width of simple-mode tree
+	// connectors ("  ├─ ", "  └─ ") and continuation prefixes ("  │  ", "     ").
+	treeGutterW = 5
+	// userBarW is the display-column width of the simple-mode user bar ("▍ ").
+	userBarW = 2
+)
+
+// renderSimpleUserPrompt renders a borderless user prompt with a warm left bar.
+func renderSimpleUserPrompt(text string, w int) string {
+	bar := styleState.Render("▍ ")
+	contentW := w - userBarW
+	if contentW < 1 {
+		contentW = 1
+	}
+	wrapped := wrapAnsi(text, contentW)
+	lines := strings.Split(wrapped, "\n")
+	for i, ln := range lines {
+		lines[i] = bar + styleUserText.Render(ln)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderApprovalReceiptText formats a collapsed 1-line approval receipt.
+func renderApprovalReceiptText(summary, status string) string {
+	badge := dim2("[" + status + "]")
+	if strings.Contains(status, "approved") || strings.Contains(status, "allowed") || strings.Contains(status, "granted") {
+		badge = styleOK("[" + status + "]")
+	}
+	return styleState.Render("⚡") + " " + summary + " " + badge
+}
+
+// renderTreeLines joins logical activity lines with uniform 5-column
+// tree connectors ("  ├─ " / "  └─ " and continuations "  │  " / "     ").
+// Degrades without connectors when width <= 8 so narrow panes never overflow.
+func renderTreeLines(lines []string, w int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	if w <= 8 {
+		return strings.Join(lines, "\n")
+	}
+	contentW := w - treeGutterW
+	var out []string
+	for i, ln := range lines {
+		isLast := i == len(lines)-1
+		firstPrefix := styleTextFaint.Render("  ├─ ")
+		contPrefix := styleTextFaint.Render("  │  ")
+		if isLast {
+			firstPrefix = styleTextFaint.Render("  └─ ")
+			contPrefix = "     "
+		}
+		wrapped := wrapAnsi(ln, contentW)
+		parts := strings.Split(wrapped, "\n")
+		for j, p := range parts {
+			if j == 0 {
+				out = append(out, firstPrefix+p)
+			} else {
+				out = append(out, contPrefix+p)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // renderItem renders one committed item, word-wrapped to width.

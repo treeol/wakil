@@ -595,6 +595,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m.searchExit(false)
 		}
 		m.state = stateConfirm
+		m.flushStreaming()
+		appIdx := m.addApprovalItem(string(p.ApprovalID), fmtConfirmBlock(p.Headline, p.Detail, p.ReadAction, p.GrantEligible))
 		m.pendApproval = &pendingApprovalState{
 			approvalID:    string(p.ApprovalID),
 			toolName:      p.ToolName,
@@ -602,9 +604,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			detail:        p.Detail,
 			readAction:    p.ReadAction,
 			grantEligible: p.GrantEligible,
+			itemIndex:     appIdx,
 		}
-		m.flushStreaming()
-		m.addItem(iSys, fmtConfirmBlock(p.Headline, p.Detail, p.ReadAction, p.GrantEligible))
 		m = m.reflowIfStatusHeightChanged(before)
 
 	case event.KindApprovalResolved:
@@ -614,8 +615,10 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		p := ev.Payload.(event.ApprovalResolved)
 		before := m.effectiveStatusRows()
 		if m.pendApproval != nil && m.pendApproval.approvalID == string(p.ApprovalID) {
+			pa := m.pendApproval
 			m.pendApproval = nil
 			m.state = stateStreaming
+			m.collapseApprovalItem(pa.approvalID, pa.itemIndex, approvalReceiptSummary(pa.toolName, pa.headline), "resolved")
 			// Re-engage follow so post-approval content scrolls into view
 			// (same fix as KindTurnResumed).
 			m.followBottom = true
