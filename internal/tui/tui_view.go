@@ -648,6 +648,10 @@ func (m tuiModel) statusLines() []string {
 		segments = append(segments[:1:1], indicator)
 	}
 	if m.infoPanel.active && m.outputMode == config.OutputModeSimple {
+		// Keep a single compact live status row above the drawer so the nib,
+		// AUTO/AUTO!, active state, flash, and select:terminal stay visible
+		// while the Ctrl+O / F2 drawer is open.
+		rows = append(rows, flowSegmentsN(segments, w, 1)...)
 		rows = append(rows, m.infoDrawerLines(info, w)...)
 		return rows
 	}
@@ -936,6 +940,9 @@ func ctxSegmentSimple(info sessionclient.InfoSnapshot) string {
 	label := dim2("ctx ")
 	if !lim.FromBackend() || lim.ModelUnresolved {
 		label = styleState.Render("ctx ")
+	}
+	if total <= 0 {
+		return label + valStyle.Render("? · "+usedStr)
 	}
 	return label + valStyle.Render(sprint("%d%% · %s", pct, usedStr))
 }
@@ -1631,10 +1638,9 @@ func (m tuiModel) renderHeaderBar() string {
 		maxW--
 	}
 
-	busy := m.state != stateIdle || m.rotating || m.hasActiveJobTab()
 	mark := renderFeatherMark(m.emojiFeather)
-	if !m.emojiFeather && busy {
-		mark = renderNibProgress(m.dotPhase)
+	if !m.emojiFeather {
+		mark = renderStatusIndicator(m.state, m.dotPhase, m.rotating || m.hasActiveJobTab())
 	}
 	ver := shortBuildVersion(buildinfo.ResolvedVersion())
 	title := mark + " " + styleSand.Render("wakīl")

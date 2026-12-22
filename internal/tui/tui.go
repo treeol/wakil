@@ -795,8 +795,8 @@ func newBaseModel() tuiModel {
 	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(tokenTextDim)
 	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
 	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
-	ta.BlurredStyle.CursorLine = lipgloss.NewStyle()
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.BlurredStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
 	ta.Focus()
 
 	vp := viewport.New(80, 20)

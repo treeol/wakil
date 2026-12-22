@@ -461,4 +461,47 @@ func TestSimpleNibAlwaysAndInfoDrawer(t *testing.T) {
 	if got := m.statusRows(); got != len(lines) {
 		t.Errorf("statusRows() = %d, len(statusLines()) = %d", got, len(lines))
 	}
+	// Each drawer row must be strictly single-line and <= w.
+	for i, ln := range lines {
+		if strings.Contains(ln, "\n") {
+			t.Errorf("drawer row %d contains newline: %q", i, ansi.Strip(ln))
+		}
+		if lipgloss.Width(ln) > 98 {
+			t.Errorf("drawer row %d width %d > 98: %q", i, lipgloss.Width(ln), ansi.Strip(ln))
+		}
+	}
+	// AUTO! must remain visible in the live status row above the drawer.
+	f.consent.AutoApprove = true
+	f.consent.AllowDestructive = true
+	autoJoined := ansi.Strip(strings.Join(m.statusLines(), "\n"))
+	if !strings.Contains(autoJoined, "AUTO!") {
+		t.Errorf("drawer hid AUTO! live status row:\n%s", autoJoined)
+	}
+	// Mid-reply quoted AGENTS.md phrase must NOT be stripped from assistant text.
+	m.hadTurn = true
+	m.state = stateStreaming
+	quoted := "The message \"AGENTS.md loaded into the system prompt:\" indicates success."
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: quoted}, f.sid))
+	m.flushStreaming()
+	foundQuoted := false
+	for _, it := range *m.items {
+		if it.kind == iAsst && strings.Contains(it.text, "AGENTS.md loaded into the system prompt:") {
+			foundQuoted = true
+			break
+		}
+	}
+	if !foundQuoted {
+		t.Errorf("mid-reply quoted AGENTS.md phrase was wrongly deleted")
+	}
+	// Format < 1000 tokens without rounding to 0k.
+	if got := formatCompactTokens(420, true); got != "420" {
+		t.Errorf("formatCompactTokens(420, true) = %q, want %q", got, "420")
+	}
+	// Fallback header nib during stateConfirm must match static confirm nib.
+	m.emojiFeather = false
+	m.state = stateConfirm
+	hdr := m.renderHeaderBar()
+	if !strings.Contains(ansi.Strip(hdr), "⡠⣴") {
+		t.Errorf("confirm fallback header nib = %q, want static ⡠⣴", ansi.Strip(hdr))
+	}
 }

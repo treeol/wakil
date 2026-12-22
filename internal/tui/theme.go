@@ -82,10 +82,11 @@ func dim2(s string) string {
 //
 // Set WAKIL_ASCII_LOGO=1 (or true/yes) to force the two-tone braille nib.
 // Locale precedence follows POSIX: LC_ALL > LC_CTYPE > LANG. Absent or
-// non-UTF-8 locales always return false, as do dumb/linux/empty TERM values.
+// non-UTF-8 locales always return false, as do dumb/linux TERM values.
 // Modern UTF-8 terminals — including GNOME Terminal/VTE, Windows Terminal,
 // Kitty, WezTerm, Ghostty, iTerm2, VS Code, truecolor sessions, and desktop
-// tmux sessions — return true.
+// tmux sessions — return true (even when TERM is unset, e.g. native Windows
+// Terminal).
 func supportsEmojiFeather(getenv func(string) string) bool {
 	if getenv == nil {
 		return false

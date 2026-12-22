@@ -513,7 +513,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// written directly to a.Out during prompt assembly so they populate
 		// the AGENTS.md header pill instead of gluing inline onto the first
 		// assistant message.
-		if strings.Contains(p.Text, "AGENTS.md loaded into the system prompt:") {
+		if !m.hasStreaming() && strings.HasPrefix(strings.TrimLeft(p.Text, " \t"), "· AGENTS.md loaded into the system prompt:") {
 			kept := m.interceptAgentsMDNotice(p.Text)
 			if kept == "" {
 				break
@@ -953,30 +953,30 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	return m
 }
 
-// interceptAgentsMDNotice splits out routine "AGENTS.md loaded into the system
-// prompt: ..." lines from an incoming delta chunk so they set the AGENTS.md
-// header pill and land as a standalone routineStartup item (hidden in simple
-// mode, visible on its own line in debug mode) instead of gluing onto the
-// assistant's first message.
+// interceptAgentsMDNotice splits out a leading routine "· AGENTS.md loaded
+// into the system prompt: ..." line emitted to a.Out at turn start so it sets
+// the AGENTS.md header pill and lands as a standalone routineStartup item
+// (hidden in simple mode, visible on its own line in debug mode) instead of
+// gluing onto the assistant's first message. Legitimate mid-reply mentions
+// and non-routine lines (warnings/truncated) are preserved verbatim.
 func (m *tuiModel) interceptAgentsMDNotice(text string) string {
 	lines := strings.Split(text, "\n")
-	var kept []string
-	for _, ln := range lines {
+	consumed := 0
+	for i, ln := range lines {
 		trimmed := strings.TrimSpace(ln)
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "agents.md loaded into the system prompt:") {
-			pills, allRoutine := parseStartupNote(trimmed)
-			m.startupPills.merge(pills)
-			if trimmed != "" {
-				m.addStartupItem(dim2(trimmed), allRoutine)
-			}
-			continue
+		if !strings.HasPrefix(trimmed, "· AGENTS.md loaded into the system prompt:") {
+			break
 		}
-		kept = append(kept, ln)
+		pills, allRoutine := parseStartupNote(trimmed)
+		if !allRoutine {
+			break
+		}
+		m.startupPills.merge(pills)
+		m.addStartupItem(dim2(trimmed), true)
+		consumed = i + 1
 	}
-	out := strings.Join(kept, "\n")
-	if strings.TrimSpace(out) == "" {
-		return ""
+	if consumed == 0 {
+		return text
 	}
-	return strings.TrimLeft(out, "\n")
+	return strings.Join(lines[consumed:], "\n")
 }

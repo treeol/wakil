@@ -48,9 +48,18 @@ func (m tuiModel) infoExtraSegments() []string {
 	return m.infoMainSegments()
 }
 
+// singleLine collapses embedded line breaks so drawer rows stay strictly 1
+// physical row tall regardless of raw cwd, workflow, or server labels.
+func singleLine(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // infoDrawerLines renders the expanded Ctrl+O / F2 drawer in OutputModeSimple
 // as aligned, warm-styled key-value rows strictly clamped to w columns.
-// Rows: models, runtime, context, and tools/costs (when present).
+// Rows: models, runtime, context, and costs/tools (when present).
 func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []string {
 	const labelW = 9 // fits "runtime  " / "context  "
 	labelStyle := styleUserText
@@ -65,7 +74,7 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 			pad = 1
 		}
 		line := labelStyle.Render(label) + strings.Repeat(" ", pad) + strings.Join(parts, sep)
-		if lipgloss.Width(line) > w {
+		if w > 0 && lipgloss.Width(line) > w {
 			return ansi.Truncate(line, w, "…")
 		}
 		return line
@@ -76,22 +85,22 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 	// Row 1: models
 	var models []string
 	if info.EffectiveModel != "" {
-		models = append(models, valStyle.Render(info.EffectiveModel))
+		models = append(models, valStyle.Render(singleLine(info.EffectiveModel)))
 	}
 	if info.SubagentModel != "" && info.SubagentModel != info.EffectiveModel {
-		models = append(models, dim2("sub ")+valStyle.Render(info.SubagentModel))
+		models = append(models, dim2("sub ")+valStyle.Render(singleLine(info.SubagentModel)))
 	}
-	if info.ReaderModel != "" && info.ReaderModel != info.EffectiveModel {
-		rm := info.ReaderModel
+	if info.ReaderModel != "" && (info.ReaderModel != info.EffectiveModel || info.ReaderEndpoint != "") {
+		rm := singleLine(info.ReaderModel)
 		if info.ReaderEndpoint != "" {
-			rm = info.ReaderEndpoint + ":" + rm
+			rm = singleLine(info.ReaderEndpoint) + ":" + rm
 		}
 		models = append(models, dim2("reader ")+valStyle.Render(rm))
 	}
 	if info.WriterModel != "" {
-		wm := info.WriterModel
+		wm := singleLine(info.WriterModel)
 		if info.WriterEndpoint != "" {
-			wm = info.WriterEndpoint + ":" + wm
+			wm = singleLine(info.WriterEndpoint) + ":" + wm
 		}
 		models = append(models, dim2("writer ")+valStyle.Render(wm))
 	}
@@ -102,22 +111,22 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 	// Row 2: runtime
 	var rt []string
 	if h := hostOnly(info.BaseURL); h != "" {
-		rt = append(rt, valStyle.Render(h))
+		rt = append(rt, valStyle.Render(singleLine(h)))
 	}
 	if mode := execModeLabel(info.ExecMode); mode != "" {
 		rt = append(rt, valStyle.Render(mode))
 	}
-	if cwd := shortenHomePath(info.Cwd); cwd != "" {
+	if cwd := shortenHomePath(singleLine(info.Cwd)); cwd != "" {
 		rt = append(rt, dim2(cwd))
 	}
 	if id := formatShortID(info.ChatID); id != "" {
 		rt = append(rt, dim2("chat ")+valStyle.Render(id))
 	}
 	if info.WorkflowLabel != "" {
-		rt = append(rt, dim2("wf ")+styleState.Render(info.WorkflowLabel))
+		rt = append(rt, dim2("wf ")+styleState.Render(singleLine(info.WorkflowLabel)))
 	}
 	if info.OracleOn && info.OracleLabel != "" {
-		rt = append(rt, dim2("mashūra ")+valStyle.Render(info.OracleLabel))
+		rt = append(rt, dim2("mashūra ")+valStyle.Render(singleLine(info.OracleLabel)))
 	}
 	if r := row("runtime", rt); r != "" {
 		rows = append(rows, r)
@@ -126,12 +135,13 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 	// Row 3: context
 	lim := info.ContextLimit
 	used, total := info.ContextUsed, lim.NCtx
-	pct := 0
+	ctxText := fmt.Sprintf("%s / ?", formatCompactTokens(used, info.ContextExact))
 	if total > 0 {
-		pct = used * 100 / total
+		pct := used * 100 / total
+		ctxText = fmt.Sprintf("%d%% (%s/%s)", pct, formatCompactTokens(used, info.ContextExact), formatCompactTokens(total, true))
 	}
 	ctxParts := []string{
-		valStyle.Render(fmt.Sprintf("%d%% (%s/%s)", pct, formatCompactTokens(used, info.ContextExact), formatCompactTokens(total, true))),
+		valStyle.Render(ctxText),
 		dim2(fmt.Sprintf("hist %d (%dk)", info.ConvLen, info.TranscriptSize/1000)),
 	}
 	if info.Costs != nil {
@@ -144,21 +154,8 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 		rows = append(rows, r)
 	}
 
-	// Row 4: tools & costs (when present)
+	// Row 4: costs & tools (billing first so MCP lists never truncate it)
 	var tc []string
-	for _, srv := range info.MCPServers {
-		glyph := styleOK("✓")
-		label := sprint("%d", srv.ToolN)
-		if srv.Status == "failed" {
-			glyph, label = styleErr("✗"), "failed"
-		} else if srv.Status == "connecting" {
-			glyph, label = styleState.Render("…"), "…"
-		}
-		tc = append(tc, glyph+" "+valStyle.Render(srv.Name)+" "+dim2(label))
-	}
-	if info.SearXngURL != "" {
-		tc = append(tc, styleOK("✓")+" "+valStyle.Render("searxng")+" "+dim2(sprint("%d", len(info.SearxngTools))))
-	}
 	if info.Costs != nil {
 		billedTotal, estimatedTotal, anyBilled, anyEstimated, costRows := info.Costs.SnapshotSplit()
 		if len(costRows) > 0 {
@@ -174,6 +171,19 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 			}
 		}
 	}
+	for _, srv := range info.MCPServers {
+		glyph := styleOK("✓")
+		label := sprint("%d", srv.ToolN)
+		if srv.Status == "failed" {
+			glyph, label = styleErr("✗"), "failed"
+		} else if srv.Status == "connecting" {
+			glyph, label = styleState.Render("…"), "…"
+		}
+		tc = append(tc, glyph+" "+valStyle.Render(singleLine(srv.Name))+" "+dim2(label))
+	}
+	if info.SearXngURL != "" {
+		tc = append(tc, styleOK("✓")+" "+valStyle.Render("searxng")+" "+dim2(sprint("%d", len(info.SearxngTools))))
+	}
 	if r := row("tools", tc); r != "" {
 		rows = append(rows, r)
 	}
@@ -182,9 +192,14 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 }
 
 func formatCompactTokens(n int, exact bool) string {
-	s := fmt.Sprintf("%dk", n/1000)
-	if n >= 1000000 {
+	var s string
+	switch {
+	case n >= 1000000:
 		s = fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1000:
+		s = fmt.Sprintf("%dk", n/1000)
+	default:
+		s = fmt.Sprintf("%d", n)
 	}
 	if !exact {
 		s = "~" + s
