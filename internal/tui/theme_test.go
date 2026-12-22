@@ -141,8 +141,28 @@ func TestSupportsEmojiFeather(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "tmux excluded even with ghostty",
+			name: "tmux with ghostty utf8 allowed",
 			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty", "TMUX": "/tmp/tmux-1000/default,1,0"},
+			want: true,
+		},
+		{
+			name: "gnome terminal vte utf8",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM": "xterm-256color", "VTE_VERSION": "7600"},
+			want: true,
+		},
+		{
+			name: "tmux with truecolor utf8 allowed",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "COLORTERM": "truecolor", "TERM": "tmux-256color", "TMUX": "/tmp/tmux-1000/default,123,0"},
+			want: true,
+		},
+		{
+			name: "windows terminal utf8",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "WT_SESSION": "abc-123"},
+			want: true,
+		},
+		{
+			name: "WAKIL_ASCII_LOGO opt-out",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty", "WAKIL_ASCII_LOGO": "1"},
 			want: false,
 		},
 		{
@@ -166,9 +186,9 @@ func TestSupportsEmojiFeather(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "COLORTERM truecolor alone not sufficient",
+			name: "COLORTERM truecolor enables emoji",
 			env:  map[string]string{"LANG": "en_US.UTF-8", "COLORTERM": "truecolor", "TERM": "xterm-256color"},
-			want: false,
+			want: true,
 		},
 		{
 			name: "empty env",

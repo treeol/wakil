@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -77,19 +80,22 @@ func dim2(s string) string {
 // supportsEmojiFeather reports whether the terminal environment reliably
 // supports the U+1FAB6 feather emoji (🪶). Pure and injectable for tests.
 //
+// Set WAKIL_ASCII_LOGO=1 (or true/yes) to force the two-tone braille nib.
 // Locale precedence follows POSIX: LC_ALL > LC_CTYPE > LANG. Absent or
-// non-UTF-8 locales always return false. Known limited terminals (dumb, linux)
-// and tmux sessions (which often carry stale wcwidth tables for Unicode 13)
-// also fall back to the two-tone braille nib.
+// non-UTF-8 locales always return false, as do dumb/linux/empty TERM values.
+// Modern UTF-8 terminals — including GNOME Terminal/VTE, Windows Terminal,
+// Kitty, WezTerm, Ghostty, iTerm2, VS Code, truecolor sessions, and desktop
+// tmux sessions — return true.
 func supportsEmojiFeather(getenv func(string) string) bool {
 	if getenv == nil {
 		return false
 	}
-	term := strings.ToLower(strings.TrimSpace(getenv("TERM")))
-	if term == "dumb" || term == "linux" {
+	switch strings.ToLower(strings.TrimSpace(getenv("WAKIL_ASCII_LOGO"))) {
+	case "1", "true", "yes":
 		return false
 	}
-	if strings.TrimSpace(getenv("TMUX")) != "" {
+	term := strings.ToLower(strings.TrimSpace(getenv("TERM")))
+	if term == "dumb" || term == "linux" {
 		return false
 	}
 	locale := ""
@@ -103,14 +109,32 @@ func supportsEmojiFeather(getenv func(string) string) bool {
 	if !strings.Contains(lowerLoc, "utf-8") && !strings.Contains(lowerLoc, "utf8") {
 		return false
 	}
-	if getenv("WEZTERM_EXECUTABLE") != "" ||
-		getenv("KITTY_WINDOW_ID") != "" ||
-		getenv("GHOSTTY_RESOURCES_DIR") != "" {
+	switch strings.ToLower(strings.TrimSpace(getenv("COLORTERM"))) {
+	case "truecolor", "24bit":
+		return true
+	}
+	if strings.TrimSpace(getenv("VTE_VERSION")) != "" ||
+		strings.TrimSpace(getenv("GNOME_TERMINAL_SCREEN")) != "" ||
+		strings.TrimSpace(getenv("WT_SESSION")) != "" ||
+		strings.TrimSpace(getenv("WEZTERM_EXECUTABLE")) != "" ||
+		strings.TrimSpace(getenv("KITTY_WINDOW_ID")) != "" ||
+		strings.TrimSpace(getenv("GHOSTTY_RESOURCES_DIR")) != "" {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(getenv("TERM_PROGRAM"))) {
 	case "ghostty", "wezterm", "iterm.app", "apple_terminal", "vscode":
 		return true
+	}
+	hasDesktop := strings.TrimSpace(getenv("COLORTERM")) != "" ||
+		strings.TrimSpace(getenv("VTE_VERSION")) != "" ||
+		strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != "" ||
+		strings.TrimSpace(getenv("DISPLAY")) != ""
+	if hasDesktop {
+		for _, tok := range []string{"kitty", "ghostty", "wezterm", "alacritty", "foot", "xterm-256color", "tmux-256color", "screen-256color"} {
+			if strings.Contains(term, tok) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -120,6 +144,16 @@ func supportsEmojiFeather(getenv func(string) string) bool {
 func renderFeatherMark(emoji bool) string {
 	if emoji {
 		return emojiFeather
+	}
+	return renderIdleNib(false)
+}
+
+// renderIdleNib renders the static 2-cell two-tone braille nib used when idle
+// or awaiting confirmation in simple mode. Confirming shifts the ink stroke
+// to clay and the vane to amber so the paused gate stays distinct at a glance.
+func renderIdleNib(confirm bool) string {
+	if confirm {
+		return styleErrBase.Render("⡠") + styleState.Render("⣴")
 	}
 	return styleState.Render("⡠") + styleSand.Render("⣴")
 }
@@ -135,4 +169,62 @@ func renderNibProgress(frame int) string {
 	}
 	pair := nibFrames[idx]
 	return styleState.Render(string(pair[0])) + styleSand.Render(string(pair[1]))
+}
+
+// pseudoVersionRe matches Go module pseudo-versions like
+// "v0.8.36-0.20261222101850-839c33bbc454" or "...+dirty".
+var pseudoVersionRe = regexp.MustCompile(`^(v[0-9]+\.[0-9]+\.[0-9]+)-[0-9]+\.[0-9]{14}-([0-9a-f]{7})[0-9a-f]*(\+dirty)?$`)
+
+// shortBuildVersion condenses Go pseudo-versions for the compact top header
+// (e.g. "v0.8.36-0.20261222101850-839c33bbc454+dirty" -> "v0.8.36-839c33b*"),
+// leaving clean release tags like "v0.8.35" and "dev" untouched.
+func shortBuildVersion(ver string) string {
+	if m := pseudoVersionRe.FindStringSubmatch(ver); m != nil {
+		out := m[1] + "-" + m[2]
+		if m[3] != "" {
+			out += "*"
+		}
+		return out
+	}
+	return ver
+}
+
+// shortCwdLabel returns at most the last two path components of cwd for the
+// quiet top header (e.g. "/home/valon/Coding/wakil" -> "Coding/wakil").
+func shortCwdLabel(cwd string) string {
+	cleaned := strings.TrimSpace(cwd)
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = filepath.Clean(cleaned)
+	if cleaned == "/" || cleaned == "." {
+		return cleaned
+	}
+	base := filepath.Base(cleaned)
+	parent := filepath.Base(filepath.Dir(cleaned))
+	if parent == "" || parent == "/" || parent == "." {
+		return base
+	}
+	return parent + "/" + base
+}
+
+// shortenHomePath replaces the current user's $HOME prefix with "~/" for
+// compact display in the Ctrl+O / F2 info drawer.
+func shortenHomePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || home == "/" {
+		return p
+	}
+	home = filepath.Clean(home)
+	cleaned := filepath.Clean(p)
+	if cleaned == home {
+		return "~"
+	}
+	if strings.HasPrefix(cleaned, home+string(filepath.Separator)) {
+		return "~/" + cleaned[len(home)+1:]
+	}
+	return p
 }
