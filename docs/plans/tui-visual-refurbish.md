@@ -1,6 +1,6 @@
 # TUI Visual Refurbish — Concept C: "Warm Obsidian & Sand Notebook"
 
-Status: plan, not implemented. Branch: `feat/tui-visual-refurbish`, baselined at
+Status: implemented (through Amendment B). Branch: `feat/tui-visual-refurbish`, baselined at
 commit `35d4eed8`. Scope: a visual-only refurbish of the Bubble Tea TUI in
 `internal/tui/` — theme tokens, a persistent 1-row logo header, borderless
 prompts with tree-connected activity in simple mode, in-place approval
@@ -548,3 +548,18 @@ The following resolutions supersede any conflicting wording in Steps 2–5 or A1
 - `stream_pacer_test.go`: progressive multi-tick draining, UTF-8 multi-byte
   safety (`wakīl`, `🪶`, `⡠⣴`, `├─`), CRLF pair preservation, adaptive backlog
   scaling, idle tick stop, zero-loss immediate flush on boundaries.
+
+## Amendment B — GNOME Terminal `🪶`, Always-Nib Indicator, Top/Bottom Split, Aligned `Ctrl+O` Drawer & Glitch Fixes
+
+Baseline: `839c33bb` on `feat/tui-visual-refurbish`.
+
+1. **`supportsEmojiFeather` (`internal/tui/theme.go`):** Allow UTF-8 modern terminals including GNOME Terminal/VTE (`VTE_VERSION`, `GNOME_TERMINAL_SCREEN`), Windows Terminal (`WT_SESSION`), `COLORTERM=truecolor`/`24bit`, and desktop `tmux` sessions (no blanket `TMUX` ban). Add `WAKIL_ASCII_LOGO` opt-out (`1`/`true`/`yes`) to force `⡠⣴`. Keep the 1-col trailing safety margin for `🪶`.
+2. **Always-Nib Indicator (`internal/tui/theme.go`, `tui_view.go`):** In `OutputModeSimple`, replace the legacy `•` status dot with the 2-cell two-tone braille nib (`⡠⣴` idle, `tokenClay`/`tokenAmber` on `stateConfirm`, animated `renderNibProgress(m.dotPhase)` while busy). Also animate the row-0 fallback nib when busy (zero idle tick timers).
+3. **Top/Bottom Bar Split & Refurbished `Ctrl+O` Drawer (`internal/tui/tui_view.go`, `info_panel.go`):**
+   - Row-0 header = quiet workspace identity (`shortBuildVersion`, `shortCwdLabel`, `AGENTS.md`, `<N> mem`, `<N> grants`; no `AUTO` duplication).
+   - Simple collapsed bottom bar = `<nib> [AUTO|AUTO!] [active-state] · <model> (+N roles) · <backend> · ctx <pct>% · <used> [· <tok/s> t/s]`, omitting idle filler, `core`/`long`/`std`, raw latency, and `hist` gauge.
+   - Simple expanded `Ctrl+O`/`F2` drawer = aligned warm-styled key-value rows (`models`, `runtime`, `context`, `tools`/`costs`) with `~/` home shortening, strictly clamped to `w` and counted directly by `statusLines()`.
+4. **Live Screenshot Glitch Fixes (`internal/tui/tui_msgs.go`, `tui_events.go`, `tui.go`, `tui_view.go`):**
+   - Strip leading `⚡`/`⟂` before prefixing receipts/confirm blocks; condense verbose egress headlines to `egress (<role>) → <ep> (<host>)`.
+   - Intercept `· AGENTS.md loaded into the system prompt:` lines in `KindMessageDelta` so they never concatenate onto the assistant's first reply; absorb into `startupPills.agentsMD` + `routineStartup` item.
+   - Replace legacy blue ANSI `39` textarea placeholder/text with Concept C warm tokens (`tokenTextDim` placeholder, `tokenPaper` text, clear `CursorLine`), and render `❯ ` only on row 0 of `renderInputRows()` with `"  "` continuation rows.
