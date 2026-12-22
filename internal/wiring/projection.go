@@ -130,7 +130,12 @@ func projectAgentEvent(emit sessionhost.SessionEmitter, turnID event.TurnID, msg
 			Name:          m.Name,
 			Status:        status,
 			ResultPreview: m.Result,
+			DurationMs:    m.DurationMs,
 			ToolLine:      m.ToolLine,
+			Target:        m.Target,
+			AddedLines:    m.AddedLines,
+			RemovedLines:  m.RemovedLines,
+			ErrorSnippet:  m.ErrorSnippet,
 		})
 
 	// ---- Subagent events ----

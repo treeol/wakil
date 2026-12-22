@@ -13,7 +13,7 @@ import (
 )
 
 // tuiLocalCommands are handled in tui.go before HandleTUICommand is called.
-var tuiLocalCommands = []string{"/info", "/queue", "/ask"}
+var tuiLocalCommands = []string{"/info", "/queue", "/ask", "/output"}
 
 // dispatcherCommands parses agent/commands.go and returns every "/command"
 // string-literal case label of the top-level `switch fields[0]` inside

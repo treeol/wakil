@@ -164,7 +164,9 @@ func payloadsEqual(kind Kind, want, got any) bool {
 		w := want.(ToolCallCompleted)
 		g := got.(ToolCallCompleted)
 		return w.ToolCallID == g.ToolCallID && w.Name == g.Name && w.Status == g.Status &&
-			w.ResultPreview == g.ResultPreview && w.DurationMs == g.DurationMs
+			w.ResultPreview == g.ResultPreview && w.DurationMs == g.DurationMs &&
+			w.Target == g.Target && w.AddedLines == g.AddedLines && w.RemovedLines == g.RemovedLines &&
+			w.ErrorSnippet == g.ErrorSnippet
 	case KindApprovalRequested:
 		w := want.(ApprovalRequested)
 		g := got.(ApprovalRequested)
@@ -307,7 +309,7 @@ func samplePayload(kind Kind) any {
 	case KindToolCallStarted:
 		return ToolCallStarted{TurnID: "trn_test1", ToolCallID: "tcl_test1", Name: "shell", ArgDigest: "sha256:abc"}
 	case KindToolCallCompleted:
-		return ToolCallCompleted{ToolCallID: "tcl_test1", Name: "shell", Status: "ok", ResultPreview: "done", DurationMs: 42}
+		return ToolCallCompleted{ToolCallID: "tcl_test1", Name: "shell", Status: "ok", ResultPreview: "done", DurationMs: 42, Target: "ls", AddedLines: 10, RemovedLines: 5, ErrorSnippet: "err"}
 	case KindApprovalRequested:
 		return ApprovalRequested{ApprovalID: "apr_test1", ToolName: "shell", Headline: "Run?", Detail: "rm -rf /", ReadAction: false}
 	case KindApprovalResolved:

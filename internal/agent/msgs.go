@@ -36,11 +36,16 @@ type ToolStartMsg struct {
 // own styling); Status is ok|error|declined. The Result field is truncated at
 // emission for event-loop efficiency.
 type ToolResultMsg struct {
-	ToolCallID string // matches the ToolStartMsg for clearing the running indicator
-	Name       string
-	Result     string // truncated to 2 KiB at emission; full result goes to the transcript
-	ToolLine   string // plain-text one-line summary; "" when unavailable (older callers)
-	Status     string // "ok" | "error" | "declined"; "" treated as "ok" by consumers
+	ToolCallID   string // matches the ToolStartMsg for clearing the running indicator
+	Name         string
+	Result       string // truncated to 2 KiB at emission; full result goes to the transcript
+	ToolLine     string // plain-text one-line summary; "" when unavailable (older callers)
+	Status       string // "ok" | "error" | "declined"; "" treated as "ok" by consumers
+	DurationMs   int64  // execution duration in ms
+	Target       string // primary target path or command
+	AddedLines   int    // added lines for edit tools
+	RemovedLines int    // removed lines for edit tools
+	ErrorSnippet string // bounded failure snippet (<= 6 lines) for error/declined calls
 }
 
 // AgentDoneMsg signals that the current turn finished.

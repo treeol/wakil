@@ -224,6 +224,12 @@ func TestPayloadEnumValidation(t *testing.T) {
 	if err := validDraft(KindToolCallCompleted, ToolCallCompleted{ToolCallID: "tcl_1", Name: "x", Status: "ok", DurationMs: -1}).ValidateDraft(); err == nil {
 		t.Fatal("negative duration should be rejected")
 	}
+	if err := validDraft(KindToolCallCompleted, ToolCallCompleted{ToolCallID: "tcl_1", Name: "x", Status: "ok", AddedLines: -1}).ValidateDraft(); err == nil {
+		t.Fatal("negative added_lines should be rejected")
+	}
+	if err := validDraft(KindToolCallCompleted, ToolCallCompleted{ToolCallID: "tcl_1", Name: "x", Status: "ok", RemovedLines: -1}).ValidateDraft(); err == nil {
+		t.Fatal("negative removed_lines should be rejected")
+	}
 }
 
 func TestApprovalResolvedOutcomeValidation(t *testing.T) {

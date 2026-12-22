@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4599,4 +4600,90 @@ func humanBytes(n int) string {
 	default:
 		return fmt.Sprintf("%.1fMB", float64(n)/(1024*1024))
 	}
+}
+
+func toolLineDeltas(tc proxy.ToolCall, result toolResult) (int, int) {
+	if !result.ok {
+		return 0, 0
+	}
+	switch tc.Function.Name {
+	case "edit_file":
+		var args struct {
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &args) != nil {
+			return 0, 0
+		}
+		occurrences := 1
+		if idx := strings.Index(result.text, " — "); idx >= 0 {
+			rem := result.text[idx+len(" — "):]
+			if end := strings.Index(rem, " replacement(s)"); end >= 0 {
+				if n, err := strconv.Atoi(rem[:end]); err == nil && n > 0 {
+					occurrences = n
+				}
+			}
+		}
+		added := countLines(args.NewString) * occurrences
+		removed := countLines(args.OldString) * occurrences
+		return added, removed
+
+	case "write_file":
+		var args struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &args) != nil {
+			return 0, 0
+		}
+		return countLines(args.Content), 0
+
+	case "write", "revise":
+		return parseDiffStat(result.text)
+	}
+	return 0, 0
+}
+
+func countLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+func parseDiffStat(diffText string) (int, int) {
+	var added, removed int
+	lines := strings.Split(diffText, "\n")
+	for _, l := range lines {
+		if strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "---") {
+			continue
+		}
+		if strings.HasPrefix(l, "+") {
+			added++
+		} else if strings.HasPrefix(l, "-") {
+			removed++
+		}
+	}
+	return added, removed
+}
+
+func toolErrorSnippet(result toolResult) string {
+	if result.ok {
+		return ""
+	}
+	raw := strings.TrimSpace(result.text)
+	raw = strings.TrimPrefix(raw, "ERROR:")
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[declined by user]" {
+		return raw
+	}
+	lines := strings.Split(raw, "\n")
+	if len(lines) > 6 {
+		lines = lines[len(lines)-6:]
+	}
+	snip := strings.Join(lines, "\n")
+	runes := []rune(snip)
+	if len(runes) > 512 {
+		snip = string(runes[len(runes)-512:])
+	}
+	return snip
 }

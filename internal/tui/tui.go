@@ -50,11 +50,21 @@ type runningToolState struct {
 
 // completedToolLine is one entry of the per-turn tool trail: the prebuilt
 // plain-text summary (from the ToolCallCompleted event's ToolLine) plus its
-// status, kept for the turn-end collapsed summary.
+// status and structured metrics, kept for the turn-end collapsed summary/ledger.
 type completedToolLine struct {
-	name string
-	line string
-	ok   bool
+	name         string
+	line         string
+	ok           bool
+	class        string
+	target       string
+	addedLines   int
+	removedLines int
+	durationMs   int64
+	errSnippet   string
+}
+
+type turnLedger struct {
+	entries []completedToolLine
 }
 
 // pendingApprovalState is the wiring-path confirm gate: the approval the TUI
@@ -185,9 +195,12 @@ type convItem struct {
 
 	// Render cache: committed items are immutable, so the (formatted, wrapped)
 	// output is reused across refreshViewport calls and recomputed only when the
-	// width changes. Matters because iAsst markdown rendering isn't cheap.
-	cache  string
-	cacheW int
+	// width or outputMode changes. Matters because iAsst markdown rendering isn't cheap.
+	cache     string
+	cacheW    int
+	cacheMode config.OutputMode
+
+	ledger *turnLedger
 }
 
 // escapeBox is the heap-shared box for the pending OSC 52 escape. The
@@ -802,6 +815,9 @@ func NewTUIModelWithFacade(f sessionclient.Facade, mgr sessionclient.Conversatio
 	m.clipboardMode = snap.ClipboardMode
 	if m.clipboardMode == "" {
 		m.clipboardMode = config.ClipboardModeAuto
+	}
+	if config.OutputModeIsValid(snap.OutputMode) {
+		m.outputMode = snap.OutputMode
 	}
 	if len(snap.Conv) > 0 {
 		m.splashGone = true
@@ -1470,6 +1486,14 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		}
 		return m, nil, true
 
+	case "alt+v", "alt+V", "f3":
+		// Toggle output mode live between simple and debug.
+		m, cmd := m.toggleOutputMode()
+		if cmd != nil {
+			return m, []tea.Cmd{cmd}, true
+		}
+		return m, nil, true
+
 	case "ctrl+y":
 		// Copy the last assistant response's SOURCE text (pre-glamour) to the
 		// clipboard — a keyboard copy path that doesn't depend on drag
@@ -1684,6 +1708,11 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 					m.ta.Reset()
 					m.comp = completionState{}
 					return m, nil, true
+				case "/output":
+					m = m.handleOutputCommand(input)
+					m.ta.Reset()
+					m.comp = completionState{}
+					return m, nil, true
 				default:
 					// Hard-reject: notice, no queue, no execution.
 					m.addItem(iSys, dim2("· "+fields[0]+" not available mid-turn — wait for idle"))
@@ -1795,6 +1824,14 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			} else {
 				m = m.startSideQuestion(question)
 			}
+			return m, nil, true
+		}
+
+		outputFields := strings.Fields(input)
+		if len(outputFields) > 0 && outputFields[0] == "/output" {
+			m = m.handleOutputCommand(input)
+			m.ta.Reset()
+			m.comp = completionState{}
 			return m, nil, true
 		}
 
@@ -2145,8 +2182,54 @@ func (m tuiModel) startSideQuestion(question string) tuiModel {
 	return m
 }
 
+func (m tuiModel) handleOutputCommand(input string) tuiModel {
+	fields := strings.Fields(strings.TrimSpace(input))
+	switch {
+	case len(fields) == 1 && fields[0] == "/output":
+		m, _ = m.toggleOutputMode()
+	case len(fields) == 2 && fields[0] == "/output" && (fields[1] == "simple" || fields[1] == "debug"):
+		m, _ = m.setOutputMode(config.OutputMode(fields[1]))
+	default:
+		m.addItem(iSys, dim2("· /output: usage is /output [simple|debug]"))
+	}
+	return m
+}
+
+func (m tuiModel) toggleOutputMode() (tuiModel, tea.Cmd) {
+	before := m.effectiveStatusRows()
+	if m.outputMode == config.OutputModeSimple {
+		m.outputMode = config.OutputModeDebug
+	} else {
+		m.outputMode = config.OutputModeSimple
+	}
+	m.prefixDirty = true
+	m.flash = "output: " + string(m.outputMode)
+	m.refreshViewport()
+	m = m.reflowIfStatusHeightChanged(before)
+	return m, nil
+}
+
+func (m tuiModel) setOutputMode(mode config.OutputMode) (tuiModel, tea.Cmd) {
+	if !config.OutputModeIsValid(mode) {
+		return m, nil
+	}
+	before := m.effectiveStatusRows()
+	m.outputMode = mode
+	m.prefixDirty = true
+	m.flash = "output: " + string(m.outputMode)
+	m.refreshViewport()
+	m = m.reflowIfStatusHeightChanged(before)
+	return m, nil
+}
+
 func (m *tuiModel) addItem(k itemKind, text string) {
 	*m.items = append(*m.items, convItem{kind: k, text: text})
+	m.prefixDirty = true
+	m.refreshViewport()
+}
+
+func (m *tuiModel) addItemWithLedger(k itemKind, text string, ledger *turnLedger) {
+	*m.items = append(*m.items, convItem{kind: k, text: text, ledger: ledger})
 	m.prefixDirty = true
 	m.refreshViewport()
 }
@@ -2307,7 +2390,7 @@ func (m *tuiModel) refreshViewport() {
 		groupStart := -1
 		for i := range *m.items {
 			item := &(*m.items)[i]
-			if hideDiag && item.kind == iDiag {
+			if hideDiag && item.kind == iDiag && item.ledger == nil {
 				continue
 			}
 			if item.kind == iUser && groupStart >= 0 {
@@ -2328,7 +2411,7 @@ func (m *tuiModel) refreshViewport() {
 			first := true
 			for i := gr.start; i < gr.end; i++ {
 				item := &(*m.items)[i]
-				if hideDiag && item.kind == iDiag {
+				if hideDiag && item.kind == iDiag && item.ledger == nil {
 					continue
 				}
 				if !first {
@@ -2346,9 +2429,10 @@ func (m *tuiModel) refreshViewport() {
 					content.WriteByte('\n')
 				}
 				first = false
-				if item.cache == "" || item.cacheW != innerW {
-					item.cache = renderItem(*item, innerW)
+				if item.cache == "" || item.cacheW != innerW || (item.ledger != nil && item.cacheMode != m.outputMode) {
+					item.cache = renderItem(*item, innerW, m.outputMode)
 					item.cacheW = innerW
+					item.cacheMode = m.outputMode
 				}
 				content.WriteString(item.cache)
 			}
@@ -2389,22 +2473,26 @@ func (m *tuiModel) refreshViewport() {
 	// summary. Only shown mid-turn while a tail box exists.
 	toolTailLine := ""
 	if len(m.turnToolTrail) > 0 && m.state == stateStreaming {
-		last := m.turnToolTrail[len(m.turnToolTrail)-1]
-		text := last.line
-		if text == "" {
-			// Legacy event without ToolLine — synthesize from name only.
-			text = "· " + last.name
-		}
-		// toolLine already begins with "· " — replace it with the call count
-		// so the in-place line reads "N· read_file foo.go → …" and each
-		// completion replaces the previous line's content.
-		body := strings.TrimPrefix(text, "· ")
-		toolTailLine = dim2(sprint("%d· %s", len(m.turnToolTrail), body))
 		innerW := w - turnBoxBorderW
 		if innerW < 1 {
 			innerW = 1
 		}
-		toolTailLine = wrapAnsi(toolTailLine, innerW)
+		if m.outputMode == config.OutputModeSimple {
+			toolTailLine = renderLiveLedgerTail(m.turnToolTrail, innerW)
+		} else {
+			last := m.turnToolTrail[len(m.turnToolTrail)-1]
+			text := last.line
+			if text == "" {
+				// Legacy event without ToolLine — synthesize from name only.
+				text = "· " + last.name
+			}
+			// toolLine already begins with "· " — replace it with the call count
+			// so the in-place line reads "N· read_file foo.go → …" and each
+			// completion replaces the previous line's content.
+			body := strings.TrimPrefix(text, "· ")
+			toolTailLine = dim2(sprint("%d· %s", len(m.turnToolTrail), body))
+			toolTailLine = wrapAnsi(toolTailLine, innerW)
+		}
 	}
 
 	if showLiveReasoning || m.streaming.Len() > 0 || toolTailLine != "" {
@@ -2606,7 +2694,7 @@ func (m *tuiModel) refreshViewport() {
 }
 
 // renderItem renders one committed item, word-wrapped to width.
-func renderItem(item convItem, w int) string {
+func renderItem(item convItem, w int, mode config.OutputMode) string {
 	switch item.kind {
 	case iUser:
 		// User prompt: amber text, no arrow marker. Indented to align
@@ -2619,6 +2707,12 @@ func renderItem(item convItem, w int) string {
 		// code blocks). glamour handles wrapping to w itself. The width w here
 		// is already the turn-box inner width (set by refreshViewport).
 		return renderMarkdown(item.text, w)
+
+	case iDiag:
+		if item.ledger != nil && mode == config.OutputModeSimple {
+			return renderLedger(item.ledger, w)
+		}
+		return wrapAnsi(item.text, w)
 
 	default: // iSys (actionable notes) and iDiag (diagnostic notes, pre-styled)
 		return wrapAnsi(item.text, w)

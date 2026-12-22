@@ -1941,6 +1941,8 @@ const helpTextTUI = `/new, /reset         fresh conversation (new chat_id, clear
 /repostate clear     delete the remembered settings for this folder
 /cwd                 show executor working directory
 /mode [standard|long-session|long|status]  show exec backend / set context mode
+/output [simple|debug] toggle or set output mode (simple = compact ledger, debug = verbose)
+                     also toggled by alt+v or F3
 /prompt [full|core|status]  show/set prompt mode (core = lean preamble, extension lazy-loaded)
 /styles              show loaded style guides and actual session state
 /styles enable|disable <language|all>  control this session (no config changes)
