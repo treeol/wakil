@@ -24,7 +24,6 @@ import (
 	"github.com/treeol/wakil/internal/config"
 	wexec "github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/proxy"
-	wtools "github.com/treeol/wakil/internal/tools"
 )
 
 // cacheStableReq captures the messages of a request body.
@@ -177,12 +176,15 @@ func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
 	// session's chatID under toolcache/<id>/, and the equality check
 	// below would catch it — but a direct rejection is clearer and
 	// fails even for a single run.
+	// The repo-map outline in the preamble must NOT leak host-side toolcache
+	// paths: the compact outline is inlined directly, and byte-identity
+	// across sessions is what the prompt-cache prefix depends on.
 	for i, msg := range []string{msg0Run1, msg0Run2} {
-		if strings.Contains(msg, "toolcache/") && !strings.Contains(msg, "repo-map-") {
-			t.Errorf("run%d messages[0] contains a non-stable toolcache path (spill path in preamble must be the stable repo-map path)", i+1)
+		if strings.Contains(msg, "toolcache/") {
+			t.Errorf("run%d messages[0] contains a host toolcache path", i+1)
 		}
-		if !strings.Contains(msg, "Full outline at: ") {
-			t.Errorf("run%d messages[0] missing the stable: %q — the repo-map reachability premise is vacuous", i+1, "Full outline at: ")
+		if strings.Contains(msg, "Full outline at: ") {
+			t.Errorf("run%d messages[0] unexpectedly contains host path advertisement %q", i+1, "Full outline at: ")
 		}
 	}
 
@@ -214,25 +216,5 @@ func TestMessagesZeroByteIdenticalAcrossSessions(t *testing.T) {
 		}
 		t.Errorf("%s", sb.String())
 		return
-	}
-
-	// Read back the stable path from the second message to prove the first
-	// session's outline is reachable from the second session.
-	stablePath := ""
-	for _, line := range strings.Split(msg0Run2, "\n") {
-		if idx := strings.Index(line, "Full outline at: "); idx >= 0 {
-			stablePath = strings.TrimSpace(line[idx+len("Full outline at: "):])
-			break
-		}
-	}
-	if stablePath == "" {
-		t.Fatal("run2 messages[0] has no stable outline path line to read back")
-	}
-	readBack, err := wtools.ReadHostCacheFile(stablePath)
-	if err != nil {
-		t.Fatalf("ReadHostCacheFile(%q): %v", stablePath, err)
-	}
-	if readBack == "" {
-		t.Fatalf("ReadHostCacheFile(%q) returned empty content", stablePath)
 	}
 }
