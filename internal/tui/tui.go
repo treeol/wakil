@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/treeol/wakil/internal/timeline"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -193,6 +194,11 @@ type convItem struct {
 	kind itemKind
 	text string
 
+	// routineStartup marks a startup notice whose key pills are surfaced in the
+	// row-0 header bar; hidden in OutputModeSimple at render time so Alt+V
+	// toggles preserve the original transcript line verbatim.
+	routineStartup bool
+
 	// Render cache: committed items are immutable, so the (formatted, wrapped)
 	// output is reused across refreshViewport calls and recomputed only when the
 	// width or outputMode changes. Matters because iAsst markdown rendering isn't cheap.
@@ -346,6 +352,14 @@ type tuiModel struct {
 	vp    viewport.Model
 	ta    textarea.Model
 	state agentState
+
+	// emojiFeather caches terminal capability for the U+1FAB6 brand glyph (🪶).
+	// Initialized once in NewTUIModelWithFacade; tests may override directly.
+	emojiFeather bool
+
+	// startupPills stores structured startup-note facts surfaced as quiet pills
+	// in the persistent row-0 header bar.
+	startupPills startupHeaderPills
 
 	// pendApproval is the confirm gate (m4b): the pending ApprovalRequested
 	// event, answered through facade.RespondToApproval. Non-nil while
@@ -809,6 +823,7 @@ func NewTUIModelWithFacade(f sessionclient.Facade, mgr sessionclient.Conversatio
 	m.facade = f
 	m.manager = mgr
 	m.principal = principal
+	m.emojiFeather = supportsEmojiFeather(os.Getenv)
 
 	snap := f.Snapshot()
 	m.sessionID = snap.SessionID
@@ -2234,6 +2249,12 @@ func (m *tuiModel) addItemWithLedger(k itemKind, text string, ledger *turnLedger
 	m.refreshViewport()
 }
 
+func (m *tuiModel) addStartupItem(text string, routine bool) {
+	*m.items = append(*m.items, convItem{kind: iSys, text: text, routineStartup: routine})
+	m.prefixDirty = true
+	m.refreshViewport()
+}
+
 func (m *tuiModel) flushStreaming() {
 	if m.streaming.Len() == 0 {
 		return
@@ -2390,7 +2411,10 @@ func (m *tuiModel) refreshViewport() {
 		groupStart := -1
 		for i := range *m.items {
 			item := &(*m.items)[i]
-			if hideDiag && item.kind == iDiag && item.ledger == nil {
+			if item.kind == iDiag && item.ledger == nil && hideDiag {
+				continue
+			}
+			if item.routineStartup && hideDiag {
 				continue
 			}
 			if item.kind == iUser && groupStart >= 0 {
@@ -2412,6 +2436,9 @@ func (m *tuiModel) refreshViewport() {
 			for i := gr.start; i < gr.end; i++ {
 				item := &(*m.items)[i]
 				if hideDiag && item.kind == iDiag && item.ledger == nil {
+					continue
+				}
+				if hideDiag && item.routineStartup {
 					continue
 				}
 				if !first {

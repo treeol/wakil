@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/treeol/wakil/internal/buildinfo"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core/event"
 	"github.com/treeol/wakil/internal/core/sessionclient"
@@ -128,15 +129,17 @@ func renderMarkdown(s string, w int) string {
 // --- styles ---
 
 var (
-	// Borders are hidden (blank, not drawn) rather than removed: a hidden border
-	// occupies the same 2 cols / 2 rows as a drawn one, so every layout
-	// calculation that assumes a 1-cell frame stays correct — the panes keep
-	// their positions and spacing, just without the visible lines.
+	// Borders drop the top edge explicitly (false, true, true, true) so row 0
+	// of the conversation pane hosts the persistent 1-row header bar (or a
+	// blank row while the splash shows), and row 0 of the input dock hosts the
+	// 1-row hairline rule. Left, right, and bottom edges stay 1 cell each so
+	// borderW = 2, borderH = 2, vpH, inputOuterH, and mouseToContent's
+	// contentY = msg.Y - 1 remain invariant.
 	styleConvBorder = lipgloss.NewStyle().
-			Border(lipgloss.HiddenBorder())
+			Border(lipgloss.HiddenBorder(), false, true, true, true)
 
 	styleInputBorder = lipgloss.NewStyle().
-				Border(lipgloss.HiddenBorder())
+				Border(lipgloss.HiddenBorder(), false, true, true, true)
 
 	// turnBoxBorderW is the total horizontal border cost of a turn box:
 	// 1 col left + 1 col right = 2 cols. lipgloss's Style.Width sets the
@@ -324,7 +327,10 @@ func (m tuiModel) view() string {
 
 	// The right sidebar was removed (WP-9.1): the conversation pane is the full
 	// top row. Its former content now lives in the on-demand info panel below.
-	top := conv
+	// Row 0 is ALWAYS rendered outside convCacheBox (either the persistent
+	// header bar or a blank row during the splash) so pill changes never serve
+	// a stale cached frame and total height above m.vp stays exactly 1 row.
+	top := m.renderHeaderBar() + "\n" + conv
 
 	// Input spans the full terminal width.
 	// styleInputBorder border = borderW cols; inner = m.width-borderW.
@@ -517,14 +523,15 @@ func (m tuiModel) autoApprove() bool {
 	return m.facade != nil && m.facade.Consent().AutoApprove
 }
 
-// renderInputRows returns the textarea view with the left prompt bar ("┃ ")
-// in front of every row: red while AUTO is on, the usual grey otherwise.
+// renderInputRows returns the textarea view with the left prompt bar ("❯ ")
+// in front of every row: clay while AUTO is on, warm sand otherwise.
+// Display width stays constant at promptBarW = 2 columns.
 func (m tuiModel) renderInputRows() string {
-	colour := lipgloss.Color("7")
+	barStyle := styleSand
 	if m.autoApprove() {
-		colour = lipgloss.Color("196")
+		barStyle = lipgloss.NewStyle().Foreground(tokenClay)
 	}
-	bar := lipgloss.NewStyle().Foreground(colour).Render(lipgloss.ThickBorder().Left + " ")
+	bar := barStyle.Render("❯ ")
 	rows := strings.Split(m.ta.View(), "\n")
 	for i, r := range rows {
 		rows[i] = bar + r
@@ -532,11 +539,18 @@ func (m tuiModel) renderInputRows() string {
 	return strings.Join(rows, "\n")
 }
 
-// renderInput renders the input box, m.width wide.
+// renderInput renders the input box, m.width wide, with a 1-row warm-stone
+// hairline rule occupying the top border slot so inputOuterH is unchanged.
 func (m tuiModel) renderInput() string {
-	return styleInputBorder.
+	ruleW := m.width
+	if ruleW < 1 {
+		ruleW = 1
+	}
+	rule := styleHairline.Render(strings.Repeat("─", ruleW))
+	body := styleInputBorder.
 		Width(m.width - borderW).
 		Render(m.renderInputRows())
+	return rule + "\n" + body
 }
 
 // effectiveStatusRows returns 0 when the status line is hidden, otherwise
@@ -751,22 +765,42 @@ func statusSegments(in statusLineInput) []string {
 		// show "…" so the field is visibly pending rather than absent.
 		segs = append(segs, dim2("…"))
 	}
-	if in.submodel != "" && in.submodel != in.model {
-		segs = append(segs, dim2("sub:"+in.submodel))
-	}
-	if in.readermodel != "" && in.readermodel != in.model {
-		seg := "reader:" + in.readermodel
-		if in.readerendpoint != "" {
-			seg = "reader:" + in.readerendpoint + ":" + in.readermodel
+	if in.compactRoles {
+		roleCount := 0
+		if in.submodel != "" && in.submodel != in.model {
+			roleCount++
 		}
-		segs = append(segs, dim2(seg))
-	}
-	if in.writermodel != "" {
-		seg := "writer:" + in.writermodel
-		if in.writerendpoint != "" {
-			seg = "writer:" + in.writerendpoint + ":" + in.writermodel
+		if in.readermodel != "" && in.readermodel != in.model {
+			roleCount++
 		}
-		segs = append(segs, dim2(seg))
+		if in.writermodel != "" {
+			roleCount++
+		}
+		if roleCount > 0 {
+			label := "roles"
+			if roleCount == 1 {
+				label = "role"
+			}
+			segs = append(segs, dim2(sprint("(+%d %s)", roleCount, label)))
+		}
+	} else {
+		if in.submodel != "" && in.submodel != in.model {
+			segs = append(segs, dim2("sub:"+in.submodel))
+		}
+		if in.readermodel != "" && in.readermodel != in.model {
+			seg := "reader:" + in.readermodel
+			if in.readerendpoint != "" {
+				seg = "reader:" + in.readerendpoint + ":" + in.readermodel
+			}
+			segs = append(segs, dim2(seg))
+		}
+		if in.writermodel != "" {
+			seg := "writer:" + in.writermodel
+			if in.writerendpoint != "" {
+				seg = "writer:" + in.writerendpoint + ":" + in.writermodel
+			}
+			segs = append(segs, dim2(seg))
+		}
 	}
 	for _, label := range in.runningWriters {
 		segs = append(segs, dim2("writer "+label))
@@ -1467,6 +1501,122 @@ var splashArt = []string{
 	"\\ \\ /\\ / / _` | |/ / | | |",
 	" \\ V  V / (_| |   <| | | |",
 	"  \\_/\\_/ \\__,_|_|\\_\\_|_|_|",
+}
+
+// startupHeaderPills holds structured facts extracted from routine startup
+// notices so OutputModeSimple can display them as quiet row-0 header pills
+// without losing the original iSys transcript line on Alt+V toggle.
+type startupHeaderPills struct {
+	agentsMD     bool
+	memProposals int
+	grantsCount  int
+}
+
+func (p *startupHeaderPills) merge(o startupHeaderPills) {
+	if o.agentsMD {
+		p.agentsMD = true
+	}
+	if o.memProposals > p.memProposals {
+		p.memProposals = o.memProposals
+	}
+	if o.grantsCount > p.grantsCount {
+		p.grantsCount = o.grantsCount
+	}
+}
+
+// parseStartupNote extracts routine header pills from a startup notice.
+// allRoutine is true only when every non-empty line matched a known routine
+// notice, ensuring warnings/errors are never hidden in OutputModeSimple.
+func parseStartupNote(note string) (pills startupHeaderPills, allRoutine bool) {
+	lines := strings.Split(ansi.Strip(note), "\n")
+	nonEmpty := 0
+	routine := 0
+	for _, raw := range lines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" {
+			continue
+		}
+		nonEmpty++
+		lower := strings.ToLower(ln)
+		switch {
+		case strings.Contains(lower, "agents.md loaded"):
+			pills.agentsMD = true
+			routine++
+		case strings.Contains(lower, "memory:") && strings.Contains(lower, "proposal"):
+			var n int
+			if _, err := fmt.Sscanf(lower[strings.Index(lower, "memory:")+len("memory:"):], " %d", &n); err == nil && n >= 0 {
+				pills.memProposals = n
+			}
+			routine++
+		case strings.Contains(lower, "grants:") && strings.Contains(lower, "active"):
+			var n int
+			if _, err := fmt.Sscanf(lower[strings.Index(lower, "grants:")+len("grants:"):], " %d", &n); err == nil && n >= 0 {
+				pills.grantsCount = n
+			}
+			routine++
+		case strings.Contains(lower, "destructive auto-approve:"):
+			routine++
+		}
+	}
+	return pills, nonEmpty > 0 && routine == nonEmpty
+}
+
+// renderHeaderBar renders the persistent 1-row top bar occupying row 0 of the
+// conversation pane (replacing styleConvBorder's dropped top edge).
+// While the splash is showing it returns a single blank row so row 0 height
+// remains invariant at 1 and no duplicate wordmark appears.
+// When the emoji feather (U+1FAB6) is rendered, a 1-column trailing safety
+// margin is preserved so terminals that draw it 2 cells wide while runewidth
+// reports 1 never soft-wrap row 0 onto a second line.
+func (m tuiModel) renderHeaderBar() string {
+	if m.splashShowing() {
+		return ""
+	}
+	maxW := m.width
+	if maxW < 1 {
+		return ""
+	}
+	if m.emojiFeather && maxW > 1 {
+		maxW--
+	}
+
+	mark := renderFeatherMark(m.emojiFeather)
+	ver := buildinfo.ResolvedVersion()
+	title := mark + " " + styleSand.Render("wakīl")
+	if ver != "" {
+		title += " " + dim2(ver)
+	}
+
+	parts := []string{title}
+	if m.startupPills.agentsMD {
+		parts = append(parts, dim2("AGENTS.md"))
+	}
+	if m.startupPills.memProposals > 0 {
+		parts = append(parts, dim2(sprint("%d mem", m.startupPills.memProposals)))
+	}
+	if m.startupPills.grantsCount > 0 {
+		parts = append(parts, dim2(sprint("%d grants", m.startupPills.grantsCount)))
+	}
+	if m.facade != nil {
+		c := m.facade.Consent()
+		if c.AutoApprove {
+			label := "AUTO"
+			if c.AllowDestructive {
+				label = "AUTO!"
+			}
+			parts = append(parts, lipgloss.NewStyle().Foreground(tokenClay).Bold(true).Render(label))
+		}
+	}
+
+	body := " " + strings.Join(parts, dim2(" · ")) + " "
+	lead := styleHairline.Render("──")
+	content := lead + body
+	if w := lipgloss.Width(content); w > maxW {
+		return ansi.Truncate(content, maxW, "")
+	} else if rem := maxW - w; rem > 0 {
+		content += styleHairline.Render(strings.Repeat("─", rem))
+	}
+	return content
 }
 
 // renderSplash produces the centered start-up splash for the conversation pane

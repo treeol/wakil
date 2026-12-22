@@ -56,12 +56,16 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// behind it until the user's first keystroke.
 		m.deferredPending = false
 		if lm.note != "" {
-			m.addItem(iSys, dim2(lm.note))
+			pills, allRoutine := parseStartupNote(lm.note)
+			m.startupPills.merge(pills)
+			m.addStartupItem(dim2(lm.note), allRoutine)
 		}
 		m = m.reflow()
 		return m, cmds, true
 
 	case startupNoteMsg:
+		pills, allRoutine := parseStartupNote(lm.text)
+		m.startupPills.merge(pills)
 		// While the splash is showing (no conversation yet), suppress
 		// the startup note item — the info is already available in the
 		// status line / info panel. This keeps the splash visible until
@@ -69,7 +73,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if m.items != nil && len(*m.items) == 0 && !m.hadTurn {
 			return m, cmds, true
 		}
-		m.addItem(iSys, dim2(lm.text))
+		m.addStartupItem(dim2(lm.text), allRoutine)
 		return m, cmds, true
 	case teaErrorMsg:
 		m.addItem(iSys, styleErr("subscription error: "+lm.err.Error()))

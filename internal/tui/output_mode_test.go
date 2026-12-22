@@ -103,8 +103,12 @@ func TestOutputModeSimpleNoLeadingSeparator(t *testing.T) {
 		t.Errorf("simple mode must keep the user prompt; view lacked 'my prompt'")
 	}
 	// A separator is a line of only box-drawing dashes. With no earlier visible
-	// item, no separator may precede the user prompt.
+	// item, no separator may precede the user prompt (the composer hairline
+	// sits below the conversation pane and is not a leading separator).
 	for _, ln := range strings.Split(view, "\n") {
+		if strings.Contains(ln, "my prompt") {
+			break
+		}
 		trimmed := strings.TrimSpace(ln)
 		if trimmed != "" && strings.Trim(trimmed, "─") == "" {
 			t.Errorf("simple mode must not render a leading separator above the first user prompt; found line %q", ln)
