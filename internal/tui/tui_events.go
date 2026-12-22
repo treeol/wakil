@@ -628,7 +628,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			pa := m.pendApproval
 			m.pendApproval = nil
 			m.state = stateStreaming
-			m.collapseApprovalItem(pa.approvalID, pa.itemIndex, approvalReceiptSummary(pa.toolName, pa.headline), "resolved")
+			status := formatApprovalResolvedStatus(p.Outcome, p.Reason)
+			m.collapseApprovalItem(pa.approvalID, pa.itemIndex, approvalReceiptSummary(pa.toolName, pa.headline), status)
 			// Re-engage follow so post-approval content scrolls into view
 			// (same fix as KindTurnResumed).
 			m.followBottom = true

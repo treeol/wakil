@@ -1327,23 +1327,20 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			m.pendApproval = nil
 			m.state = stateStreaming
 			summary := approvalReceiptSummary(pa.toolName, pa.headline)
-			collapsed := false
-			if m.outputMode == config.OutputModeSimple {
-				status := "declined"
-				switch choice {
-				case sessionclient.ChoiceApprove:
-					status = "approved"
-				case sessionclient.ChoiceAllowReads:
-					status = "reads allowed"
-				case sessionclient.ChoiceGrantTool:
-					status = "granted"
-				default:
-					if strings.Contains(note, "cancelled") {
-						status = "declined + cancelled"
-					}
+			status := "declined"
+			switch choice {
+			case sessionclient.ChoiceApprove:
+				status = "approved"
+			case sessionclient.ChoiceAllowReads:
+				status = "reads allowed"
+			case sessionclient.ChoiceGrantTool:
+				status = "granted"
+			default:
+				if strings.Contains(note, "cancelled") {
+					status = "declined + cancelled"
 				}
-				collapsed = m.collapseApprovalItem(pa.approvalID, pa.itemIndex, summary, status)
 			}
+			collapsed := m.collapseApprovalItem(pa.approvalID, pa.itemIndex, summary, status)
 			if !collapsed {
 				m.addItem(iSys, note)
 			}
@@ -2558,14 +2555,21 @@ func (m *tuiModel) refreshViewport() {
 					switch {
 					case item.kind == iUser && !hasUser:
 						hasUser = true
-						if item.cache == "" || item.cacheW != w {
+						if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
 							item.cache = renderSimpleUserPrompt(item.text, w)
 							item.cacheW = w
 							item.cacheMode = m.outputMode
 						}
 						userBlock = item.cache
 					case item.approvalReceipt != "":
-						activityLines = append(activityLines, renderApprovalReceiptText(item.approvalReceipt, item.approvalStatus))
+						actW := w - treeGutterW
+						if w <= 8 {
+							actW = w
+						}
+						if actW < 1 {
+							actW = 1
+						}
+						activityLines = append(activityLines, renderApprovalReceiptText(item.approvalReceipt, item.approvalStatus, actW))
 					case item.kind == iDiag && item.ledger != nil:
 						actW := w - treeGutterW
 						if actW < 1 {
@@ -2950,13 +2954,37 @@ const (
 	userBarW = 2
 )
 
+// formatApprovalResolvedStatus maps an event.ApprovalResolved payload to a
+// concise, auditable receipt status preserving decline reasons when present.
+func formatApprovalResolvedStatus(outcome, reason string) string {
+	switch outcome {
+	case "approved":
+		return "approved"
+	case "allowed_reads":
+		return "reads allowed"
+	case "granted":
+		return "granted"
+	case "declined":
+		if r := strings.TrimSpace(reason); r != "" {
+			return "declined: " + r
+		}
+		return "declined"
+	default:
+		return "resolved"
+	}
+}
+
 // renderSimpleUserPrompt renders a borderless user prompt with a warm left bar.
+// Omits the 2-column bar on degenerate widths <= 2 so content still fits.
 func renderSimpleUserPrompt(text string, w int) string {
+	if w <= userBarW {
+		if w < 1 {
+			w = 1
+		}
+		return styleUserText.Render(wrapAnsi(text, w))
+	}
 	bar := styleState.Render("▍ ")
 	contentW := w - userBarW
-	if contentW < 1 {
-		contentW = 1
-	}
 	wrapped := wrapAnsi(text, contentW)
 	lines := strings.Split(wrapped, "\n")
 	for i, ln := range lines {
@@ -2965,24 +2993,43 @@ func renderSimpleUserPrompt(text string, w int) string {
 	return strings.Join(lines, "\n")
 }
 
-// renderApprovalReceiptText formats a collapsed 1-line approval receipt.
-func renderApprovalReceiptText(summary, status string) string {
+// renderApprovalReceiptText formats a collapsed 1-line approval receipt,
+// normalizing embedded newlines and truncating only the summary so the
+// decision badge always stays visible on the same line.
+func renderApprovalReceiptText(summary, status string, w int) string {
 	badge := dim2("[" + status + "]")
 	if strings.Contains(status, "approved") || strings.Contains(status, "allowed") || strings.Contains(status, "granted") {
 		badge = styleOK("[" + status + "]")
 	}
-	return styleState.Render("⚡") + " " + summary + " " + badge
+	norm := strings.Join(strings.Fields(summary), " ")
+	prefix := styleState.Render("⚡") + " "
+	full := prefix + norm + " " + badge
+	if w <= 0 || lipgloss.Width(full) <= w {
+		return full
+	}
+	budget := w - lipgloss.Width(prefix) - 1 - lipgloss.Width(badge)
+	if budget < 1 {
+		return ansi.Truncate(full, w, "")
+	}
+	return prefix + truncateForDisplay(norm, budget) + " " + badge
 }
 
 // renderTreeLines joins logical activity lines with uniform 5-column
 // tree connectors ("  ├─ " / "  └─ " and continuations "  │  " / "     ").
-// Degrades without connectors when width <= 8 so narrow panes never overflow.
+// Degrades without connectors when width <= 8 while still wrapping to w.
 func renderTreeLines(lines []string, w int) string {
 	if len(lines) == 0 {
 		return ""
 	}
 	if w <= 8 {
-		return strings.Join(lines, "\n")
+		if w < 1 {
+			w = 1
+		}
+		out := make([]string, 0, len(lines))
+		for _, ln := range lines {
+			out = append(out, wrapAnsi(ln, w))
+		}
+		return strings.Join(out, "\n")
 	}
 	contentW := w - treeGutterW
 	var out []string
@@ -3029,7 +3076,17 @@ func renderItem(item convItem, w int, mode config.OutputMode) string {
 		return wrapAnsi(item.text, w)
 
 	default: // iSys (actionable notes) and iDiag (diagnostic notes, pre-styled)
-		return wrapAnsi(item.text, w)
+		base := wrapAnsi(item.text, w)
+		if item.approvalReceipt != "" && mode != config.OutputModeSimple {
+			badge := dim2("  [" + item.approvalStatus + "]")
+			if strings.Contains(item.approvalStatus, "approved") ||
+				strings.Contains(item.approvalStatus, "allowed") ||
+				strings.Contains(item.approvalStatus, "granted") {
+				badge = styleOK("  [" + item.approvalStatus + "]")
+			}
+			return base + "\n" + badge
+		}
+		return base
 	}
 }
 

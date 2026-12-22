@@ -529,7 +529,7 @@ func (m tuiModel) autoApprove() bool {
 func (m tuiModel) renderInputRows() string {
 	barStyle := styleSand
 	if m.autoApprove() {
-		barStyle = lipgloss.NewStyle().Foreground(tokenClay)
+		barStyle = styleErrBase
 	}
 	bar := barStyle.Render("❯ ")
 	rows := strings.Split(m.ta.View(), "\n")
@@ -966,7 +966,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		rotating:                m.rotating,
 		rotationKind:            m.rotationKind,
 		useNib:                  m.outputMode == config.OutputModeSimple,
-		compactRoles:            m.outputMode == config.OutputModeSimple,
+		compactRoles: m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1538,6 +1538,12 @@ func parseStartupNote(note string) (pills startupHeaderPills, allRoutine bool) {
 		}
 		nonEmpty++
 		lower := strings.ToLower(ln)
+		if strings.Contains(lower, "warning") ||
+			strings.Contains(lower, "error") ||
+			strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "truncated") {
+			continue
+		}
 		switch {
 		case strings.Contains(lower, "agents.md loaded"):
 			pills.agentsMD = true
@@ -1546,15 +1552,15 @@ func parseStartupNote(note string) (pills startupHeaderPills, allRoutine bool) {
 			var n int
 			if _, err := fmt.Sscanf(lower[strings.Index(lower, "memory:")+len("memory:"):], " %d", &n); err == nil && n >= 0 {
 				pills.memProposals = n
+				routine++
 			}
-			routine++
 		case strings.Contains(lower, "grants:") && strings.Contains(lower, "active"):
 			var n int
 			if _, err := fmt.Sscanf(lower[strings.Index(lower, "grants:")+len("grants:"):], " %d", &n); err == nil && n >= 0 {
 				pills.grantsCount = n
+				routine++
 			}
-			routine++
-		case strings.Contains(lower, "destructive auto-approve:"):
+		case strings.HasPrefix(lower, "destructive auto-approve:"):
 			routine++
 		}
 	}
@@ -1604,7 +1610,7 @@ func (m tuiModel) renderHeaderBar() string {
 			if c.AllowDestructive {
 				label = "AUTO!"
 			}
-			parts = append(parts, lipgloss.NewStyle().Foreground(tokenClay).Bold(true).Render(label))
+			parts = append(parts, styleClayBold.Render(label))
 		}
 	}
 

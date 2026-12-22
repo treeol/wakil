@@ -56,18 +56,22 @@ var (
 	styleHairline  = lipgloss.NewStyle().Foreground(tokenHairline)
 	styleTextFaint = lipgloss.NewStyle().Foreground(tokenTextFaint)
 	styleUserText  = lipgloss.NewStyle().Foreground(tokenUser)
+	styleOKBase    = lipgloss.NewStyle().Foreground(tokenSuccess)
+	styleErrBase   = lipgloss.NewStyle().Foreground(tokenClay)
+	styleDimBase   = lipgloss.NewStyle().Foreground(tokenTextDim)
+	styleClayBold  = lipgloss.NewStyle().Foreground(tokenClay).Bold(true)
 )
 
 func styleOK(s string) string {
-	return lipgloss.NewStyle().Foreground(tokenSuccess).Render(s)
+	return styleOKBase.Render(s)
 }
 
 func styleErr(s string) string {
-	return lipgloss.NewStyle().Foreground(tokenClay).Render(s)
+	return styleErrBase.Render(s)
 }
 
 func dim2(s string) string {
-	return lipgloss.NewStyle().Foreground(tokenTextDim).Render(s)
+	return styleDimBase.Render(s)
 }
 
 // supportsEmojiFeather reports whether the terminal environment reliably

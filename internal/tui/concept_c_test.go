@@ -81,6 +81,20 @@ func TestParseStartupNotePreservesWarnings(t *testing.T) {
 	if _, allRoutine := parseStartupNote(mixed); allRoutine {
 		t.Errorf("mixed note with WARNING: allRoutine = true, want false")
 	}
+
+	// Lines containing startup vocabulary alongside warning/error/failure
+	// words must never be hidden as routine.
+	for _, bad := range []string{
+		"WARNING: memory: proposal database unavailable",
+		"WARNING: grants: unable to determine active grants",
+		"destructive auto-approve: configuration error",
+		"AGENTS.md loaded, but truncated",
+		"memory: failed to load proposals",
+	} {
+		if _, ok := parseStartupNote(bad); ok {
+			t.Errorf("parseStartupNote(%q): allRoutine = true, want false", bad)
+		}
+	}
 }
 
 // TestHeaderBarMouseCoordinateInvariance verifies row 0 stays the header bar:
@@ -215,6 +229,35 @@ func TestApprovalKeyCollapseInSimpleMode(t *testing.T) {
 	}
 	if view := plain(m.View()); !strings.Contains(view, "⚡ run_shell echo hi [approved]") {
 		t.Errorf("view after approving missing %q; view:\n%s", "⚡ run_shell echo hi [approved]", view)
+	}
+
+	// Outcome must survive Alt+V toggle to debug mode.
+	m = step(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	if view := plain(m.View()); !strings.Contains(view, "[approved]") {
+		t.Errorf("debug view after Alt+V lost approval outcome; view:\n%s", view)
+	}
+}
+
+func TestExternalApprovalResolvedOutcomeAndReceiptWidth(t *testing.T) {
+	if got := formatApprovalResolvedStatus("declined", "blocked by policy"); got != "declined: blocked by policy" {
+		t.Errorf("formatApprovalResolvedStatus(declined) = %q, want %q", got, "declined: blocked by policy")
+	}
+	if got := formatApprovalResolvedStatus("allowed_reads", ""); got != "reads allowed" {
+		t.Errorf("formatApprovalResolvedStatus(allowed_reads) = %q, want %q", got, "reads allowed")
+	}
+	if got := formatApprovalResolvedStatus("granted", ""); got != "granted" {
+		t.Errorf("formatApprovalResolvedStatus(granted) = %q, want %q", got, "granted")
+	}
+
+	long := renderApprovalReceiptText("run_shell\n"+strings.Repeat("very-long-command-", 6), "approved", 40)
+	if strings.Contains(long, "\n") {
+		t.Errorf("long receipt wrapped onto multiple lines: %q", ansi.Strip(long))
+	}
+	if !strings.Contains(ansi.Strip(long), "[approved]") {
+		t.Errorf("long receipt dropped badge: %q", ansi.Strip(long))
+	}
+	if w := lipgloss.Width(long); w > 40 {
+		t.Errorf("long receipt width = %d, want <= 40", w)
 	}
 }
 
