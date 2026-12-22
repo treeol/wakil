@@ -424,3 +424,127 @@ Acceptance: all six steps landed in order (1 → 6, tests alongside each
 step), every existing test in `internal/tui/` green — `roles_status_test.go`
 and the `fmtConfirmBlock` assertions in `tui_bridge_test.go` explicitly
 unmodified — and the gates above clean.
+
+## Amendment — Brand Feather Mark, Animated Writing-Nib, Zero-Shift Header & Smooth Token Pacer
+
+Baseline: `5d15e8dd` (Step 1 theme tokens + warm feather splash already landed
+on `feat/tui-visual-refurbish`, above `feat/core-tools-ergonomics` `35d4eed8`).
+
+### A1. Brand Feather Mark (`🪶` with `⡠⣴` Braille Fallback) & Animated Writing-Nib
+- `internal/tui/theme.go`:
+  - `supportsEmojiFeather(getenv func(string) string) bool`: pure, injectable
+    helper returning `true` when UTF-8 locale is active (not `"C"`/`"POSIX"`)
+    AND terminal indicates modern rich glyphs (`COLORTERM` is
+    `truecolor`/`24bit`, or `WEZTERM_EXECUTABLE`, `KITTY_WINDOW_ID`,
+    `GHOSTTY_RESOURCES_DIR` is non-empty, or `TERM_PROGRAM` is one of
+    `ghostty`, `WezTerm`, `iTerm.app`, `Apple_Terminal`, `vscode`), and `TERM`
+    is not `dumb`/`linux`.
+  - Static nib fallback: `⡠⣴` (`⡠` in `tokenAmber`, `⣴` in `tokenSand` / `#F4E4C8`).
+  - `nibFrames`: `[6][2]rune{{'⡠', '⣴'}, {'⠤', '⣴'}, {'⠢', '⣤'}, {'⢀', '⣴'}, {'⡠', '⣦'}, {'⠤', '⣦'}}`.
+  - `renderNibProgress(frame int) string`: left ink-stroke cell in `tokenAmber`,
+    right feather-vane cell in `tokenSand`.
+  - `renderStatusDot` / `toolActivityRow` in `internal/tui/tui_view.go`:
+    use `renderNibProgress(phase)` while busy (`stateStreaming`,
+    `stateCompacting`, `stateWaiting`, or `rotating`), solid amber `•` on
+    `stateConfirm`, and calm dim `•` when `stateIdle` (no background ticks).
+
+### A2. Zero-Shift Persistent Row-0 Header & Startup Notice Condensation
+- Change `styleConvBorder` from `lipgloss.HiddenBorder()` to
+  `lipgloss.NewStyle().Border(lipgloss.HiddenBorder()).BorderTop(false)`.
+- Always render **exactly 1 row** above `styleConvBorder` (row 0 of the
+  conversation section):
+  - When `m.splashShowing()`: a single blank row (no duplicate wordmark).
+  - When `!m.splashShowing()`: the persistent header bar:
+    `── 🪶 wakīl <version> · AGENTS.md · <N> mem · <N> grants · AUTO! ───────`
+    (or `⡠⣴` on fallback terminals), truncated safely with a **1-column
+    trailing safety margin** whenever `🪶` is rendered so terminals treating
+    `U+1FAB6` as 2 cells wide never soft-wrap row 0 onto line 2.
+- Total height above `m.vp` stays **exactly 1 row**. Therefore
+  `sizesWithStatusHeight`, `vpH`, and `tui_select.go`'s `contentY = msg.Y - 1`
+  remain 100% invariant with zero mouse coordinate drift.
+- In `OutputModeSimple`, parse routine startup notes (`AGENTS.md`,
+  `memory: N proposals pending`, `destructive auto-approve: ON`,
+  `grants: N active`) into header pill fields on `tuiModel` instead of
+  appending multi-line `iSys` transcript items (non-routine warnings/errors
+  and `OutputModeDebug` `iSys` items stay visible).
+
+### A3. Borderless `▍ ` User Prompts, `├─`/`└─` Tree Activity & In-Place Approval Collapse
+- In `OutputModeSimple` (`internal/tui/tui.go`, `internal/tui/ledger.go`):
+  - Replace `styleTurnBox` (`╭─╮` / `│` / `╰─╯`) and the 60% `─` separator with:
+    - `iUser`: each wrapped line prefixed with `▍ ` (`▍` in `tokenAmber`, text
+      in `tokenUser` / sand), 1 blank row separating turns.
+    - Activity items belonging to the turn (collapsed approval receipts +
+      `turnLedger` lines + in-flight simple tail): indented 2 spaces with
+      `tokenTextFaint` tree connectors (`  ├─ ` / `  └─ `, continuation lines
+      `  │    ` under `├─` or `       ` under `└─`).
+    - 1 blank row between activity block and assistant Markdown response.
+  - Keep `m.plainLines` and `m.plainLinesNoBox` strictly in sync with rendered
+    viewport rows; keep `OutputModeDebug` boxed framing untouched.
+- In-place 1-line approval collapse (`internal/tui/tui.go`, `tui_events.go`,
+  `tui_msgs.go`):
+  - Add `itemIndex int` to `pendingApprovalState`. Set it when
+    `KindApprovalRequested` appends `fmtConfirmBlock` (`-1` if not appended).
+  - Keep `[y]`, `[a]`, `[g]`, `[n]` strings unchanged while `stateConfirm`.
+  - On user answer (`y`, `a`, `g`, `n`, `esc`, `ctrl+c`), in `OutputModeSimple`,
+    if `pa.itemIndex` is in bounds and points to the confirm item, replace
+    `(*m.items)[pa.itemIndex]` in place with a 1-line receipt item
+    (`⚡ <summary> [approved]` / `[declined]`, marked `approvalReceipt: true`
+    so the turn renderer attaches tree connectors) instead of appending a
+    second `iSys` item.
+
+### A4. Compact `(+N roles)` Status Line & Hairline `❯ ` Composer
+- Add `compactRoles bool` to `statusLineInput` (default `false` so
+  `roles_status_test.go` passes verbatim). Set `true` in `buildStatusInput`
+  when `m.outputMode == config.OutputModeSimple`. When true, fold active
+  `sub`/`reader`/`writer` segments into `(+N roles)` right after the model.
+- Change `styleInputBorder` to `Border(lipgloss.HiddenBorder()).BorderTop(false)`
+  and render a 1-row `tokenHairline` (`─`) rule above it so `inputOuterH` and
+  `sizesWithStatusHeight` are unchanged.
+- Change `renderInputRows()` prompt bar from `┃ ` to `❯ ` in `tokenSand`
+  (`tokenClay` in `AUTO`). Keep `promptBarW = 2`.
+
+### A5. Presentation-Only Smooth Token Pacer (`internal/tui/stream_pacer.go`)
+- Strictly TUI-local (zero changes to `internal/proxy/`, `internal/agent/`, or
+  `internal/wiring/`).
+- `streamPacer` holds a pending buffer (`*strings.Builder` pointer so Bubble Tea
+  value copies share state), `armed bool`, `seq uint64`.
+- Constants: `streamPaceInterval = 30 * time.Millisecond`,
+  `streamPaceBaseRunes = 6`, `streamPaceScaleThreshold = 200`,
+  `streamPaceScaleDiv = 10`.
+- Adaptive step: when buffered rune count `> 200`, step =
+  `max(baseRunes, bufferedRunes/10)`. Always slice on valid UTF-8 rune
+  boundaries; never split `\r\n` pairs across ticks.
+- At most 1 `streamPaceTickMsg` timer active at once (guarded by `armed` +
+  `seq`). Stop scheduling ticks immediately when buffer empties so idle CPU is
+  zero and `screenHarness.settle()` converges.
+- `flushStreaming()` MUST drain 100% of the pacer buffer into `m.streaming`
+  before committing to `*m.items`, disarming the pacer (`armed = false`,
+  `seq++`). Called on `KindToolCallStarted`, `KindApprovalRequested`,
+  `KindTurnSuspended`, `KindTurnCompleted`, `KindSessionError`, cancel,
+  `/clear`/`/new`/rotation, and copy.
+- When `pacer` drains on `streamPaceTickMsg`, also advance `dotPhase` so the
+  writing-nib animates smoothly with text arrival.
+
+### A6. Mashūra Plan-Review Resolutions (Authoritative Overrides)
+The following resolutions supersede any conflicting wording in Steps 2–5 or A1–A5:
+1. **Explicit border edges:** Both `styleConvBorder` and `styleInputBorder` use `lipgloss.NewStyle().Border(lipgloss.HiddenBorder(), false, true, true, true)` so the top border is explicitly disabled while left/right/bottom stay 1 cell. Row 0 header is rendered **outside** `convCacheBox` so header pills always reflect live state (`splash`, `AGENTS.md`, `mem`, `grants`, `AUTO!`). Total height above `m.vp` stays **1 row** (`contentY = msg.Y - 1` invariant).
+2. **Startup notes (`Alt+V` safe):** Always record both header pill fields AND append the `iSys` item tagged `routineStartup: true` (never drop warning lines). Hide `routineStartup` items at render time when `m.outputMode == config.OutputModeSimple`.
+3. **Strict emoji detection:** `supportsEmojiFeather(getenv)` checks `LC_ALL` > `LC_CTYPE` > `LANG` for case-insensitive UTF-8 (`utf-8`/`utf8`, including `C.UTF-8`), rejects `TERM=dumb`, `TERM=linux`, and `TMUX != ""`, and requires a known modern terminal env (`WEZTERM_EXECUTABLE`, `KITTY_WINDOW_ID`, `GHOSTTY_RESOURCES_DIR`, or `TERM_PROGRAM` in `ghostty`/`WezTerm`/`iTerm.app`/`Apple_Terminal`/`vscode`). Reserve a 1-col trailing safety margin on row 0 when `🪶` is rendered.
+4. **Constant 2-col indicator width & single tick owner:** Status indicator occupies exactly 2 display columns in every state (`• ` dim idle, `• ` amber bold confirm, 2-cell `renderNibProgress(phase)` while busy). `dotPhase` advances exclusively from `dotTickMsg` (~200ms) — never from `streamPaceTickMsg` (30ms).
+5. **Approval collapse identity:** `pendingApprovalState.itemIndex` defaults to `-1` and is treated as a hint verified against `convItem.approvalID`. Both valid local answers and external `KindApprovalResolved` call one idempotent `collapseApprovalItem(...)`, invalidating `item.cache` and setting `m.prefixDirty = true`. Invalid `a`/`g` presses never collapse. Store untruncated receipt metadata (`approvalReceipt`, `approvalStatus`) and branch on `m.outputMode` + `innerW` at render time.
+6. **Uniform 5-col tree continuations & dynamic connectors:** Use 5-column prefixes for both first line (`  ├─ ` / `  └─ `) and wrapped continuation (`  │  ` / `     `), wrapping content at `w - 5` (degrading gutter when `w <= 8`). Compute `├─` vs `└─` during group assembly in `refreshViewport` (never baked into stale `item.cache`).
+7. **Pacer state & copy boundary:** Heap-allocate `*streamPacerState` (`buf []byte`, `rpos int`, `armed bool`, `seq uint64`) so Bubble Tea model copies share one coherent state object. Separate `drainPacer()` (moves pending bytes to `m.streaming`, disarms) from `flushStreaming()` (calls `drainPacer()` then commits). Drag-copy does NOT call `flushStreaming()`. Use $C^0$-continuous `streamPaceScaleThreshold = 60` (`step = max(6, pendingRunes/10)`). Stop rescheduling when no emit-ready prefix exists (e.g. lone trailing `\r` or incomplete UTF-8 suffix); terminal `drainPacer()` emits remaining bytes verbatim.
+
+### A7. Test Coverage
+- Brand feather header: `supportsEmojiFeather` env matrix, `🪶` vs `⡠⣴`
+  fallback, strict 1-row width cap (`<= m.width`, 1-col margin for `🪶`),
+  `mouseToContent`/`hitTest` invariance.
+- Writing-nib animation: `renderNibProgress` advances across frames while busy,
+  calm idle dot when `stateIdle`.
+- Simple mode notebook layout: borderless `▍ ` user prompt (no `╭`/`╰`),
+  `├─`/`└─` tree connectors across collapsed approval receipts + ledger,
+  in-place approval collapse (`y`/`n`), `(+N roles)` folding vs debug mode,
+  live `Alt+V` toggle.
+- `stream_pacer_test.go`: progressive multi-tick draining, UTF-8 multi-byte
+  safety (`wakīl`, `🪶`, `⡠⣴`, `├─`), CRLF pair preservation, adaptive backlog
+  scaling, idle tick stop, zero-loss immediate flush on boundaries.
