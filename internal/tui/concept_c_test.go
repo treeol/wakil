@@ -27,10 +27,13 @@ func TestHeaderBarEmojiMarginAndFallback(t *testing.T) {
 	m.emojiFeather = true
 	h := m.renderHeaderBar()
 	plainHeader := ansi.Strip(h)
-	for _, want := range []string{"🪶", "wakīl", "AGENTS.md", "3 mem", "2 grants", "AUTO!"} {
+	for _, want := range []string{"🪶", "wakīl", "AGENTS.md", "3 mem", "2 grants"} {
 		if !strings.Contains(plainHeader, want) {
 			t.Errorf("emoji header = %q, want contains %q", plainHeader, want)
 		}
+	}
+	if strings.Contains(plainHeader, "AUTO") {
+		t.Errorf("emoji header = %q, must not duplicate AUTO pill", plainHeader)
 	}
 	if strings.Contains(h, "\n") {
 		t.Errorf("emoji header wrapped onto multiple lines: %q", plainHeader)
@@ -342,5 +345,120 @@ func TestCompactRolesStatusFoldingAndToggle(t *testing.T) {
 	}
 	if !preserved {
 		t.Errorf("routineStartup item %q not preserved in stored items after toggles", routineText)
+	}
+}
+
+// TestShortBuildVersionAndCwdLabel checks compact top-header formatting.
+func TestShortBuildVersionAndCwdLabel(t *testing.T) {
+	vCases := []struct {
+		in, want string
+	}{
+		{"v0.8.36-0.20261222101850-839c33bbc454+dirty", "v0.8.36-839c33b*"},
+		{"v0.8.36-0.20261222101850-839c33bbc454", "v0.8.36-839c33b"},
+		{"v0.8.35", "v0.8.35"},
+		{"dev", "dev"},
+	}
+	for _, tc := range vCases {
+		if got := shortBuildVersion(tc.in); got != tc.want {
+			t.Errorf("shortBuildVersion(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := shortCwdLabel("/home/valon/Coding/wakil"); got != "Coding/wakil" {
+		t.Errorf("shortCwdLabel = %q, want %q", got, "Coding/wakil")
+	}
+	if got := shortCwdLabel("/wakil"); got != "wakil" {
+		t.Errorf("shortCwdLabel(/wakil) = %q, want %q", got, "wakil")
+	}
+}
+
+// TestApprovalReceiptBoltDedupAndEgressCondense ensures leading ⚡/⟂ glyphs
+// never double up and verbose egress headlines collapse cleanly.
+func TestApprovalReceiptBoltDedupAndEgressCondense(t *testing.T) {
+	egress := "⚡ auto suspended: external backend egress (privacy gate) — Send main context to endpoint openrouter (https://openrouter.ai/api/v1)?"
+	summary := approvalReceiptSummary("egress", egress)
+	want := "egress (main) → openrouter (openrouter.ai)"
+	if summary != want {
+		t.Errorf("approvalReceiptSummary = %q, want %q", summary, want)
+	}
+	receipt := ansi.Strip(renderApprovalReceiptText("⚡ "+summary, "approved", 80))
+	if strings.Contains(receipt, "⚡ ⚡") {
+		t.Errorf("renderApprovalReceiptText produced double bolt: %q", receipt)
+	}
+	if !strings.Contains(receipt, "⚡ "+want+" [approved]") {
+		t.Errorf("renderApprovalReceiptText = %q, want %q", receipt, "⚡ "+want+" [approved]")
+	}
+	block := fmtConfirmBlock("⚡ "+summary, "details", false, false)
+	if strings.Contains(block, "⟂ ⚡") {
+		t.Errorf("fmtConfirmBlock produced double glyph: %q", block)
+	}
+}
+
+// TestInterceptAgentsMDNoticeInDelta verifies AGENTS.md startup lines written
+// to a.Out never glue onto the first assistant message and instead set the
+// header pill + standalone routineStartup item.
+func TestInterceptAgentsMDNoticeInDelta(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.hadTurn = true
+	m.state = stateStreaming
+
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{
+		Text: "· AGENTS.md loaded into the system prompt: AGENTS.md — (cwd)\nHi! How can I help?",
+	}, f.sid))
+	m.flushStreaming()
+
+	if !m.startupPills.agentsMD {
+		t.Errorf("startupPills.agentsMD = false, want true")
+	}
+	if got := plain(m.View()); strings.Contains(got, "AGENTS.md loaded into the system prompt") {
+		t.Errorf("simple mode view leaked AGENTS.md notice inline:\n%s", got)
+	}
+	foundAsst := false
+	for _, it := range *m.items {
+		if it.kind == iAsst {
+			foundAsst = true
+			if strings.Contains(it.text, "AGENTS.md loaded") {
+				t.Errorf("assistant message absorbed AGENTS.md line: %q", it.text)
+			}
+			if !strings.Contains(it.text, "Hi! How can I help?") {
+				t.Errorf("assistant message lost greeting: %q", it.text)
+			}
+		}
+	}
+	if !foundAsst {
+		t.Fatalf("expected committed iAsst item")
+	}
+}
+
+// TestSimpleNibAlwaysAndInfoDrawer verifies the idle braille nib replaces "•"
+// in simple mode and the Ctrl+O drawer renders aligned key-value rows.
+func TestSimpleNibAlwaysAndInfoDrawer(t *testing.T) {
+	if got := ansi.Strip(renderStatusIndicator(stateIdle, 0, false)); got != "⡠⣴" {
+		t.Errorf("idle simple indicator = %q, want %q", got, "⡠⣴")
+	}
+	if got := ansi.Strip(renderStatusIndicator(stateConfirm, 0, false)); got != "⡠⣴" {
+		t.Errorf("confirm simple indicator = %q, want %q", got, "⡠⣴")
+	}
+	if got := ansi.Strip(renderStatusIndicator(stateStreaming, 1, false)); got != "⠤⣴" {
+		t.Errorf("streaming frame 1 indicator = %q, want %q", got, "⠤⣴")
+	}
+
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	f.info.EffectiveModel = "claude-sonnet"
+	f.info.SubagentModel = "haiku"
+	f.info.Cwd = "/tmp/test-project"
+	m.infoPanel.active = true
+	m.hadTurn = true
+
+	lines := m.statusLines()
+	joined := ansi.Strip(strings.Join(lines, "\n"))
+	for _, want := range []string{"models", "runtime", "context"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("simple info drawer missing %q:\n%s", want, joined)
+		}
+	}
+	if got := m.statusRows(); got != len(lines) {
+		t.Errorf("statusRows() = %d, len(statusLines()) = %d", got, len(lines))
 	}
 }

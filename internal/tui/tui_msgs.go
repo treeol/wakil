@@ -112,5 +112,5 @@ func fmtConfirmBlock(headline, detail string, readAction, grantEligible bool) st
 			opts = "  [y] proceed   [a] allow all reads   [g] grant for this session   [n] decline"
 		}
 	}
-	return fmt.Sprintf("\n⟂ %s\n%s\n\n%s\n", headline, format.Indent(detail), opts)
+	return fmt.Sprintf("\n⟂ %s\n%s\n\n%s\n", stripLeadingApprovalGlyph(headline), format.Indent(detail), opts)
 }

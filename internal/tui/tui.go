@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/treeol/wakil/internal/timeline"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -789,11 +790,13 @@ func newBaseModel() tuiModel {
 	ta.CharLimit = 0
 	ta.SetWidth(80)
 	ta.SetHeight(inputRowsNormal)
-	// Color the input text and placeholder in the wakīl logo blue.
-	ta.FocusedStyle.Placeholder = ta.FocusedStyle.Placeholder.Foreground(lipgloss.Color("39"))
-	ta.BlurredStyle.Placeholder = ta.BlurredStyle.Placeholder.Foreground(lipgloss.Color("39"))
-	ta.FocusedStyle.Text = ta.FocusedStyle.Text.Foreground(lipgloss.Color("39"))
-	ta.BlurredStyle.Text = ta.BlurredStyle.Text.Foreground(lipgloss.Color("39"))
+	// Color the input text and placeholder in Concept C warm tokens.
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(tokenTextDim)
+	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(tokenTextDim)
+	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.BlurredStyle.CursorLine = lipgloss.NewStyle()
 	ta.Focus()
 
 	vp := viewport.New(80, 20)
@@ -2325,8 +2328,36 @@ func (m *tuiModel) collapseApprovalItem(approvalID string, hintIdx int, summary,
 	return true
 }
 
+// stripLeadingApprovalGlyph removes leading whitespace and repeated ⚡/⟂
+// markers so receipts and confirm blocks never render double glyphs like "⚡ ⚡".
+func stripLeadingApprovalGlyph(s string) string {
+	t := strings.TrimSpace(s)
+	for {
+		switch {
+		case strings.HasPrefix(t, "⚡"):
+			t = strings.TrimSpace(strings.TrimPrefix(t, "⚡"))
+		case strings.HasPrefix(t, "⟂"):
+			t = strings.TrimSpace(strings.TrimPrefix(t, "⟂"))
+		default:
+			return t
+		}
+	}
+}
+
+// egressHeadlineRe condenses the verbose privacy-gate approval prompt into a
+// crisp 1-line receipt: "egress (<role>) → <ep> (<host>)".
+var egressHeadlineRe = regexp.MustCompile(`(?i)auto suspended:\s*external backend egress\s*\([^)]*\)\s*[—–-]+\s*send\s+(\S+)\s+context\s+to\s+endpoint\s+(\S+)\s*\(([^)]+)\)\??`)
+
 func approvalReceiptSummary(toolName, headline string) string {
-	h := strings.TrimSpace(headline)
+	h := stripLeadingApprovalGlyph(headline)
+	if m := egressHeadlineRe.FindStringSubmatch(h); m != nil {
+		role, ep, rawURL := m[1], m[2], strings.TrimSpace(m[3])
+		host := hostOnly(rawURL)
+		if i := strings.IndexByte(host, '/'); i >= 0 {
+			host = host[:i]
+		}
+		return fmt.Sprintf("egress (%s) → %s (%s)", role, ep, host)
+	}
 	if h != "" {
 		return h
 	}
@@ -3001,7 +3032,7 @@ func renderApprovalReceiptText(summary, status string, w int) string {
 	if strings.Contains(status, "approved") || strings.Contains(status, "allowed") || strings.Contains(status, "granted") {
 		badge = styleOK("[" + status + "]")
 	}
-	norm := strings.Join(strings.Fields(summary), " ")
+	norm := stripLeadingApprovalGlyph(strings.Join(strings.Fields(summary), " "))
 	prefix := styleState.Render("⚡") + " "
 	full := prefix + norm + " " + badge
 	if w <= 0 || lipgloss.Width(full) <= w {

@@ -509,6 +509,17 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if strings.ContainsRune(p.Text, '\x1b') {
 			p.Text = ansi.Strip(p.Text)
 		}
+		// Intercept "· AGENTS.md loaded into the system prompt: ..." lines
+		// written directly to a.Out during prompt assembly so they populate
+		// the AGENTS.md header pill instead of gluing inline onto the first
+		// assistant message.
+		if strings.Contains(p.Text, "AGENTS.md loaded into the system prompt:") {
+			kept := m.interceptAgentsMDNotice(p.Text)
+			if kept == "" {
+				break
+			}
+			p.Text = kept
+		}
 		m.pacer.enqueue(p.Text)
 		if cmd := m.pacer.arm(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -940,4 +951,32 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 		m.sideQuestionCancel = nil
 	}
 	return m
+}
+
+// interceptAgentsMDNotice splits out routine "AGENTS.md loaded into the system
+// prompt: ..." lines from an incoming delta chunk so they set the AGENTS.md
+// header pill and land as a standalone routineStartup item (hidden in simple
+// mode, visible on its own line in debug mode) instead of gluing onto the
+// assistant's first message.
+func (m *tuiModel) interceptAgentsMDNotice(text string) string {
+	lines := strings.Split(text, "\n")
+	var kept []string
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "agents.md loaded into the system prompt:") {
+			pills, allRoutine := parseStartupNote(trimmed)
+			m.startupPills.merge(pills)
+			if trimmed != "" {
+				m.addStartupItem(dim2(trimmed), allRoutine)
+			}
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	out := strings.Join(kept, "\n")
+	if strings.TrimSpace(out) == "" {
+		return ""
+	}
+	return strings.TrimLeft(out, "\n")
 }

@@ -524,7 +524,7 @@ func (m tuiModel) autoApprove() bool {
 }
 
 // renderInputRows returns the textarea view with the left prompt bar ("❯ ")
-// in front of every row: clay while AUTO is on, warm sand otherwise.
+// on row 0 and two blank spaces on continuation rows (never repeating ❯).
 // Display width stays constant at promptBarW = 2 columns.
 func (m tuiModel) renderInputRows() string {
 	barStyle := styleSand
@@ -534,7 +534,11 @@ func (m tuiModel) renderInputRows() string {
 	bar := barStyle.Render("❯ ")
 	rows := strings.Split(m.ta.View(), "\n")
 	for i, r := range rows {
-		rows[i] = bar + r
+		if i == 0 {
+			rows[i] = bar + r
+		} else {
+			rows[i] = "  " + r
+		}
 	}
 	return strings.Join(rows, "\n")
 }
@@ -643,7 +647,15 @@ func (m tuiModel) statusLines() []string {
 		indicator := lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render("select:terminal (alt+t restores mouse)")
 		segments = append(segments[:1:1], indicator)
 	}
-	segments = append(segments, ctxSegmentFromInfo(info, w))
+	if m.infoPanel.active && m.outputMode == config.OutputModeSimple {
+		rows = append(rows, m.infoDrawerLines(info, w)...)
+		return rows
+	}
+	if m.outputMode == config.OutputModeSimple && !m.infoPanel.active {
+		segments = append(segments, ctxSegmentSimple(info))
+	} else {
+		segments = append(segments, ctxSegmentFromInfo(info, w))
+	}
 	maxRows := 2
 	if m.infoPanel.active {
 		maxRows = statusMaxRows
@@ -734,12 +746,14 @@ func statusSegments(in statusLineInput) []string {
 		case stateCompacting:
 			stateSeg = styleState.Render("compacting")
 		case stateIdle:
-			// Always show a state label at idle — "awaiting input" after the first
-			// turn, "idle" before it. Never disappears.
-			if in.hadTurn {
-				stateSeg = dim2("awaiting input")
-			} else {
-				stateSeg = dim2("idle")
+			if !in.compactStatus {
+				// Always show a state label at idle — "awaiting input" after the first
+				// turn, "idle" before it. Never disappears in debug mode.
+				if in.hadTurn {
+					stateSeg = dim2("awaiting input")
+				} else {
+					stateSeg = dim2("idle")
+				}
 			}
 		}
 	}
@@ -811,16 +825,18 @@ func statusSegments(in statusLineInput) []string {
 	if in.rawTools {
 		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("raw"))
 	}
-	switch in.contextMode {
-	case "long-session":
-		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("long"))
-	case "standard":
-		// long-session is the default, so an opted-out session is the
-		// state worth surfacing.
-		segs = append(segs, dim2("std"))
-	}
-	if in.promptMode == "core" {
-		segs = append(segs, dim2("core"))
+	if !in.compactStatus {
+		switch in.contextMode {
+		case "long-session":
+			segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("long"))
+		case "standard":
+			// long-session is the default, so an opted-out session is the
+			// state worth surfacing.
+			segs = append(segs, dim2("std"))
+		}
+		if in.promptMode == "core" {
+			segs = append(segs, dim2("core"))
+		}
 	}
 	if in.backendUsed != "" {
 		isDefault := in.backendUsed == in.backendDefault
@@ -840,9 +856,9 @@ func statusSegments(in statusLineInput) []string {
 	} else if in.lastTps > 0 {
 		segs = append(segs, dim2(sprint("%.0f t/s", in.lastTps)))
 	}
-	// Latency: time-to-first-byte from the most recent stream. Always shown
-	// when > 0 — a quick glance shows the endpoint's responsiveness.
-	if in.lastLatencyMs > 0 {
+	// Latency: time-to-first-byte from the most recent stream. Shown in debug
+	// mode; omitted from the compact simple-mode bar.
+	if !in.compactStatus && in.lastLatencyMs > 0 {
 		segs = append(segs, dim2(sprint("%dms", in.lastLatencyMs)))
 	}
 	if in.flash != "" {
@@ -897,6 +913,31 @@ func ctxSegmentFromInfo(info sessionclient.InfoSnapshot, _ int) string {
 	return ctxKey + " " + brailleMeter(used, total, color, 6, usedStr, totalStr) + " " +
 		lipgloss.NewStyle().Foreground(color).Render(sprint("%d%%", pct)) +
 		dim2(sprint(" · hist %d %dk", info.ConvLen, info.TranscriptSize/1000))
+}
+
+// ctxSegmentSimple renders a compact, gauge-free context readout for
+// OutputModeSimple: "ctx 2% · 28k" in dim stone, shifting to amber/clay only
+// above warn/high thresholds.
+func ctxSegmentSimple(info sessionclient.InfoSnapshot) string {
+	lim := info.ContextLimit
+	used, exact := info.ContextUsed, info.ContextExact
+	total := lim.NCtx
+	pct := 0
+	if total > 0 {
+		pct = used * 100 / total
+	}
+	usedStr := formatCompactTokens(used, exact)
+	valStyle := styleDimBase
+	if total > 0 && used >= total*90/100 {
+		valStyle = styleErrBase
+	} else if used >= lim.Usable() && lim.Usable() > 0 {
+		valStyle = styleState
+	}
+	label := dim2("ctx ")
+	if !lim.FromBackend() || lim.ModelUnresolved {
+		label = styleState.Render("ctx ")
+	}
+	return label + valStyle.Render(sprint("%d%% · %s", pct, usedStr))
 }
 
 // formatTruncate mirrors agent.Truncate without the agent import (status-line
@@ -967,6 +1008,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		rotationKind:            m.rotationKind,
 		useNib:                  m.outputMode == config.OutputModeSimple,
 		compactRoles:            m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
+		compactStatus:           m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1220,6 +1262,9 @@ type statusLineInput struct {
 	// "(+N roles)" suffix right after the main model name. Enabled in
 	// OutputModeSimple; false preserves full role strings for debug/tests.
 	compactRoles bool
+	// compactStatus trims idle filler ("awaiting input"/"idle"), internal mode
+	// flags (core/long/std), and raw TTFB latency from the collapsed simple bar.
+	compactStatus bool
 }
 
 // rotationLabel returns the present-participle verb for a rotation kind —
@@ -1238,18 +1283,18 @@ func rotationLabel(k rotateKind) string {
 // dotPulseShades are the four color levels cycled by the pulsing activity dot.
 var dotPulseShades = []lipgloss.Color{"235", "241", "247", "252"}
 
-// renderStatusIndicator renders a constant 2-display-column status indicator
-// for simple mode: the 2-cell animated calligraphic writing nib when busy,
-// and a calm 2-column "• " when idle or confirming so the status line never
-// shifts horizontally on state transitions.
+// renderStatusIndicator renders a constant 2-display-column braille nib
+// status indicator for simple mode: animated calligraphic writing nib when
+// busy, clay/amber static nib while confirming, and calm amber/sand nib when
+// idle — so the status line never shifts horizontally on state transitions.
 func renderStatusIndicator(state agentState, phase int, pulse bool) string {
 	switch {
 	case state == stateConfirm:
-		return styleState.Bold(true).Render("•") + " "
+		return renderIdleNib(true)
 	case pulse || state == stateStreaming || state == stateCompacting || state == stateWaiting:
 		return renderNibProgress(phase)
 	default: // idle
-		return dim2("•") + " "
+		return renderIdleNib(false)
 	}
 }
 
@@ -1586,14 +1631,23 @@ func (m tuiModel) renderHeaderBar() string {
 		maxW--
 	}
 
+	busy := m.state != stateIdle || m.rotating || m.hasActiveJobTab()
 	mark := renderFeatherMark(m.emojiFeather)
-	ver := buildinfo.ResolvedVersion()
+	if !m.emojiFeather && busy {
+		mark = renderNibProgress(m.dotPhase)
+	}
+	ver := shortBuildVersion(buildinfo.ResolvedVersion())
 	title := mark + " " + styleSand.Render("wakīl")
 	if ver != "" {
 		title += " " + dim2(ver)
 	}
 
 	parts := []string{title}
+	if m.facade != nil {
+		if cwd := shortCwdLabel(m.facade.Info().Cwd); cwd != "" {
+			parts = append(parts, dim2(cwd))
+		}
+	}
 	if m.startupPills.agentsMD {
 		parts = append(parts, dim2("AGENTS.md"))
 	}
@@ -1602,16 +1656,6 @@ func (m tuiModel) renderHeaderBar() string {
 	}
 	if m.startupPills.grantsCount > 0 {
 		parts = append(parts, dim2(sprint("%d grants", m.startupPills.grantsCount)))
-	}
-	if m.facade != nil {
-		c := m.facade.Consent()
-		if c.AutoApprove {
-			label := "AUTO"
-			if c.AllowDestructive {
-				label = "AUTO!"
-			}
-			parts = append(parts, styleClayBold.Render(label))
-		}
 	}
 
 	body := " " + strings.Join(parts, dim2(" · ")) + " "

@@ -108,8 +108,15 @@ func TestPromptBarRedWhenAuto(t *testing.T) {
 		t.Fatalf("rows = %d, want %d", len(rows), inputRowsNormal)
 	}
 	for i, r := range rows {
-		if !strings.Contains(r, red) || !strings.HasPrefix(ansi.Strip(r), bar) {
-			t.Errorf("row %d: want a red %q bar, got %q", i, bar, r)
+		plainRow := ansi.Strip(r)
+		if i == 0 {
+			if !strings.Contains(r, red) || !strings.HasPrefix(plainRow, bar) {
+				t.Errorf("row %d: want a red %q bar, got %q", i, bar, r)
+			}
+		} else {
+			if strings.Contains(plainRow, bar) || !strings.HasPrefix(plainRow, "  ") {
+				t.Errorf("row %d: want blank 2-space continuation without %q, got %q", i, bar, r)
+			}
 		}
 	}
 	// Also in compact mode.
