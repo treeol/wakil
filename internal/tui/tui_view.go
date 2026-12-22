@@ -50,9 +50,50 @@ func markdownRenderer(w int) *glamour.TermRenderer {
 	return r
 }
 
+// ensureUntaggedCodeBlocksText ensures fenced code blocks without a language tag
+// specify "text" so that Chroma does not attempt heuristic language detection.
+func ensureUntaggedCodeBlocksText(s string) string {
+	lines := strings.Split(s, "\n")
+	inCodeBlock := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " ")
+		if !inCodeBlock {
+			if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+				ch := trimmed[0]
+				n := 0
+				for n < len(trimmed) && trimmed[n] == ch {
+					n++
+				}
+				rest := strings.TrimSpace(trimmed[n:])
+				inCodeBlock = true
+				fenceChar = ch
+				fenceLen = n
+				if rest == "" {
+					indent := line[:len(line)-len(trimmed)]
+					lines[i] = indent + strings.Repeat(string(ch), n) + "text"
+				}
+			}
+		} else {
+			if strings.HasPrefix(trimmed, strings.Repeat(string(fenceChar), fenceLen)) {
+				rest := strings.TrimSpace(trimmed[fenceLen:])
+				if strings.Trim(rest, string(fenceChar)) == "" {
+					inCodeBlock = false
+					fenceChar = 0
+					fenceLen = 0
+				}
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 // renderMarkdown formats s as markdown wrapped to w columns. On any failure it
 // falls back to the plain ANSI-aware wrapper so output is never lost.
 func renderMarkdown(s string, w int) string {
+	s = ensureUntaggedCodeBlocksText(s)
 	r := markdownRenderer(w)
 	if r == nil {
 		return wrapAnsi(s, w)
