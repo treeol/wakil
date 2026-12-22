@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core/event"
 	"github.com/treeol/wakil/internal/core/sessionclient"
 	"github.com/treeol/wakil/internal/diag"
@@ -581,7 +582,11 @@ func (m tuiModel) toolActivityRow() string {
 	// 2-column blank gutter (outside the styled span) so the tool text
 	// aligns with the AUTO label below and never shifts between states.
 	if m.runningTool != nil {
-		return "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(text)
+		prefix := "  "
+		if m.outputMode == config.OutputModeSimple {
+			prefix = renderNibProgress(m.dotPhase)
+		}
+		return prefix + styleState.Render(text)
 	}
 	return "  " + dim2(text)
 }
@@ -643,7 +648,12 @@ func (m tuiModel) statusLines() []string {
 // AUTO/state first (fixed slots 1+2), then least → most volatile:
 // model, sub, plan, raw, backend, t/s, flash.
 func statusSegments(in statusLineInput) []string {
-	head := []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
+	var head []string
+	if in.useNib {
+		head = []string{renderStatusIndicator(in.state, in.dotPhase, in.rotating)}
+	} else {
+		head = []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
+	}
 	if in.autoApprove {
 		label := "AUTO"
 		if in.allowDestructive {
@@ -921,6 +931,8 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		asyncProgress:           m.asyncProgress,
 		rotating:                m.rotating,
 		rotationKind:            m.rotationKind,
+		useNib:                  m.outputMode == config.OutputModeSimple,
+		compactRoles:            m.outputMode == config.OutputModeSimple,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1166,6 +1178,14 @@ type statusLineInput struct {
 	rotating        bool
 	rotationKind    rotateKind
 	rotationElapsed time.Duration
+	// useNib switches the status indicator to the 2-cell animated calligraphic
+	// writing nib when busy (and 2-col "• " when idle/confirm). Enabled in
+	// OutputModeSimple; false preserves the 1-col "•" contract in debug/tests.
+	useNib bool
+	// compactRoles folds configured sub/reader/writer models into a single
+	// "(+N roles)" suffix right after the main model name. Enabled in
+	// OutputModeSimple; false preserves full role strings for debug/tests.
+	compactRoles bool
 }
 
 // rotationLabel returns the present-participle verb for a rotation kind —
@@ -1183,6 +1203,21 @@ func rotationLabel(k rotateKind) string {
 
 // dotPulseShades are the four color levels cycled by the pulsing activity dot.
 var dotPulseShades = []lipgloss.Color{"235", "241", "247", "252"}
+
+// renderStatusIndicator renders a constant 2-display-column status indicator
+// for simple mode: the 2-cell animated calligraphic writing nib when busy,
+// and a calm 2-column "• " when idle or confirming so the status line never
+// shifts horizontally on state transitions.
+func renderStatusIndicator(state agentState, phase int, pulse bool) string {
+	switch {
+	case state == stateConfirm:
+		return styleState.Bold(true).Render("•") + " "
+	case pulse || state == stateStreaming || state == stateCompacting || state == stateWaiting:
+		return renderNibProgress(phase)
+	default: // idle
+		return dim2("•") + " "
+	}
+}
 
 // renderStatusDot renders the always-present activity indicator •.
 // Idle: dim static.  Confirm: solid bright (paused-busy).
@@ -1443,10 +1478,10 @@ func renderSplash(vpW, vpH int) string {
 	art := pickSplashLogo(vpW, vpH, splashTruecolor())
 	if art == "" && vpW < splashCols {
 		// Too narrow for the logo: the name as plain text.
-		art = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render("wakīl")
+		art = styleSand.Render("wakīl")
 	}
 	if art == "" {
-		accent := lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+		accent := styleSand
 		var artLines []string
 		for _, row := range splashArt {
 			var b strings.Builder

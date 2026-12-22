@@ -79,7 +79,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// is still running. The dotArmed flag keeps exactly one recurring tick
 		// chain alive.
 		if m.state != stateIdle || m.rotating || m.hasActiveJobTab() {
-			m.dotPhase = (m.dotPhase + 1) % len(dotPulseShades)
+			m.dotPhase = (m.dotPhase + 1) % dotPhaseModulus
 			if !m.dotArmed {
 				m.dotArmed = true
 				cmds = append(cmds, startDotTick())

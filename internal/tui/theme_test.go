@@ -108,3 +108,138 @@ func TestThemeTokensDegradeToANSI256(t *testing.T) {
 		})
 	}
 }
+
+func TestSupportsEmojiFeather(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{
+			name: "ghostty utf8",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty", "TERM": "xterm-ghostty"},
+			want: true,
+		},
+		{
+			name: "kitty env utf8",
+			env:  map[string]string{"LC_CTYPE": "C.UTF-8", "KITTY_WINDOW_ID": "1", "TERM": "xterm-kitty"},
+			want: true,
+		},
+		{
+			name: "wezterm env utf8",
+			env:  map[string]string{"LANG": "de_DE.utf8", "WEZTERM_EXECUTABLE": "/usr/bin/wezterm"},
+			want: true,
+		},
+		{
+			name: "iterm utf8",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "iTerm.app"},
+			want: true,
+		},
+		{
+			name: "vscode utf8",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "vscode"},
+			want: true,
+		},
+		{
+			name: "tmux excluded even with ghostty",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty", "TMUX": "/tmp/tmux-1000/default,1,0"},
+			want: false,
+		},
+		{
+			name: "term dumb excluded",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty", "TERM": "dumb"},
+			want: false,
+		},
+		{
+			name: "term linux excluded",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "GHOSTTY_RESOURCES_DIR": "/x", "TERM": "linux"},
+			want: false,
+		},
+		{
+			name: "LC_ALL C overrides LANG utf8",
+			env:  map[string]string{"LC_ALL": "C", "LANG": "en_US.UTF-8", "TERM_PROGRAM": "ghostty"},
+			want: false,
+		},
+		{
+			name: "POSIX locale excluded",
+			env:  map[string]string{"LANG": "POSIX", "TERM_PROGRAM": "vscode"},
+			want: false,
+		},
+		{
+			name: "COLORTERM truecolor alone not sufficient",
+			env:  map[string]string{"LANG": "en_US.UTF-8", "COLORTERM": "truecolor", "TERM": "xterm-256color"},
+			want: false,
+		},
+		{
+			name: "empty env",
+			env:  map[string]string{},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := supportsEmojiFeather(func(k string) string { return tc.env[k] })
+			if got != tc.want {
+				t.Errorf("supportsEmojiFeather(%v) = %v, want %v", tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderFeatherMarkAndNibProgress(t *testing.T) {
+	forceColors(t)
+
+	if got := renderFeatherMark(true); got != emojiFeather {
+		t.Errorf("renderFeatherMark(true) = %q, want %q", got, emojiFeather)
+	}
+	fallback := renderFeatherMark(false)
+	if w := lipgloss.Width(fallback); w != 2 {
+		t.Errorf("renderFeatherMark(false) width = %d, want 2 (%q)", w, fallback)
+	}
+
+	seen := make(map[string]bool)
+	for f := 0; f < len(nibFrames); f++ {
+		s := renderNibProgress(f)
+		if w := lipgloss.Width(s); w != 2 {
+			t.Errorf("renderNibProgress(%d) width = %d, want 2 (%q)", f, w, s)
+		}
+		seen[s] = true
+	}
+	if len(seen) != len(nibFrames) {
+		t.Errorf("renderNibProgress produced %d distinct frames, want %d", len(seen), len(nibFrames))
+	}
+	// Wraparound check including negative frame.
+	if renderNibProgress(len(nibFrames)) != renderNibProgress(0) {
+		t.Errorf("renderNibProgress(%d) did not wrap to frame 0", len(nibFrames))
+	}
+	if renderNibProgress(-1) != renderNibProgress(len(nibFrames)-1) {
+		t.Errorf("renderNibProgress(-1) did not wrap to last frame")
+	}
+}
+
+func TestRenderStatusIndicatorConstantWidth(t *testing.T) {
+	forceColors(t)
+	cases := []struct {
+		name  string
+		state agentState
+		phase int
+		pulse bool
+	}{
+		{"idle", stateIdle, 0, false},
+		{"confirm", stateConfirm, 0, false},
+		{"streaming-0", stateStreaming, 0, false},
+		{"streaming-3", stateStreaming, 3, false},
+		{"waiting", stateWaiting, 2, false},
+		{"rotating", stateIdle, 4, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderStatusIndicator(tc.state, tc.phase, tc.pulse)
+			if w := lipgloss.Width(got); w != 2 {
+				t.Errorf("renderStatusIndicator(%v, %d, %v) width = %d, want 2 (%q)",
+					tc.state, tc.phase, tc.pulse, w, got)
+			}
+		})
+	}
+}
