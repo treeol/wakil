@@ -4414,14 +4414,50 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	}
 	count := strings.Count(cur, args.OldString)
 	if count == 0 {
+		// Attempt line ending normalization if the file uses uniform CRLF or uniform LF.
+		if isUniformCRLF(cur) || isUniformLF(cur) {
+			normCur := strings.ReplaceAll(cur, "\r\n", "\n")
+			normOld := strings.ReplaceAll(args.OldString, "\r\n", "\n")
+			normNew := strings.ReplaceAll(args.NewString, "\r\n", "\n")
+			if strings.Count(normCur, normOld) > 0 {
+				var effOld, effNew string
+				if isUniformCRLF(cur) {
+					effOld = strings.ReplaceAll(normOld, "\n", "\r\n")
+					effNew = strings.ReplaceAll(normNew, "\n", "\r\n")
+				} else {
+					effOld = normOld
+					effNew = normNew
+				}
+				if effCount := strings.Count(cur, effOld); effCount > 0 {
+					args.OldString = effOld
+					args.NewString = effNew
+					count = effCount
+				}
+			}
+		}
+	} else if count > 0 && isUniformCRLF(cur) {
+		// If exact match succeeded on uniform CRLF file, idempotently ensure replacement uses CRLF.
+		args.NewString = strings.ReplaceAll(strings.ReplaceAll(args.NewString, "\r\n", "\n"), "\n", "\r\n")
+	}
+
+	if count == 0 {
 		hint := ""
 		if a.readerSchemaAdvertised() {
 			hint = " If you used a reader digest, use read_raw with its reference to fetch exact text before retrying."
 		}
+		lineNum, contextSnippet := findNearestContextHint(cur, args.OldString)
+		if contextSnippet != "" {
+			return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s Nearest match around line %d:\n%s", args.Path, hint, lineNum, contextSnippet)
+		}
 		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint)
 	}
 	if count > 1 && !args.ReplaceAll {
-		return fmt.Sprintf("ERROR: old_string appears %d times in %s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path)
+		locs := findOccurrenceStartLines(cur, args.OldString)
+		locStr := formatOccurrenceLines(locs)
+		if locStr != "" {
+			locStr = " (" + locStr + ")"
+		}
+		return fmt.Sprintf("ERROR: old_string appears %d times in %s%s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path, locStr)
 	}
 	// Direct-edit gate (Block 4): while the writer role is on, main may
 	// edit directly using edit_file. When direct_edit_max_lines == 0, direct
@@ -4476,6 +4512,131 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		n = count
 	}
 	return fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote)
+}
+
+// isUniformCRLF returns true if the content contains \r\n and no bare \n.
+func isUniformCRLF(s string) bool {
+	return strings.Contains(s, "\r\n") && !strings.Contains(strings.ReplaceAll(s, "\r\n", ""), "\n")
+}
+
+// isUniformLF returns true if the content contains \n and no \r\n.
+func isUniformLF(s string) bool {
+	return strings.Contains(s, "\n") && !strings.Contains(s, "\r\n")
+}
+
+// findOccurrenceStartLines returns the 1-based start line numbers of all occurrences of sub in s.
+func findOccurrenceStartLines(s, sub string) []int {
+	if sub == "" {
+		return nil
+	}
+	var lines []int
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], sub)
+		if idx < 0 {
+			break
+		}
+		matchPos := offset + idx
+		lineNum := 1 + strings.Count(s[:matchPos], "\n")
+		lines = append(lines, lineNum)
+		offset = matchPos + len(sub)
+	}
+	return lines
+}
+
+// formatOccurrenceLines formats up to 8 line numbers into "at lines 42, 108" or "at lines 42, 108, … +K more".
+func formatOccurrenceLines(lines []int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	maxShow := 8
+	shown := lines
+	omitted := 0
+	if len(shown) > maxShow {
+		omitted = len(shown) - maxShow
+		shown = shown[:maxShow]
+	}
+	var parts []string
+	for _, l := range shown {
+		parts = append(parts, strconv.Itoa(l))
+	}
+	res := "at lines " + strings.Join(parts, ", ")
+	if omitted > 0 {
+		res += fmt.Sprintf(", … +%d more", omitted)
+	}
+	return res
+}
+
+// findNearestContextHint finds the best non-trivial anchor line in oldString and
+// returns a compact numbered context window (±3 lines, capped to <= 600 bytes) around that locus in cur.
+func findNearestContextHint(cur, oldString string) (int, string) {
+	if cur == "" || oldString == "" {
+		return 0, ""
+	}
+	// Extract non-empty trimmed lines from oldString with length >= 6
+	var candidates []string
+	for _, line := range strings.Split(oldString, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) >= 6 {
+			candidates = append(candidates, trimmed)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, ""
+	}
+
+	curLines := strings.Split(cur, "\n")
+	totalLines := len(curLines)
+
+	// Look for first unique exact match of a candidate line in cur
+	bestLine := 0
+	for _, cand := range candidates {
+		matchCount := 0
+		lastMatch := 0
+		for i, cl := range curLines {
+			if strings.TrimSpace(cl) == cand {
+				matchCount++
+				lastMatch = i + 1 // 1-based
+			}
+		}
+		if matchCount == 1 {
+			bestLine = lastMatch
+			break
+		}
+	}
+
+	if bestLine == 0 {
+		return 0, ""
+	}
+
+	start := bestLine - 3
+	if start < 1 {
+		start = 1
+	}
+	end := bestLine + 3
+	if end > totalLines {
+		end = totalLines
+	}
+
+	var sb strings.Builder
+	const maxWindowBytes = 600
+	for i := start; i <= end; i++ {
+		lineText := curLines[i-1]
+		lineText = strings.TrimRight(lineText, "\r")
+		// Cap individual line width at 120 runes
+		runes := []rune(lineText)
+		if len(runes) > 120 {
+			lineText = string(runes[:120]) + "…"
+		}
+		formatted := fmt.Sprintf("%6d\t%s\n", i, lineText)
+		if sb.Len()+len(formatted) > maxWindowBytes {
+			sb.WriteString("   ...\t[window truncated]\n")
+			break
+		}
+		sb.WriteString(formatted)
+	}
+
+	return bestLine, strings.TrimRight(sb.String(), "\n")
 }
 
 // editDiffPreview renders the confirm-gate detail for edit_file as a compact
