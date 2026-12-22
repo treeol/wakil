@@ -95,6 +95,8 @@ func newRawHarness(t *testing.T, nLines int) *rawHarness {
 	h.settle()
 	p.Send(evt(event.KindMessageDelta, event.MessageDelta{Text: sb.String()}, m.sessionID))
 	h.settle()
+	p.Send(evt(event.KindTurnCompleted, event.TurnCompleted{Outcome: "complete"}, m.sessionID))
+	h.settle()
 	// settle only sees that the output went quiet; while the program is
 	// still computing a large transcript's frame (about 1.7 s for 2000
 	// lines under -race) the output is quiet too. Wait for the content

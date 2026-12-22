@@ -62,7 +62,6 @@ var (
 	styleOKBase    = lipgloss.NewStyle().Foreground(tokenSuccess)
 	styleErrBase   = lipgloss.NewStyle().Foreground(tokenClay)
 	styleDimBase   = lipgloss.NewStyle().Foreground(tokenTextDim)
-	styleClayBold  = lipgloss.NewStyle().Foreground(tokenClay).Bold(true)
 )
 
 func styleOK(s string) string {
