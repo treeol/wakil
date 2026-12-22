@@ -108,12 +108,31 @@ func toolEntryLabel(e completedToolLine) string {
 	return e.name
 }
 
+// isExploratoryMiss reports whether a failed tool call represents an exploratory
+// "file/directory not found" miss (e.g. speculative read_file or list_dir probe)
+// rather than an operational failure (permission denied, syntax error, etc.).
+func isExploratoryMiss(e completedToolLine) bool {
+	switch e.name {
+	case "read_file", "read_file_full", "list_dir":
+		s := strings.ToLower(e.errSnippet)
+		if strings.HasPrefix(s, "error: file not found:") ||
+			strings.HasPrefix(s, "file not found:") ||
+			strings.HasPrefix(s, "error: no such file or directory") ||
+			strings.HasPrefix(s, "no such file or directory") ||
+			strings.Contains(s, "file not found") ||
+			strings.Contains(s, "no such file or directory") {
+			return true
+		}
+	}
+	return false
+}
+
 func renderLedger(ledger *turnLedger, w int) string {
 	if ledger == nil || len(ledger.entries) == 0 {
 		return ""
 	}
 
-	var exploreOk, exploreFail []completedToolLine
+	var exploreOk, exploreMiss, exploreFail []completedToolLine
 	var editOk, editFail []completedToolLine
 	var shellEntries []completedToolLine
 
@@ -122,6 +141,8 @@ func renderLedger(ledger *turnLedger, w int) string {
 		case "explore":
 			if e.ok {
 				exploreOk = append(exploreOk, e)
+			} else if isExploratoryMiss(e) {
+				exploreMiss = append(exploreMiss, e)
 			} else {
 				exploreFail = append(exploreFail, e)
 			}
@@ -138,7 +159,7 @@ func renderLedger(ledger *turnLedger, w int) string {
 
 	var lines []string
 
-	// 1. Explore group (successes grouped, failures shown with ✗ and snippet)
+	// 1. Explore group (successes and exploratory misses grouped, genuine failures shown with ✗ and snippet)
 	if len(exploreOk) > 0 {
 		fileSeen := make(map[string]bool)
 		searchCount := 0
@@ -154,6 +175,9 @@ func renderLedger(ledger *turnLedger, w int) string {
 				fileSeen[target] = true
 			}
 		}
+		for _, e := range exploreMiss {
+			totalDur += e.durationMs
+		}
 
 		var parts []string
 		if len(fileSeen) > 0 {
@@ -167,11 +191,29 @@ func renderLedger(ledger *turnLedger, w int) string {
 		}
 
 		line := "· explored " + strings.Join(parts, ", ")
-		if totalDur > 0 {
+		if len(exploreMiss) > 0 {
+			durStr := ""
+			if totalDur > 0 {
+				durStr = ", " + formatDuration(totalDur)
+			}
+			line += fmt.Sprintf(" (%d not found%s)", len(exploreMiss), durStr)
+		} else if totalDur > 0 {
 			line += fmt.Sprintf(" (%s)", formatDuration(totalDur))
 		}
 		lines = append(lines, dim2(line))
+	} else if len(exploreMiss) > 0 {
+		var totalDur int64
+		for _, e := range exploreMiss {
+			totalDur += e.durationMs
+		}
+		durStr := ""
+		if totalDur > 0 {
+			durStr = ", " + formatDuration(totalDur)
+		}
+		line := fmt.Sprintf("· probed %d %s (none found%s)", len(exploreMiss), plural(len(exploreMiss), "path", "paths"), durStr)
+		lines = append(lines, dim2(line))
 	}
+
 	for _, e := range exploreFail {
 		label := toolEntryLabel(e)
 		durStr := ""

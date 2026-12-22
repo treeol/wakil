@@ -439,3 +439,185 @@ func TestLiveLedgerTailBoundedHeight(t *testing.T) {
 		t.Errorf("live ledger tail must be bounded to at most 3 lines, got %d lines:\n%s", len(lines), tail)
 	}
 }
+
+func TestIsExploratoryMiss(t *testing.T) {
+	tests := []struct {
+		name string
+		line completedToolLine
+		want bool
+	}{
+		{
+			name: "read_file file not found",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: file not found: foo.go"},
+			want: true,
+		},
+		{
+			name: "read_file_full file not found with hint",
+			line: completedToolLine{name: "read_file_full", class: "explore", ok: false, errSnippet: "ERROR: file not found: bar.go (entries in .: baz.go)"},
+			want: true,
+		},
+		{
+			name: "list_dir no such file",
+			line: completedToolLine{name: "list_dir", class: "explore", ok: false, errSnippet: "ERROR: no such file or directory"},
+			want: true,
+		},
+		{
+			name: "read_file permission denied",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: open /root/secret: permission denied"},
+			want: false,
+		},
+		{
+			name: "read_file outside workspace",
+			line: completedToolLine{name: "read_file", class: "explore", ok: false, errSnippet: "ERROR: path escapes workspace: /etc/passwd"},
+			want: false,
+		},
+		{
+			name: "edit_file file not found is not explore",
+			line: completedToolLine{name: "edit_file", class: "edit", ok: false, errSnippet: "ERROR: could not read foo.go: file not found"},
+			want: false,
+		},
+		{
+			name: "run_shell not found is not explore",
+			line: completedToolLine{name: "run_shell", class: "shell", ok: false, errSnippet: "bash: foo: command not found"},
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isExploratoryMiss(tc.line); got != tc.want {
+				t.Errorf("isExploratoryMiss(%+v) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExploratoryMissFolding_WithSuccesses(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "explore files")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 100,
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "agent.go",
+		DurationMs:   50,
+		ErrorSnippet: "ERROR: file not found: agent.go (entries in .: main.go)",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Exploratory miss folded into single explore line
+	if !strings.Contains(view, "· explored 1 file (1 not found, 150ms)") {
+		t.Errorf("view missing folded explore line with miss count, got:\n%s", view)
+	}
+
+	// Must NOT contain failure mark ✗ for exploratory miss
+	if strings.Contains(view, "✗ agent.go") {
+		t.Errorf("view must not render failure ✗ for exploratory miss, got:\n%s", view)
+	}
+}
+
+func TestExploratoryMissFolding_OnlyMisses(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "probe paths")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "missing1.go",
+		DurationMs:   20,
+		ErrorSnippet: "ERROR: file not found: missing1.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file_full",
+		Status:       "error",
+		Target:       "missing2.go",
+		DurationMs:   25,
+		ErrorSnippet: "ERROR: file not found: missing2.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	if !strings.Contains(view, "· probed 2 paths (none found, 45ms)") {
+		t.Errorf("view missing probed line for only-misses turn, got:\n%s", view)
+	}
+
+	if strings.Contains(view, "✗") {
+		t.Errorf("view must not render failure ✗ for exploratory misses, got:\n%s", view)
+	}
+}
+
+func TestExploratoryMissFolding_WithRealErrors(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "mixed explore")
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t1",
+		Name:       "read_file",
+		Status:     "ok",
+		Target:     "main.go",
+		DurationMs: 80,
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t2",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "speculative.go",
+		DurationMs:   20,
+		ErrorSnippet: "ERROR: file not found: speculative.go",
+	}, f.sid))
+
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t3",
+		Name:         "read_file",
+		Status:       "error",
+		Target:       "/forbidden/file.txt",
+		DurationMs:   15,
+		ErrorSnippet: "ERROR: open /forbidden/file.txt: permission denied",
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "completed",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// Exploratory miss folded with success
+	if !strings.Contains(view, "· explored 1 file (1 not found, 100ms)") {
+		t.Errorf("view missing folded explore line with miss count, got:\n%s", view)
+	}
+
+	// Genuine error rendered with ✗ and snippet
+	if !strings.Contains(view, "✗ /forbidden/file.txt (15ms)") {
+		t.Errorf("view missing failure mark for real error, got:\n%s", view)
+	}
+	if !strings.Contains(view, "permission denied") {
+		t.Errorf("view missing error detail for real error, got:\n%s", view)
+	}
+}
