@@ -802,3 +802,128 @@ func TestOtherGroup_OrchestrationPlumbingFolded(t *testing.T) {
 		t.Errorf("view must not contain failure mark for plumbing, got:\n%s", view)
 	}
 }
+
+func TestEditGroup_TargetCorrelatedRecovery(t *testing.T) {
+	t.Run("same file retry recovered", func(t *testing.T) {
+		m, f := modelWithOutputMode(config.OutputModeSimple)
+		m.addItem(iUser, "edit file")
+
+		// First edit failed on main.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID:   "t1",
+			Name:         "edit_file",
+			Status:       "error",
+			Target:       "main.go",
+			DurationMs:   20,
+			ErrorSnippet: "old_string not found",
+		}, f.sid))
+
+		// Subsequent edit on main.go succeeded
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID: "t2",
+			Name:       "edit_file",
+			Status:     "ok",
+			Target:     "main.go",
+			DurationMs: 25,
+			AddedLines: 5,
+		}, f.sid))
+
+		m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+			TurnID:  "trn_1",
+			Outcome: "complete",
+		}, f.sid))
+
+		m.refreshViewport()
+		view := plain(m.View())
+
+		if !strings.Contains(view, "✎ main.go (+5) (1 retry recovered)") {
+			t.Errorf("view missing recovered edit line, got:\n%s", view)
+		}
+		if strings.Contains(view, "✗ main.go") {
+			t.Errorf("recovered edit must not emit failure mark, got:\n%s", view)
+		}
+	})
+
+	t.Run("unrelated edit success does not hide failure", func(t *testing.T) {
+		m, f := modelWithOutputMode(config.OutputModeSimple)
+		m.addItem(iUser, "edit files")
+
+		// Edit failed on foo.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID:   "t1",
+			Name:         "edit_file",
+			Status:       "error",
+			Target:       "foo.go",
+			DurationMs:   20,
+			ErrorSnippet: "old_string not found in foo.go",
+		}, f.sid))
+
+		// Edit succeeded on bar.go
+		m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+			ToolCallID: "t2",
+			Name:       "edit_file",
+			Status:     "ok",
+			Target:     "bar.go",
+			DurationMs: 25,
+			AddedLines: 8,
+		}, f.sid))
+
+		m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+			TurnID:  "trn_1",
+			Outcome: "complete",
+		}, f.sid))
+
+		m.refreshViewport()
+		view := plain(m.View())
+
+		if !strings.Contains(view, "✎ bar.go (+8)") {
+			t.Errorf("view missing bar.go edit, got:\n%s", view)
+		}
+		if !strings.Contains(view, "✗ foo.go") || !strings.Contains(view, "old_string not found in foo.go") {
+			t.Errorf("unrelated success must NOT hide foo.go failure, got:\n%s", view)
+		}
+	})
+}
+
+func TestShellGroup_UnrelatedSuccessDoesNotHideFailure(t *testing.T) {
+	m, f := modelWithOutputMode(config.OutputModeSimple)
+	m.addItem(iUser, "run checks")
+
+	// go test failed
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID:   "t1",
+		Name:         "run_shell",
+		Status:       "error",
+		Target:       "go test ./...",
+		DurationMs:   1500,
+		ErrorSnippet: "FAIL: TestFlaky",
+	}, f.sid))
+
+	// git status succeeded
+	m = step(m, evt(event.KindToolCallCompleted, event.ToolCallCompleted{
+		ToolCallID: "t2",
+		Name:       "run_shell",
+		Status:     "ok",
+		Target:     "git status",
+		DurationMs: 30,
+	}, f.sid))
+
+	m = step(m, evt(event.KindTurnCompleted, event.TurnCompleted{
+		TurnID:  "trn_1",
+		Outcome: "complete",
+	}, f.sid))
+
+	m.refreshViewport()
+	view := plain(m.View())
+
+	// git status succeeded, but go test failure must NOT be hidden!
+	if !strings.Contains(view, "✓ git status") {
+		t.Errorf("view missing git status success, got:\n%s", view)
+	}
+	if !strings.Contains(view, "✗ go test ./...") || !strings.Contains(view, "FAIL: TestFlaky") {
+		t.Errorf("unrelated shell success must NOT hide go test failure, got:\n%s", view)
+	}
+	if strings.Contains(view, "retry recovered") {
+		t.Errorf("unrelated command must NOT claim retry recovered, got:\n%s", view)
+	}
+}

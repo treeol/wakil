@@ -55,6 +55,16 @@ func TestEnsureUntaggedCodeBlocksText(t *testing.T) {
 			want: "  ```text\nindented code\n  ```\n",
 		},
 		{
+			name: "4-space indented fence is an indented code block and not rewritten",
+			in:   "    ```\n    code\n    ```\n",
+			want: "    ```\n    code\n    ```\n",
+		},
+		{
+			name: "inline code span at start of line is not treated as fence opener",
+			in:   "```foo``` and some text\n",
+			want: "```foo``` and some text\n",
+		},
+		{
 			name: "prose around untagged fence is unchanged",
 			in:   "before\n```\ncode\n```\nafter\n",
 			want: "before\n```text\ncode\n```\nafter\n",

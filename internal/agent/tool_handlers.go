@@ -1270,15 +1270,26 @@ func (a *App) handleFindFiles(ctx context.Context, tc proxy.ToolCall) string {
 	return formatResult(out, err)
 }
 
-// pathExists reports whether a path exists in the workspace.
+// pathExists reports whether a path exists in the workspace. It returns false
+// only when the path is positively confirmed not to exist (exec.ErrFileNotFound).
+// Any other error (e.g. permission denied or timeout) returns true so the
+// subsequent grep run can surface the genuine operational error.
 func (a *App) pathExists(ctx context.Context, canonical string) bool {
-	if _, err := a.Exec.StatFile(ctx, canonical); err == nil {
+	_, statErr := a.Exec.StatFile(ctx, canonical)
+	if statErr == nil {
 		return true
 	}
-	if _, err := a.Exec.ListDir(ctx, canonical); err == nil {
+	_, listErr := a.Exec.ListDir(ctx, canonical)
+	if listErr == nil {
 		return true
 	}
-	return false
+	if stderrors.Is(statErr, exec.ErrFileNotFound) || stderrors.Is(listErr, exec.ErrFileNotFound) {
+		if !stderrors.Is(statErr, context.Canceled) && !stderrors.Is(statErr, context.DeadlineExceeded) &&
+			!stderrors.Is(listErr, context.Canceled) && !stderrors.Is(listErr, context.DeadlineExceeded) {
+			return false
+		}
+	}
+	return true
 }
 
 // handleSearchFiles searches file contents with a controlled grep command.
@@ -1352,19 +1363,25 @@ func (a *App) handleSearchFiles(ctx context.Context, tc proxy.ToolCall) string {
 	if code := shellExitCode(err); code == 1 && strings.TrimSpace(out) == "" {
 		return "(no matches)"
 	}
-	// If grep exited with code 2 (e.g. invalid regex like unescaped '[' or '('),
-	// retry once with fixed-string matching (grep -F).
+	// If grep exited with code 2, check whether the pattern itself is an invalid
+	// regular expression (testing pattern against /dev/null). If it is, retry once
+	// with fixed-string matching (grep -F). If the regex is valid, the exit status 2
+	// is an operational error (permission, broken symlink, etc.) and is kept as incomplete.
 	if code := shellExitCode(err); code == 2 {
-		cmdF := strings.Replace(cmd, "grep -rn -I", "grep -rn -I -F", 1)
-		outF, errF := a.Exec.RunShell(ctx, cmdF)
-		if errF == nil && strings.TrimSpace(outF) != "" {
-			return "(matched literally via -F)\n" + formatResult(outF, nil)
-		}
-		if shellExitCode(errF) == 1 && strings.TrimSpace(outF) == "" {
-			return "(no matches)"
-		}
-		if errF != nil && strings.TrimSpace(outF) == "" {
-			return formatResult(out, fmt.Errorf("invalid regular expression: %w", err))
+		checkCmd := "grep -q -e " + shellQuote(args.Pattern) + " /dev/null"
+		_, checkErr := a.Exec.RunShell(ctx, checkCmd)
+		if shellExitCode(checkErr) == 2 {
+			cmdF := strings.Replace(cmd, "grep -rn -I", "grep -rn -I -F", 1)
+			outF, errF := a.Exec.RunShell(ctx, cmdF)
+			if errF == nil && strings.TrimSpace(outF) != "" {
+				return "(matched literally via -F)\n" + formatResult(outF, nil)
+			}
+			if shellExitCode(errF) == 1 && strings.TrimSpace(outF) == "" {
+				return "(no matches; original regex was invalid, searched literally via -F)"
+			}
+			if errF != nil && strings.TrimSpace(outF) == "" {
+				return formatResult(out, fmt.Errorf("invalid regular expression: %w", err))
+			}
 		}
 	}
 	return incompleteSearchResult(out, err)
