@@ -241,3 +241,43 @@ Distinguish routine exploratory `file not found` probes from real operational er
 - `sh scripts/check_config_docs.sh`
 - `sh scripts/check_go_version_pins.sh`
 - `git status && git log --format='%h %G? %s' origin/master..HEAD`
+
+---
+
+## Amendment: Ledger Ordering, Shell/Other Folding, search_files Exit-2 & Unfenced Code Highlighting
+
+### Baseline & Scope
+- **Commit Baseline**: `f5dd569d` on `feat/core-tools-ergonomics`.
+- **Target Files**:
+  - `internal/tui/ledger.go` & `internal/tui/output_mode_ledger_test.go`
+  - `internal/tui/tui_events.go`
+  - `internal/tui/tui_view.go` & `internal/tui/view_smoke_test.go`
+  - `internal/agent/tool_handlers.go` & `internal/agent/search_files_test.go`
+
+### 1. Fold `shell` and `other` Groups in `OutputModeSimple` (`internal/tui/ledger.go`)
+- **Other / Plumbing Folding**:
+  - Discard successful zero-op waiting tools (`wait_for_completion`, `check_pending`) from the simple ledger.
+  - Speculative `memory_forget` errors containing `not found` are treated as non-fatal misses.
+  - Summarize active `other` tools into at most 1 quiet summary line (e.g. `· ran mashura__review, 2 memory ops (1.2s)`).
+  - Unresolved operational errors remain visible with `✗` and snippet.
+- **Shell Folding & Superseded Failures**:
+  - Collapse successful shell calls into 1 line:
+    - 1 command: `✓ <target> (<dur>)`
+    - Multiple commands: `✓ ran N shell commands (last: <target>, <dur>)`
+  - If a command failed mid-turn but the group's final command succeeded, fold earlier failures as `(K retries recovered)` rather than expanding stale failure snippets at turn end.
+  - If the group's last command failed, expand `✗ <target>` with error snippet.
+- **Edit Superseded Failures**:
+  - If an edit on a file failed mid-turn but a subsequent edit on the same file succeeded later in the turn, suppress the stale intermediate failure.
+
+### 2. Place Turn Ledger *Above* Assistant Response in Simple Mode (`internal/tui/tui_events.go`)
+- In `finishWiringTurn` and `KindSessionError`, when `m.outputMode == config.OutputModeSimple`:
+  - Invoke `m.commitToolTrailSummary()` before `m.flushStreaming()`, so visual order is `User Prompt` → `Phase Ledger` → `Assistant Final Response`.
+  - In `OutputModeDebug`, keep `m.flushStreaming()` first, preserving exact debug item order and existing test contracts.
+
+### 3. Fix `search_files` Exit-Status-2 (Missing Path & Bad Regex) (`internal/agent/tool_handlers.go`)
+- **Missing Path**: Check path existence before invoking `grep`. If missing, return `a.formatFileNotFound(ctx, searchPath)` (`ERROR: file not found: ...`), providing sibling hints and enabling clean TUI ledger miss folding.
+- **Invalid Regex**: If `grep` exits status 2, retry once with `grep -F` fixed strings. If matches are found, return results with `(matched literally via -F)`. If exit 1 with empty output, return `(no matches)`. If failure persists, surface `invalid regular expression: ...`.
+
+### 4. Disable False Syntax Highlighting on Untagged Code Fences (`internal/tui/tui_view.go`)
+- In `renderMarkdown`, inspect code fences: any opening fence with no language tag (e.g. ` ``` ` or ` ~~~ `) is rewritten to ` ```text ` before passing to Glamour/Chroma.
+- Prevents Chroma heuristic guessing from styling hex commit hashes, words like `for`, `in`, `assert`, etc. as Python keywords in CLI output, while preserving full syntax highlighting on tagged fences (` ```go `, ` ```sh `, ` ```json `).
