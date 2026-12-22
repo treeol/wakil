@@ -7,8 +7,10 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
-// dotTickMsg fires every ~200 ms while the agent is busy.
-type dotTickMsg struct{}
+// dotTickMsg fires every ~200 ms while the agent is busy. gen is the tick
+// chain generation counter; a non-zero gen that does not match m.dotTickGen is
+// discarded so stale ticks from a prior turn cannot interfere with a new chain.
+type dotTickMsg struct{ gen uint64 }
 
 // armTickMsg fires armWindow after a quit/cancel arm is set, to clear it. seq
 // is the arm's generation counter: the handler only clears if seq still matches

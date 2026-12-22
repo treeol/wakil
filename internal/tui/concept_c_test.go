@@ -505,3 +505,124 @@ func TestSimpleNibAlwaysAndInfoDrawer(t *testing.T) {
 		t.Errorf("confirm fallback header nib = %q, want static ⡠⣴", ansi.Strip(hdr))
 	}
 }
+
+func TestDotTick_MultiTurnLifecycle(t *testing.T) {
+	m, _ := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Turn 1: KindTurnStarted arms the tick; consecutive ticks advance phase
+	// and re-arm every time (regression: dotArmed stayed true so chain died on tick 1).
+	var cmd tea.Cmd
+	next, cmd := m.Update(event.Event{Kind: event.KindTurnStarted})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("turn 1 start: dotArmed=%v cmd=%v, want true and non-nil", m.dotArmed, cmd)
+	}
+	turn1Gen := m.dotTickGen
+	var frames []string
+	for i := 1; i <= 4; i++ {
+		next, cmd = m.Update(dotTickMsg{gen: m.dotTickGen})
+		m = next.(tuiModel)
+		if !m.dotArmed || cmd == nil {
+			t.Fatalf("turn 1 tick %d: dotArmed=%v cmd=%v, want true and non-nil", i, m.dotArmed, cmd)
+		}
+		if m.dotPhase != i {
+			t.Fatalf("turn 1 tick %d: dotPhase=%d, want %d", i, m.dotPhase, i)
+		}
+		frames = append(frames, ansi.Strip(renderNibProgress(m.dotPhase)))
+	}
+	if frames[0] == frames[1] {
+		t.Fatalf("turn 1: nib frame did not change across ticks: %q", frames)
+	}
+
+	// Turn 1 ends -> idle stops ticks and stale Turn 1 tick is ignored.
+	next, _ = m.Update(event.Event{
+		Kind:    event.KindTurnCompleted,
+		Payload: event.TurnCompleted{Outcome: "ok"},
+	})
+	m = next.(tuiModel)
+	if m.dotArmed || m.dotPhase != 0 {
+		t.Fatalf("after turn 1: dotArmed=%v dotPhase=%d, want false and 0", m.dotArmed, m.dotPhase)
+	}
+	next, cmd = m.Update(dotTickMsg{gen: turn1Gen})
+	m = next.(tuiModel)
+	if cmd != nil || m.dotArmed || m.dotPhase != 0 {
+		t.Fatalf("stale turn 1 tick must be ignored: cmd=%v dotArmed=%v dotPhase=%d", cmd, m.dotArmed, m.dotPhase)
+	}
+	next, cmd = m.Update(dotTickMsg{})
+	m = next.(tuiModel)
+	if cmd != nil || m.dotArmed {
+		t.Fatalf("idle dotTickMsg must not re-arm: cmd=%v dotArmed=%v", cmd, m.dotArmed)
+	}
+
+	// Turn 2: re-arms cleanly, pauses at confirm gate without ticking, then
+	// resumes animating on ApprovalResolved.
+	next, cmd = m.Update(event.Event{Kind: event.KindTurnStarted})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("turn 2 start: dotArmed=%v cmd=%v, want true and non-nil", m.dotArmed, cmd)
+	}
+	next, cmd = m.Update(dotTickMsg{gen: m.dotTickGen})
+	m = next.(tuiModel)
+	if m.dotPhase != 1 || cmd == nil {
+		t.Fatalf("turn 2 tick 1: dotPhase=%d cmd=%v, want 1 and non-nil", m.dotPhase, cmd)
+	}
+	turn2ActiveGen := m.dotTickGen
+	next, _ = m.Update(event.Event{
+		Kind: event.KindApprovalRequested,
+		Payload: event.ApprovalRequested{
+			ApprovalID: "ap-2",
+			ToolName:   "run_shell",
+			Headline:   "run test",
+		},
+	})
+	m = next.(tuiModel)
+	// Confirm gate should not re-arm ticking.
+	next, cmd = m.Update(dotTickMsg{gen: turn2ActiveGen})
+	m = next.(tuiModel)
+	if cmd != nil || m.dotArmed {
+		t.Fatalf("during confirm gate: dotTick must pause: cmd=%v dotArmed=%v", cmd, m.dotArmed)
+	}
+	// ApprovalResolved must re-arm ticking.
+	next, cmd = m.Update(event.Event{
+		Kind: event.KindApprovalResolved,
+		Payload: event.ApprovalResolved{
+			ApprovalID: "ap-2",
+			Outcome:    "allow_once",
+		},
+	})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("after approval resolved: dotArmed=%v cmd=%v, want true and non-nil", m.dotArmed, cmd)
+	}
+	next, cmd = m.Update(dotTickMsg{gen: m.dotTickGen})
+	m = next.(tuiModel)
+	if m.dotPhase != 2 || cmd == nil {
+		t.Fatalf("turn 2 post-approval tick: dotPhase=%d cmd=%v, want 2 and non-nil", m.dotPhase, cmd)
+	}
+	next, _ = m.Update(event.Event{
+		Kind:    event.KindTurnCompleted,
+		Payload: event.TurnCompleted{Outcome: "ok"},
+	})
+	m = next.(tuiModel)
+
+	// Turn 3: delta-only entry without TurnStarted still arms and advances.
+	next, cmd = m.Update(event.Event{
+		Kind:    event.KindMessageDelta,
+		Payload: event.MessageDelta{Text: "hello world"},
+	})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("turn 3 delta start: dotArmed=%v cmd=%v, want true and non-nil", m.dotArmed, cmd)
+	}
+	for i := 1; i <= 3; i++ {
+		next, cmd = m.Update(dotTickMsg{gen: m.dotTickGen})
+		m = next.(tuiModel)
+		if !m.dotArmed || cmd == nil {
+			t.Fatalf("turn 3 tick %d: dotArmed=%v cmd=%v, want true and non-nil", i, m.dotArmed, cmd)
+		}
+		if m.dotPhase != i {
+			t.Fatalf("turn 3 tick %d: dotPhase=%d, want %d", i, m.dotPhase, i)
+		}
+	}
+}

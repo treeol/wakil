@@ -108,6 +108,11 @@ func (m tuiModel) applyCommandResult(cr sessionclient.CommandResult, cmds []tea.
 		before := m.effectiveStatusRows()
 		m.state = stateStreaming
 		m.turnStart = time.Now()
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
+		}
 		m = m.reflowIfStatusHeightChanged(before)
 		if _, err := m.facade.SubmitInput(context.Background(), m.principal, core.SubmitInputRequest{
 			SessionID: m.sessionID,
@@ -207,6 +212,10 @@ func (m tuiModel) applyRotation(rm rotationMsg, cmds []tea.Cmd) (tuiModel, []tea
 	m.tps = 0
 	m.lastTps = 0
 	m.dotPhase = 0
+	if !m.hasActiveJobTab() {
+		m.dotArmed = false
+		m.dotTickGen++
+	}
 	if m.sideQuestionCancel != nil {
 		m.sideQuestionCancel()
 		m.sideQuestionCancel = nil

@@ -571,11 +571,15 @@ type tuiModel struct {
 	// Reset to 0 when idle; the tick self-terminates (no re-arm when idle).
 	dotPhase int
 	// dotArmed guards the activity-dot tick against duplicate chains. Set true
-	// whenever a tick is armed (AgentDone/turn start or a detached async-job
-	// tab), cleared when a dotTickMsg does NOT re-arm. Prevents N concurrent
-	// AsyncJobStartMsg handlers or a startTurn overlapping a live tick from
-	// launching N recurring tick loops (review finding).
+	// whenever a tick is armed, cleared at the start of dotTickMsg handling
+	// before deciding whether to re-arm, and cleared on turn end / rotation
+	// when no rotation or active job tab remains. Prevents N concurrent tick
+	// loops from overlapping turn/job starts.
 	dotArmed bool
+	// dotTickGen is a monotonic generation counter paired with dotTickMsg.gen
+	// so stale in-flight ticks from a prior turn cannot clear dotArmed or
+	// advance a newly armed turn's chain.
+	dotTickGen uint64
 	// hadTurn is set after the first agent.AgentDoneMsg so the status line can show
 	// "awaiting input" instead of silent idle.
 	hadTurn bool
@@ -1316,6 +1320,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 	if m.state == stateConfirm && m.pendApproval != nil {
 		pa := m.pendApproval
 		readAction := pa.readAction
+		var gateCmds []tea.Cmd
 		answer := func(choice sessionclient.ApprovalChoice, note string) {
 			outcome := core.ApprovalDeny
 			switch choice {
@@ -1329,6 +1334,11 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			before := m.effectiveStatusRows()
 			m.pendApproval = nil
 			m.state = stateStreaming
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				gateCmds = append(gateCmds, dotCmd)
+			}
 			summary := approvalReceiptSummary(pa.toolName, pa.headline)
 			status := "declined"
 			switch choice {
@@ -1386,7 +1396,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			m.cancelTurn()
 		}
 		// Every key is consumed by the confirm gate.
-		return m, nil, true
+		return m, gateCmds, true
 	}
 
 	// While reverse-search is active, intercept abort keys before the main
@@ -3320,8 +3330,27 @@ func (m tuiModel) reflowIfStatusHeightChanged(before int) tuiModel {
 
 // startDotTick arms a single 200 ms tick for the pulsing activity dot.
 // The tick self-terminates: the dotTickMsg handler only re-arms when busy.
-func startDotTick() tea.Cmd {
-	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return dotTickMsg{} })
+func startDotTick(gen uint64) tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return dotTickMsg{gen: gen} })
+}
+
+// shouldAnimateNib reports whether the activity dot / writing-nib tick loop
+// should run. Returns false when idle (or waiting at a confirm gate without a
+// rotation or active job tab) so background ticks stop and idle CPU is zero.
+func (m tuiModel) shouldAnimateNib() bool {
+	if m.state == stateConfirm {
+		return m.rotating || m.hasActiveJobTab()
+	}
+	return m.state != stateIdle || m.rotating || m.hasActiveJobTab() || m.runningTool != nil || m.pacer.pendingLen() > 0
+}
+
+// ensureDotTick idempotently arms the activity-dot / writing-nib tick when
+// animation is needed and no chain is currently armed.
+func (m tuiModel) ensureDotTick() (tuiModel, tea.Cmd) {
+	if !m.shouldAnimateNib() {
+		return m, nil
+	}
+	return m.startDotTickIfUnarmed()
 }
 
 // beginRotate starts a rotation display window: sets the rotating flag plus
@@ -3352,8 +3381,9 @@ func (m tuiModel) startDotTickIfUnarmed() (tuiModel, tea.Cmd) {
 	if m.dotArmed {
 		return m, nil
 	}
+	m.dotTickGen++
 	m.dotArmed = true
-	return m, startDotTick()
+	return m, startDotTick(m.dotTickGen)
 }
 
 // wrapAnsi word-wraps s to at most width visible columns per line,

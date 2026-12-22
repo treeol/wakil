@@ -89,14 +89,22 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		}
 		return m, cmds, true
 	case dotTickMsg:
-		// Re-arm only while busy, a rotation is in flight, OR an async-job tab
-		// is still running. The dotArmed flag keeps exactly one recurring tick
-		// chain alive.
-		if m.state != stateIdle || m.rotating || m.hasActiveJobTab() {
+		// Discard stale ticks from a prior turn/generation so they cannot
+		// clear dotArmed for a newly armed chain. Zero gen is accepted so
+		// direct unit tests sending dotTickMsg{} continue to drive the loop.
+		if lm.gen != 0 && lm.gen != m.dotTickGen {
+			return m, cmds, true
+		}
+		// Clear dotArmed BEFORE deciding whether to re-arm. Previously
+		// dotArmed stayed true across busy ticks, so the first tick after turn
+		// start killed the chain permanently.
+		m.dotArmed = false
+		if m.shouldAnimateNib() {
 			m.dotPhase = (m.dotPhase + 1) % dotPhaseModulus
-			if !m.dotArmed {
-				m.dotArmed = true
-				cmds = append(cmds, startDotTick())
+			var dotCmd tea.Cmd
+			m, dotCmd = m.startDotTickIfUnarmed()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
 			}
 			// The dot tick fires every 200ms while busy. Server-side state
 			// (context usage, latency, backend) may have changed since the
@@ -105,8 +113,6 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// viewport height stays in sync with the rendered status zone.
 			before := m.effectiveStatusRows()
 			m = m.reflowIfStatusHeightChanged(before)
-		} else {
-			m.dotArmed = false
 		}
 		return m, cmds, true
 	case resizeReflowMsg:
@@ -426,7 +432,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m.followBottom = true
 			m.vp.GotoBottom()
 			var dotCmd tea.Cmd
-			m, dotCmd = m.startDotTickIfUnarmed()
+			m, dotCmd = m.ensureDotTick()
 			if dotCmd != nil {
 				cmds = append(cmds, dotCmd)
 			}
@@ -474,6 +480,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// below the visible area — producing but not showing.
 			m.followBottom = true
 			m.vp.GotoBottom()
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
+			}
 			m.refreshViewport()
 			m = m.reflowIfStatusHeightChanged(before)
 		}
@@ -524,6 +535,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if cmd := m.pacer.arm(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
+		}
 
 	case event.KindReasoningDelta:
 		p := ev.Payload.(event.ReasoningDelta)
@@ -539,6 +555,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		m.reasoning.WriteString(p.Text)
 		if cmd := m.refreshViewportThrottled(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
 		}
 
 	case event.KindTokRate:
@@ -561,6 +582,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		}
 		m.runningTool = tool
 		m.lastTool = tool
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
+		}
 		m = m.reflowIfStatusHeightChanged(before)
 
 	case event.KindToolCallCompleted:
@@ -645,6 +671,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// (same fix as KindTurnResumed).
 			m.followBottom = true
 			m.vp.GotoBottom()
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
+			}
 			m.refreshViewport()
 			m = m.reflowIfStatusHeightChanged(before)
 		}
@@ -930,6 +961,10 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	m.state = stateIdle
 	m.asyncProgress = nil // clear stale progress snapshot from the suspended turn
 	m.dotPhase = 0
+	if !m.rotating && !m.hasActiveJobTab() {
+		m.dotArmed = false
+		m.dotTickGen++
+	}
 	m.hadTurn = true
 	m.cancel = nil
 	m.cancelling = false
