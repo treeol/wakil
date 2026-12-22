@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/treeol/wakil/internal/core/sessionclient"
 	"github.com/treeol/wakil/internal/proxy"
 	"github.com/treeol/wakil/internal/tools"
@@ -45,6 +46,199 @@ func (m tuiModel) infoExtraSegments() []string {
 		return m.infoSubSegments(m.subTabs[m.subCur])
 	}
 	return m.infoMainSegments()
+}
+
+// singleLine collapses embedded line breaks so drawer rows stay strictly 1
+// physical row tall regardless of raw cwd, workflow, or server labels.
+func singleLine(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// infoDrawerLines renders the expanded Ctrl+O / F2 drawer in OutputModeSimple
+// as aligned, warm-styled key-value rows strictly clamped to w columns.
+// Rows: models, runtime, context, tools, and pricing (when present).
+func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []string {
+	const labelW = 9 // fits "runtime  " / "context  " / "pricing  "
+	labelStyle := styleUserText
+	valStyle := lipgloss.NewStyle().Foreground(tokenPaper)
+	sep := styleTextFaint.Render(" · ")
+	row := func(label string, parts []string) string {
+		if len(parts) == 0 {
+			return ""
+		}
+		pad := labelW - len(label)
+		if pad < 1 {
+			pad = 1
+		}
+		line := labelStyle.Render(label) + strings.Repeat(" ", pad) + strings.Join(parts, sep)
+		if w > 0 && lipgloss.Width(line) > w {
+			return ansi.Truncate(line, w, "…")
+		}
+		return line
+	}
+
+	var (
+		costRows       []proxy.CostRow
+		billedTotal    float64
+		estimatedTotal float64
+		anyBilled      bool
+		anyEstimated   bool
+		costDetail     proxy.CategoryTotals
+	)
+	if info.Costs != nil {
+		billedTotal, estimatedTotal, anyBilled, anyEstimated, costRows = info.Costs.SnapshotSplit()
+		costDetail, _ = info.Costs.SnapshotDetail()
+	}
+
+	var rows []string
+
+	// Row 1: models
+	var models []string
+	if info.EffectiveModel != "" {
+		models = append(models, valStyle.Render(singleLine(info.EffectiveModel)))
+	}
+	if info.SubagentModel != "" && info.SubagentModel != info.EffectiveModel {
+		models = append(models, dim2("sub ")+valStyle.Render(singleLine(info.SubagentModel)))
+	}
+	if info.ReaderModel != "" && (info.ReaderModel != info.EffectiveModel || info.ReaderEndpoint != "") {
+		rm := singleLine(info.ReaderModel)
+		if info.ReaderEndpoint != "" {
+			rm = singleLine(info.ReaderEndpoint) + ":" + rm
+		}
+		models = append(models, dim2("reader ")+valStyle.Render(rm))
+	}
+	if info.WriterModel != "" {
+		wm := singleLine(info.WriterModel)
+		if info.WriterEndpoint != "" {
+			wm = singleLine(info.WriterEndpoint) + ":" + wm
+		}
+		models = append(models, dim2("writer ")+valStyle.Render(wm))
+	}
+	if r := row("models", models); r != "" {
+		rows = append(rows, r)
+	}
+
+	// Row 2: runtime
+	var rt []string
+	if h := hostOnly(info.BaseURL); h != "" {
+		rt = append(rt, valStyle.Render(singleLine(h)))
+	}
+	if mode := execModeLabel(info.ExecMode); mode != "" {
+		rt = append(rt, valStyle.Render(mode))
+	}
+	if cwd := shortenHomePath(singleLine(info.Cwd)); cwd != "" {
+		rt = append(rt, dim2(cwd))
+	}
+	if id := formatShortID(info.ChatID); id != "" {
+		rt = append(rt, dim2("chat ")+valStyle.Render(id))
+	}
+	if info.WorkflowLabel != "" {
+		rt = append(rt, dim2("wf ")+styleState.Render(singleLine(info.WorkflowLabel)))
+	}
+	if info.OracleOn && info.OracleLabel != "" {
+		rt = append(rt, dim2("mashūra ")+valStyle.Render(singleLine(info.OracleLabel)))
+	}
+	if r := row("runtime", rt); r != "" {
+		rows = append(rows, r)
+	}
+
+	// Row 3: context
+	lim := info.ContextLimit
+	used, total := info.ContextUsed, lim.NCtx
+	ctxText := fmt.Sprintf("%s / ?", formatCompactTokens(used, info.ContextExact))
+	if total > 0 {
+		pct := used * 100 / total
+		ctxText = fmt.Sprintf("%d%% (%s/%s)", pct, formatCompactTokens(used, info.ContextExact), formatCompactTokens(total, true))
+	}
+	ctxParts := []string{
+		valStyle.Render(ctxText),
+		dim2(fmt.Sprintf("hist %d (%dk)", info.ConvLen, info.TranscriptSize/1000)),
+	}
+	if len(costRows) > 0 {
+		if cacheLine := formatCacheStats(costRows); cacheLine != "" {
+			ctxParts = append(ctxParts, dim2("cache ")+valStyle.Render(cacheLine))
+		}
+	}
+	if r := row("context", ctxParts); r != "" {
+		rows = append(rows, r)
+	}
+
+	// Row 4: tools (MCP and search tools)
+	var tc []string
+	for _, srv := range info.MCPServers {
+		glyph := styleOK("✓")
+		label := sprint("%d", srv.ToolN)
+		if srv.Status == "failed" {
+			glyph, label = styleErr("✗"), "failed"
+		} else if srv.Status == "connecting" {
+			glyph, label = styleState.Render("…"), "…"
+		}
+		tc = append(tc, glyph+" "+valStyle.Render(singleLine(srv.Name))+" "+dim2(label))
+	}
+	if info.SearXngURL != "" {
+		tc = append(tc, styleOK("✓")+" "+valStyle.Render("searxng")+" "+dim2(sprint("%d", len(info.SearxngTools))))
+	}
+	if r := row("tools", tc); r != "" {
+		rows = append(rows, r)
+	}
+
+	// Row 5: pricing (billed, est, unpriced, breakdown per endpoint/source, grounding)
+	var pc []string
+	if anyBilled {
+		cell := dim2("—")
+		if billedTotal > 0 {
+			cell = styleOK(proxy.FmtUSDSplit(billedTotal))
+		}
+		pc = append(pc, dim2("billed ")+cell)
+	}
+	if anyEstimated && estimatedTotal > 0 {
+		pc = append(pc, dim2("est ")+styleState.Render(proxy.FmtUSDCompact(estimatedTotal)))
+	}
+	if costDetail.Unpriced > 0 {
+		pc = append(pc, dim2("unpriced ")+styleState.Render(fmt.Sprintf("%d", costDetail.Unpriced)))
+	}
+	for _, r := range costRows {
+		glyph := dim2("○")
+		if r.Confidence == proxy.ConfExact {
+			glyph = styleOK("●")
+		} else if r.Confidence == proxy.ConfModeled {
+			glyph = styleState.Render("○")
+		}
+		displayName := shortSourceName(singleLine(r.Source))
+		name := valStyle.Render(displayName)
+		costSeg := dim2("—")
+		if r.Priced {
+			costSeg = valStyle.Render(proxy.CostCell(r))
+		}
+		pc = append(pc, glyph+" "+name+" "+costSeg+dim2(fmt.Sprintf("·%d", r.Calls)))
+	}
+	if len(pc) > 0 && len(info.Grounding) > 0 {
+		pc = append(pc, dim2("grounded ")+valStyle.Render(fmt.Sprintf("%d", len(info.Grounding))))
+	}
+	if r := row("pricing", pc); r != "" {
+		rows = append(rows, r)
+	}
+
+	return rows
+}
+
+func formatCompactTokens(n int, exact bool) string {
+	var s string
+	switch {
+	case n >= 1000000:
+		s = fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1000:
+		s = fmt.Sprintf("%dk", n/1000)
+	default:
+		s = fmt.Sprintf("%d", n)
+	}
+	if !exact {
+		s = "~" + s
+	}
+	return s
 }
 
 // kv is one label:value pair; kvg renders it as a dim-key/bright-value segment.

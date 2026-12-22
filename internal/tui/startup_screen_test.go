@@ -117,6 +117,11 @@ func isBraille(c rune) bool { return c >= 0x2800 && c <= 0x28FF }
 func logoBlock(frame string) (rows []string, top int) {
 	top = -1
 	for y, row := range strings.Split(frame, "\n") {
+		// Skip the persistent row-0 header strip (which carries the 2-cell
+		// braille nib fallback ⡠⣴ next to "wakīl").
+		if y == 0 && strings.Contains(row, "wakīl") {
+			continue
+		}
 		if strings.Contains(row, "ctx") {
 			continue
 		}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"github.com/treeol/wakil/internal/timeline"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +79,10 @@ type pendingApprovalState struct {
 	detail        string
 	readAction    bool
 	grantEligible bool // agent-computed; the [g] choice renders from this
+	// itemIndex is a hint into *m.items for the confirm block appended when
+	// ApprovalRequested arrived; always verified against convItem.approvalID.
+	// -1 when unset or not appended.
+	itemIndex int
 }
 
 // sideQuestionState tracks a running side-question stream for the TUI.
@@ -192,6 +198,20 @@ const (
 type convItem struct {
 	kind itemKind
 	text string
+
+	// routineStartup marks a startup notice whose key pills are surfaced in the
+	// row-0 header bar; hidden in OutputModeSimple at render time so Alt+V
+	// toggles preserve the original transcript line verbatim.
+	routineStartup bool
+
+	// Approval collapse identity and structured receipt (untruncated).
+	// approvalID tags the confirm item appended by KindApprovalRequested.
+	// When resolved, approvalReceipt/approvalStatus are populated in place so
+	// OutputModeSimple renders a 1-line tree-connected receipt while
+	// OutputModeDebug can keep the original text or render the receipt.
+	approvalID      string
+	approvalReceipt string
+	approvalStatus  string
 
 	// Render cache: committed items are immutable, so the (formatted, wrapped)
 	// output is reused across refreshViewport calls and recomputed only when the
@@ -347,6 +367,14 @@ type tuiModel struct {
 	ta    textarea.Model
 	state agentState
 
+	// emojiFeather caches terminal capability for the U+1FAB6 brand glyph (🪶).
+	// Initialized once in NewTUIModelWithFacade; tests may override directly.
+	emojiFeather bool
+
+	// startupPills stores structured startup-note facts surfaced as quiet pills
+	// in the persistent row-0 header bar.
+	startupPills startupHeaderPills
+
 	// pendApproval is the confirm gate (m4b): the pending ApprovalRequested
 	// event, answered through facade.RespondToApproval. Non-nil while
 	// state == stateConfirm.
@@ -379,6 +407,9 @@ type tuiModel struct {
 
 	// In-flight SSE content; committed to items on turn end or confirm gate.
 	streaming *strings.Builder
+	// pacer smoothly drains incoming assistant deltas into streaming on a
+	// steady Bubble Tea tick cadence; zero delay on flushStreaming boundaries.
+	pacer streamPacer
 
 	// reasoning accumulation state (reasoning, reasoningDone, reasoningExpanded).
 	// Extracted to reasoning_model.go (WP-6.6); embedded so selector access is
@@ -540,11 +571,15 @@ type tuiModel struct {
 	// Reset to 0 when idle; the tick self-terminates (no re-arm when idle).
 	dotPhase int
 	// dotArmed guards the activity-dot tick against duplicate chains. Set true
-	// whenever a tick is armed (AgentDone/turn start or a detached async-job
-	// tab), cleared when a dotTickMsg does NOT re-arm. Prevents N concurrent
-	// AsyncJobStartMsg handlers or a startTurn overlapping a live tick from
-	// launching N recurring tick loops (review finding).
+	// whenever a tick is armed, cleared at the start of dotTickMsg handling
+	// before deciding whether to re-arm, and cleared on turn end / rotation
+	// when no rotation or active job tab remains. Prevents N concurrent tick
+	// loops from overlapping turn/job starts.
 	dotArmed bool
+	// dotTickGen is a monotonic generation counter paired with dotTickMsg.gen
+	// so stale in-flight ticks from a prior turn cannot clear dotArmed or
+	// advance a newly armed turn's chain.
+	dotTickGen uint64
 	// hadTurn is set after the first agent.AgentDoneMsg so the status line can show
 	// "awaiting input" instead of silent idle.
 	hadTurn bool
@@ -759,11 +794,13 @@ func newBaseModel() tuiModel {
 	ta.CharLimit = 0
 	ta.SetWidth(80)
 	ta.SetHeight(inputRowsNormal)
-	// Color the input text and placeholder in the wakīl logo blue.
-	ta.FocusedStyle.Placeholder = ta.FocusedStyle.Placeholder.Foreground(lipgloss.Color("39"))
-	ta.BlurredStyle.Placeholder = ta.BlurredStyle.Placeholder.Foreground(lipgloss.Color("39"))
-	ta.FocusedStyle.Text = ta.FocusedStyle.Text.Foreground(lipgloss.Color("39"))
-	ta.BlurredStyle.Text = ta.BlurredStyle.Text.Foreground(lipgloss.Color("39"))
+	// Color the input text and placeholder in Concept C warm tokens.
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(tokenTextDim)
+	ta.BlurredStyle.Placeholder = lipgloss.NewStyle().Foreground(tokenTextDim)
+	ta.FocusedStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.BlurredStyle.Text = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
+	ta.BlurredStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
 	ta.Focus()
 
 	vp := viewport.New(80, 20)
@@ -809,6 +846,7 @@ func NewTUIModelWithFacade(f sessionclient.Facade, mgr sessionclient.Conversatio
 	m.facade = f
 	m.manager = mgr
 	m.principal = principal
+	m.emojiFeather = supportsEmojiFeather(os.Getenv)
 
 	snap := f.Snapshot()
 	m.sessionID = snap.SessionID
@@ -1282,6 +1320,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 	if m.state == stateConfirm && m.pendApproval != nil {
 		pa := m.pendApproval
 		readAction := pa.readAction
+		var gateCmds []tea.Cmd
 		answer := func(choice sessionclient.ApprovalChoice, note string) {
 			outcome := core.ApprovalDeny
 			switch choice {
@@ -1295,7 +1334,29 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			before := m.effectiveStatusRows()
 			m.pendApproval = nil
 			m.state = stateStreaming
-			m.addItem(iSys, note)
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				gateCmds = append(gateCmds, dotCmd)
+			}
+			summary := approvalReceiptSummary(pa.toolName, pa.headline)
+			status := "declined"
+			switch choice {
+			case sessionclient.ChoiceApprove:
+				status = "approved"
+			case sessionclient.ChoiceAllowReads:
+				status = "reads allowed"
+			case sessionclient.ChoiceGrantTool:
+				status = "granted"
+			default:
+				if strings.Contains(note, "cancelled") {
+					status = "declined + cancelled"
+				}
+			}
+			collapsed := m.collapseApprovalItem(pa.approvalID, pa.itemIndex, summary, status)
+			if !collapsed {
+				m.addItem(iSys, note)
+			}
 			// RespondToApproval is non-blocking; an already-resolved approval
 			// (ctx-cancel race — cancellation forced a decline first) is
 			// tolerated silently: the turn is already unwinding.
@@ -1335,7 +1396,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 			m.cancelTurn()
 		}
 		// Every key is consumed by the confirm gate.
-		return m, nil, true
+		return m, gateCmds, true
 	}
 
 	// While reverse-search is active, intercept abort keys before the main
@@ -2234,7 +2295,108 @@ func (m *tuiModel) addItemWithLedger(k itemKind, text string, ledger *turnLedger
 	m.refreshViewport()
 }
 
+func (m *tuiModel) addApprovalItem(approvalID, text string) int {
+	*m.items = append(*m.items, convItem{kind: iSys, text: text, approvalID: approvalID})
+	idx := len(*m.items) - 1
+	m.prefixDirty = true
+	m.refreshViewport()
+	return idx
+}
+
+// collapseApprovalItem replaces a pending confirm block in place with a
+// structured 1-line receipt. It verifies convItem.approvalID (using hintIdx
+// as a fast path, falling back to a reverse scan) so stale indices after
+// /clear or session switch never mutate unrelated items. Idempotent: once
+// approvalReceipt is set it is not overwritten.
+func (m *tuiModel) collapseApprovalItem(approvalID string, hintIdx int, summary, status string) bool {
+	if m.items == nil || approvalID == "" {
+		return false
+	}
+	idx := -1
+	if hintIdx >= 0 && hintIdx < len(*m.items) && (*m.items)[hintIdx].approvalID == approvalID {
+		idx = hintIdx
+	} else {
+		for i := len(*m.items) - 1; i >= 0; i-- {
+			if (*m.items)[i].approvalID == approvalID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	it := &(*m.items)[idx]
+	if it.approvalReceipt != "" {
+		return true
+	}
+	it.approvalReceipt = summary
+	it.approvalStatus = status
+	it.cache = ""
+	m.prefixDirty = true
+	m.refreshViewport()
+	return true
+}
+
+// stripLeadingApprovalGlyph removes leading whitespace and repeated ⚡/⟂
+// markers so receipts and confirm blocks never render double glyphs like "⚡ ⚡".
+func stripLeadingApprovalGlyph(s string) string {
+	t := strings.TrimSpace(s)
+	for {
+		switch {
+		case strings.HasPrefix(t, "⚡"):
+			t = strings.TrimSpace(strings.TrimPrefix(t, "⚡"))
+		case strings.HasPrefix(t, "⟂"):
+			t = strings.TrimSpace(strings.TrimPrefix(t, "⟂"))
+		default:
+			return t
+		}
+	}
+}
+
+// egressHeadlineRe condenses the verbose privacy-gate approval prompt into a
+// crisp 1-line receipt: "egress (<role>) → <ep> (<host>)".
+var egressHeadlineRe = regexp.MustCompile(`(?i)auto suspended:\s*external backend egress\s*\([^)]*\)\s*[—–-]+\s*send\s+(\S+)\s+context\s+to\s+endpoint\s+(\S+)\s*\(([^)]+)\)\??`)
+
+func approvalReceiptSummary(toolName, headline string) string {
+	h := stripLeadingApprovalGlyph(headline)
+	if m := egressHeadlineRe.FindStringSubmatch(h); m != nil {
+		role, ep, rawURL := m[1], m[2], strings.TrimSpace(m[3])
+		host := hostOnly(rawURL)
+		if i := strings.IndexByte(host, '/'); i >= 0 {
+			host = host[:i]
+		}
+		return fmt.Sprintf("egress (%s) → %s (%s)", role, ep, host)
+	}
+	if h != "" {
+		return h
+	}
+	if toolName != "" {
+		return toolName
+	}
+	return "action"
+}
+
+func (m *tuiModel) addStartupItem(text string, routine bool) {
+	*m.items = append(*m.items, convItem{kind: iSys, text: text, routineStartup: routine})
+	m.prefixDirty = true
+	m.refreshViewport()
+}
+
+// drainPacer moves all pending pacer bytes into m.streaming synchronously
+// without committing m.streaming to *m.items.
+func (m *tuiModel) drainPacer() {
+	if rem := m.pacer.drainAll(); rem != "" && m.streaming != nil {
+		m.streaming.WriteString(rem)
+	}
+}
+
+func (m tuiModel) hasStreaming() bool {
+	return (m.streaming != nil && m.streaming.Len() > 0) || m.pacer.pendingLen() > 0
+}
+
 func (m *tuiModel) flushStreaming() {
+	m.drainPacer()
 	if m.streaming.Len() == 0 {
 		return
 	}
@@ -2390,7 +2552,10 @@ func (m *tuiModel) refreshViewport() {
 		groupStart := -1
 		for i := range *m.items {
 			item := &(*m.items)[i]
-			if hideDiag && item.kind == iDiag && item.ledger == nil {
+			if item.kind == iDiag && item.ledger == nil && hideDiag {
+				continue
+			}
+			if item.routineStartup && hideDiag {
 				continue
 			}
 			if item.kind == iUser && groupStart >= 0 {
@@ -2404,14 +2569,127 @@ func (m *tuiModel) refreshViewport() {
 			groups = append(groups, itemRange{groupStart, len(*m.items)})
 		}
 
-		var sb strings.Builder      // styled output (with boxes)
+		var sb strings.Builder      // styled output (with boxes in debug, borderless in simple)
 		var plainSB strings.Builder // plain mirror (no boxes, for copy)
+		simpleNotebook := m.outputMode == config.OutputModeSimple
 		for gi, gr := range groups {
 			var content strings.Builder
+			if simpleNotebook {
+				// Concept C borderless notebook framing: ▍ user prompt,
+				// dynamic 5-col ├─/└─ tree-connected activity lines
+				// (collapsed approval receipts + ledger), blank line, then
+				// assistant Markdown prose.
+				var activityLines []string
+				var afterActivity []int
+				var hasUser bool
+				var userBlock string
+				var preItems []int
+
+				for i := gr.start; i < gr.end; i++ {
+					item := &(*m.items)[i]
+					if hideDiag && item.kind == iDiag && item.ledger == nil {
+						continue
+					}
+					if hideDiag && item.routineStartup {
+						continue
+					}
+					switch {
+					case item.kind == iUser && !hasUser:
+						hasUser = true
+						if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
+							item.cache = renderSimpleUserPrompt(item.text, w)
+							item.cacheW = w
+							item.cacheMode = m.outputMode
+						}
+						userBlock = item.cache
+					case item.approvalReceipt != "":
+						actW := w - treeGutterW
+						if w <= 8 {
+							actW = w
+						}
+						if actW < 1 {
+							actW = 1
+						}
+						activityLines = append(activityLines, renderApprovalReceiptText(item.approvalReceipt, item.approvalStatus, actW))
+					case item.kind == iDiag && item.ledger != nil:
+						actW := w - treeGutterW
+						if actW < 1 {
+							actW = 1
+						}
+						if item.cache == "" || item.cacheW != actW || item.cacheMode != m.outputMode {
+							item.cache = renderLedger(item.ledger, actW)
+							item.cacheW = actW
+							item.cacheMode = m.outputMode
+						}
+						for _, ln := range strings.Split(item.cache, "\n") {
+							if strings.TrimSpace(ansi.Strip(ln)) != "" {
+								activityLines = append(activityLines, ln)
+							}
+						}
+					case !hasUser:
+						preItems = append(preItems, i)
+					default:
+						afterActivity = append(afterActivity, i)
+					}
+				}
+
+				first := true
+				appendBlock := func(block string) {
+					if block == "" {
+						return
+					}
+					if !first {
+						content.WriteString("\n\n")
+					}
+					first = false
+					content.WriteString(block)
+				}
+				for _, i := range preItems {
+					item := &(*m.items)[i]
+					if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
+						item.cache = renderItem(*item, w, m.outputMode)
+						item.cacheW = w
+						item.cacheMode = m.outputMode
+					}
+					appendBlock(item.cache)
+				}
+				if hasUser {
+					appendBlock(userBlock)
+				}
+				if len(activityLines) > 0 {
+					treeBlock := renderTreeLines(activityLines, w)
+					if !first {
+						content.WriteByte('\n')
+					}
+					first = false
+					content.WriteString(treeBlock)
+				}
+				for _, i := range afterActivity {
+					item := &(*m.items)[i]
+					if item.cache == "" || item.cacheW != w || item.cacheMode != m.outputMode {
+						item.cache = renderItem(*item, w, m.outputMode)
+						item.cacheW = w
+						item.cacheMode = m.outputMode
+					}
+					appendBlock(item.cache)
+				}
+				if gi > 0 {
+					sb.WriteString("\n\n")
+					plainSB.WriteString("\n\n")
+				}
+				rendered := content.String()
+				sb.WriteString(rendered)
+				plainSB.WriteString(ansi.Strip(rendered))
+				continue
+			}
+
 			first := true
 			for i := gr.start; i < gr.end; i++ {
 				item := &(*m.items)[i]
 				if hideDiag && item.kind == iDiag && item.ledger == nil {
+					continue
+				}
+				if hideDiag && item.routineStartup {
 					continue
 				}
 				if !first {
@@ -2422,7 +2700,7 @@ func (m *tuiModel) refreshViewport() {
 						if sepW > 40 {
 							sepW = 40
 						}
-						sep := lipgloss.NewStyle().Foreground(lipgloss.Color("237")).Render(strings.Repeat("─", sepW))
+						sep := styleHairline.Render(strings.Repeat("─", sepW))
 						content.WriteByte('\n')
 						content.WriteString(sep)
 					}
@@ -2496,26 +2774,42 @@ func (m *tuiModel) refreshViewport() {
 	}
 
 	if showLiveReasoning || m.streaming.Len() > 0 || toolTailLine != "" {
-		innerW := w - turnBoxBorderW
-		if innerW < 1 {
-			innerW = 1
+		if m.outputMode == config.OutputModeSimple {
+			var sb strings.Builder
+			if toolTailLine != "" {
+				sb.WriteString(renderTreeLines([]string{toolTailLine}, w))
+				if m.streaming.Len() > 0 {
+					sb.WriteString("\n\n")
+				}
+			}
+			if m.streaming.Len() > 0 {
+				sb.WriteString(renderStreaming(m.streaming.String(), w))
+			}
+			tailStyled = sb.String()
+			tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
+			tailPlainNoBox = tailPlain
+		} else {
+			innerW := w - turnBoxBorderW
+			if innerW < 1 {
+				innerW = 1
+			}
+			var sb strings.Builder
+			if toolTailLine != "" {
+				sb.WriteString(toolTailLine + "\n")
+			}
+			if showLiveReasoning {
+				sb.WriteString(renderReasoning(m.reasoning.String(), innerW, m.reasoningExpanded))
+			}
+			if m.streaming.Len() > 0 {
+				sb.WriteString(renderStreaming(m.streaming.String(), innerW))
+			}
+			rawPlain := ansi.Strip(sb.String())
+			// Wrap the streaming tail in a turn box so live content is visually
+			// grouped with the same border as committed turns.
+			tailStyled = styleTurnBox.Width(w - turnBoxBorderW).Render(sb.String())
+			tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
+			tailPlainNoBox = strings.Split(rawPlain, "\n")
 		}
-		var sb strings.Builder
-		if toolTailLine != "" {
-			sb.WriteString(toolTailLine + "\n")
-		}
-		if showLiveReasoning {
-			sb.WriteString(renderReasoning(m.reasoning.String(), innerW, m.reasoningExpanded))
-		}
-		if m.streaming.Len() > 0 {
-			sb.WriteString(renderStreaming(m.streaming.String(), innerW))
-		}
-		rawPlain := ansi.Strip(sb.String())
-		// Wrap the streaming tail in a turn box so live content is visually
-		// grouped with the same border as committed turns.
-		tailStyled = styleTurnBox.Width(w - turnBoxBorderW).Render(sb.String())
-		tailPlain = strings.Split(ansi.Strip(tailStyled), "\n")
-		tailPlainNoBox = strings.Split(rawPlain, "\n")
 	}
 
 	// Merge plain lines for selection hit-testing. Avoid a trailing empty line
@@ -2693,6 +2987,114 @@ func (m *tuiModel) refreshViewport() {
 	}
 }
 
+const (
+	// treeGutterW is the uniform display-column width of simple-mode tree
+	// connectors ("  ├─ ", "  └─ ") and continuation prefixes ("  │  ", "     ").
+	treeGutterW = 5
+	// userBarW is the display-column width of the simple-mode user bar ("▍ ").
+	userBarW = 2
+)
+
+// formatApprovalResolvedStatus maps an event.ApprovalResolved payload to a
+// concise, auditable receipt status preserving decline reasons when present.
+func formatApprovalResolvedStatus(outcome, reason string) string {
+	switch outcome {
+	case "approved":
+		return "approved"
+	case "allowed_reads":
+		return "reads allowed"
+	case "granted":
+		return "granted"
+	case "declined":
+		if r := strings.TrimSpace(reason); r != "" {
+			return "declined: " + r
+		}
+		return "declined"
+	default:
+		return "resolved"
+	}
+}
+
+// renderSimpleUserPrompt renders a borderless user prompt with a warm left bar.
+// Omits the 2-column bar on degenerate widths <= 2 so content still fits.
+func renderSimpleUserPrompt(text string, w int) string {
+	if w <= userBarW {
+		if w < 1 {
+			w = 1
+		}
+		return styleUserText.Render(wrapAnsi(text, w))
+	}
+	bar := styleState.Render("▍ ")
+	contentW := w - userBarW
+	wrapped := wrapAnsi(text, contentW)
+	lines := strings.Split(wrapped, "\n")
+	for i, ln := range lines {
+		lines[i] = bar + styleUserText.Render(ln)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderApprovalReceiptText formats a collapsed 1-line approval receipt,
+// normalizing embedded newlines and truncating only the summary so the
+// decision badge always stays visible on the same line.
+func renderApprovalReceiptText(summary, status string, w int) string {
+	badge := dim2("[" + status + "]")
+	if strings.Contains(status, "approved") || strings.Contains(status, "allowed") || strings.Contains(status, "granted") {
+		badge = styleOK("[" + status + "]")
+	}
+	norm := stripLeadingApprovalGlyph(strings.Join(strings.Fields(summary), " "))
+	prefix := styleState.Render("⚡") + " "
+	full := prefix + norm + " " + badge
+	if w <= 0 || lipgloss.Width(full) <= w {
+		return full
+	}
+	budget := w - lipgloss.Width(prefix) - 1 - lipgloss.Width(badge)
+	if budget < 1 {
+		return ansi.Truncate(full, w, "")
+	}
+	return prefix + truncateForDisplay(norm, budget) + " " + badge
+}
+
+// renderTreeLines joins logical activity lines with uniform 5-column
+// tree connectors ("  ├─ " / "  └─ " and continuations "  │  " / "     ").
+// Degrades without connectors when width <= 8 while still wrapping to w.
+func renderTreeLines(lines []string, w int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	if w <= 8 {
+		if w < 1 {
+			w = 1
+		}
+		out := make([]string, 0, len(lines))
+		for _, ln := range lines {
+			out = append(out, wrapAnsi(ln, w))
+		}
+		return strings.Join(out, "\n")
+	}
+	contentW := w - treeGutterW
+	var out []string
+	for i, ln := range lines {
+		isLast := i == len(lines)-1
+		firstPrefix := styleTextFaint.Render("  ├─ ")
+		contPrefix := styleTextFaint.Render("  │  ")
+		if isLast {
+			firstPrefix = styleTextFaint.Render("  └─ ")
+			contPrefix = "     "
+		}
+		wrapped := wrapAnsi(ln, contentW)
+		parts := strings.Split(wrapped, "\n")
+		for j, p := range parts {
+			if j == 0 {
+				out = append(out, firstPrefix+p)
+			} else {
+				out = append(out, contPrefix+p)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // renderItem renders one committed item, word-wrapped to width.
 func renderItem(item convItem, w int, mode config.OutputMode) string {
 	switch item.kind {
@@ -2715,7 +3117,17 @@ func renderItem(item convItem, w int, mode config.OutputMode) string {
 		return wrapAnsi(item.text, w)
 
 	default: // iSys (actionable notes) and iDiag (diagnostic notes, pre-styled)
-		return wrapAnsi(item.text, w)
+		base := wrapAnsi(item.text, w)
+		if item.approvalReceipt != "" && mode != config.OutputModeSimple {
+			badge := dim2("  [" + item.approvalStatus + "]")
+			if strings.Contains(item.approvalStatus, "approved") ||
+				strings.Contains(item.approvalStatus, "allowed") ||
+				strings.Contains(item.approvalStatus, "granted") {
+				badge = styleOK("  [" + item.approvalStatus + "]")
+			}
+			return base + "\n" + badge
+		}
+		return base
 	}
 }
 
@@ -2918,8 +3330,27 @@ func (m tuiModel) reflowIfStatusHeightChanged(before int) tuiModel {
 
 // startDotTick arms a single 200 ms tick for the pulsing activity dot.
 // The tick self-terminates: the dotTickMsg handler only re-arms when busy.
-func startDotTick() tea.Cmd {
-	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return dotTickMsg{} })
+func startDotTick(gen uint64) tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return dotTickMsg{gen: gen} })
+}
+
+// shouldAnimateNib reports whether the activity dot / writing-nib tick loop
+// should run. Returns false when idle (or waiting at a confirm gate without a
+// rotation or active job tab) so background ticks stop and idle CPU is zero.
+func (m tuiModel) shouldAnimateNib() bool {
+	if m.state == stateConfirm {
+		return m.rotating || m.hasActiveJobTab()
+	}
+	return m.state != stateIdle || m.rotating || m.hasActiveJobTab() || m.runningTool != nil || m.pacer.pendingLen() > 0
+}
+
+// ensureDotTick idempotently arms the activity-dot / writing-nib tick when
+// animation is needed and no chain is currently armed.
+func (m tuiModel) ensureDotTick() (tuiModel, tea.Cmd) {
+	if !m.shouldAnimateNib() {
+		return m, nil
+	}
+	return m.startDotTickIfUnarmed()
 }
 
 // beginRotate starts a rotation display window: sets the rotating flag plus
@@ -2950,8 +3381,9 @@ func (m tuiModel) startDotTickIfUnarmed() (tuiModel, tea.Cmd) {
 	if m.dotArmed {
 		return m, nil
 	}
+	m.dotTickGen++
 	m.dotArmed = true
-	return m, startDotTick()
+	return m, startDotTick(m.dotTickGen)
 }
 
 // wrapAnsi word-wraps s to at most width visible columns per line,

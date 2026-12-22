@@ -95,13 +95,18 @@ func newRawHarness(t *testing.T, nLines int) *rawHarness {
 	h.settle()
 	p.Send(evt(event.KindMessageDelta, event.MessageDelta{Text: sb.String()}, m.sessionID))
 	h.settle()
+	p.Send(evt(event.KindTurnCompleted, event.TurnCompleted{Outcome: "complete"}, m.sessionID))
+	h.settle()
 	// settle only sees that the output went quiet; while the program is
 	// still computing a large transcript's frame (about 1.7 s for 2000
 	// lines under -race) the output is quiet too. Wait for the content
 	// itself, so a test never starts timing against the setup's backlog.
 	h.waitFor("transcript content on screen", func() bool {
-		return firstContentLine(h.screenGridNow().gridLines()) >= 0
+		grid := h.screenGridNow().gridLines()
+		return firstContentLine(grid) >= 0 &&
+			screenContainsLine(grid, fmt.Sprintf("line %04d", nLines-1))
 	})
+	h.settle()
 	t.Cleanup(func() {
 		p.Quit()
 		<-done
@@ -125,8 +130,9 @@ func TestSelectionRawBottom(t *testing.T) {
 	h.settle()
 	h.in.WriteString(sgrLeftRelease(20, 5))
 	h.settle()
-	// The view must NOT have jumped to the first lines.
-	if screenContainsLine(h.screenLines(), "content line 0000") {
+	// The view must NOT have jumped to the first lines. Inspect the actual
+	// settled terminal grid (not cumulative earlier pacer frames).
+	if screenContainsLine(h.screenGridNow().gridLines(), "content line 0000") {
 		t.Fatal("FACT 1: after the drag the view shows the first lines (view jumped to the top)")
 	}
 	// FACT 2: the wheel scrolls now (the view is free again).

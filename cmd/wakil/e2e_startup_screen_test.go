@@ -14,7 +14,12 @@ import (
 
 func e2eLogoRows(frame string) int {
 	n := 0
-	for _, row := range strings.Split(frame, "\n") {
+	for y, row := range strings.Split(frame, "\n") {
+		// Skip the persistent row-0 header strip (which carries the 2-cell
+		// braille nib fallback next to "wakīl").
+		if y == 0 && strings.Contains(row, "wakīl") {
+			continue
+		}
 		if strings.Contains(row, "ctx") {
 			continue
 		}

@@ -56,12 +56,16 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		// behind it until the user's first keystroke.
 		m.deferredPending = false
 		if lm.note != "" {
-			m.addItem(iSys, dim2(lm.note))
+			pills, allRoutine := parseStartupNote(lm.note)
+			m.startupPills.merge(pills)
+			m.addStartupItem(dim2(lm.note), allRoutine)
 		}
 		m = m.reflow()
 		return m, cmds, true
 
 	case startupNoteMsg:
+		pills, allRoutine := parseStartupNote(lm.text)
+		m.startupPills.merge(pills)
 		// While the splash is showing (no conversation yet), suppress
 		// the startup note item — the info is already available in the
 		// status line / info panel. This keeps the splash visible until
@@ -69,20 +73,38 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if m.items != nil && len(*m.items) == 0 && !m.hadTurn {
 			return m, cmds, true
 		}
-		m.addItem(iSys, dim2(lm.text))
+		m.addStartupItem(dim2(lm.text), allRoutine)
 		return m, cmds, true
 	case teaErrorMsg:
 		m.addItem(iSys, styleErr("subscription error: "+lm.err.Error()))
 		return m, cmds, true
+	case streamPaceTickMsg:
+		chunk, next := m.pacer.acceptTick(lm.seq)
+		if chunk != "" {
+			m.streaming.WriteString(chunk)
+			m.refreshViewport()
+		}
+		if next != nil {
+			cmds = append(cmds, next)
+		}
+		return m, cmds, true
 	case dotTickMsg:
-		// Re-arm only while busy, a rotation is in flight, OR an async-job tab
-		// is still running. The dotArmed flag keeps exactly one recurring tick
-		// chain alive.
-		if m.state != stateIdle || m.rotating || m.hasActiveJobTab() {
-			m.dotPhase = (m.dotPhase + 1) % len(dotPulseShades)
-			if !m.dotArmed {
-				m.dotArmed = true
-				cmds = append(cmds, startDotTick())
+		// Discard stale ticks from a prior turn/generation so they cannot
+		// clear dotArmed for a newly armed chain. Zero gen is accepted so
+		// direct unit tests sending dotTickMsg{} continue to drive the loop.
+		if lm.gen != 0 && lm.gen != m.dotTickGen {
+			return m, cmds, true
+		}
+		// Clear dotArmed BEFORE deciding whether to re-arm. Previously
+		// dotArmed stayed true across busy ticks, so the first tick after turn
+		// start killed the chain permanently.
+		m.dotArmed = false
+		if m.shouldAnimateNib() {
+			m.dotPhase = (m.dotPhase + 1) % dotPhaseModulus
+			var dotCmd tea.Cmd
+			m, dotCmd = m.startDotTickIfUnarmed()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
 			}
 			// The dot tick fires every 200ms while busy. Server-side state
 			// (context usage, latency, backend) may have changed since the
@@ -91,8 +113,6 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// viewport height stays in sync with the rendered status zone.
 			before := m.effectiveStatusRows()
 			m = m.reflowIfStatusHeightChanged(before)
-		} else {
-			m.dotArmed = false
 		}
 		return m, cmds, true
 	case resizeReflowMsg:
@@ -412,7 +432,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m.followBottom = true
 			m.vp.GotoBottom()
 			var dotCmd tea.Cmd
-			m, dotCmd = m.startDotTickIfUnarmed()
+			m, dotCmd = m.ensureDotTick()
 			if dotCmd != nil {
 				cmds = append(cmds, dotCmd)
 			}
@@ -460,6 +480,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// below the visible area — producing but not showing.
 			m.followBottom = true
 			m.vp.GotoBottom()
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
+			}
 			m.refreshViewport()
 			m = m.reflowIfStatusHeightChanged(before)
 		}
@@ -495,9 +520,25 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if strings.ContainsRune(p.Text, '\x1b') {
 			p.Text = ansi.Strip(p.Text)
 		}
-		m.streaming.WriteString(p.Text)
-		if cmd := m.refreshViewportThrottled(); cmd != nil {
+		// Intercept "· AGENTS.md loaded into the system prompt: ..." lines
+		// written directly to a.Out during prompt assembly so they populate
+		// the AGENTS.md header pill instead of gluing inline onto the first
+		// assistant message.
+		if !m.hasStreaming() && strings.HasPrefix(strings.TrimLeft(p.Text, " \t"), "· AGENTS.md loaded into the system prompt:") {
+			kept := m.interceptAgentsMDNotice(p.Text)
+			if kept == "" {
+				break
+			}
+			p.Text = kept
+		}
+		m.pacer.enqueue(p.Text)
+		if cmd := m.pacer.arm(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
 		}
 
 	case event.KindReasoningDelta:
@@ -514,6 +555,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		m.reasoning.WriteString(p.Text)
 		if cmd := m.refreshViewportThrottled(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
 		}
 
 	case event.KindTokRate:
@@ -536,6 +582,11 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		}
 		m.runningTool = tool
 		m.lastTool = tool
+		var dotCmd tea.Cmd
+		m, dotCmd = m.ensureDotTick()
+		if dotCmd != nil {
+			cmds = append(cmds, dotCmd)
+		}
 		m = m.reflowIfStatusHeightChanged(before)
 
 	case event.KindToolCallCompleted:
@@ -591,6 +642,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m.searchExit(false)
 		}
 		m.state = stateConfirm
+		m.flushStreaming()
+		appIdx := m.addApprovalItem(string(p.ApprovalID), fmtConfirmBlock(p.Headline, p.Detail, p.ReadAction, p.GrantEligible))
 		m.pendApproval = &pendingApprovalState{
 			approvalID:    string(p.ApprovalID),
 			toolName:      p.ToolName,
@@ -598,9 +651,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			detail:        p.Detail,
 			readAction:    p.ReadAction,
 			grantEligible: p.GrantEligible,
+			itemIndex:     appIdx,
 		}
-		m.flushStreaming()
-		m.addItem(iSys, fmtConfirmBlock(p.Headline, p.Detail, p.ReadAction, p.GrantEligible))
 		m = m.reflowIfStatusHeightChanged(before)
 
 	case event.KindApprovalResolved:
@@ -610,12 +662,20 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		p := ev.Payload.(event.ApprovalResolved)
 		before := m.effectiveStatusRows()
 		if m.pendApproval != nil && m.pendApproval.approvalID == string(p.ApprovalID) {
+			pa := m.pendApproval
 			m.pendApproval = nil
 			m.state = stateStreaming
+			status := formatApprovalResolvedStatus(p.Outcome, p.Reason)
+			m.collapseApprovalItem(pa.approvalID, pa.itemIndex, approvalReceiptSummary(pa.toolName, pa.headline), status)
 			// Re-engage follow so post-approval content scrolls into view
 			// (same fix as KindTurnResumed).
 			m.followBottom = true
 			m.vp.GotoBottom()
+			var dotCmd tea.Cmd
+			m, dotCmd = m.ensureDotTick()
+			if dotCmd != nil {
+				cmds = append(cmds, dotCmd)
+			}
 			m.refreshViewport()
 			m = m.reflowIfStatusHeightChanged(before)
 		}
@@ -901,6 +961,10 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	m.state = stateIdle
 	m.asyncProgress = nil // clear stale progress snapshot from the suspended turn
 	m.dotPhase = 0
+	if !m.rotating && !m.hasActiveJobTab() {
+		m.dotArmed = false
+		m.dotTickGen++
+	}
 	m.hadTurn = true
 	m.cancel = nil
 	m.cancelling = false
@@ -914,6 +978,7 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	m.refreshArmed = false
 	m.refreshDirty = false
 	m.refreshSeq++
+	m.pacer.reset()
 	// Cancel any running side question at turn end (same policy as the old
 	// path); its Done event renders the output and cleans up.
 	if m.sideQuestionCancel != nil {
@@ -921,4 +986,32 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 		m.sideQuestionCancel = nil
 	}
 	return m
+}
+
+// interceptAgentsMDNotice splits out a leading routine "· AGENTS.md loaded
+// into the system prompt: ..." line emitted to a.Out at turn start so it sets
+// the AGENTS.md header pill and lands as a standalone routineStartup item
+// (hidden in simple mode, visible on its own line in debug mode) instead of
+// gluing onto the assistant's first message. Legitimate mid-reply mentions
+// and non-routine lines (warnings/truncated) are preserved verbatim.
+func (m *tuiModel) interceptAgentsMDNotice(text string) string {
+	lines := strings.Split(text, "\n")
+	consumed := 0
+	for i, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if !strings.HasPrefix(trimmed, "· AGENTS.md loaded into the system prompt:") {
+			break
+		}
+		pills, allRoutine := parseStartupNote(trimmed)
+		if !allRoutine {
+			break
+		}
+		m.startupPills.merge(pills)
+		m.addStartupItem(dim2(trimmed), true)
+		consumed = i + 1
+	}
+	if consumed == 0 {
+		return text
+	}
+	return strings.Join(lines[consumed:], "\n")
 }

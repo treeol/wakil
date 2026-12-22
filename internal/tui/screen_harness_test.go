@@ -400,6 +400,8 @@ func TestScreenFinishedAnswerRenderedWhileBusy(t *testing.T) {
 	// literal bold markers must not re-appear as raw text.
 	m = step(m, evt(event.KindTurnStarted, event.TurnStarted{TurnID: "trn3"}, h.m.sessionID))
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "next chunk"}, h.m.sessionID))
+	m.drainPacer()
+	m.refreshViewport()
 	h.waitFor("finished answer rendered while streaming new message", func() bool {
 		raw := plain(m.View())
 		return strings.Contains(raw, "Test Header") && strings.Contains(raw, "bold text") && strings.Contains(raw, "item one") && m.streaming.String() == "next chunk"

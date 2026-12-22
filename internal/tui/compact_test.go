@@ -96,7 +96,7 @@ func TestPromptBarRedWhenAuto(t *testing.T) {
 	m := newWiringModel(f)
 	m = step(m, tea.WindowSizeMsg{Width: 120, Height: 40})
 
-	const red, bar = "\x1b[38;5;196m", "┃"
+	const red, bar = "\x1b[38;5;167m", "❯"
 	off := m.renderInputRows()
 	if strings.Contains(off, red) {
 		t.Error("prompt bar is red with AUTO off")
@@ -108,8 +108,15 @@ func TestPromptBarRedWhenAuto(t *testing.T) {
 		t.Fatalf("rows = %d, want %d", len(rows), inputRowsNormal)
 	}
 	for i, r := range rows {
-		if !strings.Contains(r, red) || !strings.HasPrefix(ansi.Strip(r), bar) {
-			t.Errorf("row %d: want a red %q bar, got %q", i, bar, r)
+		plainRow := ansi.Strip(r)
+		if i == 0 {
+			if !strings.Contains(r, red) || !strings.HasPrefix(plainRow, bar) {
+				t.Errorf("row %d: want a red %q bar, got %q", i, bar, r)
+			}
+		} else {
+			if strings.Contains(plainRow, bar) || !strings.HasPrefix(plainRow, "  ") {
+				t.Errorf("row %d: want blank 2-space continuation without %q, got %q", i, bar, r)
+			}
 		}
 	}
 	// Also in compact mode.
@@ -170,7 +177,7 @@ func TestInputLayout(t *testing.T) {
 			t.Errorf("line %d width = %d, want %d", i, w, m.width)
 		}
 	}
-	if !strings.Contains(ansi.Strip(lines[1]), "┃") {
+	if !strings.Contains(ansi.Strip(lines[1]), "❯") {
 		t.Error("prompt bar missing from input box")
 	}
 	if h := lipgloss.Height(m.View()); h > 40 {

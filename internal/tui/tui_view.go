@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/treeol/wakil/internal/buildinfo"
+	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core/event"
 	"github.com/treeol/wakil/internal/core/sessionclient"
 	"github.com/treeol/wakil/internal/diag"
@@ -127,27 +129,17 @@ func renderMarkdown(s string, w int) string {
 // --- styles ---
 
 var (
-	// Borders are hidden (blank, not drawn) rather than removed: a hidden border
-	// occupies the same 2 cols / 2 rows as a drawn one, so every layout
-	// calculation that assumes a 1-cell frame stays correct — the panes keep
-	// their positions and spacing, just without the visible lines.
+	// Borders drop the top edge explicitly (false, true, true, true) so row 0
+	// of the conversation pane hosts the persistent 1-row header bar (or a
+	// blank row while the splash shows), and row 0 of the input dock hosts the
+	// 1-row hairline rule. Left, right, and bottom edges stay 1 cell each so
+	// borderW = 2, borderH = 2, vpH, inputOuterH, and mouseToContent's
+	// contentY = msg.Y - 1 remain invariant.
 	styleConvBorder = lipgloss.NewStyle().
-			Border(lipgloss.HiddenBorder())
+			Border(lipgloss.HiddenBorder(), false, true, true, true)
 
 	styleInputBorder = lipgloss.NewStyle().
-				Border(lipgloss.HiddenBorder())
-
-	styleState = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-
-	// styleTurnBox wraps each turn-pair (user prompt + assistant response +
-	// intervening system/diagnostic notes) in a rounded border. The border
-	// visually separates turns so the conversation reads as discrete blocks.
-	// Note: mouse selection still drops styling viewport-wide via
-	// highlightedContent(); the boxes provide visual separation, not
-	// per-box selection isolation.
-	styleTurnBox = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("238"))
+				Border(lipgloss.HiddenBorder(), false, true, true, true)
 
 	// turnBoxBorderW is the total horizontal border cost of a turn box:
 	// 1 col left + 1 col right = 2 cols. lipgloss's Style.Width sets the
@@ -156,15 +148,6 @@ var (
 	turnBoxBorderW = 2
 )
 
-func styleOK(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render(s)
-}
-func styleErr(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Render(s)
-}
-func dim2(s string) string {
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(s)
-}
 func sprint(f string, a ...interface{}) string { return fmt.Sprintf(f, a...) }
 
 // brailleMeter renders a horizontal fill gauge out of braille cells with the
@@ -344,7 +327,10 @@ func (m tuiModel) view() string {
 
 	// The right sidebar was removed (WP-9.1): the conversation pane is the full
 	// top row. Its former content now lives in the on-demand info panel below.
-	top := conv
+	// Row 0 is ALWAYS rendered outside convCacheBox (either the persistent
+	// header bar or a blank row during the splash) so pill changes never serve
+	// a stale cached frame and total height above m.vp stays exactly 1 row.
+	top := m.renderHeaderBar() + "\n" + conv
 
 	// Input spans the full terminal width.
 	// styleInputBorder border = borderW cols; inner = m.width-borderW.
@@ -489,7 +475,7 @@ func (m tuiModel) statusVisible() bool {
 func (m tuiModel) splashShowing() bool {
 	return !m.splashGone && m.subCur < 0 && !m.hadTurn && m.state == stateIdle &&
 		(m.reasoning == nil || m.reasoning.Len() == 0) &&
-		(m.streaming == nil || m.streaming.Len() == 0)
+		!m.hasStreaming()
 }
 
 // overlayBootStatus draws the start-up status on the last row of the splash
@@ -537,26 +523,38 @@ func (m tuiModel) autoApprove() bool {
 	return m.facade != nil && m.facade.Consent().AutoApprove
 }
 
-// renderInputRows returns the textarea view with the left prompt bar ("┃ ")
-// in front of every row: red while AUTO is on, the usual grey otherwise.
+// renderInputRows returns the textarea view with the left prompt bar ("❯ ")
+// on row 0 and two blank spaces on continuation rows (never repeating ❯).
+// Display width stays constant at promptBarW = 2 columns.
 func (m tuiModel) renderInputRows() string {
-	colour := lipgloss.Color("7")
+	barStyle := styleSand
 	if m.autoApprove() {
-		colour = lipgloss.Color("196")
+		barStyle = styleErrBase
 	}
-	bar := lipgloss.NewStyle().Foreground(colour).Render(lipgloss.ThickBorder().Left + " ")
+	bar := barStyle.Render("❯ ")
 	rows := strings.Split(m.ta.View(), "\n")
 	for i, r := range rows {
-		rows[i] = bar + r
+		if i == 0 {
+			rows[i] = bar + r
+		} else {
+			rows[i] = "  " + r
+		}
 	}
 	return strings.Join(rows, "\n")
 }
 
-// renderInput renders the input box, m.width wide.
+// renderInput renders the input box, m.width wide, with a 1-row warm-stone
+// hairline rule occupying the top border slot so inputOuterH is unchanged.
 func (m tuiModel) renderInput() string {
-	return styleInputBorder.
+	ruleW := m.width
+	if ruleW < 1 {
+		ruleW = 1
+	}
+	rule := styleHairline.Render(strings.Repeat("─", ruleW))
+	body := styleInputBorder.
 		Width(m.width - borderW).
 		Render(m.renderInputRows())
+	return rule + "\n" + body
 }
 
 // effectiveStatusRows returns 0 when the status line is hidden, otherwise
@@ -602,7 +600,11 @@ func (m tuiModel) toolActivityRow() string {
 	// 2-column blank gutter (outside the styled span) so the tool text
 	// aligns with the AUTO label below and never shifts between states.
 	if m.runningTool != nil {
-		return "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(text)
+		prefix := "  "
+		if m.outputMode == config.OutputModeSimple {
+			prefix = renderNibProgress(m.dotPhase)
+		}
+		return prefix + styleState.Render(text)
 	}
 	return "  " + dim2(text)
 }
@@ -645,7 +647,19 @@ func (m tuiModel) statusLines() []string {
 		indicator := lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render("select:terminal (alt+t restores mouse)")
 		segments = append(segments[:1:1], indicator)
 	}
-	segments = append(segments, ctxSegmentFromInfo(info, w))
+	if m.infoPanel.active && m.outputMode == config.OutputModeSimple {
+		// Keep a single compact live status row above the drawer so the nib,
+		// AUTO/AUTO!, active state, flash, and select:terminal stay visible
+		// while the Ctrl+O / F2 drawer is open.
+		rows = append(rows, flowSegmentsN(segments, w, 1)...)
+		rows = append(rows, m.infoDrawerLines(info, w)...)
+		return rows
+	}
+	if m.outputMode == config.OutputModeSimple && !m.infoPanel.active {
+		segments = append(segments, ctxSegmentSimple(info))
+	} else {
+		segments = append(segments, ctxSegmentFromInfo(info, w))
+	}
 	maxRows := 2
 	if m.infoPanel.active {
 		maxRows = statusMaxRows
@@ -664,7 +678,12 @@ func (m tuiModel) statusLines() []string {
 // AUTO/state first (fixed slots 1+2), then least → most volatile:
 // model, sub, plan, raw, backend, t/s, flash.
 func statusSegments(in statusLineInput) []string {
-	head := []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
+	var head []string
+	if in.useNib {
+		head = []string{renderStatusIndicator(in.state, in.dotPhase, in.rotating)}
+	} else {
+		head = []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
+	}
 	if in.autoApprove {
 		label := "AUTO"
 		if in.allowDestructive {
@@ -731,12 +750,14 @@ func statusSegments(in statusLineInput) []string {
 		case stateCompacting:
 			stateSeg = styleState.Render("compacting")
 		case stateIdle:
-			// Always show a state label at idle — "awaiting input" after the first
-			// turn, "idle" before it. Never disappears.
-			if in.hadTurn {
-				stateSeg = dim2("awaiting input")
-			} else {
-				stateSeg = dim2("idle")
+			if !in.compactStatus {
+				// Always show a state label at idle — "awaiting input" after the first
+				// turn, "idle" before it. Never disappears in debug mode.
+				if in.hadTurn {
+					stateSeg = dim2("awaiting input")
+				} else {
+					stateSeg = dim2("idle")
+				}
 			}
 		}
 	}
@@ -762,22 +783,42 @@ func statusSegments(in statusLineInput) []string {
 		// show "…" so the field is visibly pending rather than absent.
 		segs = append(segs, dim2("…"))
 	}
-	if in.submodel != "" && in.submodel != in.model {
-		segs = append(segs, dim2("sub:"+in.submodel))
-	}
-	if in.readermodel != "" && in.readermodel != in.model {
-		seg := "reader:" + in.readermodel
-		if in.readerendpoint != "" {
-			seg = "reader:" + in.readerendpoint + ":" + in.readermodel
+	if in.compactRoles {
+		roleCount := 0
+		if in.submodel != "" && in.submodel != in.model {
+			roleCount++
 		}
-		segs = append(segs, dim2(seg))
-	}
-	if in.writermodel != "" {
-		seg := "writer:" + in.writermodel
-		if in.writerendpoint != "" {
-			seg = "writer:" + in.writerendpoint + ":" + in.writermodel
+		if in.readermodel != "" && in.readermodel != in.model {
+			roleCount++
 		}
-		segs = append(segs, dim2(seg))
+		if in.writermodel != "" {
+			roleCount++
+		}
+		if roleCount > 0 {
+			label := "roles"
+			if roleCount == 1 {
+				label = "role"
+			}
+			segs = append(segs, dim2(sprint("(+%d %s)", roleCount, label)))
+		}
+	} else {
+		if in.submodel != "" && in.submodel != in.model {
+			segs = append(segs, dim2("sub:"+in.submodel))
+		}
+		if in.readermodel != "" && in.readermodel != in.model {
+			seg := "reader:" + in.readermodel
+			if in.readerendpoint != "" {
+				seg = "reader:" + in.readerendpoint + ":" + in.readermodel
+			}
+			segs = append(segs, dim2(seg))
+		}
+		if in.writermodel != "" {
+			seg := "writer:" + in.writermodel
+			if in.writerendpoint != "" {
+				seg = "writer:" + in.writerendpoint + ":" + in.writermodel
+			}
+			segs = append(segs, dim2(seg))
+		}
 	}
 	for _, label := range in.runningWriters {
 		segs = append(segs, dim2("writer "+label))
@@ -788,16 +829,18 @@ func statusSegments(in statusLineInput) []string {
 	if in.rawTools {
 		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("raw"))
 	}
-	switch in.contextMode {
-	case "long-session":
-		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("long"))
-	case "standard":
-		// long-session is the default, so an opted-out session is the
-		// state worth surfacing.
-		segs = append(segs, dim2("std"))
-	}
-	if in.promptMode == "core" {
-		segs = append(segs, dim2("core"))
+	if !in.compactStatus {
+		switch in.contextMode {
+		case "long-session":
+			segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render("long"))
+		case "standard":
+			// long-session is the default, so an opted-out session is the
+			// state worth surfacing.
+			segs = append(segs, dim2("std"))
+		}
+		if in.promptMode == "core" {
+			segs = append(segs, dim2("core"))
+		}
 	}
 	if in.backendUsed != "" {
 		isDefault := in.backendUsed == in.backendDefault
@@ -817,9 +860,9 @@ func statusSegments(in statusLineInput) []string {
 	} else if in.lastTps > 0 {
 		segs = append(segs, dim2(sprint("%.0f t/s", in.lastTps)))
 	}
-	// Latency: time-to-first-byte from the most recent stream. Always shown
-	// when > 0 — a quick glance shows the endpoint's responsiveness.
-	if in.lastLatencyMs > 0 {
+	// Latency: time-to-first-byte from the most recent stream. Shown in debug
+	// mode; omitted from the compact simple-mode bar.
+	if !in.compactStatus && in.lastLatencyMs > 0 {
 		segs = append(segs, dim2(sprint("%dms", in.lastLatencyMs)))
 	}
 	if in.flash != "" {
@@ -874,6 +917,34 @@ func ctxSegmentFromInfo(info sessionclient.InfoSnapshot, _ int) string {
 	return ctxKey + " " + brailleMeter(used, total, color, 6, usedStr, totalStr) + " " +
 		lipgloss.NewStyle().Foreground(color).Render(sprint("%d%%", pct)) +
 		dim2(sprint(" · hist %d %dk", info.ConvLen, info.TranscriptSize/1000))
+}
+
+// ctxSegmentSimple renders a compact, gauge-free context readout for
+// OutputModeSimple: "ctx 2% · 28k" in dim stone, shifting to amber/clay only
+// above warn/high thresholds.
+func ctxSegmentSimple(info sessionclient.InfoSnapshot) string {
+	lim := info.ContextLimit
+	used, exact := info.ContextUsed, info.ContextExact
+	total := lim.NCtx
+	pct := 0
+	if total > 0 {
+		pct = used * 100 / total
+	}
+	usedStr := formatCompactTokens(used, exact)
+	valStyle := styleDimBase
+	if total > 0 && used >= total*90/100 {
+		valStyle = styleErrBase
+	} else if used >= lim.Usable() && lim.Usable() > 0 {
+		valStyle = styleState
+	}
+	label := dim2("ctx ")
+	if !lim.FromBackend() || lim.ModelUnresolved {
+		label = styleState.Render("ctx ")
+	}
+	if total <= 0 {
+		return label + valStyle.Render("? · "+usedStr)
+	}
+	return label + valStyle.Render(sprint("%d%% · %s", pct, usedStr))
 }
 
 // formatTruncate mirrors agent.Truncate without the agent import (status-line
@@ -942,6 +1013,9 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		asyncProgress:           m.asyncProgress,
 		rotating:                m.rotating,
 		rotationKind:            m.rotationKind,
+		useNib:                  m.outputMode == config.OutputModeSimple,
+		compactRoles:            m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
+		compactStatus:           m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1187,6 +1261,17 @@ type statusLineInput struct {
 	rotating        bool
 	rotationKind    rotateKind
 	rotationElapsed time.Duration
+	// useNib switches the status indicator to the 2-cell animated calligraphic
+	// writing nib when busy (and 2-col "• " when idle/confirm). Enabled in
+	// OutputModeSimple; false preserves the 1-col "•" contract in debug/tests.
+	useNib bool
+	// compactRoles folds configured sub/reader/writer models into a single
+	// "(+N roles)" suffix right after the main model name. Enabled in
+	// OutputModeSimple; false preserves full role strings for debug/tests.
+	compactRoles bool
+	// compactStatus trims idle filler ("awaiting input"/"idle"), internal mode
+	// flags (core/long/std), and raw TTFB latency from the collapsed simple bar.
+	compactStatus bool
 }
 
 // rotationLabel returns the present-participle verb for a rotation kind —
@@ -1204,6 +1289,21 @@ func rotationLabel(k rotateKind) string {
 
 // dotPulseShades are the four color levels cycled by the pulsing activity dot.
 var dotPulseShades = []lipgloss.Color{"235", "241", "247", "252"}
+
+// renderStatusIndicator renders a constant 2-display-column braille nib
+// status indicator for simple mode: animated calligraphic writing nib when
+// busy, clay/amber static nib while confirming, and calm amber/sand nib when
+// idle — so the status line never shifts horizontally on state transitions.
+func renderStatusIndicator(state agentState, phase int, pulse bool) string {
+	switch {
+	case state == stateConfirm:
+		return renderIdleNib(true)
+	case pulse || state == stateStreaming || state == stateCompacting || state == stateWaiting:
+		return renderNibProgress(phase)
+	default: // idle
+		return renderIdleNib(false)
+	}
+}
 
 // renderStatusDot renders the always-present activity indicator •.
 // Idle: dim static.  Confirm: solid bright (paused-busy).
@@ -1455,6 +1555,126 @@ var splashArt = []string{
 	"  \\_/\\_/ \\__,_|_|\\_\\_|_|_|",
 }
 
+// startupHeaderPills holds structured facts extracted from routine startup
+// notices so OutputModeSimple can display them as quiet row-0 header pills
+// without losing the original iSys transcript line on Alt+V toggle.
+type startupHeaderPills struct {
+	agentsMD     bool
+	memProposals int
+	grantsCount  int
+}
+
+func (p *startupHeaderPills) merge(o startupHeaderPills) {
+	if o.agentsMD {
+		p.agentsMD = true
+	}
+	if o.memProposals > p.memProposals {
+		p.memProposals = o.memProposals
+	}
+	if o.grantsCount > p.grantsCount {
+		p.grantsCount = o.grantsCount
+	}
+}
+
+// parseStartupNote extracts routine header pills from a startup notice.
+// allRoutine is true only when every non-empty line matched a known routine
+// notice, ensuring warnings/errors are never hidden in OutputModeSimple.
+func parseStartupNote(note string) (pills startupHeaderPills, allRoutine bool) {
+	lines := strings.Split(ansi.Strip(note), "\n")
+	nonEmpty := 0
+	routine := 0
+	for _, raw := range lines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" {
+			continue
+		}
+		nonEmpty++
+		lower := strings.ToLower(ln)
+		if strings.Contains(lower, "warning") ||
+			strings.Contains(lower, "error") ||
+			strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "truncated") {
+			continue
+		}
+		switch {
+		case strings.Contains(lower, "agents.md loaded"):
+			pills.agentsMD = true
+			routine++
+		case strings.Contains(lower, "memory:") && strings.Contains(lower, "proposal"):
+			var n int
+			if _, err := fmt.Sscanf(lower[strings.Index(lower, "memory:")+len("memory:"):], " %d", &n); err == nil && n >= 0 {
+				pills.memProposals = n
+				routine++
+			}
+		case strings.Contains(lower, "grants:") && strings.Contains(lower, "active"):
+			var n int
+			if _, err := fmt.Sscanf(lower[strings.Index(lower, "grants:")+len("grants:"):], " %d", &n); err == nil && n >= 0 {
+				pills.grantsCount = n
+				routine++
+			}
+		case strings.HasPrefix(lower, "destructive auto-approve:"):
+			routine++
+		}
+	}
+	return pills, nonEmpty > 0 && routine == nonEmpty
+}
+
+// renderHeaderBar renders the persistent 1-row top bar occupying row 0 of the
+// conversation pane (replacing styleConvBorder's dropped top edge).
+// While the splash is showing it returns a single blank row so row 0 height
+// remains invariant at 1 and no duplicate wordmark appears.
+// When the emoji feather (U+1FAB6) is rendered, a 1-column trailing safety
+// margin is preserved so terminals that draw it 2 cells wide while runewidth
+// reports 1 never soft-wrap row 0 onto a second line.
+func (m tuiModel) renderHeaderBar() string {
+	if m.splashShowing() {
+		return ""
+	}
+	maxW := m.width
+	if maxW < 1 {
+		return ""
+	}
+	if m.emojiFeather && maxW > 1 {
+		maxW--
+	}
+
+	mark := renderFeatherMark(m.emojiFeather)
+	if !m.emojiFeather {
+		mark = renderStatusIndicator(m.state, m.dotPhase, m.rotating || m.hasActiveJobTab())
+	}
+	ver := shortBuildVersion(buildinfo.ResolvedVersion())
+	title := mark + " " + styleSand.Render("wakīl")
+	if ver != "" {
+		title += " " + dim2(ver)
+	}
+
+	parts := []string{title}
+	if m.facade != nil {
+		if cwd := shortCwdLabel(m.facade.Info().Cwd); cwd != "" {
+			parts = append(parts, dim2(cwd))
+		}
+	}
+	if m.startupPills.agentsMD {
+		parts = append(parts, dim2("AGENTS.md"))
+	}
+	if m.startupPills.memProposals > 0 {
+		parts = append(parts, dim2(sprint("%d mem", m.startupPills.memProposals)))
+	}
+	if m.startupPills.grantsCount > 0 {
+		parts = append(parts, dim2(sprint("%d grants", m.startupPills.grantsCount)))
+	}
+
+	body := " " + strings.Join(parts, dim2(" · ")) + " "
+	lead := styleHairline.Render("──")
+	content := lead + body
+	if w := lipgloss.Width(content); w > maxW {
+		return ansi.Truncate(content, maxW, "")
+	} else if rem := maxW - w; rem > 0 {
+		content += styleHairline.Render(strings.Repeat("─", rem))
+	}
+	return content
+}
+
 // renderSplash produces the centered start-up splash for the conversation pane
 // when no conversation has started yet: the embedded logo (see splash.go) at
 // its fixed 44 x 20 size on truecolor terminals with room for it; narrower
@@ -1464,10 +1684,10 @@ func renderSplash(vpW, vpH int) string {
 	art := pickSplashLogo(vpW, vpH, splashTruecolor())
 	if art == "" && vpW < splashCols {
 		// Too narrow for the logo: the name as plain text.
-		art = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render("wakīl")
+		art = styleSand.Render("wakīl")
 	}
 	if art == "" {
-		accent := lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+		accent := styleSand
 		var artLines []string
 		for _, row := range splashArt {
 			var b strings.Builder

@@ -103,8 +103,12 @@ func TestOutputModeSimpleNoLeadingSeparator(t *testing.T) {
 		t.Errorf("simple mode must keep the user prompt; view lacked 'my prompt'")
 	}
 	// A separator is a line of only box-drawing dashes. With no earlier visible
-	// item, no separator may precede the user prompt.
+	// item, no separator may precede the user prompt (the composer hairline
+	// sits below the conversation pane and is not a leading separator).
 	for _, ln := range strings.Split(view, "\n") {
+		if strings.Contains(ln, "my prompt") {
+			break
+		}
 		trimmed := strings.TrimSpace(ln)
 		if trimmed != "" && strings.Trim(trimmed, "─") == "" {
 			t.Errorf("simple mode must not render a leading separator above the first user prompt; found line %q", ln)
@@ -118,6 +122,7 @@ func TestOutputModeSimpleHidesCommittedThought(t *testing.T) {
 	// Reasoning, then answer content — collapses reasoning to a committed iDiag.
 	m = step(m, evt(event.KindReasoningDelta, event.ReasoningDelta{Text: "internal thinking"}, f.sid))
 	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "the final answer here"}, f.sid))
+	m.drainPacer()
 	m.refreshViewport()
 	view := plain(m.View())
 	if strings.Contains(view, "thought") || strings.Contains(view, "tokens") {
