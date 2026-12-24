@@ -2908,6 +2908,12 @@ func resolveEndpoint(cfg *Config, flagsSet map[string]bool) error {
 
 	// Endpoints block present: select and validate.
 	name := cfg.DefaultEndpoint
+	if modelOverridden && len(cfg.Endpoints) > 0 {
+		if epName, mName := SplitEndpointModel(*cfg, cfg.Model); epName != "" {
+			name = epName
+			cfg.Model = mName
+		}
+	}
 	if name == "" {
 		if len(cfg.Endpoints) == 1 {
 			for n := range cfg.Endpoints {

@@ -335,3 +335,38 @@ func TestModelReader_EndpointModelParsing(t *testing.T) {
 		t.Errorf("listing must mark unpriced local endpoint: %q", res)
 	}
 }
+
+func TestModelMain_EndpointModelAtomicSwitch(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{
+		"openrouter": {Kind: config.EndpointKindOpenAI, BaseURL: "https://openrouter.ai/api", Model: "default-or"},
+		"google-ep":  {Kind: config.EndpointKindGoogle, BaseURL: "https://generativelanguage.googleapis.com", Model: "default-google"},
+	}
+
+	// 1. Switch using alias or:meta/muse-ember-1.1
+	handled, res := runModelCmd(t, "/model or:meta/muse-ember-1.1", app)
+	if !handled {
+		t.Fatal("/model with alias was not handled")
+	}
+	if !strings.Contains(res, "meta/muse-ember-1.1") {
+		t.Errorf("expected res to name target model, got %q", res)
+	}
+	if app.Cfg.EndpointName != "openrouter" {
+		t.Errorf("expected EndpointName to be openrouter, got %q", app.Cfg.EndpointName)
+	}
+	if app.EffectiveModel() != "meta/muse-ember-1.1" {
+		t.Errorf("expected EffectiveModel to be meta/muse-ember-1.1, got %q", app.EffectiveModel())
+	}
+
+	// 2. Direct /backend with endpoint:model
+	handled, res = runModelCmd(t, "/backend google-ep:gemini-2.5-flash", app)
+	if !handled {
+		t.Fatal("/backend with ep:model was not handled")
+	}
+	if app.Cfg.EndpointName != "google-ep" {
+		t.Errorf("expected EndpointName to be google-ep, got %q", app.Cfg.EndpointName)
+	}
+	if app.EffectiveModel() != "gemini-2.5-flash" {
+		t.Errorf("expected EffectiveModel to be gemini-2.5-flash, got %q", app.EffectiveModel())
+	}
+}

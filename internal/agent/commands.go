@@ -85,27 +85,34 @@ func SuspendAuto(toolName string, app *App, detail string) string {
 // All Client.* and Cfg.Endpoint writes are under stateMu.Lock to synchronize
 // with the turn goroutine's prepareTurn reads.
 func handleEndpointSwitch(app *App, name string, note func(string) Cmd) (handled, quit bool, cmd Cmd) {
+	return handleEndpointAndModelSwitch(app, name, "", note)
+}
+
+// handleEndpointAndModelSwitch switches the session to the named endpoint and optionally
+// applies a target model atomically under stateMu.Lock.
+func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(string) Cmd) (handled, quit bool, cmd Cmd) {
 	ep, ok := app.Cfg.Endpoints[name]
 	if !ok {
 		return true, false, note(fmt.Sprintf("endpoint %q not found — %s", name, listEndpoints(app)))
 	}
-	// Apply the same defaulting rules as config load (validation errors on
-	// malformed entries were already caught there for the startup endpoint;
-	// a switched-to entry may not have been validated, so repeat the checks).
 	if ep.Kind == "" {
 		ep.Kind = config.EndpointKindOpenAI
 	}
+	effectiveModel := ep.Model
+	if targetModel != "" {
+		effectiveModel = targetModel
+	}
 	switch ep.Kind {
 	case config.EndpointKindOpenAI, config.EndpointKindGoogle:
-		if ep.Model == "" {
+		if effectiveModel == "" {
 			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, ep.Kind))
 		}
 		if ep.Kind == config.EndpointKindGoogle && ep.BaseURL == "" {
 			ep.BaseURL = config.DefaultGoogleBaseURL
 		}
 	case config.EndpointKindIlmProxy:
-		if ep.Model == "" {
-			ep.Model = "ilm"
+		if effectiveModel == "" {
+			effectiveModel = "ilm"
 		}
 	default:
 		return true, false, note(fmt.Sprintf("endpoint %q: unknown kind %q — not switching", name, ep.Kind))
@@ -114,35 +121,37 @@ func handleEndpointSwitch(app *App, name string, note func(string) Cmd) (handled
 		return true, false, note(fmt.Sprintf("endpoint %q: base_url is required — not switching", name))
 	}
 
-	// Commit: config mirror first (AuthHeader() reads Cfg.Endpoint), then client.
-	// All writes under stateMu.Lock so prepareTurn (turn goroutine) and
-	// resolveSubagentEndpointView (subagent dispatch) see a coherent state.
 	app.stateMu.Lock()
 	app.Cfg.Endpoint = ep
+	app.Cfg.Endpoint.Model = effectiveModel
 	app.Cfg.EndpointName = name
 	app.Cfg.BaseURL = ep.BaseURL
-	app.Cfg.Model = ep.Model
-	// New endpoint: invalidate any in-flight startup probe so it cannot publish
-	// stale context/model info over this switch.
+	app.Cfg.Model = effectiveModel
 	app.endpointGen.Add(1)
 
 	app.Client.BaseURL = strings.TrimRight(ep.BaseURL, "/")
 	app.Client.Kind = ep.Kind
-	app.Client.Model = ep.Model
-	app.Client.ConfiguredModel = ep.Model
+	app.Client.Model = effectiveModel
+	app.Client.ConfiguredModel = effectiveModel
 	app.Client.AuthHeader = app.Cfg.AuthHeader()
 	app.Client.Temperature = ep.Temperature
 	app.Client.TopP = ep.TopP
 	app.Client.MaxTokens = ep.MaxTokens
 
-	// Session model/backend overrides belong to the previous endpoint.
-	app.SelectedModel = ""
+	if isDirectEndpointKind(ep.Kind) {
+		app.SelectedModel = ""
+		app.defaultModel = effectiveModel
+	} else {
+		app.SelectedModel = effectiveModel
+	}
 	app.SelectedBackend = ""
-	app.defaultModel = ep.Model
+	if app.Session != nil {
+		app.Session.Model = effectiveModel
+	}
 	app.stateMu.Unlock()
 
-	msg := fmt.Sprintf("endpoint: switched to %q (kind %s, %s, model %s)", name, ep.Kind, ep.BaseURL, ep.Model)
-	return true, false, Batch(note(msg), resolveBackendCtxCmd(app, "", ep.Model), fetchModelListCmd(app))
+	msg := fmt.Sprintf("endpoint: switched to %q (kind %s, %s, model %s)", name, ep.Kind, ep.BaseURL, effectiveModel)
+	return true, false, Batch(note(msg), resolveBackendCtxCmd(app, "", effectiveModel), fetchModelListCmd(app))
 }
 
 // listEndpoints renders the configured endpoints with the active one marked.
@@ -852,7 +861,12 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// below applies only while the ACTIVE endpoint is kind ilm-proxy.
 		if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 			if len(fields) >= 2 {
-				return handleEndpointSwitch(app, fields[1], note)
+				spec := fields[1]
+				epName, targetModel := splitRoleEndpointModel(app.Cfg, spec)
+				if epName != "" {
+					return handleEndpointAndModelSwitch(app, epName, targetModel, note)
+				}
+				return handleEndpointSwitch(app, spec, note)
 			}
 			return true, false, note(listEndpoints(app))
 		}
@@ -1051,9 +1065,27 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// bad name surfaces as a request error, which is honest.
 		if len(fields) >= 2 {
 			if len(fields) > 2 {
-				return true, false, note("usage: /model <model> | /model reader <model|off> | /model writer <model|off>")
+				return true, false, note("usage: /model <model> | /model <endpoint>:<model> | /model reader <model|off> | /model writer <model|off>")
 			}
-			model := fields[1]
+			spec := fields[1]
+			epName, targetModel := splitRoleEndpointModel(app.Cfg, spec)
+			if epName != "" {
+				if targetModel == "" {
+					return true, false, note("model: model required after endpoint prefix " + epName + ":")
+				}
+				handled, quit, cmd := handleEndpointAndModelSwitch(app, epName, targetModel, note)
+				if handled {
+					app.saveRepoState(func(s *RepoState) {
+						s.Model = targetModel
+						s.EndpointName = app.Cfg.EndpointName
+					})
+					if app.OnModelToggled != nil {
+						app.OnModelToggled()
+					}
+				}
+				return handled, quit, cmd
+			}
+			model := spec
 			isOpenAI := isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind)
 			ApplyModelOverride(app, model)
 			// Persist: repo-state stores the literal model string regardless

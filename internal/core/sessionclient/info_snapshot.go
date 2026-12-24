@@ -55,6 +55,7 @@ type InfoSnapshot struct {
 	SearXngURL  string   // SearXNG search endpoint ("" = default)
 	MentionBase string   // @-mention root directory
 	Endpoints   []string // endpoint names for /endpoint completion ("inherit" first)
+	Catalog     []string // multi-endpoint model completion catalog (seeded + fetched)
 
 	// Context gauge (status line ctx segment).
 	ContextLimit ContextLimit

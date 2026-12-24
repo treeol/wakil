@@ -24,7 +24,7 @@ func SplitEndpointModel(cfg Config, s string) (string, string) {
 	return "", s
 }
 
-// ResolveProviderAliasEndpoint maps provider aliases ("openrouter", "google", "gemini")
+// ResolveProviderAliasEndpoint maps provider aliases ("or", "openrouter", "google", "gemini", "openai")
 // to the first deterministically matching endpoint name in cfg.Endpoints.
 func ResolveProviderAliasEndpoint(cfg Config, alias string) string {
 	names := make([]string, 0, len(cfg.Endpoints))
@@ -35,7 +35,13 @@ func ResolveProviderAliasEndpoint(cfg Config, alias string) string {
 	a := strings.ToLower(alias)
 	for _, n := range names {
 		ep := cfg.Endpoints[n]
-		if (a == "openrouter" && IsOpenRouterHost(ep.BaseURL)) || ((a == "google" || a == "gemini") && ep.Kind == EndpointKindGoogle) {
+		if (a == "or" || a == "openrouter") && (IsOpenRouterHost(ep.BaseURL) || strings.EqualFold(n, "openrouter")) {
+			return n
+		}
+		if (a == "google" || a == "gemini") && (ep.Kind == EndpointKindGoogle || strings.Contains(strings.ToLower(ep.BaseURL), "generativelanguage.googleapis.com")) {
+			return n
+		}
+		if a == "openai" && (strings.Contains(strings.ToLower(ep.BaseURL), "api.openai.com") || ep.Kind == EndpointKindOpenAI) {
 			return n
 		}
 	}

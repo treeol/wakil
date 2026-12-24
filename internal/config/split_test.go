@@ -47,10 +47,22 @@ func TestSplitEndpointModel(t *testing.T) {
 			wantModel:    "gpt-4o-mini",
 		},
 		{
+			name:         "provider_alias_or",
+			spec:         "or:meta/muse-ember-1.1:free",
+			wantEndpoint: "router-primary",
+			wantModel:    "meta/muse-ember-1.1:free",
+		},
+		{
 			name:         "provider_alias_openrouter",
 			spec:         "openrouter:anthropic/claude-3.5-sonnet",
 			wantEndpoint: "router-primary",
 			wantModel:    "anthropic/claude-3.5-sonnet",
+		},
+		{
+			name:         "provider_alias_openai",
+			spec:         "openai:gpt-4o",
+			wantEndpoint: "fast-openai",
+			wantModel:    "gpt-4o",
 		},
 		{
 			name:         "provider_alias_google",

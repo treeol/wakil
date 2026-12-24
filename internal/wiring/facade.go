@@ -356,6 +356,7 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 	}
 	sort.Strings(endpoints[1:])
 	info.Endpoints = endpoints
+	info.Catalog = app.CatalogCandidates("")
 
 	// MCP servers.
 	if app.MCP != nil {
