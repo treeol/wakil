@@ -108,10 +108,7 @@ func isEpochResetTool(name string, result toolResult) bool {
 		"collapse_context", "load_module", "open_url":
 		return result.ok && !strings.HasPrefix(result.text, "ERROR:")
 	}
-	if strings.Contains(name, mcpNS) {
-		return true
-	}
-	return false
+	return strings.Contains(name, mcpNS)
 }
 
 // canonicalReadLoopKey builds the canonical `(toolName + "\x00" + canonicalJSONArgs)`

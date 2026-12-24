@@ -359,7 +359,7 @@ func TestModelMain_EndpointModelAtomicSwitch(t *testing.T) {
 	}
 
 	// 2. Direct /backend with endpoint:model
-	handled, res = runModelCmd(t, "/backend google-ep:gemini-2.5-flash", app)
+	handled, _ = runModelCmd(t, "/backend google-ep:gemini-2.5-flash", app)
 	if !handled {
 		t.Fatal("/backend with ep:model was not handled")
 	}
