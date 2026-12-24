@@ -144,7 +144,7 @@ func (a *App) isConfiguredEgressDetail(detail string) bool {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
 	for name, ep := range a.Cfg.Endpoints {
-		if strings.Contains(detail, fmt.Sprintf("%q", name)) || strings.Contains(detail, name) {
+		if strings.Contains(detail, fmt.Sprintf("%q", name)) {
 			return true
 		}
 		if u, err := url.Parse(ep.BaseURL); err == nil && u.Host != "" {
@@ -153,7 +153,7 @@ func (a *App) isConfiguredEgressDetail(detail string) bool {
 			}
 		}
 	}
-	if strings.Contains(strings.ToLower(detail), "openrouter") || strings.Contains(strings.ToLower(detail), "google") {
+	if strings.Contains(detail, `"openrouter"`) || strings.Contains(detail, `"google"`) {
 		if a.Cfg.Mashura != nil {
 			return true
 		}

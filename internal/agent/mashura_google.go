@@ -88,9 +88,15 @@ func (a *App) isConfiguredMashuraHost(host string) bool {
 			return true
 		}
 	}
-	// Also check if Mashūra is configured and uses this host
+	// Check if Mashūra panel explicitly uses this host
 	if a.Cfg.Mashura != nil {
-		return true
+		for _, panel := range a.Cfg.MashuraPanels {
+			for _, prov := range panelProviders(panel.Models) {
+				if prov == host {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }

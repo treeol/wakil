@@ -95,15 +95,16 @@ func SuspendAuto(toolName string, app *App, detail string) string {
 // All Client.* and Cfg.Endpoint writes are under stateMu.Lock to synchronize
 // with the turn goroutine's prepareTurn reads.
 func handleEndpointSwitch(app *App, name string, note func(string) Cmd) (handled, quit bool, cmd Cmd) {
-	return handleEndpointAndModelSwitch(app, name, "", note)
+	handled, quit, cmd, _ = handleEndpointAndModelSwitch(app, name, "", note)
+	return handled, quit, cmd
 }
 
 // handleEndpointAndModelSwitch switches the session to the named endpoint and optionally
 // applies a target model atomically under stateMu.Lock.
-func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(string) Cmd) (handled, quit bool, cmd Cmd) {
-	ep, ok := app.Cfg.Endpoints[name]
-	if !ok {
-		return true, false, note(fmt.Sprintf("endpoint %q not found — %s", name, listEndpoints(app)))
+func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(string) Cmd) (handled, quit bool, cmd Cmd, ok bool) {
+	ep, found := app.Cfg.Endpoints[name]
+	if !found {
+		return true, false, note(fmt.Sprintf("endpoint %q not found — %s", name, listEndpoints(app))), false
 	}
 	if ep.Kind == "" {
 		ep.Kind = config.EndpointKindOpenAI
@@ -115,7 +116,7 @@ func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(
 	switch ep.Kind {
 	case config.EndpointKindOpenAI, config.EndpointKindGoogle:
 		if effectiveModel == "" {
-			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, ep.Kind))
+			return true, false, note(fmt.Sprintf("endpoint %q: model is required for kind %q — not switching", name, ep.Kind)), false
 		}
 		if ep.Kind == config.EndpointKindGoogle && ep.BaseURL == "" {
 			ep.BaseURL = config.DefaultGoogleBaseURL
@@ -125,10 +126,10 @@ func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(
 			effectiveModel = "ilm"
 		}
 	default:
-		return true, false, note(fmt.Sprintf("endpoint %q: unknown kind %q — not switching", name, ep.Kind))
+		return true, false, note(fmt.Sprintf("endpoint %q: unknown kind %q — not switching", name, ep.Kind)), false
 	}
 	if ep.BaseURL == "" {
-		return true, false, note(fmt.Sprintf("endpoint %q: base_url is required — not switching", name))
+		return true, false, note(fmt.Sprintf("endpoint %q: base_url is required — not switching", name)), false
 	}
 
 	app.stateMu.Lock()
@@ -153,6 +154,7 @@ func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(
 		app.defaultModel = effectiveModel
 	} else {
 		app.SelectedModel = effectiveModel
+		app.defaultModel = effectiveModel
 	}
 	app.SelectedBackend = ""
 	if app.Session != nil {
@@ -161,7 +163,7 @@ func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(
 	app.stateMu.Unlock()
 
 	msg := fmt.Sprintf("endpoint: switched to %q (kind %s, %s, model %s)", name, ep.Kind, ep.BaseURL, effectiveModel)
-	return true, false, Batch(note(msg), resolveBackendCtxCmd(app, "", effectiveModel), fetchModelListCmd(app))
+	return true, false, Batch(note(msg), resolveBackendCtxCmd(app, "", effectiveModel), fetchModelListCmd(app)), true
 }
 
 // listEndpoints renders the configured endpoints with the active one marked.
@@ -874,7 +876,8 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				spec := fields[1]
 				epName, targetModel := splitRoleEndpointModel(app.Cfg, spec)
 				if epName != "" {
-					return handleEndpointAndModelSwitch(app, epName, targetModel, note)
+					handled, quit, cmd, _ := handleEndpointAndModelSwitch(app, epName, targetModel, note)
+					return handled, quit, cmd
 				}
 				return handleEndpointSwitch(app, spec, note)
 			}
@@ -1083,8 +1086,8 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				if targetModel == "" {
 					return true, false, note("model: model required after endpoint prefix " + epName + ":")
 				}
-				handled, quit, cmd := handleEndpointAndModelSwitch(app, epName, targetModel, note)
-				if handled {
+				handled, quit, cmd, ok := handleEndpointAndModelSwitch(app, epName, targetModel, note)
+				if ok {
 					app.saveRepoState(func(s *RepoState) {
 						s.Model = targetModel
 						s.EndpointName = app.Cfg.EndpointName
