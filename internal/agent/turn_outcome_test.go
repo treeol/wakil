@@ -44,6 +44,8 @@ func TestStopCauseFromLegacyPreservesUnknownCause(t *testing.T) {
 		"iteration_limit":       StopCauseIterationLimit,
 		"turn_budget_exhausted": StopCauseTurnBudgetExhausted,
 		"confinement_breaker":   StopCauseConfinementBreaker,
+		"duplicate_read_loop":   StopCauseDuplicateReadLoop,
+		"read_only_stagnation":  StopCauseReadOnlyStagnation,
 		"hard_max_shed":         StopCauseHardMaxShed,
 	} {
 		if got := stopCauseFromLegacy(input); got != want {

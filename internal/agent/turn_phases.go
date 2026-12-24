@@ -284,6 +284,31 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	confinementFailures := map[string]int{}
 	var confinementPaths []string
 	confinementTrip := false
+	// Read/search duplicate-call & unbounded stagnation circuit breaker state:
+	// readCallCounts tracks identical (toolName + "\x00" + canonicalArgs) calls
+	// within the current non-mutating epoch; readCallOutputs stores the previous
+	// raw output per key so polling tools whose output changed don't false-trip.
+	// Any mutating or state-advancing tool execution (or async inbox delivery)
+	// resets the epoch. consecutiveReadOnlyIters guards MaxToolIterations == 0
+	// turns against multi-hundred-iteration read-only spirals.
+	readCallCounts := map[string]int{}
+	readCallOutputs := map[string]readLoopOutputStamp{}
+	consecutiveReadOnlyIters := 0
+	stagnationWarnedInEpoch := false
+	loopBreakerTrip := false
+	loopBreakerReason := ""
+	loopBreakerCallSummary := ""
+	loopBreakerCallCount := 0
+	resetReadLoopEpoch := func() {
+		clear(readCallCounts)
+		clear(readCallOutputs)
+		consecutiveReadOnlyIters = 0
+		stagnationWarnedInEpoch = false
+		loopBreakerTrip = false
+		loopBreakerReason = ""
+		loopBreakerCallSummary = ""
+		loopBreakerCallCount = 0
+	}
 	for iter := 0; ; iter++ {
 		a.toolIterations = iter + 1
 		wantsSuspend = false // one wait_for_completion per round
@@ -301,6 +326,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		if envelope := a.drainAsyncInbox(); envelope != "" {
 			a.appendConv(proxy.Message{Role: "user", Content: StrPtr(envelope)})
 			a.emitNotice("· async results delivered")
+			resetReadLoopEpoch()
 		}
 		// Subagent budget visibility: inject a per-iteration budget snapshot
 		// as a user message at the loop top, so the child LLM can steer itself.
@@ -344,7 +370,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		// path as the step limit: ForcedFinalPrompt, tools kept, tool-call answer
 		// discarded, one tools-off fallback. Sticky, so later turns stop here too.
 		budgetStop := a.checkBudgetExhausted()
-		forceFinish := (a.Cfg.MaxToolIterations > 0 && iter >= a.Cfg.MaxToolIterations) || confinementTrip || stopOnStub || budgetStop
+		forceFinish := (a.Cfg.MaxToolIterations > 0 && iter >= a.Cfg.MaxToolIterations) || confinementTrip || stopOnStub || budgetStop || loopBreakerTrip
 		tools := a.toolsWithShellNote(a.toolsForTurn())
 		if a.pruneEnabled() && !a.IsSubagent {
 			tools = withPrevProperty(tools)
@@ -378,6 +404,14 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 				// step limit, under its own stop reason.
 				a.stopReason = "cost_budget_exhausted"
 				a.appendConv(proxy.Message{Role: "user", Content: StrPtr(ForcedFinalPrompt)})
+			} else if loopBreakerTrip {
+				if loopBreakerReason == "read_stagnation" {
+					a.stopReason = "read_only_stagnation"
+					a.appendConv(proxy.Message{Role: "user", Content: StrPtr(readStagnationBreakerPrompt(a.effectiveReadStagnationLimit()))})
+				} else {
+					a.stopReason = "duplicate_read_loop"
+					a.appendConv(proxy.Message{Role: "user", Content: StrPtr(duplicateLoopBreakerPrompt(loopBreakerCallSummary, loopBreakerCallCount))})
+				}
 			} else {
 				a.stopReason = "iteration_limit"
 				a.appendConv(proxy.Message{Role: "user", Content: StrPtr(ForcedFinalPrompt)})
@@ -416,8 +450,22 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			}
 		}
 		a.raterPassResetForRequest(len(a.Conv))
+		pruneCountBefore := len(a.prunedRounds)
+		a.stateMu.RLock()
+		midCollapsesBefore := a.midTurnCollapses
+		a.stateMu.RUnlock()
 		a.pruneCheck()
 		a.collapseMidTurnPrefix()
+		a.stateMu.RLock()
+		midCollapsesAfter := a.midTurnCollapses
+		a.stateMu.RUnlock()
+		if len(a.prunedRounds) > pruneCountBefore || midCollapsesAfter > midCollapsesBefore {
+			// Automatic pruning or mid-turn collapse evicted earlier results from the
+			// active projection; re-reading an evicted range is legitimate recovery,
+			// not a duplicate loop. Keep consecutiveReadOnlyIters intact.
+			clear(readCallCounts)
+			clear(readCallOutputs)
+		}
 		msgs := a.requestMessages()
 		if !a.IsSubagent {
 			var gerr error
@@ -624,11 +672,61 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			}
 		}
 
+		batchAllPureRead := len(msg.ToolCalls) > 0
+		batchSawPureRead := false
+		batchKeysCounted := map[string]bool{}
+		batchKeySummary := map[string]string{}
+
 		// finalizeToolResult runs the shared per-result bookkeeping on the main
 		// goroutine: progress line, breaker check, cap/stub, trace, budget, Conv
 		// append.
 		// hint for the first result of this message when prev was missing
 		finalizeToolResult := func(tc proxy.ToolCall, result toolResult, durMs int64) {
+			effectiveTC := tc
+			if effectiveTC.Function.Name == "call_tool" && a.Modules != nil {
+				if unwrapped, gateErr := a.callToolGate(effectiveTC); gateErr == nil {
+					effectiveTC = unwrapped
+				}
+			}
+			effectiveName := effectiveTC.Function.Name
+
+			if !isPureReadStagnationTool(effectiveName) {
+				batchAllPureRead = false
+			} else if toolResultStatus(result) != "declined" {
+				batchSawPureRead = true
+			}
+			appendDupAdvisory := false
+			if isEpochResetTool(effectiveName, result) {
+				resetReadLoopEpoch()
+				clear(batchKeysCounted)
+				clear(batchKeySummary)
+				batchAllPureRead = false
+			} else if isTrackedReadLoopTool(effectiveName) && toolResultStatus(result) != "declined" {
+				key := a.canonicalReadLoopKey(effectiveName, effectiveTC.Function.Arguments)
+				batchKeySummary[key] = formatReadLoopCallSummary(effectiveName, effectiveTC.Function.Arguments)
+				stamp := makeReadLoopOutputStamp(result.text)
+				prevStamp, seenBefore := readCallOutputs[key]
+				sameErrorClass := prevStamp.isError && stamp.isError
+				if !seenBefore || prevStamp.hash == stamp.hash || sameErrorClass || result.dedupRefusal {
+					// Count each key at most once per assistant iteration so an assistant
+					// batch emitting parallel calls sees the first result + advisory note
+					// before tripping on a subsequent iteration.
+					if !batchKeysCounted[key] {
+						batchKeysCounted[key] = true
+						readCallCounts[key]++
+						if readCallCounts[key] == 2 && !result.dedupRefusal {
+							appendDupAdvisory = true
+						}
+					}
+				} else {
+					readCallCounts[key] = 1
+					batchKeysCounted[key] = true
+				}
+				if !result.dedupRefusal {
+					readCallOutputs[key] = stamp
+				}
+			}
+
 			turnToolCount++
 			if strings.HasPrefix(result.text, "ERROR:") {
 				turnErrorCount++
@@ -730,6 +828,10 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 					PostCapBytes: len(text),
 					Capped:       len(text) != preCapBytes,
 				})
+			}
+
+			if appendDupAdvisory {
+				text += duplicateReadAdvisoryNote
 			}
 
 			turnToolBytes += len(text)
@@ -838,6 +940,43 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		}
 		if endTurn {
 			break
+		}
+		var trippedKey string
+		var trippedCount int
+		if a.Cfg.MaxToolIterations == 0 || a.Cfg.MaxToolIterations > duplicateLoopThreshold+1 {
+			for k := range batchKeysCounted {
+				if cnt := readCallCounts[k]; cnt >= duplicateLoopThreshold && cnt > trippedCount {
+					trippedKey = k
+					trippedCount = cnt
+				}
+			}
+		}
+		if trippedKey != "" {
+			loopBreakerTrip = true
+			loopBreakerReason = "duplicate_call"
+			loopBreakerCallSummary = batchKeySummary[trippedKey]
+			loopBreakerCallCount = trippedCount
+		} else if batchAllPureRead && batchSawPureRead && !wantsSuspend {
+			consecutiveReadOnlyIters++
+			if a.Cfg.MaxToolIterations == 0 {
+				if limit := a.effectiveReadStagnationLimit(); limit > 0 {
+					if consecutiveReadOnlyIters >= limit {
+						loopBreakerTrip = true
+						loopBreakerReason = "read_stagnation"
+					} else if warnAt := readStagnationWarnThreshold(limit); warnAt > 0 && consecutiveReadOnlyIters == warnAt && !stagnationWarnedInEpoch {
+						stagnationWarnedInEpoch = true
+						a.convMu.Lock()
+						for idx := len(a.Conv) - 1; idx >= 0; idx-- {
+							if a.Conv[idx].Role == "tool" && a.Conv[idx].Content != nil {
+								updated := *a.Conv[idx].Content + readStagnationWarningNote(consecutiveReadOnlyIters, limit-consecutiveReadOnlyIters)
+								a.Conv[idx].Content = &updated
+								break
+							}
+						}
+						a.convMu.Unlock()
+					}
+				}
+			}
 		}
 		// Phase 2: wait_for_completion hands control back. If the model
 		// explicitly requested a wait and async work is pending, suspend so the

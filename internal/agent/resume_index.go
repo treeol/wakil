@@ -35,7 +35,7 @@ const (
 	// resumeIndexVersion must be bumped whenever the title rules or the entry
 	// shape change: an index with another version is treated as empty and
 	// rebuilt from the session files.
-	resumeIndexVersion = 2
+	resumeIndexVersion = 3
 	// sessionTitleRunes bounds a derived title.
 	sessionTitleRunes = 60
 )
@@ -343,7 +343,10 @@ var syntheticUserPrefixes = []string{
 	ToolLimitPrompt,
 	BudgetExhaustedPrompt,
 	confinementPromptPrefix,
+	duplicateLoopPromptPrefix,
+	readStagnationPromptPrefix,
 	continuationPrompt,
+	cutWriteSplitPrompt,
 	subagentBudgetPrefix,
 	subagentBudgetLowPrefix,
 	autoCounselPrefix,

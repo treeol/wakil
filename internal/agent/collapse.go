@@ -295,7 +295,8 @@ func buildCollapseNote(turn int, w []proxy.Message, archive string) string {
 	}
 	writeTargets := []string{}
 	reads := []string{}
-	seenWrite, seenRead := map[string]bool{}, map[string]bool{}
+	searches := []string{}
+	seenWrite, seenRead, seenSearch := map[string]bool{}, map[string]bool{}, map[string]bool{}
 
 	for _, m := range w {
 		for _, tc := range m.ToolCalls {
@@ -307,6 +308,12 @@ func buildCollapseNote(turn int, w []proxy.Message, archive string) string {
 				continue
 			}
 			toolCounts[name]++
+			if name == "search_files" || name == "find_files" {
+				if st := extractSearchTarget(tc.Function.Arguments); st != "" && !seenSearch[st] {
+					seenSearch[st] = true
+					searches = append(searches, st)
+				}
+			}
 			isWrite := writeTargetTools[name]
 			seen := seenWrite
 			bucket := &writeTargets
@@ -373,10 +380,16 @@ func buildCollapseNote(turn int, w []proxy.Message, archive string) string {
 		}
 		b.WriteString("\n")
 	} else if hiddenRead > 0 {
-		fmt.Fprintf(&b, "read: (+%d more — see archive)\n", hiddenRead)
+		b.WriteString(fmt.Sprintf("read: (+%d more — see archive)\n", hiddenRead))
 	}
-	fmt.Fprintf(&b, "full record: %s (read_file with offset/limit — host-side path: shell cannot see it)\n", archive)
-	b.WriteString(collapseIndexLine(archive))
+	var tail strings.Builder
+	fmt.Fprintf(&tail, "full record: %s (read_file with offset/limit — host-side path: shell cannot see it)\n", archive)
+	tail.WriteString(collapseIndexLine(archive))
+	tailStr := tail.String()
+	if searchLine := fitSearchTargetsLine(searches, noteCapBytes-b.Len()-len(tailStr)); searchLine != "" {
+		b.WriteString(searchLine)
+	}
+	b.WriteString(tailStr)
 	note := b.String()
 	if len(note) > noteCapBytes {
 		// Rebuild a minimal note: header + archive path only.
@@ -519,6 +532,84 @@ func extractPaths(args string) []string {
 		}
 	}
 	return paths
+}
+
+const (
+	maxNoteSearches     = 6
+	maxSearchPatternLen = 36
+)
+
+// extractSearchTarget formats a single search_files / find_files target
+// concisely (e.g. `internal/agent/app_test.go ("custom-override-id")` or
+// `. ("*.go")`), sanitizing whitespace and truncating long patterns on a UTF-8
+// boundary so collapsed notes retain search query memory without bloat.
+func extractSearchTarget(args string) string {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(args), &obj); err != nil {
+		return ""
+	}
+	pat, _ := obj["pattern"].(string)
+	path, _ := obj["path"].(string)
+	filePat, _ := obj["file_pattern"].(string)
+	pat = sanitizeSearchSnippet(pat, maxSearchPatternLen)
+	path = sanitizeSearchSnippet(path, 64)
+	filePat = sanitizeSearchSnippet(filePat, 24)
+	if pat == "" && path == "" {
+		return ""
+	}
+	if path == "" {
+		path = "."
+	}
+	if filePat != "" {
+		if path == "." {
+			path = filePat
+		} else {
+			path = path + "/" + filePat
+		}
+	}
+	if pat == "" {
+		return path
+	}
+	return fmt.Sprintf("%s (%q)", path, pat)
+}
+
+func sanitizeSearchSnippet(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > maxBytes {
+		return truncateUTF8(s, maxBytes) + "…"
+	}
+	return s
+}
+
+// fitSearchTargetsLine renders the optional `searched: ...\n` line only within
+// availBytes so adding search targets can never push a valid note past
+// noteCapBytes and trigger the minimal-note fallback that drops writeTargets
+// and reads. Drops oldest search entries first when space is tight.
+func fitSearchTargetsLine(searches []string, availBytes int) string {
+	if len(searches) == 0 || availBytes <= len("searched: \n") {
+		return ""
+	}
+	keep := searches
+	hidden := 0
+	if len(keep) > maxNoteSearches {
+		hidden = len(keep) - maxNoteSearches
+		keep = keep[len(keep)-maxNoteSearches:]
+	}
+	for len(keep) > 0 {
+		var line strings.Builder
+		line.WriteString("searched: ")
+		line.WriteString(strings.Join(keep, ", "))
+		if hidden > 0 {
+			fmt.Fprintf(&line, " (+%d more)", hidden)
+		}
+		line.WriteString("\n")
+		if line.Len() <= availBytes {
+			return line.String()
+		}
+		keep = keep[1:]
+		hidden++
+	}
+	return ""
 }
 
 func sumCounts(m map[string]int) int {

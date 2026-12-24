@@ -33,4 +33,8 @@ type turnState struct {
 	// learnNudgedQueries is a per-session (process-lifetime) set of queries for
 	// which the end-of-turn nudge has already been shown — prevents repeats.
 	learnNudgedQueries map[string]bool
+
+	// readStagnationLimitOverride overrides parentReadStagnationLimit when > 0
+	// for deterministic unit tests; < 0 disables the read-only stagnation backstop.
+	readStagnationLimitOverride int
 }

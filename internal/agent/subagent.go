@@ -1889,11 +1889,17 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 		// confinement (handled above) > hard_max_shed > iteration_limit.
 		// First-Send-wins would let iteration_limit mask a retry hard_max_shed.
 		summary.StopReason = mergeStopReason(stopReasonFirstSend, sub.stopReason)
+		skipReason := "budget-exhausted"
+		uncNote := "subagent hit budget/iteration limit — findings may be incomplete"
+		if summary.StopReason == "duplicate_read_loop" || summary.StopReason == "read_only_stagnation" {
+			skipReason = summary.StopReason
+			uncNote = "subagent stopped early due to repetitive read/search loop — findings may be incomplete"
+		}
 		summary.Skipped = append(summary.Skipped, SkippedItem{
-			Reason: "budget-exhausted",
+			Reason: skipReason,
 		})
-		if len(summary.Uncertainty) == 0 || summary.Uncertainty[len(summary.Uncertainty)-1] != "subagent hit budget/iteration limit — findings may be incomplete" {
-			summary.Uncertainty = append(summary.Uncertainty, "subagent hit budget/iteration limit — findings may be incomplete")
+		if len(summary.Uncertainty) == 0 || summary.Uncertainty[len(summary.Uncertainty)-1] != uncNote {
+			summary.Uncertainty = append(summary.Uncertainty, uncNote)
 		}
 	} else if turnBudgetStubbedFirstSend || sub.turnBudgetStubbed {
 		// The subagent didn't hit the iteration cap or hard-max, but the
