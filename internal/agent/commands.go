@@ -32,14 +32,11 @@ func SuspendAuto(toolName string, app *App, detail string) string {
 	switch toolName {
 	case "external_backend":
 		// Egress consent gate: session context would be sent to an external backend.
-		// If /auto destructive (AUTO!) is active, or if /auto is active and the target
-		// is a user-configured endpoint in Cfg.Endpoints / Mashura, allow egress without
-		// blocking the user. Otherwise require explicit approval.
-		if app.Consent().AllowDestructive {
-			return ""
-		}
-		if app.Consent().AutoApprove {
-			if app.isConfiguredEgressDetail(detail) {
+		// If the target is a user-configured endpoint in Cfg.Endpoints or a configured
+		// Mashura provider, allow egress under /auto or /auto destructive without blocking.
+		// Unconfigured external hosts always require explicit approval.
+		if app.isConfiguredEgressDetail(detail) {
+			if app.Consent().AllowDestructive || app.Consent().AutoApprove {
 				return ""
 			}
 		}
