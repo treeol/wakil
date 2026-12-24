@@ -32,7 +32,17 @@ func SuspendAuto(toolName string, app *App, detail string) string {
 	switch toolName {
 	case "external_backend":
 		// Egress consent gate: session context would be sent to an external backend.
-		// Always requires explicit approval — never auto-approved, even in /auto.
+		// If /auto destructive (AUTO!) is active, or if /auto is active and the target
+		// is a user-configured endpoint in Cfg.Endpoints / Mashura, allow egress without
+		// blocking the user. Otherwise require explicit approval.
+		if app.Consent().AllowDestructive {
+			return ""
+		}
+		if app.Consent().AutoApprove {
+			if app.isConfiguredEgressDetail(detail) {
+				return ""
+			}
+		}
 		return "external backend egress (privacy gate)"
 	// (Correction capture was removed in 0.8.4 — the "correction_capture"
 	// SuspendAuto case is gone.)

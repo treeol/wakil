@@ -77,6 +77,13 @@ func (a *App) roleEndpointConsent(role, name, backend string, view subagentEndpo
 		title = fmt.Sprintf("Send %s context to endpoint %s (%s, backend %s)?", role, name, destination, backend)
 		detail = fmt.Sprintf("The %s role will send context to endpoint %q at %s (backend %q).", role, name, destination, backend)
 	}
+	if a.isConfiguredEndpointTarget(name, view.baseURL) {
+		if a.Consent().AllowDestructive || a.Consent().AutoApprove {
+			a.grantBackendConsent(key)
+			a.emitNotice(fmt.Sprintf("⚡ auto: %s", detail))
+			return true
+		}
+	}
 	if !a.Confirm("external_backend", title, detail, false) {
 		a.consentMu.Lock()
 		if a.consentedBackends == nil {
@@ -98,4 +105,58 @@ func (a *App) prepareSubagentReaderConsent() {
 		(a.EffectiveReaderEndpoint() != "" || a.EffectiveReaderBackend() != "") {
 		_ = a.roleConsentOK("reader")
 	}
+}
+
+// isConfiguredEndpointTarget checks if the target endpoint name or baseURL matches
+// any endpoint explicitly defined in the user's Cfg.Endpoints.
+func (a *App) isConfiguredEndpointTarget(name, targetURL string) bool {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if name != "" {
+		if _, ok := a.Cfg.Endpoints[name]; ok {
+			return true
+		}
+	}
+	if targetURL == "" {
+		return false
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	targetHost := strings.ToLower(u.Host)
+	for _, ep := range a.Cfg.Endpoints {
+		if epURL, err := url.Parse(ep.BaseURL); err == nil && epURL.Host != "" {
+			if strings.ToLower(epURL.Host) == targetHost {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isConfiguredEgressDetail checks if an external_backend confirmation detail mentions
+// any configured endpoint name or host, or Mashūra provider.
+func (a *App) isConfiguredEgressDetail(detail string) bool {
+	if detail == "" {
+		return false
+	}
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	for name, ep := range a.Cfg.Endpoints {
+		if strings.Contains(detail, fmt.Sprintf("%q", name)) || strings.Contains(detail, name) {
+			return true
+		}
+		if u, err := url.Parse(ep.BaseURL); err == nil && u.Host != "" {
+			if strings.Contains(strings.ToLower(detail), strings.ToLower(u.Host)) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(strings.ToLower(detail), "openrouter") || strings.Contains(strings.ToLower(detail), "google") {
+		if a.Cfg.Mashura != nil {
+			return true
+		}
+	}
+	return false
 }
