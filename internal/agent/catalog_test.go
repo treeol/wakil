@@ -95,15 +95,16 @@ func TestSeedFromConfigSeedsAllEndpointsAndAliases(t *testing.T) {
 		"anthropic/claude-sonnet-4-6",
 		// Per-endpoint qualified entries.
 		"local:qwen2.5-coder:32b",
-		"openrouter:anthropic/claude-sonnet-4-6",
-		"google-ep:gemini-2.5-pro",
-		"fast-openai:gpt-4o-mini",
 		// Canonical alias entries.
 		"or:anthropic/claude-sonnet-4-6",
 		"google:gemini-2.5-pro",
 		"openai:gpt-4o-mini",
 		// Role keywords.
 		"reader", "writer",
+	)
+	// Raw endpoint names with canonical aliases are suppressed from general candidate list unless prefix matches raw name.
+	assertNotContains(t, got,
+		"openrouter:anthropic/claude-sonnet-4-6", "google-ep:gemini-2.5-pro", "fast-openai:gpt-4o-mini",
 	)
 	// Bare stump insertions must be completely eliminated.
 	assertNotContains(t, got,
@@ -242,7 +243,7 @@ func TestSeedFromConfigLegacyConfigWithoutEndpointsBlock(t *testing.T) {
 	c := NewModelCatalog()
 	c.SeedFromConfig(cfg)
 	got := c.CandidateModels("legacy", "")
-	assertContains(t, got, "legacy-model", "legacy:legacy-model")
+	assertContains(t, got, "legacy-model", "openai:legacy-model")
 	assertNotContains(t, got, "legacy:")
 }
 

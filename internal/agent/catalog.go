@@ -166,17 +166,13 @@ func catalogSortedNames(eps map[string]config.EndpointConfig) []string {
 // configs where kind/base_url markers are absent.
 func catalogAliasEndpoint(cfg config.Config, eps map[string]config.EndpointConfig, alias string) string {
 	if alias == catalogAliasOpenAI {
-		// Prefer the api.openai.com endpoint over any other kind=openai
-		// endpoint (e.g. an OpenRouter endpoint is also kind=openai).
+		// Prefer the api.openai.com endpoint or an endpoint named "openai".
+		// Fall back to a kind=openai endpoint ONLY if its host is api.openai.com or name is "openai"
+		// so local/arbitrary kind=openai servers (like local Ollama/vLLM) are not erroneously aliased as "openai:".
 		names := catalogSortedNames(eps)
 		for _, name := range names {
 			ep := eps[name]
 			if strings.Contains(strings.ToLower(ep.BaseURL), "api.openai.com") || strings.EqualFold(name, "openai") {
-				return name
-			}
-		}
-		for _, name := range names {
-			if eps[name].Kind == config.EndpointKindOpenAI {
 				return name
 			}
 		}
@@ -435,7 +431,7 @@ func (c *ModelCatalog) asyncRefresh(ctx context.Context, cfg config.Config, http
 			return
 		}
 		ep := eps[name]
-		auth, ok := catalogEndpointAuth(cfg, ep, name == activeName)
+		auth, ok := catalogEndpointAuth(cfg, name, ep, name == activeName)
 		if !ok {
 			continue
 		}
@@ -513,7 +509,7 @@ func (c *ModelCatalog) mergeFetched(endpoint string, models []string) int {
 // that requires credentials and none resolve. Local endpoints (including
 // loopback test servers) are fetched without credentials, mirroring local
 // OpenAI-compatible servers that serve /v1/models unauthenticated.
-func catalogEndpointAuth(cfg config.Config, ep config.EndpointConfig, isActive bool) (string, bool) {
+func catalogEndpointAuth(cfg config.Config, epName string, ep config.EndpointConfig, isActive bool) (string, bool) {
 	auth := config.EndpointCredentialHeader(ep)
 	if auth == "" {
 		if isActive {
@@ -543,6 +539,12 @@ func catalogEndpointAuth(cfg config.Config, ep config.EndpointConfig, isActive b
 					envName = "OPENROUTER_API_KEY"
 				}
 				if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+					auth = "Bearer " + v
+				} else {
+					auth = cfg.AuthHeaderFor(ep)
+				}
+			case strings.Contains(strings.ToLower(ep.BaseURL), "api.openai.com") || strings.EqualFold(epName, "openai"):
+				if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
 					auth = "Bearer " + v
 				} else {
 					auth = cfg.AuthHeaderFor(ep)
@@ -772,7 +774,7 @@ func catalogGoogleSupportsGenerate(methods []string) bool {
 		return true
 	}
 	for _, m := range methods {
-		if m == "generateContent" || m == "streamGenerateContent" {
+		if strings.Contains(m, "generateContent") {
 			return true
 		}
 	}
