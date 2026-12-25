@@ -105,20 +105,20 @@ func TestToolActivityRowEmpty(t *testing.T) {
 func TestToolActivityRowRunningTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.runningTool = &runningToolState{name: "run_shell", command: "ls -la"}
-	// Running tool: 2-column blank gutter (no arrow), text starts at col 2
-	// so it aligns with the AUTO label on the status line below.
-	if got := plain(m.toolActivityRow()); got != "  run_shell ls -la" {
-		t.Errorf("running tool row = %q, want %q (2-space gutter, no arrow)", got, "  run_shell ls -la")
+	// Running tool: 2-cell braille wave + 1 space gap, text starts at col 3
+	// matching the left margin of the status line below.
+	wantPrefix := renderNibProgress(m.dotPhase) + " run_shell ls -la"
+	if got := plain(m.toolActivityRow()); got != wantPrefix {
+		t.Errorf("running tool row = %q, want %q", got, wantPrefix)
 	}
 }
 
 func TestToolActivityRowLastTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.lastTool = &runningToolState{name: "read_file", command: "config.go"}
-	// Completed tool: same 2-column gutter, dim text — identical geometry
-	// to the running state so nothing shifts when a tool completes.
-	if got := plain(m.toolActivityRow()); got != "  read_file config.go" {
-		t.Errorf("last tool row = %q, want %q (2-space gutter, same alignment)", got, "  read_file config.go")
+	// Completed tool: 3-space gutter (matching 2-cell wave + 1 space), dim text.
+	if got := plain(m.toolActivityRow()); got != "   read_file config.go" {
+		t.Errorf("last tool row = %q, want %q", got, "   read_file config.go")
 	}
 }
 
@@ -133,11 +133,8 @@ func TestToolActivityRowRunningBeatsLast(t *testing.T) {
 }
 
 // TestToolActivityRowAlignmentConsistency verifies that running and
-// completed tool rows have identical left padding (2 spaces) so the text
-// never shifts horizontally when transitioning between states. The status
-// line dot ("• ") is also 2 display columns, so the tool text aligns with
-// the first label after the dot (AUTO when present, otherwise the state
-// label).
+// completed tool rows have identical display-width prefix (3 display columns)
+// so the text never shifts horizontally when transitioning between states.
 func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.runningTool = &runningToolState{name: "run_shell", command: "ls -la"}
@@ -145,8 +142,12 @@ func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m.runningTool = nil
 	m.lastTool = &runningToolState{name: "run_shell", command: "ls -la"}
 	completedRow := plain(m.toolActivityRow())
-	if runningRow != completedRow {
-		t.Errorf("running and completed rows should have identical geometry;\n  running:   %q\n  completed: %q", runningRow, completedRow)
+	// Compare text position after 3-column prefix
+	if lipgloss.Width(runningRow[:len(renderNibProgress(m.dotPhase))+1]) != 3 {
+		t.Errorf("running prefix display width != 3; got %d", lipgloss.Width(runningRow[:len(renderNibProgress(m.dotPhase))+1]))
+	}
+	if lipgloss.Width(completedRow[:3]) != 3 {
+		t.Errorf("completed prefix display width != 3; got %d", lipgloss.Width(completedRow[:3]))
 	}
 	// No arrow in either state.
 	for _, row := range []string{runningRow, completedRow} {
@@ -156,12 +157,8 @@ func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	}
 }
 
-// TestToolActivityRowNarrowWidth verifies the 2-column gutter survives
-// ansi.Truncate at narrow widths. statusLines() truncates the tool row
-// after the gutter is prepended; the spaces are outside the styled span,
-// so truncation should preserve them whenever the inner width >= 2.
-// At inner width 0–1 (pathological terminals < 4 cols) the gutter is
-// partially or fully clipped, which is acceptable.
+// TestToolActivityRowNarrowWidth verifies the execution row formatting survives
+// ansi.Truncate at narrow widths.
 func TestToolActivityRowNarrowWidth(t *testing.T) {
 	// m.width must be >= borderW(2)+2 so the inner w >= 2.
 	for _, width := range []int{4, 5, 6, 8, 10, 20} {
@@ -173,15 +170,15 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 			continue
 		}
 		innerW := width - borderW
-		// The tool row is the first (and possibly only) row.
+		// The tool row is the first row.
 		row := plain(lines[0])
 		// The row must never exceed the available inner width.
 		if lipgloss.Width(row) > innerW {
 			t.Errorf("w=%d: row width %d exceeds available %d; got %q", width, lipgloss.Width(row), innerW, row)
 		}
-		// At inner width >= 2, the gutter should survive (two leading spaces).
-		if !strings.HasPrefix(row, "  ") {
-			t.Errorf("w=%d: row should start with 2-space gutter; got %q", width, row)
+		// At inner width >= 3, row should start with wave prefix.
+		if innerW >= 3 && !strings.HasPrefix(row, renderNibProgress(m.dotPhase)+" ") {
+			t.Errorf("w=%d: row should start with wave + space; got %q", width, row)
 		}
 		// No arrow at any width.
 		if strings.Contains(row, "→") {

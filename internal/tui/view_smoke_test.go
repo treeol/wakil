@@ -67,11 +67,12 @@ func TestViewSmokeNarrowWrapsToTwo(t *testing.T) {
 	if got, want := m.statusRows(), len(m.statusLines()); got != want {
 		t.Fatalf("statusRows()=%d disagrees with statusLines()=%d", got, want)
 	}
-	if got := m.statusRows(); got != 2 {
-		t.Errorf("statusRows() with streaming+plan+flash at 60 cols = %d, want 2", got)
+	// Status zone consists of the permanent 1-row execution line + 2 wrapped status bar rows = 3 rows.
+	if got := m.statusRows(); got != 3 {
+		t.Errorf("statusRows() with streaming+plan+flash at 60 cols = %d, want 3", got)
 	}
 	if lipgloss.Height(m.View()) > 40 {
-		t.Errorf("View overflows with 2-row status")
+		t.Errorf("View overflows with 3-row status")
 	}
 	// The wrapped status zone must still sit directly above the textarea.
 	v := m.View()
