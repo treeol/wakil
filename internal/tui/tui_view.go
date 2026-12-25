@@ -589,6 +589,18 @@ func (m tuiModel) toolActivityRow() string {
 		return wave + " " + styleState.Render(text)
 	}
 
+	// When streaming/thinking without a running tool in simple mode, display the wave with active state
+	if m.state == stateStreaming || m.state == stateWaiting || m.state == stateCompacting {
+		wave := renderNibProgress(m.dotPhase)
+		label := "thinking…"
+		if m.state == stateWaiting {
+			label = "waiting…"
+		} else if m.state == stateCompacting {
+			label = "compacting…"
+		}
+		return wave + " " + styleState.Render(label)
+	}
+
 	if m.lastTool != nil {
 		text := m.lastTool.name
 		if m.lastTool.command != "" {

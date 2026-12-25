@@ -331,9 +331,12 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 
 	// Build reverse mapping of endpoint -> canonical alias ("or", "google", "openai")
 	epToAlias := make(map[string]string, len(c.aliasToEndpoint))
-	for alias, ep := range c.aliasToEndpoint {
-		if _, exists := epToAlias[ep]; !exists {
-			epToAlias[ep] = alias
+	// Sort canonical aliases so the endpoint-to-alias mapping is deterministic.
+	for _, alias := range []string{catalogAliasOpenRouter, catalogAliasGoogle, catalogAliasOpenAI} {
+		if ep, ok := c.aliasToEndpoint[alias]; ok {
+			if _, exists := epToAlias[ep]; !exists {
+				epToAlias[ep] = alias
+			}
 		}
 	}
 
@@ -550,8 +553,12 @@ func catalogEndpointAuth(cfg config.Config, epName string, ep config.EndpointCon
 					auth = cfg.AuthHeaderFor(ep)
 				}
 			default:
-				// Fall back to AuthHeaderFor which checks ep.APIKeyEnv and global APIKey
-				auth = cfg.AuthHeaderFor(ep)
+				// For inactive endpoints without ambient provider match, resolve only if endpoint has its own APIKeyEnv
+				if ep.APIKeyEnv != "" {
+					if v := strings.TrimSpace(os.Getenv(ep.APIKeyEnv)); v != "" {
+						auth = "Bearer " + v
+					}
+				}
 			}
 		}
 	}
@@ -774,7 +781,7 @@ func catalogGoogleSupportsGenerate(methods []string) bool {
 		return true
 	}
 	for _, m := range methods {
-		if strings.Contains(m, "generateContent") {
+		if m == "generateContent" || m == "streamGenerateContent" {
 			return true
 		}
 	}
