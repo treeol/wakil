@@ -31,7 +31,7 @@ func compTree(t *testing.T) string {
 	}
 	// Reset the global file index cache so each test builds a fresh index
 	// for its own temp dir, avoiding cross-test cache contamination.
-	globalFileIndex = repoFileIndex{}
+	globalFileIndexCache = newRepoFileIndexCache()
 	return base
 }
 
@@ -142,7 +142,7 @@ func TestComputeCompletionRecursiveSubdirMatch(t *testing.T) {
 	}
 
 	// Reset the global file index cache so the new temp dir is indexed fresh.
-	globalFileIndex = repoFileIndex{}
+	globalFileIndexCache = newRepoFileIndexCache()
 
 	st := computeAtCompletion(newTA("@store"), base)
 	if !st.active {
@@ -190,7 +190,7 @@ func TestComputeCompletionRecursiveVsDrillIn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	globalFileIndex = repoFileIndex{}
+	globalFileIndexCache = newRepoFileIndexCache()
 
 	// With a "/" prefix, only the specified subdirectory is listed.
 	st := computeAtCompletion(newTA("@src/app"), base)
@@ -238,7 +238,7 @@ func TestComputeCompletionRecursiveGitIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	globalFileIndex = repoFileIndex{}
+	globalFileIndexCache = newRepoFileIndexCache()
 
 	st := computeAtCompletion(newTA("@store"), base)
 	if !st.active {
@@ -290,5 +290,59 @@ func TestListNameCandidatesRelevanceRanking(t *testing.T) {
 		if cands[i].name != "google:gemini-2.5-pro" && cands[i].name != "or:google/gemini-2.5-flash" {
 			t.Errorf("top candidate %d should be gemini model, got %q", i, cands[i].name)
 		}
+	}
+}
+
+func TestNonBlockingFileIndexSingleFlightAndRefresh(t *testing.T) {
+	origCache := globalFileIndexCache
+	cache := newRepoFileIndexCache()
+	var buildCalls int
+	cache.builder = func(base string) []indexEntry {
+		buildCalls++
+		return []indexEntry{
+			{relPath: "cmd/main.go", baseName: "main.go"},
+			{relPath: "internal/tui/complete.go", baseName: "complete.go"},
+		}
+	}
+	globalFileIndexCache = cache
+	t.Cleanup(func() { globalFileIndexCache = origCache })
+
+	base := t.TempDir()
+
+	// Cold miss returns immediately with empty candidates and a refresh Cmd.
+	st1, cmd1 := computeCompletionNonBlocking(newTA("@ma"), compSources{mentionBase: base}, nil)
+	if !st1.active {
+		t.Fatal("expected active file completion on cold miss")
+	}
+	if len(st1.cands) != 0 {
+		t.Fatalf("expected 0 cands on cold miss, got %+v", st1.cands)
+	}
+	if cmd1 == nil {
+		t.Fatal("expected non-nil refresh Cmd on cold miss")
+	}
+
+	// Second call while refresh is in flight must deduplicate (nil Cmd).
+	_, cmd2 := computeCompletionNonBlocking(newTA("@mai"), compSources{mentionBase: base}, nil)
+	if cmd2 != nil {
+		t.Fatal("expected nil Cmd while refresh is already in flight")
+	}
+
+	// Run the background refresh Cmd; it must deliver fileIndexReadyMsg.
+	msg := cmd1()
+	ready, ok := msg.(fileIndexReadyMsg)
+	if !ok || ready.base != base {
+		t.Fatalf("expected fileIndexReadyMsg{base:%q}, got %#v", base, msg)
+	}
+	if buildCalls != 1 {
+		t.Fatalf("expected 1 builder call, got %d", buildCalls)
+	}
+
+	// Warm hit returns populated candidates immediately with nil Cmd.
+	st3, cmd3 := computeCompletionNonBlocking(newTA("@main"), compSources{mentionBase: base}, nil)
+	if cmd3 != nil {
+		t.Fatal("expected nil Cmd on warm cache hit")
+	}
+	if len(st3.cands) != 1 || st3.cands[0].name != "cmd/main.go" {
+		t.Fatalf("expected [cmd/main.go], got %+v", st3.cands)
 	}
 }

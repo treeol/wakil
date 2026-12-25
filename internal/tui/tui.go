@@ -1263,7 +1263,11 @@ func (m tuiModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		prevComp := m.comp.active
 		prevCompH := m.completionHeight()
-		m.comp = computeCompletion(m.ta, m.compSources(), m.fetchSessionShortIDs)
+		var compCmd tea.Cmd
+		m.comp, compCmd = computeCompletionNonBlocking(m.ta, m.compSources(), m.fetchSessionShortIDs)
+		if compCmd != nil {
+			cmds = append(cmds, compCmd)
+		}
 		// Picker opened or closed, or its visible row count changed:
 		// reflow so the viewport height tracks the change. Without this the
 		// stale viewport overflows View() and Bubble Tea's cursor tracker
@@ -1286,6 +1290,20 @@ func (m tuiModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, tea.Tick(pasteIdleScanGap, func(time.Time) tea.Msg {
 				return pasteIdleTickMsg{}
 			}))
+		}
+		return m, tea.Batch(cmds...)
+
+	case fileIndexReadyMsg:
+		if m.comp.active && m.comp.kind == compKindFile {
+			prevH := m.completionHeight()
+			var compCmd tea.Cmd
+			m.comp, compCmd = computeCompletionNonBlocking(m.ta, m.compSources(), m.fetchSessionShortIDs)
+			if compCmd != nil {
+				cmds = append(cmds, compCmd)
+			}
+			if m.completionHeight() != prevH {
+				m = m.reflow()
+			}
 		}
 		return m, tea.Batch(cmds...)
 

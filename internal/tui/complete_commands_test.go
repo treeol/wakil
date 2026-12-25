@@ -149,6 +149,11 @@ func TestSlashArgCompletionKeywords(t *testing.T) {
 		{"/repomap ", []string{"--symbols"}},
 		{"/mode long", []string{"long", "long-session"}},
 		{"/styles ", []string{"disable", "enable"}},
+		{"/network ", []string{"host", "open", "reset"}},
+		{"/region ", []string{"eu", "off", "reset", "us"}},
+		{"/zdr ", []string{"auto", "off", "on", "reset"}},
+		{"/prune ", []string{"off", "on", "status"}},
+		{"/mcp ", []string{"list", "reconnect"}},
 	}
 	for _, tc := range cases {
 		st := computeSlashCompletion(newTA(tc.input), compSources{}, nil)

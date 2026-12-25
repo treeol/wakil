@@ -105,8 +105,8 @@ func TestToolActivityRowEmpty(t *testing.T) {
 func TestToolActivityRowRunningTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.runningTool = &runningToolState{name: "run_shell", command: "ls -la"}
-	// Running tool: 2-space gutter (matching header feather) + 2-cell braille wave + 1 space gap.
-	wantPrefix := "  " + renderNibProgress(m.dotPhase) + " run_shell ls -la"
+	// Running tool: 3-space gutter (matching header feather after "── ") + 2-cell braille wave + 1 space gap.
+	wantPrefix := "   " + renderNibProgress(m.dotPhase) + " run_shell ls -la"
 	if got := plain(m.toolActivityRow()); got != wantPrefix {
 		t.Errorf("running tool row = %q, want %q", got, wantPrefix)
 	}
@@ -115,9 +115,9 @@ func TestToolActivityRowRunningTool(t *testing.T) {
 func TestToolActivityRowLastTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.lastTool = &runningToolState{name: "read_file", command: "config.go"}
-	// Completed tool: 5-space gutter (2-space feather gutter + 2-cell wave + 1 space), dim text.
-	if got := plain(m.toolActivityRow()); got != "     read_file config.go" {
-		t.Errorf("last tool row = %q, want %q", got, "     read_file config.go")
+	// Completed tool: 6-space gutter (3-space feather gutter + 2-cell wave + 1 space), dim text.
+	if got := plain(m.toolActivityRow()); got != "      read_file config.go" {
+		t.Errorf("last tool row = %q, want %q", got, "      read_file config.go")
 	}
 }
 
@@ -132,7 +132,7 @@ func TestToolActivityRowRunningBeatsLast(t *testing.T) {
 }
 
 // TestToolActivityRowAlignmentConsistency verifies that running and
-// completed tool rows have identical display-width prefix (5 display columns)
+// completed tool rows have identical display-width prefix (6 display columns)
 // so the text never shifts horizontally when transitioning between states.
 func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m := layoutModel(100, 40)
@@ -141,13 +141,13 @@ func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m.runningTool = nil
 	m.lastTool = &runningToolState{name: "run_shell", command: "ls -la"}
 	completedRow := plain(m.toolActivityRow())
-	// Compare text position after 5-column prefix ("  " + wave + " " vs "     ").
-	runPrefixLen := len("  ") + len(renderNibProgress(m.dotPhase)) + 1
-	if lipgloss.Width(runningRow[:runPrefixLen]) != 5 {
-		t.Errorf("running prefix display width != 5; got %d", lipgloss.Width(runningRow[:runPrefixLen]))
+	// Compare text position after 6-column prefix ("   " + wave + " " vs "      ").
+	runPrefixLen := len("   ") + len(renderNibProgress(m.dotPhase)) + 1
+	if lipgloss.Width(runningRow[:runPrefixLen]) != 6 {
+		t.Errorf("running prefix display width != 6; got %d", lipgloss.Width(runningRow[:runPrefixLen]))
 	}
-	if lipgloss.Width(completedRow[:5]) != 5 {
-		t.Errorf("completed prefix display width != 5; got %d", lipgloss.Width(completedRow[:5]))
+	if lipgloss.Width(completedRow[:6]) != 6 {
+		t.Errorf("completed prefix display width != 6; got %d", lipgloss.Width(completedRow[:6]))
 	}
 	// No arrow in either state.
 	for _, row := range []string{runningRow, completedRow} {
@@ -176,9 +176,9 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 		if lipgloss.Width(row) > innerW {
 			t.Errorf("w=%d: row width %d exceeds available %d; got %q", width, lipgloss.Width(row), innerW, row)
 		}
-		// At inner width >= 5, row should start with 2-space gutter + wave + space.
-		if innerW >= 5 && !strings.HasPrefix(row, "  "+renderNibProgress(m.dotPhase)+" ") {
-			t.Errorf("w=%d: row should start with 2-space gutter + wave + space; got %q", width, row)
+		// At inner width >= 6, row should start with 3-space gutter + wave + space.
+		if innerW >= 6 && !strings.HasPrefix(row, "   "+renderNibProgress(m.dotPhase)+" ") {
+			t.Errorf("w=%d: row should start with 3-space gutter + wave + space; got %q", width, row)
 		}
 		// No arrow at any width.
 		if strings.Contains(row, "→") {

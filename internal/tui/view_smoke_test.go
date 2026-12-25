@@ -41,10 +41,10 @@ func TestViewSmokeStatusPlacement(t *testing.T) {
 	}
 
 	// At 120 cols everything fits on ONE status row embedded in the horizontal
-	// composer divider rule: ─ • ... ───, with no duplicate standalone rule line.
+	// composer divider rule: ── • ... ───, with no duplicate standalone rule line.
 	row := plain(lines[dotRow])
-	if !strings.HasPrefix(row, "─ ") || !strings.HasSuffix(row, "─") {
-		t.Errorf("status row should be embedded in horizontal rule ('─ ... ─'); row=%q", row)
+	if !strings.HasPrefix(row, "── ") || !strings.HasSuffix(row, "─") {
+		t.Errorf("status row should be embedded in horizontal rule ('── ... ─'); row=%q", row)
 	}
 	for _, want := range []string{"ctx", "hist"} {
 		if !strings.Contains(row, want) {
