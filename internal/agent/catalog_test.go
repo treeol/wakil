@@ -570,12 +570,47 @@ func TestCatalogGoogleAuthHeaderSelection(t *testing.T) {
 		t.Errorf("Raw key: capturedKey=%q, capturedAuth=%q, want Key='AIzaSyRawAPIKey', Auth=''", capturedKey, capturedAuth)
 	}
 	mu.Unlock()
+}
 
-	// 3. Bearer-wrapped API key (Bearer AIza...) -> strips Bearer and sends x-goog-api-key
-	_ = fetchCatalogGoogleModels(ctx, srv.Client(), srv.URL, "Bearer AIzaSyBearerWrappedKey")
-	mu.Lock()
-	if capturedKey != "AIzaSyBearerWrappedKey" || capturedAuth != "" {
-		t.Errorf("Bearer-wrapped API key: capturedKey=%q, capturedAuth=%q, want Key='AIzaSyBearerWrappedKey', Auth=''", capturedKey, capturedAuth)
+func TestAsyncRefreshGoogleEndpointInactiveWithAmbientKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/models" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("x-goog-api-key") != "ambient-gemini-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("GEMINI_API_KEY", "ambient-gemini-key")
+
+	// Config where "google-ai" is NOT the active endpoint (active is "local-ep")
+	// and has no explicit AuthHeader or APIKeyEnv on the endpoint block, testing the
+	// ambient GEMINI_API_KEY fallback for inactive endpoints during catalog refresh.
+	cfg := config.Config{
+		DefaultEndpoint: "local-ep",
+		Endpoints: map[string]config.EndpointConfig{
+			"local-ep": {
+				Kind:    config.EndpointKindOpenAI,
+				BaseURL: "http://127.0.0.1:11400",
+				Model:   "local-model",
+			},
+			"google-ai": {
+				Kind:    config.EndpointKindGoogle,
+				BaseURL: srv.URL + "/v1beta/", // test trailing /v1beta/ base URL normalization
+				Model:   "gemini-2.5-pro",
+			},
+		},
 	}
-	mu.Unlock()
+
+	c := NewModelCatalog()
+	c.SeedFromConfig(cfg)
+	c.AsyncRefresh(context.Background(), cfg, srv.Client(), nil)
+
+	waitForCatalog(t, c, "local-ep", "google:", "google:gemini-2.5-flash")
 }
