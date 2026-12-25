@@ -93,8 +93,11 @@ func TestSeedFromConfigSeedsAllEndpointsAndAliases(t *testing.T) {
 	assertContains(t, got,
 		// Bare model for the active (default) endpoint.
 		"anthropic/claude-sonnet-4-6",
-		// Per-endpoint qualified entries (non-aliased endpoints).
+		// Per-endpoint qualified entries.
 		"local:qwen2.5-coder:32b",
+		"openrouter:anthropic/claude-sonnet-4-6",
+		"google-ep:gemini-2.5-pro",
+		"fast-openai:gpt-4o-mini",
 		// Canonical alias entries.
 		"or:anthropic/claude-sonnet-4-6",
 		"google:gemini-2.5-pro",
@@ -102,11 +105,8 @@ func TestSeedFromConfigSeedsAllEndpointsAndAliases(t *testing.T) {
 		// Role keywords.
 		"reader", "writer",
 	)
-	// Raw aliased endpoints should NOT duplicate canonical aliases when prefix has no raw prefix.
+	// Bare stump insertions must be completely eliminated.
 	assertNotContains(t, got,
-		"openrouter:anthropic/claude-sonnet-4-6",
-		"google-ep:gemini-2.5-pro",
-		"fast-openai:gpt-4o-mini",
 		"local:", "openrouter:", "google-ep:", "fast-openai:", "empty-model:",
 		"or:", "google:", "openai:",
 	)
