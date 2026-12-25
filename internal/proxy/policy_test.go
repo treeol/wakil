@@ -614,8 +614,19 @@ func TestGooglePolicyHostRules(t *testing.T) {
 }
 
 func TestGoogleHelpersAndFailClosed(t *testing.T) {
-	if got := GoogleModelID("  models/gemini-2.5-pro  "); got != "gemini-2.5-pro" {
-		t.Fatalf("GoogleModelID = %q", got)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"  models/gemini-2.5-pro  ", "gemini-2.5-pro"},
+		{"google/gemini-2.5-pro", "gemini-2.5-pro"},
+		{"models/google/gemini-2.5-pro", "gemini-2.5-pro"},
+		{"google/models/gemini-2.5-pro", "gemini-2.5-pro"},
+		{"gemini-2.5-pro", "gemini-2.5-pro"},
+	} {
+		if got := GoogleModelID(tc.in); got != tc.want {
+			t.Errorf("GoogleModelID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 	if k, err := GoogleAPIKey("Bearer AIza123"); err != nil || k != "AIza123" {
 		t.Fatalf("GoogleAPIKey = %q, %v", k, err)

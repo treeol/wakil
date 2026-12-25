@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -165,17 +166,13 @@ func catalogSortedNames(eps map[string]config.EndpointConfig) []string {
 // configs where kind/base_url markers are absent.
 func catalogAliasEndpoint(cfg config.Config, eps map[string]config.EndpointConfig, alias string) string {
 	if alias == catalogAliasOpenAI {
-		// Prefer the api.openai.com endpoint over any other kind=openai
-		// endpoint (e.g. an OpenRouter endpoint is also kind=openai).
+		// Prefer the api.openai.com endpoint or an endpoint named "openai".
+		// Fall back to a kind=openai endpoint ONLY if its host is api.openai.com or name is "openai"
+		// so local/arbitrary kind=openai servers (like local Ollama/vLLM) are not erroneously aliased as "openai:".
 		names := catalogSortedNames(eps)
 		for _, name := range names {
 			ep := eps[name]
 			if strings.Contains(strings.ToLower(ep.BaseURL), "api.openai.com") || strings.EqualFold(name, "openai") {
-				return name
-			}
-		}
-		for _, name := range names {
-			if eps[name].Kind == config.EndpointKindOpenAI {
 				return name
 			}
 		}
@@ -321,7 +318,7 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 
 	pool := make(map[string]bool)
 
-	// Bare models from the active endpoint.
+	// Bare models from the active endpoint (allowed when prefix has no colon or matches the bare model).
 	if ep, ok := c.resolveEndpointLocked(activeEndpoint); ok {
 		for m := range c.modelsForLocked(ep) {
 			pool[m] = true
@@ -332,11 +329,31 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		}
 	}
 
-	// Qualified endpoint entries and their bare prefixes.
+	// Build reverse mapping of endpoint -> canonical alias ("or", "google", "openai")
+	epToAlias := make(map[string]string, len(c.aliasToEndpoint))
+	// Sort canonical aliases so the endpoint-to-alias mapping is deterministic.
+	for _, alias := range []string{catalogAliasOpenRouter, catalogAliasGoogle, catalogAliasOpenAI} {
+		if ep, ok := c.aliasToEndpoint[alias]; ok {
+			if _, exists := epToAlias[ep]; !exists {
+				epToAlias[ep] = alias
+			}
+		}
+	}
+
+	// Qualified endpoint entries.
+	// When an endpoint has a canonical alias (e.g. "or"), emit only the canonical
+	// <alias>:<model> entries unless the user explicitly typed the raw endpoint prefix.
 	for name := range c.endpoints {
-		pool[name+":"] = true
-		for m := range c.modelsForLocked(name) {
-			pool[name+":"+m] = true
+		alias, hasAlias := epToAlias[name]
+		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
+		if !hasAlias || userTypedRaw {
+			for m := range c.modelsForLocked(name) {
+				pool[name+":"+m] = true
+			}
+		} else if hasAlias {
+			for m := range c.modelsForLocked(name) {
+				pool[alias+":"+m] = true
+			}
 		}
 	}
 	// Fetched-only endpoints (AsyncRefresh before any seed).
@@ -344,15 +361,21 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		if c.endpoints[name] {
 			continue
 		}
-		pool[name+":"] = true
-		for m := range c.modelsForLocked(name) {
-			pool[name+":"+m] = true
+		alias, hasAlias := epToAlias[name]
+		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
+		if !hasAlias || userTypedRaw {
+			for m := range c.modelsForLocked(name) {
+				pool[name+":"+m] = true
+			}
+		} else if hasAlias {
+			for m := range c.modelsForLocked(name) {
+				pool[alias+":"+m] = true
+			}
 		}
 	}
 
-	// Qualified alias entries and their bare prefixes.
+	// Qualified alias entries.
 	for alias, ep := range c.aliasToEndpoint {
-		pool[alias+":"] = true
 		for m := range c.modelsForLocked(ep) {
 			pool[alias+":"+m] = true
 		}
@@ -411,7 +434,7 @@ func (c *ModelCatalog) asyncRefresh(ctx context.Context, cfg config.Config, http
 			return
 		}
 		ep := eps[name]
-		auth, ok := catalogEndpointAuth(cfg, ep, name == activeName)
+		auth, ok := catalogEndpointAuth(cfg, name, ep, name == activeName)
 		if !ok {
 			continue
 		}
@@ -489,10 +512,55 @@ func (c *ModelCatalog) mergeFetched(endpoint string, models []string) int {
 // that requires credentials and none resolve. Local endpoints (including
 // loopback test servers) are fetched without credentials, mirroring local
 // OpenAI-compatible servers that serve /v1/models unauthenticated.
-func catalogEndpointAuth(cfg config.Config, ep config.EndpointConfig, isActive bool) (string, bool) {
+func catalogEndpointAuth(cfg config.Config, epName string, ep config.EndpointConfig, isActive bool) (string, bool) {
 	auth := config.EndpointCredentialHeader(ep)
-	if auth == "" && isActive {
-		auth = cfg.AuthHeaderFor(ep)
+	if auth == "" {
+		if isActive {
+			auth = cfg.AuthHeaderFor(ep)
+		} else {
+			// Inactive endpoint: fallback to provider-specific ambient credentials
+			// so background catalog refresh populates autocomplete for all configured providers.
+			switch {
+			case googleCatalogEndpoint(ep):
+				// If ep has no own credential, check ambient GEMINI_API_KEY / GOOGLE_API_KEY
+				envName := cfg.EffectiveGoogleAPIKeyEnv()
+				if envName != "" {
+					if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+						auth = "Bearer " + v
+					} else if envName == "GEMINI_API_KEY" {
+						if v := strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")); v != "" {
+							auth = "Bearer " + v
+						}
+					}
+				}
+				if auth == "" {
+					auth = cfg.AuthHeaderFor(ep)
+				}
+			case config.IsOpenRouterHost(ep.BaseURL):
+				envName := cfg.OpenRouterAPIKeyEnv
+				if envName == "" {
+					envName = "OPENROUTER_API_KEY"
+				}
+				if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+					auth = "Bearer " + v
+				} else {
+					auth = cfg.AuthHeaderFor(ep)
+				}
+			case strings.Contains(strings.ToLower(ep.BaseURL), "api.openai.com") || strings.EqualFold(epName, "openai"):
+				if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
+					auth = "Bearer " + v
+				} else {
+					auth = cfg.AuthHeaderFor(ep)
+				}
+			default:
+				// For inactive endpoints without ambient provider match, resolve only if endpoint has its own APIKeyEnv
+				if ep.APIKeyEnv != "" {
+					if v := strings.TrimSpace(os.Getenv(ep.APIKeyEnv)); v != "" {
+						auth = "Bearer " + v
+					}
+				}
+			}
+		}
 	}
 	if auth == "" && catalogRequiresAuth(ep.BaseURL) {
 		return "", false
@@ -570,7 +638,11 @@ func catalogGet(ctx context.Context, httpc *http.Client, rawURL, auth string, go
 	}
 	req.Header.Set("Accept", "application/json")
 	if googleKey {
-		if key := catalogGoogleKey(auth); key != "" {
+		trimmed := strings.TrimSpace(auth)
+		rawKey := strings.TrimSpace(strings.TrimPrefix(trimmed, "Bearer "))
+		if strings.HasPrefix(trimmed, "Bearer ") && !strings.HasPrefix(rawKey, "AIza") && strings.HasPrefix(rawKey, "ya29.") {
+			req.Header.Set("Authorization", trimmed)
+		} else if key := catalogGoogleKey(auth); key != "" {
 			req.Header.Set("x-goog-api-key", key)
 		}
 	} else if auth != "" {
@@ -608,7 +680,12 @@ type catalogOpenAIModelList struct {
 }
 
 func fetchCatalogOpenAIModels(ctx context.Context, httpc *http.Client, base, auth string) []string {
-	body, ok := catalogGet(ctx, httpc, base+"/v1/models", auth, false)
+	cleanBase := strings.TrimRight(base, "/")
+	modelsURL := cleanBase + "/v1/models"
+	if strings.HasSuffix(cleanBase, "/v1") {
+		modelsURL = cleanBase + "/models"
+	}
+	body, ok := catalogGet(ctx, httpc, modelsURL, auth, false)
 	if !ok {
 		return nil
 	}
@@ -658,13 +735,18 @@ type catalogGoogleModelList struct {
 }
 
 func fetchCatalogGoogleModels(ctx context.Context, httpc *http.Client, base, auth string) []string {
+	cleanBase := strings.TrimRight(base, "/")
+	cleanBase = strings.TrimSuffix(cleanBase, "/v1beta")
+	cleanBase = strings.TrimSuffix(cleanBase, "/v1")
+	cleanBase = strings.TrimRight(cleanBase, "/")
+
 	var out []string
 	pageToken := ""
 	for page := 0; page < 5; page++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		u := base + "/v1beta/models?pageSize=1000"
+		u := cleanBase + "/v1beta/models?pageSize=1000"
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}

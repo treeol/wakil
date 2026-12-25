@@ -109,3 +109,44 @@ func TestLayoutCompletionPickerHeightInvariant(t *testing.T) {
 		t.Errorf("post-dismiss invariant broken: rendered=%d terminal=%d", total, want)
 	}
 }
+
+func TestLayoutViewportHeightConstantAcrossActivity(t *testing.T) {
+	const w, h = 100, 40
+	f := &fakeFacade{sid: "sess_tui_test", chatID: "chat123"}
+	m := newWiringModel(f)
+	m = step(m, tea.WindowSizeMsg{Width: w, Height: h})
+	m.hadTurn = true // status line active
+	m = m.reflow()
+
+	initialVpH := m.vp.Height
+
+	// 1. Idle -> Thinking / Streaming
+	m.state = stateStreaming
+	m = m.reflow()
+	if m.vp.Height != initialVpH {
+		t.Fatalf("streaming vp.Height = %d, want constant %d (1-row jitter!)", m.vp.Height, initialVpH)
+	}
+
+	// 2. Running tool
+	m.runningTool = &runningToolState{name: "run_shell", command: "sleep 10"}
+	m = m.reflow()
+	if m.vp.Height != initialVpH {
+		t.Fatalf("tool running vp.Height = %d, want constant %d (1-row jitter!)", m.vp.Height, initialVpH)
+	}
+
+	// 3. Tool completed (settled lastTool)
+	m.runningTool = nil
+	m.lastTool = &runningToolState{name: "run_shell", command: "sleep 10"}
+	m = m.reflow()
+	if m.vp.Height != initialVpH {
+		t.Fatalf("tool completed vp.Height = %d, want constant %d (1-row jitter!)", m.vp.Height, initialVpH)
+	}
+
+	// 4. Return to idle
+	m.state = stateIdle
+	m.lastTool = nil
+	m = m.reflow()
+	if m.vp.Height != initialVpH {
+		t.Fatalf("back to idle vp.Height = %d, want constant %d (1-row jitter!)", m.vp.Height, initialVpH)
+	}
+}

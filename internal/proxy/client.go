@@ -523,9 +523,20 @@ const (
 	KindGoogle   = "google"
 )
 
-// GoogleModelID strips at most one leading "models/" prefix.
+// GoogleModelID normalizes model identifiers for Google AI Studio endpoints
+// by stripping any leading "models/" and "google/" path prefixes (in any order).
 func GoogleModelID(model string) string {
-	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	s := strings.TrimSpace(model)
+	for {
+		switch {
+		case strings.HasPrefix(s, "models/"):
+			s = strings.TrimPrefix(s, "models/")
+		case strings.HasPrefix(s, "google/"):
+			s = strings.TrimPrefix(s, "google/")
+		default:
+			return s
+		}
+	}
 }
 
 // GoogleAPIKey extracts the raw key for x-goog-api-key from "Bearer <key>" or

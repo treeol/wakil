@@ -862,23 +862,20 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		return true, false, note(mcpStatus(args, app))
 
 	case "/backend":
-		// kind=openai: /backend is repurposed as the endpoint switcher —
-		// proxy backends don't exist on a plain endpoint, but named endpoints
-		// from config do. /backend <endpoint-name> reconfigures the client
-		// (kind, base_url, model, auth, sampling) and re-resolves limits;
-		// no argument lists configured endpoints. The proxy-prefix routing
-		// below applies only while the ACTIVE endpoint is kind ilm-proxy.
+		// /backend is deprecated — prefer /model <provider>:<model> or /model <endpoint>.
+		// Kept for backward compatibility.
+		const backendDeprecationNotice = " (deprecated: prefer /model <provider>:<model>)"
 		if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
 			if len(fields) >= 2 {
 				spec := fields[1]
 				epName, targetModel := splitRoleEndpointModel(app.Cfg, spec)
 				if epName != "" {
-					handled, quit, cmd, _ := handleEndpointAndModelSwitch(app, epName, targetModel, note)
+					handled, quit, cmd, _ := handleEndpointAndModelSwitch(app, epName, targetModel, func(s string) Cmd { return note(s + backendDeprecationNotice) })
 					return handled, quit, cmd
 				}
-				return handleEndpointSwitch(app, spec, note)
+				return handleEndpointSwitch(app, spec, func(s string) Cmd { return note(s + backendDeprecationNotice) })
 			}
-			return true, false, note(listEndpoints(app))
+			return true, false, note(listEndpoints(app) + "\n" + backendDeprecationNotice)
 		}
 		// /backend [<name>[/<model-path>]] — set or show the current backend selection.
 		// When <name> contains a slash (e.g. "openrouter/anthropic/claude-opus-4-8"),
@@ -893,6 +890,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			if selectedModel != "" {
 				msg += " · model: " + selectedModel
 			}
+			msg += backendDeprecationNotice
 			// Persist (ilm-proxy kind only — this branch is unreachable for
 			// kind=openai, which is repurposed above as the endpoint switcher).
 			app.saveRepoState(func(s *RepoState) {
@@ -929,6 +927,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		if selModel != "" {
 			msg += " · model=" + selModel
 		}
+		msg += backendDeprecationNotice
 		return true, false, note(msg)
 
 	case "/sandbox":
@@ -1075,7 +1074,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// bad name surfaces as a request error, which is honest.
 		if len(fields) >= 2 {
 			if len(fields) > 2 {
-				return true, false, note("usage: /model <model> | /model <endpoint>:<model> | /model reader <model|off> | /model writer <model|off>")
+				return true, false, note("usage: /model <model> | /model <endpoint>:<model> | /model <endpoint> | /model reader <model|off> | /model writer <model|off>")
 			}
 			spec := fields[1]
 			epName, targetModel := splitRoleEndpointModel(app.Cfg, spec)
@@ -1094,6 +1093,32 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					}
 				}
 				return handled, quit, cmd
+			}
+
+			// Check if spec without colon matches a configured endpoint or provider alias shorthand.
+			resolvedEP := ""
+			if _, exists := app.Cfg.Endpoints[spec]; exists {
+				resolvedEP = spec
+			} else if aliasEP := config.ResolveProviderAliasEndpoint(app.Cfg, spec); aliasEP != "" {
+				resolvedEP = aliasEP
+			}
+			if resolvedEP != "" {
+				ep := app.Cfg.Endpoints[resolvedEP]
+				if ep.Model != "" || ep.Kind == config.EndpointKindIlmProxy {
+					handled, quit, cmd, ok := handleEndpointAndModelSwitch(app, resolvedEP, ep.Model, note)
+					if ok {
+						app.saveRepoState(func(s *RepoState) {
+							s.Model = ep.Model
+							s.Backend = ""
+							s.EndpointName = app.Cfg.EndpointName
+						})
+						if app.OnModelToggled != nil {
+							app.OnModelToggled()
+						}
+					}
+					return handled, quit, cmd
+				}
+				return true, false, note(fmt.Sprintf("endpoint %q has no default model — usage: /model %s:<model>", resolvedEP, spec))
 			}
 			model := spec
 			isOpenAI := isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind)
@@ -1922,19 +1947,19 @@ func mcpStatus(args []string, app *App) string {
 }
 
 const helpTextTUI = `/new, /reset         fresh conversation (new chat_id, clears viewport)
-/backend <name>      set the backend for this session (X-Ilm-Backend header)
-/backend <name/model> set backend + model (e.g. openrouter/anthropic/claude-opus-4-8)
-/backend             show current backend selection and last-used backend
-/sandbox             show the sandbox: backend, profile, risk label, services, grants
-/taint               show session taint state and external-content exposures
-/model <name>        set the model for this session (overrides backend default)
-/model               show current model
+/model <name>        set the model for this session (e.g. or:meta/muse-ember-1.1, google:gemini-2.5-pro)
+/model               show current model and role models
+/model reader <name|off>  set reader model (e.g. or:meta/muse-ember-1.1, off)
+/model writer <name|off>  set writer model (e.g. or:meta/muse-ember-1.1, off)
+/submodel <name>     set model for dispatch_subagent (e.g. or:meta/muse-ember-1.1, inherit)
+/submodel inherit    reset subagent model to the endpoint's configured model
+/submodel            show current subagent model
 /subagent <name>     set which endpoint dispatch_subagent targets this session
 /subagent inherit    reset dispatch_subagent to follow the parent's endpoint
 /subagent            show current subagent endpoint selection
-/submodel <name>     set the model for dispatch_subagent (overrides endpoint model)
-/submodel inherit    reset subagent model to the endpoint's configured model
-/submodel            show current subagent model
+/backend <name>      (deprecated: prefer /model) set the backend/endpoint for this session
+/sandbox             show the sandbox: backend, profile, risk label, services, grants
+/taint               show session taint state and external-content exposures
 /maxpar <N>          set max concurrent dispatch_subagent workers (1 = sequential, max 64)
 /maxpar              show current max parallel subagents
 /maxctx <chars>      cap effective context for large models (e.g. 200000 = ~200k chars; 0 = disabled)

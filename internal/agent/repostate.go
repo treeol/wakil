@@ -249,9 +249,10 @@ func updateRepoState(ws string, mutate func(*RepoState)) error {
 // endpoints; reading it back post-restore would silently probe context
 // limits with an empty model string.
 type RestoreRepoStateResult struct {
-	Note    string // human-readable summary of what was restored, or "" if nothing applied
-	Model   string // literal model string applied, or "" if none
-	Backend string // literal backend name applied, or "" if none
+	Note     string // human-readable summary of what was restored, or "" if nothing applied
+	Endpoint string // literal endpoint name restored, or "" if none
+	Model    string // literal model string applied, or "" if none
+	Backend  string // literal backend name applied, or "" if none
 }
 
 // RestoreRepoStateRead loads repo-state from disk. Pure I/O — no App
@@ -289,9 +290,65 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 
 	// A model/backend string recorded under one endpoint is meaningless sent
 	// to another (different auth, different model namespace) — skip both
-	// when the active endpoint has changed since the state was written.
+	// when the active endpoint has changed since the state was written,
+	// UNLESS neither endpoint nor model was explicitly forced for this invocation
+	// and the saved endpoint is configured in app.Cfg.Endpoints.
 	endpointMatches := st.EndpointName == "" || st.EndpointName == app.Cfg.EndpointName
-	if endpointMatches {
+	if !endpointMatches && !app.Cfg.EndpointExplicit && !app.Cfg.ModelExplicit && st.EndpointName != "" {
+		if ep, found := app.Cfg.Endpoints[st.EndpointName]; found {
+			effectiveModel := ep.Model
+			if st.Model != "" {
+				effectiveModel = st.Model
+			}
+			if ep.Kind == "" {
+				ep.Kind = config.EndpointKindOpenAI
+			}
+			if ep.Kind == config.EndpointKindGoogle && ep.BaseURL == "" {
+				ep.BaseURL = config.DefaultGoogleBaseURL
+			}
+			if ep.BaseURL != "" && (ep.Kind == config.EndpointKindIlmProxy || effectiveModel != "") {
+				app.Cfg.Endpoint = ep
+				app.Cfg.Endpoint.Model = effectiveModel
+				app.Cfg.EndpointName = st.EndpointName
+				app.Cfg.BaseURL = ep.BaseURL
+				app.Cfg.Model = effectiveModel
+				app.endpointGen.Add(1)
+
+				if app.Client != nil {
+					app.Client.BaseURL = strings.TrimRight(ep.BaseURL, "/")
+					app.Client.Kind = ep.Kind
+					app.Client.Model = effectiveModel
+					app.Client.ConfiguredModel = effectiveModel
+					app.Client.AuthHeader = app.Cfg.AuthHeader()
+					app.Client.Temperature = ep.Temperature
+					app.Client.TopP = ep.TopP
+					app.Client.MaxTokens = ep.MaxTokens
+				}
+
+				if isDirectEndpointKind(ep.Kind) {
+					app.SelectedModel = ""
+					app.defaultModel = effectiveModel
+				} else {
+					app.SelectedModel = effectiveModel
+					app.defaultModel = effectiveModel
+				}
+				app.SelectedBackend = ""
+				if app.Session != nil {
+					app.Session.Model = effectiveModel
+				}
+				endpointMatches = true
+				result.Endpoint = st.EndpointName
+				applied = append(applied, "endpoint="+st.EndpointName)
+
+				if effectiveModel != "" {
+					result.Model = effectiveModel
+					applied = append(applied, "model="+effectiveModel)
+				}
+			}
+		}
+	}
+
+	if endpointMatches && result.Model == "" {
 		if !app.Cfg.ModelExplicit && st.Model != "" {
 			app.applyModelOverrideLocked(st.Model)
 			result.Model = st.Model

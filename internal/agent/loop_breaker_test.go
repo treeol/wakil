@@ -14,15 +14,19 @@ import (
 
 func TestDuplicateReadLoopTripsInUnlimitedParentTurn(t *testing.T) {
 	finalMsg := "Stopped repeating search_files; here is what was found."
-	// 4 identical search_files calls (with varied key ordering/whitespace to verify
-	// canonicalization) in a MaxToolIterations == 0 parent turn must trip the
-	// duplicate loop circuit breaker after the 4th call and force a clean final
-	// response on request 5 — well before burning hundreds of calls.
+	// 6 identical search_files calls (with varied key ordering/whitespace to verify
+	// canonicalization) in a MaxToolIterations == 0 parent turn:
+	// - call 1: executed normally
+	// - call 2: executed with duplicateReadAdvisoryNote appended
+	// - calls 3, 4, 5: soft-intercepted (returns synthetic suppressed message without re-execution)
+	// - call 6: trips duplicateLoopThreshold hard wrap-up on request 7
 	srv := sseServer(t,
 		toolCallFrames("s1", "search_files", `{"pattern":"custom-override-id","path":"internal/agent"}`),
 		toolCallFrames("s2", "search_files", `{"path":"./internal/agent","pattern":"custom-override-id"}`),
 		toolCallFrames("s3", "search_files", `{"pattern": "custom-override-id", "path": "internal/agent"}`),
 		toolCallFrames("s4", "search_files", `{"pattern":"custom-override-id","path":"internal/agent"}`),
+		toolCallFrames("s5", "search_files", `{"pattern":"custom-override-id","path":"internal/agent"}`),
+		toolCallFrames("s6", "search_files", `{"pattern":"custom-override-id","path":"internal/agent"}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
@@ -62,8 +66,8 @@ func TestDuplicateReadLoopTripsInUnlimitedParentTurn(t *testing.T) {
 			sawBreakerPrompt = true
 		}
 	}
-	if len(toolMsgs) != 4 {
-		t.Fatalf("executed %d tool calls, want 4", len(toolMsgs))
+	if len(toolMsgs) != 6 {
+		t.Fatalf("executed %d tool calls, want 6", len(toolMsgs))
 	}
 	if strings.Contains(DerefStr(toolMsgs[0].Content), "identical tool call already executed") {
 		t.Errorf("1st call should not carry duplicate advisory: %q", DerefStr(toolMsgs[0].Content))
@@ -71,11 +75,58 @@ func TestDuplicateReadLoopTripsInUnlimitedParentTurn(t *testing.T) {
 	if !strings.Contains(DerefStr(toolMsgs[1].Content), "identical tool call already executed earlier in this turn") {
 		t.Errorf("2nd identical call missing duplicate advisory suffix: %q", DerefStr(toolMsgs[1].Content))
 	}
-	if strings.Contains(DerefStr(toolMsgs[2].Content), "identical tool call already executed") {
-		t.Errorf("3rd identical call should not repeat advisory suffix: %q", DerefStr(toolMsgs[2].Content))
+	// Calls 4, 5, 6 (1-based: toolMsgs[3], toolMsgs[4], toolMsgs[5]) are soft-intercepted
+	for i := 3; i <= 5; i++ {
+		if !strings.Contains(DerefStr(toolMsgs[i].Content), "[duplicate read/search suppressed:") {
+			t.Errorf("call %d missing soft-intercept message: %q", i+1, DerefStr(toolMsgs[i].Content))
+		}
 	}
 	if !sawBreakerPrompt {
 		t.Error("expected duplicateLoopBreakerPrompt injected before forced wrap-up")
+	}
+}
+
+func TestDuplicateReadLoopSoftInterceptSelfCorrection(t *testing.T) {
+	finalMsg := "Recovered after soft-intercept and edited file successfully."
+	// Call 1 & 2: read_file
+	// Call 3 & 4: duplicate read_file -> soft-intercepted (fake executor not called!)
+	// Call 5: model self-corrects and calls edit_file -> turn succeeds cleanly without abort error!
+	srv := sseServer(t,
+		toolCallFrames("r1", "read_file", `{"path":"target.go"}`),
+		toolCallFrames("r2", "read_file", `{"path":"target.go"}`),
+		toolCallFrames("r3", "read_file", `{"path":"target.go"}`),
+		toolCallFrames("r4", "read_file", `{"path":"target.go"}`),
+		toolCallFrames("e1", "edit_file", `{"path":"target.go","old_string":"v1","new_string":"v2"}`),
+		[]string{contentChunk(finalMsg)},
+	)
+	defer srv.Close()
+
+	exec := newFakeExecutor()
+	exec.files["target.go"] = "package main\n// v1\n"
+
+	cfg := config.DefaultConfig()
+	cfg.MaxToolIterations = 0
+	app := &App{
+		Cfg:     cfg,
+		Client:  newTestClient(srv.URL),
+		Exec:    exec,
+		Tools:   wtools.DefaultTools("/work"),
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Out:     io.Discard,
+	}
+
+	final, err := app.Send(context.Background(), "update target.go")
+	if err != nil {
+		t.Fatalf("Send returned unexpected error: %v", err)
+	}
+	if final != finalMsg {
+		t.Errorf("final = %q, want %q", final, finalMsg)
+	}
+	if app.stopReason != "" {
+		t.Errorf("stopReason = %q, want empty (clean completion)", app.stopReason)
+	}
+	if exec.files["target.go"] != "package main\n// v2\n" {
+		t.Errorf("target.go was not updated: %q", exec.files["target.go"])
 	}
 }
 
@@ -135,6 +186,8 @@ func TestDeclinedMutationDoesNotResetDuplicateCounter(t *testing.T) {
 		toolCallFrames("s3", "search_files", `{"pattern":"needle","path":"."}`),
 		toolCallFrames("w1", "write_file", `{"path":"out.txt","content":"blocked"}`),
 		toolCallFrames("s4", "search_files", `{"pattern":"needle","path":"."}`),
+		toolCallFrames("s5", "search_files", `{"pattern":"needle","path":"."}`),
+		toolCallFrames("s6", "search_files", `{"pattern":"needle","path":"."}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
@@ -167,19 +220,21 @@ func TestDeclinedMutationDoesNotResetDuplicateCounter(t *testing.T) {
 
 func TestMixedBatchDuplicateThenMutationDoesNotFalseTrip(t *testing.T) {
 	finalMsg := "Edited cleanly in mixed batch."
-	// 3 prior reads, then a single assistant batch with [read_file (4th), edit_file (succeeds)].
+	// 5 prior reads, then a single assistant batch with [read_file (6th), edit_file (succeeds)].
 	// Because the batch concludes with a state-advancing edit, the provisional
 	// duplicate trip must be cleared so the next iteration is not force-finished.
 	twoToolBatch := []string{
-		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r4","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"mix.go\"}"}},{"index":1,"id":"e1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"mix.go\",\"old_string\":\"old\",\"new_string\":\"new\"}"}}]},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r6","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"mix.go\"}"}},{"index":1,"id":"e1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"mix.go\",\"old_string\":\"old\",\"new_string\":\"new\"}"}}]},"finish_reason":null}]}`,
 		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 	}
 	srv := sseServer(t,
 		toolCallFrames("r1", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r2", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r3", "read_file", `{"path":"mix.go"}`),
-		twoToolBatch,
+		toolCallFrames("r4", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r5", "read_file", `{"path":"mix.go"}`),
+		twoToolBatch,
+		toolCallFrames("r7", "read_file", `{"path":"mix.go"}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
@@ -285,13 +340,15 @@ func TestReadStagnationWarnThresholdDefault60Is45(t *testing.T) {
 func TestDuplicateReadLoopTripsSubagentBeforeHighIterationCap(t *testing.T) {
 	finalMsg := `{"objective":"find symbol","status":"incomplete","findings":[]}`
 	// Subagent turns have MaxToolIterations = 25 and ToolCache enabled (so the 2nd+
-	// identical read produces a dedupRefusal). Repeating the same refused read 4 times
-	// must trip duplicate_read_loop at iter 4 instead of burning all 25 iterations!
+	// identical read produces a dedupRefusal). Repeating the same refused read 6 times
+	// must trip duplicate_read_loop at iter 6 instead of burning all 25 iterations!
 	srv := sseServer(t,
 		toolCallFrames("c1", "read_file", `{"path":"sub.go"}`),
 		toolCallFrames("c2", "read_file", `{"path":"sub.go"}`),
 		toolCallFrames("c3", "read_file", `{"path":"sub.go"}`),
 		toolCallFrames("c4", "read_file", `{"path":"sub.go"}`),
+		toolCallFrames("c5", "read_file", `{"path":"sub.go"}`),
+		toolCallFrames("c6", "read_file", `{"path":"sub.go"}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
@@ -328,8 +385,8 @@ func TestDuplicateReadLoopTripsSubagentBeforeHighIterationCap(t *testing.T) {
 			toolResults++
 		}
 	}
-	if toolResults != 4 {
-		t.Errorf("toolResults = %d, want 4 (stopped well before MaxToolIterations=25)", toolResults)
+	if toolResults != 6 {
+		t.Errorf("toolResults = %d, want 6 (stopped well before MaxToolIterations=25)", toolResults)
 	}
 }
 

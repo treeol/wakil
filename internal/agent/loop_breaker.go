@@ -9,10 +9,15 @@ import (
 )
 
 const (
+	// duplicateSoftInterceptThreshold is the call count where identical read/search
+	// tool calls in the same non-mutating epoch are intercepted locally and returned
+	// as a synthetic warning/guidance result rather than re-executing or aborting.
+	duplicateSoftInterceptThreshold = 3
+
 	// duplicateLoopThreshold is the number of identical read/search tool calls
 	// within a single non-mutating epoch of a turn before the loop circuit
 	// breaker forces a wrap-up on the next iteration.
-	duplicateLoopThreshold = 4
+	duplicateLoopThreshold = 6
 
 	// parentReadStagnationLimit is the maximum number of consecutive pure
 	// read-only tool iterations allowed in an unlimited turn
@@ -32,6 +37,12 @@ const (
 	// in syntheticUserPrefixes so session title extraction ignores it.
 	readStagnationPromptPrefix = "Read-only exploration limit reached"
 )
+
+// duplicateReadSuppressedMessage returns the synthetic local result returned when
+// a duplicate read/search tool call is soft-intercepted on calls 3 to 5.
+func duplicateReadSuppressedMessage(toolName string) string {
+	return fmt.Sprintf("[duplicate read/search suppressed: identical %s call with the same arguments already ran in this turn and no files changed since. Use the earlier result in context or read a specific new line range / proceed with your next edit or step.]", toolName)
+}
 
 // readLoopOutputStamp stores a fixed-size SHA-256 fingerprint of a tool result
 // so duplicate detection never retains raw multi-megabyte search/read outputs

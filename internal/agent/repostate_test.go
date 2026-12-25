@@ -265,6 +265,7 @@ func TestRestoreRepoStateEndpointMismatchSkipsModelAndBackend(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// When endpoint-a is not in Cfg.Endpoints, endpoint switch cannot occur
 	app := &App{
 		Cfg: config.Config{
 			ExecMode:     "direct",
@@ -276,13 +277,66 @@ func TestRestoreRepoStateEndpointMismatchSkipsModelAndBackend(t *testing.T) {
 	}
 	result := RestoreRepoState(app)
 	if app.SelectedModel != "" || result.Model != "" {
-		t.Error("model should be skipped on endpoint mismatch")
+		t.Error("model should be skipped on endpoint mismatch when endpoint not in Endpoints")
 	}
 	if app.SelectedBackend != "" || result.Backend != "" {
-		t.Error("backend should be skipped on endpoint mismatch")
+		t.Error("backend should be skipped on endpoint mismatch when endpoint not in Endpoints")
 	}
 	if !app.RawTools {
 		t.Error("RawTools is endpoint-independent and should still apply")
+	}
+}
+
+func TestRestoreRepoStateCrossEndpointRestoresWhenConfigured(t *testing.T) {
+	withRepoStateDir(t)
+	ws := t.TempDir()
+	if err := updateRepoState(ws, func(s *RepoState) {
+		s.Model = "meta/muse-ember-1.1"
+		s.EndpointName = "or-ep"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Without explicit flag or env override, switches endpoint to or-ep and applies model
+	app := &App{
+		Cfg: config.Config{
+			ExecMode:     "direct",
+			WorkDir:      ws,
+			EndpointName: "default-local",
+			Endpoint:     config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:11400", Model: "local-llama"},
+			Endpoints: map[string]config.EndpointConfig{
+				"default-local": {Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:11400", Model: "local-llama"},
+				"or-ep":         {Kind: config.EndpointKindOpenAI, BaseURL: "https://openrouter.ai/api", Model: "anthropic/claude"},
+			},
+		},
+		Client: repoStateTestClient("local-llama"),
+	}
+	result := RestoreRepoState(app)
+	if app.Cfg.EndpointName != "or-ep" || result.Endpoint != "or-ep" {
+		t.Errorf("expected endpoint switched to or-ep, got %q (result: %q)", app.Cfg.EndpointName, result.Endpoint)
+	}
+	if app.Client.Model != "meta/muse-ember-1.1" || result.Model != "meta/muse-ember-1.1" {
+		t.Errorf("expected model restored to meta/muse-ember-1.1, got client=%q result=%q", app.Client.Model, result.Model)
+	}
+
+	// 2. With explicit CLI model flag, does NOT switch endpoint or restore model
+	appExplicit := &App{
+		Cfg: config.Config{
+			ExecMode:      "direct",
+			WorkDir:       ws,
+			ModelExplicit: true,
+			EndpointName:  "default-local",
+			Endpoint:      config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:11400", Model: "flag-model"},
+			Endpoints: map[string]config.EndpointConfig{
+				"default-local": {Kind: config.EndpointKindOpenAI, BaseURL: "http://127.0.0.1:11400", Model: "local-llama"},
+				"or-ep":         {Kind: config.EndpointKindOpenAI, BaseURL: "https://openrouter.ai/api", Model: "anthropic/claude"},
+			},
+		},
+		Client: repoStateTestClient("flag-model"),
+	}
+	resultExp := RestoreRepoState(appExplicit)
+	if appExplicit.Cfg.EndpointName != "default-local" || resultExp.Endpoint != "" {
+		t.Errorf("explicit model flag should prevent endpoint switch, got endpoint=%q", appExplicit.Cfg.EndpointName)
 	}
 }
 

@@ -572,48 +572,49 @@ func (m tuiModel) effectiveStatusRows() int {
 // costs/grounding/…) are preserved in-line rather than dropped.
 const statusMaxRows = 4
 
-// toolActivityRow returns a single line showing the currently-running or
-// most-recently-completed tool, rendered ABOVE the status line (not inside
-// it). Returns "" when no tool has run in the current turn.
+// toolActivityRow returns a single line showing the execution status
+// (running or last-completed tool), rendered permanently ABOVE the status bar.
 //
-// The text is always indented by a 2-column blank gutter so it aligns with
-// the first label after the status dot on the line below (AUTO when /auto
-// is active, otherwise the state label). The dot "• " is also 2 display
-// columns, so the tool text starts at the same zero-based offset (2) as
-// that label. The running vs completed distinction is conveyed by color
-// only (bright orange while running, dim after completion) — no arrow
-// prefix — so the text never shifts left/right. Both are cleared at turn
-// end (clearWiringTurnState).
+// When active (running tool): "⣤⣀ <text>" (2-cell braille wave + 1 space gap).
+// When completed (last tool): "   <text>" (3 spaces: 2-cell wave + 1 space gap, dim text).
+// When idle: "" (empty line, so statusLines reserves the 1 row without jitter).
 func (m tuiModel) toolActivityRow() string {
-	// Prefer the running tool; fall back to the last completed tool.
 	tool := m.runningTool
-	if tool == nil {
-		tool = m.lastTool
-	}
-	if tool == nil {
-		return ""
-	}
-	text := tool.name
-	if tool.command != "" {
-		text += " " + formatTruncate(tool.command, 40)
-	}
-	// 2-column blank gutter (outside the styled span) so the tool text
-	// aligns with the AUTO label below and never shifts between states.
-	if m.runningTool != nil {
-		prefix := "  "
-		if m.outputMode == config.OutputModeSimple {
-			prefix = renderNibProgress(m.dotPhase)
+	if tool != nil {
+		text := tool.name
+		if tool.command != "" {
+			text += " " + formatTruncate(tool.command, 40)
 		}
-		return prefix + styleState.Render(text)
+		wave := renderNibProgress(m.dotPhase)
+		return wave + " " + styleState.Render(text)
 	}
-	return "  " + dim2(text)
+
+	// When streaming/thinking without a running tool in simple mode, display the wave with active state
+	if m.state == stateStreaming || m.state == stateWaiting || m.state == stateCompacting {
+		wave := renderNibProgress(m.dotPhase)
+		label := "thinking…"
+		if m.state == stateWaiting {
+			label = "waiting…"
+		} else if m.state == stateCompacting {
+			label = "compacting…"
+		}
+		return wave + " " + styleState.Render(label)
+	}
+
+	if m.lastTool != nil {
+		text := m.lastTool.name
+		if m.lastTool.command != "" {
+			text += " " + formatTruncate(m.lastTool.command, 40)
+		}
+		return "   " + dim2(text)
+	}
+
+	return ""
 }
 
-// statusLines renders the status zone above the input: tool activity row
-// (when a tool is running or just completed) on its own line, then the
-// identity + gauge line(s). Reverse search owns the row exclusively (one
-// line) while active. When the info expansion is on, the former-banner
-// segments join the same flow.
+// statusLines renders the status zone above the input: permanent execution line
+// on its own row, then the identity + gauge line(s). Reverse search owns the row
+// exclusively (one line) while active.
 func (m tuiModel) statusLines() []string {
 	w := m.width - borderW
 	if w < 1 {
@@ -627,12 +628,14 @@ func (m tuiModel) statusLines() []string {
 		return []string{l}
 	}
 	var rows []string
-	if tr := m.toolActivityRow(); tr != "" {
-		if lipgloss.Width(tr) > w {
-			tr = ansi.Truncate(tr, w, "")
-		}
-		rows = append(rows, tr)
+
+	// Permanent 1-row execution line directly above the status bar
+	tr := m.toolActivityRow()
+	if lipgloss.Width(tr) > w {
+		tr = ansi.Truncate(tr, w, "")
 	}
+	rows = append(rows, tr)
+
 	// Fetch Info() and Consent() once for the whole status zone. Now all
 	// three read from this single fetch.
 	info := m.facade.Info()
@@ -645,10 +648,14 @@ func (m tuiModel) statusLines() []string {
 	// terminals — the mode is invisible otherwise and must stay discoverable.
 	if m.nativeSel.active {
 		indicator := lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Render("select:terminal (alt+t restores mouse)")
-		segments = append(segments[:1:1], indicator)
+		if len(segments) > 1 {
+			segments = append(append(segments[:1:1], indicator), segments[1:]...)
+		} else {
+			segments = append(segments, indicator)
+		}
 	}
 	if m.infoPanel.active && m.outputMode == config.OutputModeSimple {
-		// Keep a single compact live status row above the drawer so the nib,
+		// Keep a single compact live status row above the drawer so the
 		// AUTO/AUTO!, active state, flash, and select:terminal stay visible
 		// while the Ctrl+O / F2 drawer is open.
 		rows = append(rows, flowSegmentsN(segments, w, 1)...)
@@ -677,10 +684,14 @@ func (m tuiModel) statusLines() []string {
 // statusSegments builds the ordered identity segment list: dot glued to
 // AUTO/state first (fixed slots 1+2), then least → most volatile:
 // model, sub, plan, raw, backend, t/s, flash.
+//
+// In simple mode (in.useNib), the duplicate braille spinner is omitted from the
+// status bar because the single braille wave lives on the execution line above.
+// In standard/debug mode, the dot indicator "•" is retained.
 func statusSegments(in statusLineInput) []string {
 	var head []string
 	if in.useNib {
-		head = []string{renderStatusIndicator(in.state, in.dotPhase, in.rotating)}
+		// Single braille indicator is on the execution line above.
 	} else {
 		head = []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
 	}
