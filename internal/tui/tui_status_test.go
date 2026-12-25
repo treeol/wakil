@@ -21,30 +21,35 @@ func statusSegTexts(in statusLineInput) []string {
 }
 
 func TestStatusSegmentsIdleInitial(t *testing.T) {
-	// Fresh idle (no turn yet): persistent 2-cell braille indicator plus the
-	// fixed-width status word in slot 1 (14 visible columns total).
+	// Fresh idle (no turn yet): 17-cell centered Braille meter capsule in slot 1.
 	segs := statusSegTexts(statusLineInput{state: stateIdle, hadTurn: false})
-	if len(segs) != 1 || segs[0] != "⣀⣀ idle       " {
-		t.Errorf("fresh idle = '⣀⣀ idle       '; got: %v", segs)
+	if len(segs) != 1 || !strings.Contains(segs[0], " idle ") {
+		t.Errorf("fresh idle should contain ' idle '; got: %v", segs)
 	}
-	if w := lipgloss.Width(segs[0]); w != 14 {
-		t.Errorf("slot 1 width = %d, want fixed 14 visible columns", w)
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want fixed %d visible columns", w, statusCapsuleWidth)
 	}
 }
 
 func TestStatusSegmentsIdleAfterTurn(t *testing.T) {
-	// "awaiting input" truncated to the fixed 11-column word slot.
+	// "awaiting input" truncated to 11 chars ("awaiting in") centered in slot 1.
 	segs := statusSegTexts(statusLineInput{state: stateIdle, hadTurn: true})
-	if len(segs) != 1 || segs[0] != "⣀⣀ awaiting in" {
-		t.Errorf("braille should precede 'awaiting in' when AUTO is off; got: %v", segs)
+	if len(segs) != 1 || !strings.Contains(segs[0], " awaiting in ") {
+		t.Errorf("braille capsule should contain ' awaiting in '; got: %v", segs)
+	}
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want fixed %d visible columns", w, statusCapsuleWidth)
 	}
 }
 
 func TestStatusSegmentsStreaming(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, tps: 45})
-	// Slot 1: 2-cell braille indicator + " streaming" padded to 11 columns.
-	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " streaming  " {
-		t.Errorf("head = %q, want braille + ' streaming' padded to 14 columns", segs[0])
+	// Slot 1: 17-cell capsule with centered " streaming ".
+	if !strings.Contains(segs[0], " streaming ") {
+		t.Errorf("head = %q, want ' streaming ' centered in capsule", segs[0])
+	}
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want %d", w, statusCapsuleWidth)
 	}
 	if len(segs) != 2 || segs[1] != "45 t/s" {
 		t.Errorf("t/s must be its own segment; got: %v", segs)
@@ -53,8 +58,11 @@ func TestStatusSegmentsStreaming(t *testing.T) {
 
 func TestStatusSegmentsReasoning(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, reasoning: true})
-	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " reasoning  " {
-		t.Errorf("reasoning head = %q, want braille + ' reasoning' padded to 14 columns", segs[0])
+	if !strings.Contains(segs[0], " reasoning ") {
+		t.Errorf("reasoning head = %q, want ' reasoning ' centered in capsule", segs[0])
+	}
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want %d", w, statusCapsuleWidth)
 	}
 }
 
@@ -63,12 +71,15 @@ func TestStatusSegmentsExecuting(t *testing.T) {
 	// (The tool DETAIL now has its own dedicated row above the status line via
 	// toolActivityRow, not a status-line segment.)
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, runningTool: "tool: run_shell ls -la"})
-	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " executing  " {
-		t.Errorf("executing head = %q, want braille + ' executing' padded to 14 columns", segs[0])
+	if !strings.Contains(segs[0], " executing ") {
+		t.Errorf("executing head = %q, want ' executing ' centered in capsule", segs[0])
+	}
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want %d", w, statusCapsuleWidth)
 	}
 	// reasoning takes precedence over executing (thinking before any tool).
 	segs = statusSegTexts(statusLineInput{state: stateStreaming, reasoning: true, runningTool: "tool: read_file x"})
-	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " reasoning  " {
+	if !strings.Contains(segs[0], " reasoning ") {
 		t.Errorf("reasoning should beat executing; got %q", segs[0])
 	}
 }
@@ -94,8 +105,11 @@ func TestStatusSegmentsLastTool(t *testing.T) {
 
 func TestStatusSegmentsConfirm(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateConfirm})
-	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " confirming " {
-		t.Errorf("confirm head = %q, want braille + ' confirming' padded to 14 columns", segs[0])
+	if !strings.Contains(segs[0], " confirming ") {
+		t.Errorf("confirm head = %q, want ' confirming ' centered in capsule", segs[0])
+	}
+	if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+		t.Errorf("slot 1 width = %d, want %d", w, statusCapsuleWidth)
 	}
 }
 
@@ -194,11 +208,11 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 }
 
 func TestStatusSegmentsAutoGlued(t *testing.T) {
-	// Fixed slots: slot 1 is braille + status word, slot 2 is AUTO as its
+	// Fixed slots: slot 1 is the 17-cell centered Braille meter capsule, slot 2 is AUTO as its
 	// own segment (the status word is not repeated after it).
 	segs := statusSegTexts(statusLineInput{state: stateIdle, autoApprove: true, hadTurn: true})
-	if len(segs) < 2 || segs[0] != "⣀⣀ awaiting in" || segs[1] != "AUTO" {
-		t.Errorf("slot 1 = '⣀⣀ awaiting in', slot 2 = 'AUTO'; got: %v", segs)
+	if len(segs) < 2 || !strings.Contains(segs[0], " awaiting in ") || segs[1] != "AUTO" {
+		t.Errorf("slot 1 = 'awaiting in' capsule, slot 2 = 'AUTO'; got: %v", segs)
 	}
 }
 
@@ -260,13 +274,11 @@ func TestStatusSegmentsBrailleIndicatorAlwaysPresent(t *testing.T) {
 		if len(runes) < 2 {
 			t.Fatalf("slot 1 too short in state %d: %v", state, segs)
 		}
-		for i := 0; i < 2; i++ {
-			if runes[i] < 0x2800 || runes[i] > 0x28FF {
-				t.Errorf("braille indicator missing in state %d: slot 1 rune %d = %U in %q", state, i, runes[i], segs[0])
-			}
+		if runes[0] < 0x2800 || runes[0] > 0x28FF {
+			t.Errorf("braille indicator missing in state %d: slot 1 rune 0 = %U in %q", state, runes[0], segs[0])
 		}
-		if w := lipgloss.Width(segs[0]); w != 14 {
-			t.Errorf("slot 1 width = %d in state %d, want fixed 14 visible columns", w, state)
+		if w := lipgloss.Width(segs[0]); w != statusCapsuleWidth {
+			t.Errorf("slot 1 width = %d in state %d, want fixed %d visible columns", w, state, statusCapsuleWidth)
 		}
 	}
 }

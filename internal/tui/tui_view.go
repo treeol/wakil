@@ -730,25 +730,20 @@ func (m tuiModel) statusLines() []string {
 	return rows
 }
 
-// statusWordWidth is the fixed visible-column width of the status word in
-// slot 1 of the status bar. Together with the 2-cell braille indicator and
-// the single space between them, slot 1 always occupies
-// 2 + 1 + statusWordWidth = 14 visible columns, so nothing after it ever
+// statusWordWidth is the visible-column budget for the centered status
+// word inside the Slot 1 capsule (see statusCapsuleWidth in braille.go):
+// renderBrailleCapsule truncates the word to this width and fills the
+// remaining cells with Braille wings, so Slot 1 always occupies exactly
+// statusCapsuleWidth (17) visible columns and nothing after it ever
 // shifts horizontally when the state changes.
 const statusWordWidth = 11
 
 // statusSegments builds the ordered identity segment list: slot 1 is the
-// fixed-width braille + status-word head, slot 2 (when enabled) is AUTO as
-// its own segment, then least → most volatile: model, sub, plan, raw,
-// backend, t/s, flash.
+// fixed-width 17-cell centered Braille meter capsule, slot 2 (when
+// enabled) is AUTO as its own segment, then the volatile stateDetail,
+// then least → most volatile: model, sub, plan, raw, backend, t/s, flash.
 func statusSegments(in statusLineInput) []string {
-	// Slot 1: <braille2> <paddedStatusWord>, always 14 visible columns.
-	// renderRuledStatusLine prefixes the line with "── ", so the braille
-	// indicator sits directly under the header feather ("── 🪶").
-	braille := renderBrailleField(in.brailleGrid, in.state != stateIdle || in.rotating)
-
 	var stateWord, stateDetail string
-	idle := in.state == stateIdle && !in.rotating
 	if in.rotating {
 		// Rotation label wins over any agentState label — a turn may still
 		// be streaming underneath a rotation (failure-path reconciliation),
@@ -806,17 +801,11 @@ func statusSegments(in statusLineInput) []string {
 			}
 		}
 	}
-	if lipgloss.Width(stateWord) > statusWordWidth {
-		stateWord = ansi.Truncate(stateWord, statusWordWidth, "")
-	}
-	wordPad := strings.Repeat(" ", statusWordWidth-lipgloss.Width(stateWord))
-	var styledWord string
-	if idle {
-		styledWord = dim2(stateWord)
-	} else {
-		styledWord = styleState.Render(stateWord)
-	}
-	segs := []string{braille + " " + styledWord + wordPad}
+	// Slot 1: the 17-cell centered Braille meter capsule. Its visible
+	// width is exactly statusCapsuleWidth; the capsule truncates the
+	// word and centers it between Braille wings, so nothing after it
+	// shifts horizontally when the state (or word length) changes.
+	segs := []string{renderBrailleCapsule(stateWord, in.state, in.rotating, in.dotPhase, in.brailleGrid, in.tps)}
 
 	// Slot 2: AUTO / AUTO! as its own segment. The status word is not
 	// repeated after it; slot 1 already carries it.

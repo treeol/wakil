@@ -1,6 +1,12 @@
 package tui
 
-import "math/bits"
+import (
+	"math/bits"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
 
 // The field is a 4x4 grid stored in a uint16: bit y*brailleWidth+x
 // holds the dot at (x, y). Columns 0-1 form the left Braille cell
@@ -248,4 +254,239 @@ func renderBrailleField(grid uint16, active bool) string {
 // central 2x2 block (0x0660), with dots in both cells.
 func defaultBrailleGrid() uint16 {
 	return 0x0660
+}
+
+// statusCapsuleWidth is the fixed visible width of the centered
+// Braille meter capsule: Braille wings flank the centered status word
+// so the whole capsule always occupies exactly this many columns.
+const statusCapsuleWidth = 17
+
+// brailleVerticalAnchorBit is the full-height vertical bar on the left
+// column of cell 0: dots 1, 2, 3, 7 (0x01 | 0x02 | 0x04 | 0x40). Cell 0
+// always carries these dots, anchoring the capsule's left edge.
+const brailleVerticalAnchorBit uint16 = 0x47
+
+// brailleCapsuleSubColumnBits maps a sub-column side (0 = left,
+// 1 = right) to its four Braille dot bits, top to bottom.
+var brailleCapsuleSubColumnBits = [2][brailleHeight]uint16{
+	{0x01, 0x02, 0x04, 0x40},
+	{0x08, 0x10, 0x20, 0x80},
+}
+
+// brailleCapsuleLatticeBits is the subtle background lattice shown in
+// unfilled and idle cells: dots 3 and 6 (0x04 | 0x20, ⣀).
+const brailleCapsuleLatticeBits uint16 = 0x24
+
+var (
+	// styleBrailleCool is the cool cyan/teal used for the
+	// input/context/prefill/execution kinds.
+	styleBrailleCool = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	// styleBrailleAmber is the warm amber used for the output kind.
+	styleBrailleAmber = lipgloss.NewStyle().Foreground(tokenAmber)
+	// styleBrailleDim is the dim lattice background for unfilled and
+	// idle cells.
+	styleBrailleDim = lipgloss.NewStyle().Foreground(lipgloss.Color("237"))
+)
+
+// capsuleKind classifies the meter by its state word first (so
+// "executing" stays cool even while the agent state is streaming),
+// then by agent state.
+type capsuleKind int
+
+const (
+	capsuleIdle capsuleKind = iota
+	capsuleCool
+	capsuleAmber
+)
+
+func capsuleKindFor(word string, state agentState, rotating bool) capsuleKind {
+	// Prefix matching on the original word keeps classification stable
+	// for labels that are later truncated to 11 columns (e.g.
+	// "awaiting input", "executing …").
+	lowered := strings.ToLower(strings.TrimSpace(word))
+	hasPrefix := func(prefixes ...string) bool {
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(lowered, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case hasPrefix("idle", "awaiting", "ready"):
+		if rotating {
+			return capsuleCool
+		}
+		return capsuleIdle
+	case hasPrefix("streaming", "stream", "output",
+		"generating", "responding", "writing"):
+		return capsuleAmber
+	case hasPrefix("thinking", "think", "reasoning",
+		"executing", "execution", "execut",
+		"waiting", "confirming", "confirm",
+		"compacting", "compact", "rotating",
+		"input", "context", "prefill"):
+		return capsuleCool
+	}
+	if rotating {
+		return capsuleCool
+	}
+	switch state {
+	case stateIdle:
+		return capsuleIdle
+	case stateStreaming:
+		return capsuleAmber
+	default:
+		return capsuleCool
+	}
+}
+
+// brailleCapsuleLatticeSubColumn returns the lattice dot bits for one
+// sub-column side (dot 3 on the left, dot 6 on the right).
+func brailleCapsuleLatticeSubColumn(side int) uint16 {
+	return brailleCapsuleSubColumnBits[side][2]
+}
+
+// brailleCapsuleFullSubColumn returns all four dot bits of a sub-column.
+func brailleCapsuleFullSubColumn(side int) uint16 {
+	var dots uint16
+	for _, dot := range brailleCapsuleSubColumnBits[side] {
+		dots |= dot
+	}
+	return dots
+}
+
+// brailleCapsuleOrganicSubColumn derives organic dot bits for the
+// active front sub-column from the 4x4 brailleGrid: column col of the
+// grid (col cycles 0..3 as the front advances) maps onto this
+// sub-column's side. An empty grid column falls back to the lattice
+// dot so the front is never blank.
+func brailleCapsuleOrganicSubColumn(grid uint16, col, side int) uint16 {
+	var dots uint16
+	for y := 0; y < brailleHeight; y++ {
+		if grid&brailleGridBit(col, y) != 0 {
+			dots |= brailleDotBit(side, y)
+		}
+	}
+	if dots == 0 {
+		dots = brailleCapsuleLatticeSubColumn(side)
+	}
+	return dots
+}
+
+// renderBrailleCapsule renders the 17-cell centered Braille meter
+// capsule: left Braille wing, centered status word, right Braille wing.
+//
+// The word is truncated to 11 visible columns; the remaining cells
+// split into a left wing of (total+1)/2 cells and a right wing with
+// the rest. Sub-columns fill left to right: cool cyan (39) for
+// input/execution kinds, warm amber for output, while unfilled
+// sub-columns (and every cell at idle) keep the dim 0x24 lattice.
+// Cell 0's left sub-column always carries brailleVerticalAnchorBit,
+// and every wing rune is a non-empty Braille pattern in
+// U+2800..U+28FF. The result is exactly statusCapsuleWidth columns.
+func renderBrailleCapsule(
+	word string,
+	state agentState,
+	rotating bool,
+	dotPhase int,
+	brailleGrid uint16,
+	tps float64,
+) string {
+	// Classify on the original word so truncation cannot change kind
+	// (e.g. "awaiting input" truncates to "awaiting in").
+	kind := capsuleKindFor(word, state, rotating)
+
+	truncated := word
+	if ansi.StringWidth(truncated) > 11 {
+		truncated = ansi.Truncate(truncated, 11, "")
+	}
+	wLen := ansi.StringWidth(truncated)
+
+	brailleTotal := statusCapsuleWidth - (wLen + 2)
+	leftCells := (brailleTotal + 1) / 2
+	rightCells := brailleTotal - leftCells
+	totalCells := leftCells + rightCells
+	subColumns := 2 * totalCells
+
+	// Active fill length in sub-columns, sweeping 0..subColumns and
+	// wrapping at subColumns+1 so the front (at index fill) shimmers
+	// with organic bits before the meter resets.
+	fill := 0
+	if kind != capsuleIdle {
+		period := subColumns + 1
+		phase := dotPhase
+		if kind == capsuleAmber && tps > 0 {
+			phase += int(tps)
+		}
+		fill = ((phase % period) + period) % period
+	}
+
+	// cellDots returns the Braille dot mask for wing cell idx.
+	cellDots := func(idx int) uint16 {
+		var dots uint16
+		for side := 0; side < 2; side++ {
+			sub := 2*idx + side
+			var subDots uint16
+			switch {
+			case kind == capsuleIdle:
+				subDots = brailleCapsuleLatticeSubColumn(side)
+			case sub < fill:
+				subDots = brailleCapsuleFullSubColumn(side)
+			case sub == fill:
+				subDots = brailleCapsuleOrganicSubColumn(
+					brailleGrid, sub%brailleWidth, side)
+			default:
+				subDots = brailleCapsuleLatticeSubColumn(side)
+			}
+			if sub == 0 {
+				subDots |= brailleVerticalAnchorBit
+			}
+			dots |= subDots
+		}
+		if dots == 0 {
+			dots = brailleCapsuleLatticeBits
+		}
+		return dots
+	}
+
+	// cellActive reports whether any sub-column of wing cell idx is
+	// filled or is the active front.
+	cellActive := func(idx int) bool {
+		return kind != capsuleIdle && 2*idx <= fill
+	}
+
+	activeStyle := styleBrailleCool
+	if kind == capsuleAmber {
+		activeStyle = styleBrailleAmber
+	}
+
+	renderWing := func(start, count int) string {
+		var sb strings.Builder
+		for i := 0; i < count; i++ {
+			idx := start + i
+			r := rune(0x2800 | cellDots(idx))
+			style := styleBrailleDim
+			if cellActive(idx) {
+				style = activeStyle
+			}
+			sb.WriteString(style.Render(string(r)))
+		}
+		return sb.String()
+	}
+	leftBraille := renderWing(0, leftCells)
+	rightBraille := renderWing(leftCells, rightCells)
+
+	label := " " + truncated + " "
+	var styledWord string
+	switch kind {
+	case capsuleIdle:
+		styledWord = styleDimBase.Render(label)
+	default:
+		// Active kinds (cool meter fill and amber output alike) keep the
+		// centered label in the amber state style.
+		styledWord = styleState.Render(label)
+	}
+
+	return leftBraille + styledWord + rightBraille
 }
