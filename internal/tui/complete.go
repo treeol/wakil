@@ -73,7 +73,6 @@ type compSources struct {
 var allTUICommands = []candidate{
 	{name: "/ask", hasArgs: true},
 	{name: "/auto", hasArgs: true},
-	{name: "/backend", hasArgs: true},
 	{name: "/compact", hasArgs: true},
 	{name: "/counsel", hasArgs: true},
 	{name: "/cwd"},

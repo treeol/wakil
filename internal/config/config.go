@@ -1019,6 +1019,7 @@ type Config struct {
 	// restored value. Computed once in LoadConfig from the same flagsSet map
 	// resolveEndpoint already uses for model/base-url override precedence.
 	ModelExplicit          bool `json:"-"`
+	EndpointExplicit       bool `json:"-"`
 	AutoExplicit           bool `json:"-"`
 	ContextModeExplicit    bool `json:"-"` // set when --context-mode was passed
 	PromptModeExplicit     bool `json:"-"` // set when --prompt-mode was passed
@@ -2523,7 +2524,8 @@ func LoadConfig(argv []string) (Config, error) {
 	// Record explicit-this-run overrides for the per-repo settings restore
 	// feature (RestoreRepoState): a --model/ILM_MODEL or --auto set for THIS
 	// invocation always wins over a remembered folder preference.
-	cfg.ModelExplicit = flagsSet["model"] || os.Getenv("ILM_MODEL") != ""
+	cfg.ModelExplicit = flagsSet["model"] || os.Getenv("ILM_MODEL") != "" || os.Getenv("WAKIL_MODEL") != ""
+	cfg.EndpointExplicit = flagsSet["endpoint"] || flagsSet["backend"] || os.Getenv("WAKIL_ENDPOINT") != "" || os.Getenv("ILM_ENDPOINT") != ""
 	cfg.AutoExplicit = flagsSet["auto"]
 	cfg.ContextModeExplicit = flagsSet["context-mode"]
 	cfg.PromptModeExplicit = flagsSet["prompt-mode"]

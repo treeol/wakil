@@ -77,6 +77,12 @@ func TestAllTUICommandsMatchDispatcher(t *testing.T) {
 		handled[c] = true
 	}
 
+	// Deprecated commands remain handled by the dispatcher for backward compatibility
+	// but are deliberately excluded from allTUICommands to promote canonical alternatives.
+	deprecatedTUICommands := map[string]bool{
+		"/backend": true,
+	}
+
 	listed := map[string]bool{}
 	for _, c := range allTUICommands {
 		if listed[c.name] {
@@ -87,7 +93,7 @@ func TestAllTUICommandsMatchDispatcher(t *testing.T) {
 
 	var missing, stale []string
 	for c := range handled {
-		if !listed[c] {
+		if !listed[c] && !deprecatedTUICommands[c] {
 			missing = append(missing, c)
 		}
 	}
