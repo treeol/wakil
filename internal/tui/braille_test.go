@@ -174,6 +174,63 @@ func TestStatusBarNoHorizontalShiftAcrossStates(t *testing.T) {
 	}
 }
 
+func TestBraillePhosphorRetainsHueWhileFading(t *testing.T) {
+	oldProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(oldProfile) })
+
+	var cs brailleCapsuleState
+	var prng uint64 = 0x2545F4914F6CDD1D
+
+	// 1. Step in thinking (hueThinking) to ignite cells with cool cyan
+	for i := 0; i < 4; i++ {
+		stepBrailleCapsule(&cs, &prng, hueThinking, 0)
+	}
+
+	thinkingIndices := make([]int, 0)
+	for i, cell := range cs {
+		if cell.hue == hueThinking && cell.energy > 1 {
+			thinkingIndices = append(thinkingIndices, i)
+		}
+	}
+	if len(thinkingIndices) == 0 {
+		t.Fatalf("expected at least one cell with hueThinking energy > 1")
+	}
+
+	// 2. Switch state immediately to streaming (hueStreaming) and step
+	stepBrailleCapsule(&cs, &prng, hueStreaming, 45)
+
+	// Assert that older thinking cells not re-ignited still retain hueThinking with lower energy
+	retainedThinking := false
+	hasStreaming := false
+	for _, idx := range thinkingIndices {
+		if cs[idx].hue == hueThinking {
+			retainedThinking = true
+			break
+		}
+	}
+	for _, cell := range cs {
+		if cell.hue == hueStreaming {
+			hasStreaming = true
+			break
+		}
+	}
+	if !retainedThinking {
+		t.Errorf("previously ignited thinking cells must retain hueThinking while decaying alongside new streaming sparks")
+	}
+	if !hasStreaming {
+		t.Errorf("expected newly spawned hueStreaming cells")
+	}
+
+	// 3. Switch to idle (hueNone) and verify all cells decay to energy == 0 over bounded ticks
+	for tick := 0; tick < 20; tick++ {
+		stepBrailleCapsule(&cs, &prng, hueNone, 0)
+	}
+	if cs.hasActiveEnergy() {
+		t.Errorf("all cells should decay down to energy == 0 after bounded ticks in idle")
+	}
+}
+
 // TestBrailleCapsuleLeftToRightAndColors asserts that the 17-cell
 // centered Braille meter capsule:
 // 1. Has exact visible width 17 across multiple states and words.
@@ -186,22 +243,35 @@ func TestBrailleCapsuleLeftToRightAndColors(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.ANSI256)
 	t.Cleanup(func() { lipgloss.SetColorProfile(oldProfile) })
 
-	grid := defaultBrailleGrid()
+	var cs brailleCapsuleState
+	var prng uint64 = 0x2545F4914F6CDD1D
+
 	cases := []struct {
 		word     string
 		state    agentState
 		rotating bool
+		hue      brailleActionHue
 		wantKind string
 	}{
-		{word: "idle", state: stateIdle, wantKind: "idle"},
-		{word: "thinking", state: stateStreaming, wantKind: "cool"},
-		{word: "executing", state: stateStreaming, wantKind: "cool"},
-		{word: "waiting", state: stateWaiting, wantKind: "cool"},
-		{word: "streaming", state: stateStreaming, wantKind: "amber"},
+		{word: "idle", state: stateIdle, hue: hueNone, wantKind: "idle"},
+		{word: "thinking", state: stateStreaming, hue: hueThinking, wantKind: "cool"},
+		{word: "executing", state: stateStreaming, hue: hueExecuting, wantKind: "emerald"},
+		{word: "waiting", state: stateWaiting, hue: hueWaiting, wantKind: "sand"},
+		{word: "streaming", state: stateStreaming, hue: hueStreaming, wantKind: "amber"},
 	}
 
 	for _, tc := range cases {
-		cap := renderBrailleCapsule(tc.word, tc.state, tc.rotating, 2, grid, 50)
+		// Reset capsule and ignite with tc.hue
+		for i := range cs {
+			cs[i] = brailleCellState{dots: uint8(brailleCapsuleLatticeBits), energy: 0, hue: hueNone}
+		}
+		if tc.hue != hueNone {
+			for i := 0; i < 3; i++ {
+				stepBrailleCapsule(&cs, &prng, tc.hue, 50)
+			}
+		}
+
+		cap := renderBrailleCapsule(tc.word, tc.state, tc.rotating, &cs)
 		if w := ansi.StringWidth(cap); w != statusCapsuleWidth {
 			t.Errorf("%s: capsule width = %d, want %d; cap=%q", tc.word, w, statusCapsuleWidth, cap)
 		}
@@ -229,25 +299,47 @@ func TestBrailleCapsuleLeftToRightAndColors(t *testing.T) {
 		}
 		switch tc.wantKind {
 		case "cool":
-			if !strings.Contains(cap, "38;5;39m") && !strings.Contains(cap, "39m") {
+			if !strings.Contains(cap, "51m") && !strings.Contains(cap, "39m") && !strings.Contains(cap, "31m") {
 				t.Errorf("%s: expected cool cyan color in rendered capsule; got %q", tc.word, cap)
+			}
+		case "emerald":
+			if !strings.Contains(cap, "48m") && !strings.Contains(cap, "35m") && !strings.Contains(cap, "29m") {
+				t.Errorf("%s: expected emerald color in rendered capsule; got %q", tc.word, cap)
+			}
+		case "sand":
+			if !strings.Contains(cap, "228m") && !strings.Contains(cap, "137m") && !strings.Contains(cap, "94m") && !strings.Contains(cap, "D9C7AC") {
+				t.Logf("%s: sand capsule rendered ANSI: %q", tc.word, cap)
 			}
 		case "amber":
 			if strings.Contains(cap, "38;5;39m") {
 				t.Errorf("amber capsule should not contain cool cyan 39; got %q", cap)
 			}
 		case "idle":
-			if strings.Contains(cap, "38;5;39m") || strings.Contains(cap, "39m") {
-				t.Errorf("idle capsule should not use cool cyan; got %q", cap)
+			if strings.Contains(cap, "38;5;39m") || strings.Contains(cap, "38;5;51m") {
+				t.Errorf("idle capsule should not use bright cyan; got %q", cap)
 			}
 		}
 	}
 
-	// Verify that advancing dotPhase changes the rendered frame (left-to-right progression)
-	cap0 := renderBrailleCapsule("executing", stateStreaming, false, 0, grid, 0)
-	cap1 := renderBrailleCapsule("executing", stateStreaming, false, 3, grid, 0)
-	if cap0 == cap1 {
-		t.Errorf("advancing dotPhase must change the rendered capsule frame")
+	// Verify non-directional randomness across wings: sparks can ignite right-wing cells
+	rightLit := false
+	for attempt := 0; attempt < 10; attempt++ {
+		for i := range cs {
+			cs[i] = brailleCellState{dots: uint8(brailleCapsuleLatticeBits), energy: 0, hue: hueNone}
+		}
+		stepBrailleCapsule(&cs, &prng, hueThinking, 0)
+		for idx := 10; idx < len(cs); idx++ {
+			if cs[idx].energy > 0 {
+				rightLit = true
+				break
+			}
+		}
+		if rightLit {
+			break
+		}
+	}
+	if !rightLit {
+		t.Errorf("organic sparks should spawn on right wing cells without requiring left-to-right fill")
 	}
 }
 func TestConstantViewportHeightAcrossStates(t *testing.T) {

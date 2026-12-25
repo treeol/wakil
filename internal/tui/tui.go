@@ -574,6 +574,8 @@ type tuiModel struct {
 	brailleGrid uint16
 	// braillePRNG holds the 64-bit splitmix PRNG state for organic Braille drift.
 	braillePRNG uint64
+	// brailleCapsule tracks the phosphor spark field across the 17 cells.
+	brailleCapsule brailleCapsuleState
 	// dotArmed guards the activity-dot tick against duplicate chains. Set true
 	// whenever a tick is armed, cleared at the start of dotTickMsg handling
 	// before deciding whether to re-arm, and cleared on turn end / rotation

@@ -288,21 +288,104 @@ var (
 	styleBrailleDim = lipgloss.NewStyle().Foreground(lipgloss.Color("237"))
 )
 
-// capsuleKind classifies the meter by its state word first (so
-// "executing" stays cool even while the agent state is streaming),
-// then by agent state.
-type capsuleKind int
+// brailleActionHue identifies the action color captured when a Braille
+// cell first ignites. A cell retains its original birth hue as it gradually
+// dims and sheds dots to rest (never abruptly recoloring in place).
+type brailleActionHue uint8
 
 const (
-	capsuleIdle capsuleKind = iota
-	capsuleCool
-	capsuleAmber
+	hueNone      brailleActionHue = iota
+	hueThinking                   // cool cyan / sky-blue
+	hueStreaming                  // warm amber / gold
+	hueExecuting                  // crisp emerald / mint-teal
+	hueWaiting                    // soft sand / warm yellow
 )
 
-func capsuleKindFor(word string, state agentState, rotating bool) capsuleKind {
-	// Prefix matching on the original word keeps classification stable
-	// for labels that are later truncated to 11 columns (e.g.
-	// "awaiting input", "executing …").
+// brailleCellState tracks the birth-color and phosphor decay energy of a
+// single cell in the 17-cell capsule.
+type brailleCellState struct {
+	dots   uint8            // active Braille dot mask 0x01..0xFF
+	hue    brailleActionHue // action color at ignition
+	energy uint8            // 0 = resting lattice; 1..4 = brightness
+}
+
+// brailleCapsuleState holds the phosphor spark field across the 17 cells.
+type brailleCapsuleState [statusCapsuleWidth]brailleCellState
+
+// brailleHueRamp maps an action hue and energy level (1..4) to its lipgloss.Style.
+func brailleHueStyle(hue brailleActionHue, energy uint8) lipgloss.Style {
+	if energy == 0 {
+		return styleBrailleDim
+	}
+	switch hue {
+	case hueThinking:
+		// Cool cyan / sky-blue ramp: bright -> medium -> deep -> dark muted
+		switch energy {
+		case 4:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("51"))
+		case 3:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+		case 2:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("31"))
+		default:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("24"))
+		}
+	case hueStreaming:
+		// Warm amber / gold ramp: bright gold -> warm amber -> deep burnt orange -> dark warm
+		switch energy {
+		case 4:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
+		case 3:
+			return lipgloss.NewStyle().Foreground(tokenAmber)
+		case 2:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("172"))
+		default:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("130"))
+		}
+	case hueExecuting:
+		// Crisp emerald / mint-teal ramp
+		switch energy {
+		case 4:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("48"))
+		case 3:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("35"))
+		case 2:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("29"))
+		default:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("23"))
+		}
+	case hueWaiting:
+		// Soft sand / warm yellow ramp
+		switch energy {
+		case 4:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("228"))
+		case 3:
+			return lipgloss.NewStyle().Foreground(tokenSand)
+		case 2:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("137"))
+		default:
+			return lipgloss.NewStyle().Foreground(lipgloss.Color("94"))
+		}
+	default:
+		return styleBrailleDim
+	}
+}
+
+// hasActiveEnergy reports whether any cell in the capsule has phosphor energy > 0.
+func (cs *brailleCapsuleState) hasActiveEnergy() bool {
+	if cs == nil {
+		return false
+	}
+	for i := 0; i < len(cs); i++ {
+		if cs[i].energy > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// actionHueFor returns the current action hue based on status word and agentState.
+func actionHueFor(word string, state agentState, rotating bool) brailleActionHue {
 	lowered := strings.ToLower(strings.TrimSpace(word))
 	hasPrefix := func(prefixes ...string) bool {
 		for _, prefix := range prefixes {
@@ -315,88 +398,136 @@ func capsuleKindFor(word string, state agentState, rotating bool) capsuleKind {
 	switch {
 	case hasPrefix("idle", "awaiting", "ready"):
 		if rotating {
-			return capsuleCool
+			return hueWaiting
 		}
-		return capsuleIdle
-	case hasPrefix("streaming", "stream", "output",
-		"generating", "responding", "writing"):
-		return capsuleAmber
-	case hasPrefix("thinking", "think", "reasoning",
-		"executing", "execution", "execut",
-		"waiting", "confirming", "confirm",
-		"compacting", "compact", "rotating",
-		"input", "context", "prefill"):
-		return capsuleCool
+		return hueNone
+	case hasPrefix("streaming", "stream", "output", "generating", "responding", "writing"):
+		return hueStreaming
+	case hasPrefix("executing", "execution", "execut"):
+		return hueExecuting
+	case hasPrefix("thinking", "think", "reasoning", "input", "context", "prefill"):
+		return hueThinking
+	case hasPrefix("waiting", "confirming", "confirm", "compacting", "compact", "rotating"):
+		return hueWaiting
 	}
 	if rotating {
-		return capsuleCool
+		return hueWaiting
 	}
 	switch state {
 	case stateIdle:
-		return capsuleIdle
+		return hueNone
 	case stateStreaming:
-		return capsuleAmber
+		return hueStreaming
 	default:
-		return capsuleCool
+		return hueThinking
 	}
 }
 
-// brailleCapsuleLatticeSubColumn returns the lattice dot bits for one
-// sub-column side (dot 3 on the left, dot 6 on the right).
-func brailleCapsuleLatticeSubColumn(side int) uint16 {
-	return brailleCapsuleSubColumnBits[side][2]
-}
-
-// brailleCapsuleFullSubColumn returns all four dot bits of a sub-column.
-func brailleCapsuleFullSubColumn(side int) uint16 {
-	var dots uint16
-	for _, dot := range brailleCapsuleSubColumnBits[side] {
-		dots |= dot
+// randomSparkDots generates an organic random 3..6-dot Braille mask.
+func randomSparkDots(prng *uint64) uint8 {
+	var m uint8
+	target := 3 + int(prng64(prng)%4) // 3..6 dots
+	for bits.OnesCount8(m) < target {
+		bit := uint8(1) << (prng64(prng) % 8)
+		m |= bit
 	}
-	return dots
+	return m
 }
 
-// brailleCapsuleOrganicSubColumn derives organic dot bits for the
-// active front sub-column from the 4x4 brailleGrid: column col of the
-// grid (col cycles 0..3 as the front advances) maps onto this
-// sub-column's side. An empty grid column falls back to the lattice
-// dot so the front is never blank.
-func brailleCapsuleOrganicSubColumn(grid uint16, col, side int) uint16 {
-	var dots uint16
-	for y := 0; y < brailleHeight; y++ {
-		if grid&brailleGridBit(col, y) != 0 {
-			dots |= brailleDotBit(side, y)
+// stepBrailleCapsule steps the phosphor decay physics:
+// 1. Decays existing energized cells, keeping their original birth hue!
+// 2. Ignites new random sparks across left and right wings when active.
+// 3. Occasionally drifts dots into adjacent cells.
+func stepBrailleCapsule(cs *brailleCapsuleState, prng *uint64, currentHue brailleActionHue, tps float64) {
+	if cs == nil {
+		return
+	}
+	state := prng
+	if state == nil {
+		seed := uint64(0x2545F4914F6CDD1D)
+		state = &seed
+	}
+
+	// 1. Decay existing energized cells (preserving their original birth hue!)
+	for i := 0; i < len(cs); i++ {
+		cell := &cs[i]
+		if cell.energy > 0 {
+			// Stochastic or steady decay: decrement energy
+			cell.energy--
+			if cell.energy == 0 {
+				cell.hue = hueNone
+				cell.dots = uint8(brailleCapsuleLatticeBits)
+			} else {
+				// Randomly clear 1-2 bits as energy drops, keeping at least 2 dots
+				if bits.OnesCount8(cell.dots) > 2 && prng64(state)%2 == 0 {
+					for tries := 0; tries < 4; tries++ {
+						bit := uint8(1) << (prng64(state) % 8)
+						if cell.dots&bit != 0 && bits.OnesCount8(cell.dots&^bit) >= 2 {
+							cell.dots &^= bit
+							break
+						}
+					}
+				}
+			}
+		} else {
+			cell.dots = uint8(brailleCapsuleLatticeBits)
+			cell.hue = hueNone
 		}
 	}
-	if dots == 0 {
-		dots = brailleCapsuleLatticeSubColumn(side)
+
+	// 2. Ignite new sparks if an action is active
+	if currentHue != hueNone {
+		sparks := 1 + int(prng64(state)%2) // 1-2 sparks
+		if currentHue == hueStreaming && tps > 30 {
+			sparks++
+		}
+		for s := 0; s < sparks; s++ {
+			// Pick random index across capsule
+			targetIdx := int(prng64(state) % uint64(len(cs)))
+			// Prefer cells with energy <= 1 so older sparks fade naturally
+			if cs[targetIdx].energy > 1 && prng64(state)%3 != 0 {
+				for retry := 0; retry < 3; retry++ {
+					candidate := int(prng64(state) % uint64(len(cs)))
+					if cs[candidate].energy <= 1 {
+						targetIdx = candidate
+						break
+					}
+				}
+			}
+			cell := &cs[targetIdx]
+			cell.hue = currentHue
+			cell.energy = 4
+			cell.dots = randomSparkDots(state)
+		}
+
+		// 3. Occasionally drift spark dots into a neighbor
+		if prng64(state)%4 == 0 {
+			src := int(prng64(state) % uint64(len(cs)))
+			if cs[src].energy > 1 {
+				dir := -1
+				if prng64(state)%2 == 0 {
+					dir = 1
+				}
+				dst := src + dir
+				if dst >= 0 && dst < len(cs) && cs[dst].energy < cs[src].energy {
+					cs[dst].hue = cs[src].hue
+					cs[dst].energy = cs[src].energy - 1
+					cs[dst].dots = cs[src].dots
+				}
+			}
+		}
 	}
-	return dots
 }
 
-// renderBrailleCapsule renders the 17-cell centered Braille meter
-// capsule: left Braille wing, centered status word, right Braille wing.
-//
-// The word is truncated to 11 visible columns; the remaining cells
-// split into a left wing of (total+1)/2 cells and a right wing with
-// the rest. Sub-columns fill left to right: cool cyan (39) for
-// input/execution kinds, warm amber for output, while unfilled
-// sub-columns (and every cell at idle) keep the dim 0x24 lattice.
-// Cell 0's left sub-column always carries brailleVerticalAnchorBit,
-// and every wing rune is a non-empty Braille pattern in
-// U+2800..U+28FF. The result is exactly statusCapsuleWidth columns.
+// renderBrailleCapsule renders the 17-cell centered Braille meter capsule:
+// left Braille wing, centered status word, right Braille wing.
+// Each cell renders according to its stored phosphor energy and birth hue.
 func renderBrailleCapsule(
 	word string,
 	state agentState,
 	rotating bool,
-	dotPhase int,
-	brailleGrid uint16,
-	tps float64,
+	cs *brailleCapsuleState,
 ) string {
-	// Classify on the original word so truncation cannot change kind
-	// (e.g. "awaiting input" truncates to "awaiting in").
-	kind := capsuleKindFor(word, state, rotating)
-
 	truncated := word
 	if ansi.StringWidth(truncated) > 11 {
 		truncated = ansi.Truncate(truncated, 11, "")
@@ -406,87 +537,45 @@ func renderBrailleCapsule(
 	brailleTotal := statusCapsuleWidth - (wLen + 2)
 	leftCells := (brailleTotal + 1) / 2
 	rightCells := brailleTotal - leftCells
-	totalCells := leftCells + rightCells
-	subColumns := 2 * totalCells
 
-	// Active fill length in sub-columns, sweeping 0..subColumns and
-	// wrapping at subColumns+1 so the front (at index fill) shimmers
-	// with organic bits before the meter resets.
-	fill := 0
-	if kind != capsuleIdle {
-		period := subColumns + 1
-		phase := dotPhase
-		if kind == capsuleAmber && tps > 0 {
-			phase += int(tps)
-		}
-		fill = ((phase % period) + period) % period
-	}
-
-	// cellDots returns the Braille dot mask for wing cell idx.
-	cellDots := func(idx int) uint16 {
-		var dots uint16
-		for side := 0; side < 2; side++ {
-			sub := 2*idx + side
-			var subDots uint16
-			switch {
-			case kind == capsuleIdle:
-				subDots = brailleCapsuleLatticeSubColumn(side)
-			case sub < fill:
-				subDots = brailleCapsuleFullSubColumn(side)
-			case sub == fill:
-				subDots = brailleCapsuleOrganicSubColumn(
-					brailleGrid, sub%brailleWidth, side)
-			default:
-				subDots = brailleCapsuleLatticeSubColumn(side)
+	renderCell := func(idx int) string {
+		dots := uint16(brailleCapsuleLatticeBits)
+		style := styleBrailleDim
+		if cs != nil && idx < len(cs) {
+			cell := cs[idx]
+			if cell.dots != 0 {
+				dots = uint16(cell.dots)
 			}
-			if sub == 0 {
-				subDots |= brailleVerticalAnchorBit
+			if cell.energy > 0 {
+				style = brailleHueStyle(cell.hue, cell.energy)
 			}
-			dots |= subDots
 		}
-		if dots == 0 {
-			dots = brailleCapsuleLatticeBits
+		// Cell 0 always carries the full-height vertical anchor
+		if idx == 0 {
+			dots |= brailleVerticalAnchorBit
 		}
-		return dots
+		r := rune(0x2800 | dots)
+		return style.Render(string(r))
 	}
 
-	// cellActive reports whether any sub-column of wing cell idx is
-	// filled or is the active front.
-	cellActive := func(idx int) bool {
-		return kind != capsuleIdle && 2*idx <= fill
+	var leftBraille strings.Builder
+	for i := 0; i < leftCells; i++ {
+		leftBraille.WriteString(renderCell(i))
 	}
 
-	activeStyle := styleBrailleCool
-	if kind == capsuleAmber {
-		activeStyle = styleBrailleAmber
+	var rightBraille strings.Builder
+	for i := 0; i < rightCells; i++ {
+		rightBraille.WriteString(renderCell(leftCells + i))
 	}
-
-	renderWing := func(start, count int) string {
-		var sb strings.Builder
-		for i := 0; i < count; i++ {
-			idx := start + i
-			r := rune(0x2800 | cellDots(idx))
-			style := styleBrailleDim
-			if cellActive(idx) {
-				style = activeStyle
-			}
-			sb.WriteString(style.Render(string(r)))
-		}
-		return sb.String()
-	}
-	leftBraille := renderWing(0, leftCells)
-	rightBraille := renderWing(leftCells, rightCells)
 
 	label := " " + truncated + " "
 	var styledWord string
-	switch kind {
-	case capsuleIdle:
+	active := state != stateIdle || rotating || (cs != nil && cs.hasActiveEnergy())
+	if !active {
 		styledWord = styleDimBase.Render(label)
-	default:
-		// Active kinds (cool meter fill and amber output alike) keep the
-		// centered label in the amber state style.
+	} else {
 		styledWord = styleState.Render(label)
 	}
 
-	return leftBraille + styledWord + rightBraille
+	return leftBraille.String() + styledWord + rightBraille.String()
 }

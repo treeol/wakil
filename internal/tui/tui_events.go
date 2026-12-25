@@ -108,6 +108,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 				m.braillePRNG = 0x2545F4914F6CDD1D
 			}
 			m.brailleGrid = stepBrailleGrid(m.brailleGrid, &m.braillePRNG)
+			currentHue := actionHueFor(m.currentStatusWord(), m.state, m.rotating)
+			stepBrailleCapsule(&m.brailleCapsule, &m.braillePRNG, currentHue, m.tps)
 			var dotCmd tea.Cmd
 			m, dotCmd = m.startDotTickIfUnarmed()
 			if dotCmd != nil {

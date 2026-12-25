@@ -730,7 +730,37 @@ func (m tuiModel) statusLines() []string {
 	return rows
 }
 
-// statusWordWidth is the visible-column budget for the centered status
+// currentStatusWord derives the status word for the current model state.
+func (m tuiModel) currentStatusWord() string {
+	if m.rotating {
+		return "rotating"
+	}
+	switch m.state {
+	case stateStreaming:
+		switch {
+		case m.reasoning != nil && m.reasoning.Len() > 0 && !m.reasoningDone:
+			return "reasoning"
+		case m.runningTool != nil:
+			return "executing"
+		default:
+			return "streaming"
+		}
+	case stateWaiting:
+		return "waiting"
+	case stateConfirm:
+		return "confirming"
+	case stateCompacting:
+		return "compacting"
+	case stateIdle:
+		if m.hadTurn {
+			return "awaiting input"
+		}
+		return "idle"
+	default:
+		return "idle"
+	}
+}
+
 // word inside the Slot 1 capsule (see statusCapsuleWidth in braille.go):
 // renderBrailleCapsule truncates the word to this width and fills the
 // remaining cells with Braille wings, so Slot 1 always occupies exactly
@@ -805,7 +835,7 @@ func statusSegments(in statusLineInput) []string {
 	// width is exactly statusCapsuleWidth; the capsule truncates the
 	// word and centers it between Braille wings, so nothing after it
 	// shifts horizontally when the state (or word length) changes.
-	segs := []string{renderBrailleCapsule(stateWord, in.state, in.rotating, in.dotPhase, in.brailleGrid, in.tps)}
+	segs := []string{renderBrailleCapsule(stateWord, in.state, in.rotating, in.brailleCapsule)}
 
 	// Slot 2: AUTO / AUTO! as its own segment. The status word is not
 	// repeated after it; slot 1 already carries it.
@@ -1084,6 +1114,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		compactRoles:            m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 		compactStatus:           m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 		brailleGrid:             m.brailleGrid,
+		brailleCapsule:          &m.brailleCapsule,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1306,8 +1337,9 @@ type statusLineInput struct {
 	// after the tool completes, until the turn ends). It is NOT rendered as a
 	// status-line segment — toolActivityRow owns the tool detail row above the
 	// status line. Kept for potential future use and test compatibility.
-	lastToolText string
-	brailleGrid  uint16
+	lastToolText   string
+	brailleGrid    uint16
+	brailleCapsule *brailleCapsuleState
 
 	// lastLatencyMs is the time-to-first-byte latency from the most recent
 	// stream call. 0 = no measurement yet. Always shown when > 0.
