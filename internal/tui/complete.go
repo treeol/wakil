@@ -723,8 +723,12 @@ func listCommandCandidates(leaf string) []candidate {
 }
 
 // listNameCandidates filters names by case-insensitive substring match against
-// leaf, ranked prefix-first then alphabetical. Used for /backend, /model, and
-// /resume argument completion.
+// leaf, ranked by relevance:
+//  1. Exact prefix match on full string
+//  2. Prefix match on model part after ":" or basename after "/"
+//  3. General substring match
+//
+// Within each tier, candidates are sorted alphabetically.
 func listNameCandidates(leaf string, names []string) []candidate {
 	leafLower := strings.ToLower(leaf)
 	var cands []candidate
@@ -734,11 +738,31 @@ func listNameCandidates(leaf string, names []string) []candidate {
 		}
 		cands = append(cands, candidate{name: name})
 	}
+
+	score := func(name string) int {
+		nLower := strings.ToLower(name)
+		if leafLower == "" {
+			return 3
+		}
+		if strings.HasPrefix(nLower, leafLower) {
+			return 0
+		}
+		// Prefix match on model part after ":"
+		if colon := strings.Index(nLower, ":"); colon >= 0 && strings.HasPrefix(nLower[colon+1:], leafLower) {
+			return 1
+		}
+		// Prefix match on basename after "/"
+		if slash := strings.LastIndex(nLower, "/"); slash >= 0 && strings.HasPrefix(nLower[slash+1:], leafLower) {
+			return 2
+		}
+		return 3
+	}
+
 	sort.SliceStable(cands, func(i, j int) bool {
-		pi := strings.HasPrefix(strings.ToLower(cands[i].name), leafLower)
-		pj := strings.HasPrefix(strings.ToLower(cands[j].name), leafLower)
-		if pi != pj {
-			return pi
+		si := score(cands[i].name)
+		sj := score(cands[j].name)
+		if si != sj {
+			return si < sj
 		}
 		return cands[i].name < cands[j].name
 	})

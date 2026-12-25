@@ -332,11 +332,24 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		}
 	}
 
-	// Qualified endpoint entries and their bare prefixes.
+	// Build reverse mapping of endpoint -> canonical alias ("or", "google", "openai")
+	epToAlias := make(map[string]string, len(c.aliasToEndpoint))
+	for alias, ep := range c.aliasToEndpoint {
+		if _, exists := epToAlias[ep]; !exists {
+			epToAlias[ep] = alias
+		}
+	}
+
+	// Qualified endpoint entries.
+	// When an endpoint has a canonical alias (e.g. "or"), emit only the canonical
+	// <alias>:<model> entries unless the user explicitly typed the raw endpoint prefix.
 	for name := range c.endpoints {
-		pool[name+":"] = true
-		for m := range c.modelsForLocked(name) {
-			pool[name+":"+m] = true
+		_, hasAlias := epToAlias[name]
+		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
+		if !hasAlias || userTypedRaw {
+			for m := range c.modelsForLocked(name) {
+				pool[name+":"+m] = true
+			}
 		}
 	}
 	// Fetched-only endpoints (AsyncRefresh before any seed).
@@ -344,15 +357,17 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		if c.endpoints[name] {
 			continue
 		}
-		pool[name+":"] = true
-		for m := range c.modelsForLocked(name) {
-			pool[name+":"+m] = true
+		_, hasAlias := epToAlias[name]
+		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
+		if !hasAlias || userTypedRaw {
+			for m := range c.modelsForLocked(name) {
+				pool[name+":"+m] = true
+			}
 		}
 	}
 
-	// Qualified alias entries and their bare prefixes.
+	// Qualified alias entries.
 	for alias, ep := range c.aliasToEndpoint {
-		pool[alias+":"] = true
 		for m := range c.modelsForLocked(ep) {
 			pool[alias+":"+m] = true
 		}
@@ -570,7 +585,10 @@ func catalogGet(ctx context.Context, httpc *http.Client, rawURL, auth string, go
 	}
 	req.Header.Set("Accept", "application/json")
 	if googleKey {
-		if key := catalogGoogleKey(auth); key != "" {
+		trimmed := strings.TrimSpace(auth)
+		if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+			req.Header.Set("Authorization", trimmed)
+		} else if key := catalogGoogleKey(auth); key != "" {
 			req.Header.Set("x-goog-api-key", key)
 		}
 	} else if auth != "" {
@@ -608,7 +626,12 @@ type catalogOpenAIModelList struct {
 }
 
 func fetchCatalogOpenAIModels(ctx context.Context, httpc *http.Client, base, auth string) []string {
-	body, ok := catalogGet(ctx, httpc, base+"/v1/models", auth, false)
+	cleanBase := strings.TrimRight(base, "/")
+	modelsURL := cleanBase + "/v1/models"
+	if strings.HasSuffix(cleanBase, "/v1") {
+		modelsURL = cleanBase + "/models"
+	}
+	body, ok := catalogGet(ctx, httpc, modelsURL, auth, false)
 	if !ok {
 		return nil
 	}

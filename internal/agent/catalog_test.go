@@ -93,23 +93,23 @@ func TestSeedFromConfigSeedsAllEndpointsAndAliases(t *testing.T) {
 	assertContains(t, got,
 		// Bare model for the active (default) endpoint.
 		"anthropic/claude-sonnet-4-6",
-		// Per-endpoint qualified entries.
+		// Per-endpoint qualified entries (non-aliased endpoints).
 		"local:qwen2.5-coder:32b",
-		"openrouter:anthropic/claude-sonnet-4-6",
-		"google-ep:gemini-2.5-pro",
-		"fast-openai:gpt-4o-mini",
-		// Endpoint prefixes, including the endpoint with no model.
-		"local:", "openrouter:", "google-ep:", "fast-openai:", "empty-model:",
-		// Alias prefixes and qualified alias entries.
-		"or:", "or:anthropic/claude-sonnet-4-6",
-		"google:", "google:gemini-2.5-pro",
-		"openai:", "openai:gpt-4o-mini",
+		// Canonical alias entries.
+		"or:anthropic/claude-sonnet-4-6",
+		"google:gemini-2.5-pro",
+		"openai:gpt-4o-mini",
 		// Role keywords.
 		"reader", "writer",
 	)
-	// The endpoint with no configured model contributes the bare prefix
-	// but no qualified "<ep>:<model>" entry.
-	assertNotContains(t, got, "empty-model:model")
+	// Raw aliased endpoints should NOT duplicate canonical aliases when prefix has no raw prefix.
+	assertNotContains(t, got,
+		"openrouter:anthropic/claude-sonnet-4-6",
+		"google-ep:gemini-2.5-pro",
+		"fast-openai:gpt-4o-mini",
+		"local:", "openrouter:", "google-ep:", "fast-openai:", "empty-model:",
+		"or:", "google:", "openai:",
+	)
 	if slices.Contains(got, "empty-model") {
 		t.Errorf("candidates %v unexpectedly contain bare %q", got, "empty-model")
 	}
@@ -140,9 +140,9 @@ func TestCandidateModelsWithEndpointPrefix(t *testing.T) {
 		prefix string
 		want   []string
 	}{
-		{"endpoint prefix only", "local:", []string{"local:", "local:qwen2.5-coder:32b"}},
+		{"endpoint prefix only", "local:", []string{"local:qwen2.5-coder:32b"}},
 		{"endpoint with model fragment", "openrouter:anthropic", []string{"openrouter:anthropic/claude-sonnet-4-6"}},
-		{"empty model endpoint prefix", "empty-model:", []string{"empty-model:"}},
+		{"empty model endpoint prefix", "empty-model:", nil},
 		{"unknown endpoint prefix", "nope:", nil},
 	}
 	for _, tt := range tests {
@@ -171,9 +171,9 @@ func TestCandidateModelsWithAliasPrefixes(t *testing.T) {
 		prefix string
 		want   []string
 	}{
-		{"openrouter alias", "or:", []string{"or:", "or:anthropic/claude-sonnet-4-6"}},
-		{"google alias", "google:", []string{"google:", "google:gemini-2.5-pro"}},
-		{"openai alias", "openai:", []string{"openai:", "openai:gpt-4o-mini"}},
+		{"openrouter alias", "or:", []string{"or:anthropic/claude-sonnet-4-6"}},
+		{"google alias", "google:", []string{"google:gemini-2.5-pro"}},
+		{"openai alias", "openai:", []string{"openai:gpt-4o-mini"}},
 		{"alias fragment", "or:anthropic", []string{"or:anthropic/claude-sonnet-4-6"}},
 		{"google fragment", "google:gemini", []string{"google:gemini-2.5-pro"}},
 	}
@@ -192,8 +192,8 @@ func TestCandidateModelsWithoutColonFiltersByPrefix(t *testing.T) {
 	c := NewModelCatalog()
 	c.SeedFromConfig(catalogTestConfig())
 
-	// "or" (no colon) surfaces the alias prefix and its qualified entries.
-	assertContains(t, c.CandidateModels("openrouter", "or"), "or:", "or:anthropic/claude-sonnet-4-6")
+	// "or" (no colon) surfaces the qualified alias entries.
+	assertContains(t, c.CandidateModels("openrouter", "or"), "or:anthropic/claude-sonnet-4-6")
 	// Role keywords surface when the prefix matches them.
 	if got := c.CandidateModels("openrouter", "rea"); !slices.Equal(got, []string{"reader"}) {
 		t.Errorf("prefix rea = %v, want [reader]", got)
@@ -219,8 +219,8 @@ func TestCandidateModelsNoAliasesWhenProvidersAbsent(t *testing.T) {
 	c := NewModelCatalog()
 	c.SeedFromConfig(cfg)
 	got := c.CandidateModels("only", "")
-	assertContains(t, got, "ilm", "only:ilm", "only:")
-	assertNotContains(t, got, "or:", "google:", "openai:")
+	assertContains(t, got, "ilm", "only:ilm")
+	assertNotContains(t, got, "only:", "or:", "google:", "openai:")
 	if got := c.CandidateModels("only", "or:"); len(got) != 0 {
 		t.Errorf("or: with no OpenRouter endpoint = %v, want empty", got)
 	}
@@ -242,13 +242,15 @@ func TestSeedFromConfigLegacyConfigWithoutEndpointsBlock(t *testing.T) {
 	c := NewModelCatalog()
 	c.SeedFromConfig(cfg)
 	got := c.CandidateModels("legacy", "")
-	assertContains(t, got, "legacy-model", "legacy:legacy-model", "legacy:")
+	assertContains(t, got, "legacy-model", "legacy:legacy-model")
+	assertNotContains(t, got, "legacy:")
 }
 
 func TestModelCatalogZeroValueUsable(t *testing.T) {
 	var c ModelCatalog
 	c.SeedFromConfig(catalogTestConfig())
-	assertContains(t, c.CandidateModels("openrouter", ""), "anthropic/claude-sonnet-4-6", "or:")
+	assertContains(t, c.CandidateModels("openrouter", ""), "anthropic/claude-sonnet-4-6", "or:anthropic/claude-sonnet-4-6")
+	assertNotContains(t, c.CandidateModels("openrouter", ""), "or:")
 
 	var empty ModelCatalog
 	got := empty.CandidateModels("", "")
@@ -258,7 +260,8 @@ func TestModelCatalogZeroValueUsable(t *testing.T) {
 func TestSeedFromConfigReseedReplacesPrevious(t *testing.T) {
 	c := NewModelCatalog()
 	c.SeedFromConfig(catalogTestConfig())
-	assertContains(t, c.CandidateModels("openrouter", ""), "or:")
+	assertContains(t, c.CandidateModels("openrouter", ""), "or:anthropic/claude-sonnet-4-6")
+	assertNotContains(t, c.CandidateModels("openrouter", ""), "or:")
 
 	c.SeedFromConfig(config.Config{
 		DefaultEndpoint: "only",
@@ -268,7 +271,7 @@ func TestSeedFromConfigReseedReplacesPrevious(t *testing.T) {
 	})
 	got := c.CandidateModels("only", "")
 	assertContains(t, got, "only:ilm")
-	assertNotContains(t, got, "or:", "openrouter:anthropic/claude-sonnet-4-6")
+	assertNotContains(t, got, "only:", "or:", "openrouter:anthropic/claude-sonnet-4-6")
 }
 
 // openAIListServer serves the OpenAI /v1/models shape.
@@ -499,4 +502,72 @@ func TestModelCatalogConcurrentAccess(t *testing.T) {
 	got := c.CandidateModels("local", "")
 	assertSortedDeduped(t, got)
 	assertContains(t, got, "local-model")
+}
+
+func TestFetchCatalogOpenAIModelsURLNormalization(t *testing.T) {
+	var requestedPaths []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestedPaths = append(requestedPaths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	// Test base ending in /v1
+	models := fetchCatalogOpenAIModels(ctx, srv.Client(), srv.URL+"/v1", "")
+	if !slices.Equal(models, []string{"m1"}) {
+		t.Errorf("expected [m1], got %v", models)
+	}
+	// Test base ending in /api/v1/
+	models = fetchCatalogOpenAIModels(ctx, srv.Client(), srv.URL+"/api/v1/", "")
+	if !slices.Equal(models, []string{"m1"}) {
+		t.Errorf("expected [m1], got %v", models)
+	}
+	// Test base without /v1
+	models = fetchCatalogOpenAIModels(ctx, srv.Client(), srv.URL+"/custom", "")
+	if !slices.Equal(models, []string{"m1"}) {
+		t.Errorf("expected [m1], got %v", models)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantPaths := []string{"/v1/models", "/api/v1/models", "/custom/v1/models"}
+	if !slices.Equal(requestedPaths, wantPaths) {
+		t.Errorf("requested paths = %v, want %v", requestedPaths, wantPaths)
+	}
+}
+
+func TestCatalogGoogleAuthHeaderSelection(t *testing.T) {
+	var capturedAuth, capturedKey string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		capturedAuth = r.Header.Get("Authorization")
+		capturedKey = r.Header.Get("x-goog-api-key")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	// 1. OAuth bearer token -> sends Authorization header
+	_ = fetchCatalogGoogleModels(ctx, srv.Client(), srv.URL, "Bearer ya29.oauth-token")
+	mu.Lock()
+	if capturedAuth != "Bearer ya29.oauth-token" || capturedKey != "" {
+		t.Errorf("OAuth: capturedAuth=%q, capturedKey=%q, want Auth='Bearer ya29.oauth-token', Key=''", capturedAuth, capturedKey)
+	}
+	mu.Unlock()
+
+	// 2. Raw API key -> sends x-goog-api-key
+	_ = fetchCatalogGoogleModels(ctx, srv.Client(), srv.URL, "AIzaSyRawAPIKey")
+	mu.Lock()
+	if capturedKey != "AIzaSyRawAPIKey" || capturedAuth != "" {
+		t.Errorf("Raw key: capturedKey=%q, capturedAuth=%q, want Key='AIzaSyRawAPIKey', Auth=''", capturedKey, capturedAuth)
+	}
+	mu.Unlock()
 }

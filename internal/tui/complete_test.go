@@ -256,3 +256,39 @@ func TestComputeCompletionRecursiveGitIndex(t *testing.T) {
 		t.Errorf("untracked file internal/memory/store_new.go not found, got: %+v", st.cands)
 	}
 }
+
+func TestListNameCandidatesRelevanceRanking(t *testing.T) {
+	names := []string{
+		"google:gemini-2.5-pro",
+		"or:meta/muse-ember-1.1",
+		"openai:gpt-4o-mini",
+		"local:qwen2.5-coder:32b",
+		"meta/llama-3.3-70b-instruct",
+		"or:google/gemini-2.5-flash",
+	}
+
+	// 1. Exact full-string prefix should rank 1st
+	cands := listNameCandidates("or:m", names)
+	if len(cands) == 0 || cands[0].name != "or:meta/muse-ember-1.1" {
+		t.Fatalf("expected or:meta/muse-ember-1.1 first for 'or:m', got %+v", cands)
+	}
+
+	// 2. Typing model part basename (e.g. "muse" or "gemini")
+	// "muse" should rank "or:meta/muse-ember-1.1" 1st ahead of any mid-slug match
+	cands = listNameCandidates("muse", names)
+	if len(cands) == 0 || cands[0].name != "or:meta/muse-ember-1.1" {
+		t.Fatalf("expected or:meta/muse-ember-1.1 first for 'muse', got %+v", cands)
+	}
+
+	// "gemini" should rank candidates starting with "gemini" after ":" or "/" first
+	cands = listNameCandidates("gemini", names)
+	if len(cands) < 2 {
+		t.Fatalf("expected at least 2 gemini candidates, got %+v", cands)
+	}
+	// google:gemini-2.5-pro (prefix after ":") and or:google/gemini-2.5-flash (prefix after "/")
+	for i := 0; i < 2; i++ {
+		if cands[i].name != "google:gemini-2.5-pro" && cands[i].name != "or:google/gemini-2.5-flash" {
+			t.Errorf("top candidate %d should be gemini model, got %q", i, cands[i].name)
+		}
+	}
+}
