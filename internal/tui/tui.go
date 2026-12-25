@@ -3178,11 +3178,14 @@ func (m tuiModel) sizes() (vpW, vpH, inputOuterH int) {
 // — it is 0 when hidden, otherwise len(statusLines()). sizes() delegates here
 // with effectiveStatusRows(), which applies the same visibility gate.
 func (m tuiModel) sizesWithStatusHeight(statusH int) (vpW, vpH, inputOuterH int) {
-	// Input box = border (borderH) + textarea; the status line sits directly
-	// above it (0–5 rows, content-dependent — the caller supplies the count:
-	// 0 when hidden, otherwise tool-activity row (0–1) + flowSegmentsN rows
-	// (1–2 collapsed, 1–4 expanded)).
-	inputOuterH = m.ta.Height() + borderH + statusH
+	// Input box = border (borderH) + textarea; when the status zone is visible
+	// (statusH > 0), the final status line is embedded directly into the top
+	// composer divider rule, reclaiming 1 row for the viewport.
+	topBorderH := borderH
+	if statusH > 0 {
+		topBorderH = borderH - 1
+	}
+	inputOuterH = m.ta.Height() + topBorderH + statusH
 	tabH := 0
 	if len(m.subTabs) > 0 {
 		tabH = 1

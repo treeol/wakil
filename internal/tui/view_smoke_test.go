@@ -40,12 +40,21 @@ func TestViewSmokeStatusPlacement(t *testing.T) {
 		t.Errorf("status line should be near the bottom (row ≥30), found at row %d", dotRow)
 	}
 
-	// At 120 cols everything fits on ONE status row: the dot row also
-	// carries the model and the ctx gauge.
+	// At 120 cols everything fits on ONE status row embedded in the horizontal
+	// composer divider rule: ─ • ... ───, with no duplicate standalone rule line.
 	row := plain(lines[dotRow])
+	if !strings.HasPrefix(row, "─ ") || !strings.HasSuffix(row, "─") {
+		t.Errorf("status row should be embedded in horizontal rule ('─ ... ─'); row=%q", row)
+	}
 	for _, want := range []string{"ctx", "hist"} {
 		if !strings.Contains(row, want) {
 			t.Errorf("status row should contain %q at 120 cols; row=%q", want, row)
+		}
+	}
+	if dotRow+1 < len(lines) {
+		next := plain(lines[dotRow+1])
+		if strings.Trim(next, "─ ") == "" {
+			t.Errorf("found duplicate standalone divider rule directly below embedded status bar: %q", next)
 		}
 	}
 }

@@ -337,8 +337,6 @@ func (m tuiModel) view() string {
 	// Textarea is the full inner width — the hist/ctx gauge and the status
 	// line moved to the status zone directly above this box, so the input box
 	// is just the textarea + border.
-	input := m.renderInput()
-
 	// The "@"/"/" completion picker sits between the conversation and the
 	// input; the resume picker is a modal over the conversation pane instead
 	// (opening it closes the completion picker; see openResumePicker).
@@ -351,14 +349,31 @@ func (m tuiModel) view() string {
 	if m.comp.active {
 		sections = append(sections, m.renderCompletion())
 	}
-	// Hide the status line until the user has sent their first message
-	// (hadTurn) or a turn is in-flight (streaming). Before that, the
-	// conversation pane shows the wakīl splash and only the textarea is
-	// visible — clean, no chrome. The status line appears once the first
-	// turn is submitted, with zero rearrangement of the textarea (it was
-	// already at the bottom).
-	if visible {
-		sections = append(sections, lipgloss.NewStyle().Width(m.width-borderW).Render(strings.Join(statusZone, "\n")))
+	var input string
+	if visible && len(statusZone) > 0 {
+		// Split the permanent execution line (row 0) from the status bar line(s)
+		// when search prompt is not active; embed the final status bar line into
+		// the horizontal composer divider rule so we reclaim 1 row for the viewport.
+		var execRows, barLines []string
+		if m.searchPrompt() != "" {
+			barLines = statusZone
+		} else {
+			execRows = statusZone[:1]
+			barLines = statusZone[1:]
+		}
+		if len(execRows) > 0 {
+			sections = append(sections, lipgloss.NewStyle().Width(m.width-borderW).Render(strings.Join(execRows, "\n")))
+		}
+		for i, ln := range barLines {
+			if i == len(barLines)-1 {
+				sections = append(sections, renderRuledStatusLine(ln, m.width))
+			} else {
+				sections = append(sections, lipgloss.NewStyle().Width(m.width).Render(ln))
+			}
+		}
+		input = styleInputBorder.Width(m.width - borderW).Render(m.renderInputRows())
+	} else {
+		input = m.renderInput()
 	}
 	sections = append(sections, input)
 	if len(m.subTabs) > 0 {
@@ -572,11 +587,35 @@ func (m tuiModel) effectiveStatusRows() int {
 // costs/grounding/…) are preserved in-line rather than dropped.
 const statusMaxRows = 4
 
+// renderRuledStatusLine embeds a status bar line inside the horizontal composer
+// divider rule symmetrically with the top header bar:
+//
+//	─ <line> ──────
+//
+// It never exceeds width columns (ANSI-aware via lipgloss.Width / ansi.Truncate).
+func renderRuledStatusLine(line string, width int) string {
+	if width < 1 {
+		return ""
+	}
+	body := " " + line + " "
+	lead := styleHairline.Render("─")
+	content := lead + body
+	if w := lipgloss.Width(content); w > width {
+		return ansi.Truncate(content, width, "")
+	} else if rem := width - w; rem > 0 {
+		content += styleHairline.Render(strings.Repeat("─", rem))
+	}
+	return content
+}
+
 // toolActivityRow returns a single line showing the execution status
 // (running or last-completed tool), rendered permanently ABOVE the status bar.
 //
-// When active (running tool): "⣤⣀ <text>" (2-cell braille wave + 1 space gap).
-// When completed (last tool): "   <text>" (3 spaces: 2-cell wave + 1 space gap, dim text).
+// A 2-space left gutter aligns the 2-cell braille wave with the top header
+// feather (which follows "──").
+//
+// When active (running tool): "  ⣤⣀ <text>" (2-space gutter + 2-cell wave + 1 space gap).
+// When completed (last tool): "     <text>" (5 spaces: 2-space gutter + 2-cell wave + 1 space gap, dim text).
 // When idle: "" (empty line, so statusLines reserves the 1 row without jitter).
 func (m tuiModel) toolActivityRow() string {
 	tool := m.runningTool
@@ -586,7 +625,7 @@ func (m tuiModel) toolActivityRow() string {
 			text += " " + formatTruncate(tool.command, 40)
 		}
 		wave := renderNibProgress(m.dotPhase)
-		return wave + " " + styleState.Render(text)
+		return "  " + wave + " " + styleState.Render(text)
 	}
 
 	// When streaming/thinking without a running tool in simple mode, display the wave with active state
@@ -598,7 +637,7 @@ func (m tuiModel) toolActivityRow() string {
 		} else if m.state == stateCompacting {
 			label = "compacting…"
 		}
-		return wave + " " + styleState.Render(label)
+		return "  " + wave + " " + styleState.Render(label)
 	}
 
 	if m.lastTool != nil {
@@ -606,7 +645,7 @@ func (m tuiModel) toolActivityRow() string {
 		if m.lastTool.command != "" {
 			text += " " + formatTruncate(m.lastTool.command, 40)
 		}
-		return "   " + dim2(text)
+		return "     " + dim2(text)
 	}
 
 	return ""
