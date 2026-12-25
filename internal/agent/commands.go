@@ -1108,9 +1108,8 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					handled, quit, cmd, ok := handleEndpointAndModelSwitch(app, resolvedEP, ep.Model, note)
 					if ok {
 						app.saveRepoState(func(s *RepoState) {
-							if ep.Model != "" {
-								s.Model = ep.Model
-							}
+							s.Model = ep.Model
+							s.Backend = ""
 							s.EndpointName = app.Cfg.EndpointName
 						})
 						if app.OnModelToggled != nil {

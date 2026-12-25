@@ -664,6 +664,44 @@ func TestModelListOpenAIUsesV1Models(t *testing.T) {
 	}
 }
 
+func TestModelCommandEndpointAndAliasShorthand(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg = config.Config{
+		EndpointName: "default-ep",
+		Endpoints: map[string]config.EndpointConfig{
+			"default-ep": {Kind: config.EndpointKindOpenAI, BaseURL: "http://default", Model: "def-model"},
+			"or":         {Kind: config.EndpointKindOpenAI, BaseURL: "https://openrouter.ai/api", Model: "anthropic/claude"},
+			"google-ep":  {Kind: config.EndpointKindGoogle, BaseURL: config.DefaultGoogleBaseURL, Model: "gemini-2.5-pro"},
+			"px":         {Kind: config.EndpointKindIlmProxy, BaseURL: "http://proxy"},
+		},
+	}
+	app.Cfg.Endpoint = app.Cfg.Endpoints["default-ep"]
+	app.Client.Kind = proxy.KindOpenAI
+	app.Client.Model = "def-model"
+	app.Client.ConfiguredModel = "def-model"
+
+	// 1. /model or -> switches endpoint to "or" with its default model
+	_, _, cmd := HandleTUICommand("/model or", app)
+	runCmd(cmd)
+	if app.Cfg.EndpointName != "or" || app.Client.Model != "anthropic/claude" {
+		t.Fatalf("/model or failed: endpoint=%q client.model=%q", app.Cfg.EndpointName, app.Client.Model)
+	}
+
+	// 2. /model google-ep:gemini-2.5-flash -> switches endpoint and overrides model
+	_, _, cmd = HandleTUICommand("/model google-ep:gemini-2.5-flash", app)
+	runCmd(cmd)
+	if app.Cfg.EndpointName != "google-ep" || app.Client.Model != "gemini-2.5-flash" {
+		t.Fatalf("/model google-ep:gemini-2.5-flash failed: endpoint=%q client.model=%q", app.Cfg.EndpointName, app.Client.Model)
+	}
+
+	// 3. /model px -> switches to ilm-proxy, clears old model
+	_, _, cmd = HandleTUICommand("/model px", app)
+	runCmd(cmd)
+	if app.Cfg.EndpointName != "px" {
+		t.Fatalf("/model px failed: endpoint=%q", app.Cfg.EndpointName)
+	}
+}
+
 // TestModelListIlmProxyUnchanged: proxy mode still uses /v1/ilm/models.
 func TestModelListIlmProxyUnchanged(t *testing.T) {
 	srv, paths := requestLogServer(t, func(w http.ResponseWriter, r *http.Request) {

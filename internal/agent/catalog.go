@@ -568,7 +568,11 @@ func catalogGet(ctx context.Context, httpc *http.Client, rawURL, auth string, go
 	req.Header.Set("Accept", "application/json")
 	if googleKey {
 		trimmed := strings.TrimSpace(auth)
-		if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+		rawKey := strings.TrimSpace(strings.TrimPrefix(trimmed, "Bearer "))
+		// Google AI Studio API keys (whether bare or Bearer-wrapped) typically start with "AIza".
+		// True OAuth2 tokens (e.g. ya29...) require "Authorization: Bearer <token>", while API keys
+		// MUST be passed in "x-goog-api-key" (Google rejects API keys in Authorization headers).
+		if strings.HasPrefix(trimmed, "Bearer ") && !strings.HasPrefix(rawKey, "AIza") {
 			req.Header.Set("Authorization", trimmed)
 		} else if key := catalogGoogleKey(auth); key != "" {
 			req.Header.Set("x-goog-api-key", key)

@@ -339,11 +339,16 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 				endpointMatches = true
 				result.Endpoint = st.EndpointName
 				applied = append(applied, "endpoint="+st.EndpointName)
+
+				if effectiveModel != "" {
+					result.Model = effectiveModel
+					applied = append(applied, "model="+effectiveModel)
+				}
 			}
 		}
 	}
 
-	if endpointMatches {
+	if endpointMatches && result.Model == "" {
 		if !app.Cfg.ModelExplicit && st.Model != "" {
 			app.applyModelOverrideLocked(st.Model)
 			result.Model = st.Model

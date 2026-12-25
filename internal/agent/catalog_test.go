@@ -570,4 +570,12 @@ func TestCatalogGoogleAuthHeaderSelection(t *testing.T) {
 		t.Errorf("Raw key: capturedKey=%q, capturedAuth=%q, want Key='AIzaSyRawAPIKey', Auth=''", capturedKey, capturedAuth)
 	}
 	mu.Unlock()
+
+	// 3. Bearer-wrapped API key (Bearer AIza...) -> strips Bearer and sends x-goog-api-key
+	_ = fetchCatalogGoogleModels(ctx, srv.Client(), srv.URL, "Bearer AIzaSyBearerWrappedKey")
+	mu.Lock()
+	if capturedKey != "AIzaSyBearerWrappedKey" || capturedAuth != "" {
+		t.Errorf("Bearer-wrapped API key: capturedKey=%q, capturedAuth=%q, want Key='AIzaSyBearerWrappedKey', Auth=''", capturedKey, capturedAuth)
+	}
+	mu.Unlock()
 }

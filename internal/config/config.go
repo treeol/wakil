@@ -2525,7 +2525,9 @@ func LoadConfig(argv []string) (Config, error) {
 	// feature (RestoreRepoState): a --model/ILM_MODEL or --auto set for THIS
 	// invocation always wins over a remembered folder preference.
 	cfg.ModelExplicit = flagsSet["model"] || os.Getenv("ILM_MODEL") != "" || os.Getenv("WAKIL_MODEL") != ""
-	cfg.EndpointExplicit = flagsSet["endpoint"] || flagsSet["backend"] || os.Getenv("WAKIL_ENDPOINT") != "" || os.Getenv("ILM_ENDPOINT") != ""
+	cfg.EndpointExplicit = flagsSet["endpoint"] || flagsSet["backend"] || flagsSet["base-url"] || flagsSet["host"] || flagsSet["port"] ||
+		os.Getenv("WAKIL_ENDPOINT") != "" || os.Getenv("ILM_ENDPOINT") != "" ||
+		os.Getenv("WAKIL_BASE_URL") != "" || os.Getenv("ILM_BASE_URL") != ""
 	cfg.AutoExplicit = flagsSet["auto"]
 	cfg.ContextModeExplicit = flagsSet["context-mode"]
 	cfg.PromptModeExplicit = flagsSet["prompt-mode"]
