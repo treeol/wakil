@@ -61,6 +61,7 @@ type compSources struct {
 	models      []string // from app.ModelList (fetched from /v1/ilm/models)
 	sessions    []string // short session IDs; nil = read from disk when needed
 	endpoints   []string // from app.Cfg.Endpoints (keys) + "inherit", for /subagent
+	catalog     []string // multi-endpoint model candidates from Info().Catalog
 }
 
 // allTUICommands is the authoritative command list for "/" picker completion.
@@ -154,6 +155,7 @@ func (m tuiModel) compSources() compSources {
 		backends:    backends,
 		models:      snap.ModelList,
 		endpoints:   info.Endpoints,
+		catalog:     info.Catalog,
 	}
 }
 
@@ -291,24 +293,88 @@ func computeSlashCompletion(ta textarea.Model, src compSources, fetchSessions fu
 
 	// Argument picker.
 	cmdWord := textBeforeCursor[:spaceIdx] // e.g. "/backend"
-	argLeaf := textBeforeCursor[spaceIdx+1:]
+	argRest := textBeforeCursor[spaceIdx+1:]
+
+	// Tokenize arguments while preserving trailing whitespace state.
+	tokens := strings.Fields(argRest)
+	hasTrailingSpace := strings.HasSuffix(textBeforeCursor, " ") || strings.HasSuffix(textBeforeCursor, "\t")
+
+	// Determine argIdx (0-based) and argLeaf (token being completed).
+	var argIdx int
+	var argLeaf string
+	if len(tokens) == 0 {
+		argIdx = 0
+		argLeaf = ""
+	} else if hasTrailingSpace {
+		argIdx = len(tokens)
+		argLeaf = ""
+	} else {
+		argIdx = len(tokens) - 1
+		argLeaf = tokens[len(tokens)-1]
+	}
 	leafLen := len([]rune(argLeaf))
-	if strings.ContainsAny(argLeaf, " \t") {
-		// Only the first argument is completed; past it the user is typing
-		// free text (e.g. "/plan fix the login", "/keep off 3").
+
+	// By default, commands only complete the 1st argument (argIdx == 0).
+	// Exception: /model reader|writer completes a 2nd argument (argIdx == 1).
+	isModelRole2ndArg := cmdWord == "/model" && argIdx == 1 && len(tokens) > 0 &&
+		(strings.EqualFold(tokens[0], "reader") || strings.EqualFold(tokens[0], "writer"))
+
+	if argIdx > 0 && !isModelRole2ndArg {
+		// Past completed arguments the user is typing free text.
+		return completionState{}
+	}
+	if argIdx > 1 {
 		return completionState{}
 	}
 
+	modelPool := src.models
+	if len(src.catalog) > 0 {
+		seen := make(map[string]bool, len(src.models)+len(src.catalog))
+		modelPool = make([]string, 0, len(src.models)+len(src.catalog))
+		for _, m := range src.models {
+			if !seen[m] {
+				seen[m] = true
+				modelPool = append(modelPool, m)
+			}
+		}
+		for _, m := range src.catalog {
+			if !seen[m] {
+				seen[m] = true
+				modelPool = append(modelPool, m)
+			}
+		}
+		sort.Strings(modelPool)
+	}
+
+	backendPool := src.backends
+	if len(backendPool) == 0 && len(src.endpoints) > 0 {
+		for _, ep := range src.endpoints {
+			if ep != "inherit" {
+				backendPool = append(backendPool, ep)
+			}
+		}
+	}
+
 	var cands []candidate
+	if isModelRole2ndArg {
+		cands = listNameCandidates(argLeaf, append([]string{"off"}, modelPool...))
+		return completionState{
+			active:  true,
+			kind:    compKindCommand,
+			leafLen: leafLen,
+			cands:   cands,
+		}
+	}
+
 	switch cmdWord {
 	case "/auto":
 		cands = listNameCandidates(argLeaf, []string{"destructive"})
 	case "/repostate":
 		cands = listNameCandidates(argLeaf, []string{"clear"})
 	case "/backend":
-		cands = listNameCandidates(argLeaf, src.backends)
+		cands = listNameCandidates(argLeaf, backendPool)
 	case "/model":
-		cands = listNameCandidates(argLeaf, append([]string{"reader", "writer"}, src.models...))
+		cands = listNameCandidates(argLeaf, append([]string{"reader", "writer"}, modelPool...))
 	case "/resume":
 		sessions := src.sessions
 		if sessions == nil && fetchSessions != nil {
@@ -318,7 +384,7 @@ func computeSlashCompletion(ta textarea.Model, src compSources, fetchSessions fu
 	case "/subagent":
 		cands = listNameCandidates(argLeaf, src.endpoints)
 	case "/submodel":
-		cands = listNameCandidates(argLeaf, src.models)
+		cands = listNameCandidates(argLeaf, append([]string{"inherit"}, modelPool...))
 	case "/styles":
 		cands = listNameCandidates(argLeaf, []string{"enable", "disable"})
 	case "/handoff":

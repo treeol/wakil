@@ -269,11 +269,13 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		AgentPrompt:                  promptForApp,
 		SelectedBackend:              cfg.Backend,
 		AgentPrefix:                  "main",
+		Catalog:                      agent.NewModelCatalog(),
 		Out:                          os.Stderr,
 		Confirm:                      func(_, _, _ string, _ bool) bool { return false },
 		InjectDate:                   true,
 		EffectiveCtxMaxCharsOverride: -1, // -1 = not set → use config value
 	}
+	app.Catalog.SeedFromConfig(cfg)
 	appRef = app
 	// Context modules: register the MCP lifecycle consumer so a server that
 	// connects (or disconnects) after the registry was built becomes (or

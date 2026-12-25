@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.37] - 2026-12-25
+
+Agent read/search duplicate-call and stagnation circuit breaker, unified `<endpoint>:<model>` switching across all roles, multi-endpoint autocomplete catalog, and seamless egress trust for configured endpoints under `/auto`.
+
+### Added
+- **Unified `<endpoint>:<model>` switching across all roles (`internal/agent/commands.go`, `internal/agent/catalog.go`, `internal/config/split.go`).** Added first-class support for switching models and endpoints atomically across `/model <endpoint>:<model>`, `/model reader <endpoint>:<model>`, `/model writer <endpoint>:<model>`, `/submodel <endpoint>:<model>`, and startup `--model`, with canonical aliases (`or:`, `google:`, `gemini:`, `openai:`) resolved consistently across active endpoints and session state.
+- **Multi-endpoint model completion catalog (`internal/agent/catalog.go`, `internal/tui/complete.go`).** Introduced thread-safe `ModelCatalog` synchronously seeded from configured endpoints and canonical provider aliases, enriched with non-blocking asynchronous `/v1/models` discovery, and powering prefix-aware TUI autocompletion across roles and endpoints.
+- **Search target preservation in context collapse (`internal/agent/collapse.go`).** Preserved sanitized search/find patterns and query paths (`searched: ...`) in mid-turn working-set collapse notes, preventing repeated exploration queries after working-set archival.
+
+### Fixed
+- **Read/search duplicate-call and stagnation circuit breaker (`internal/agent/loop_breaker.go`, `internal/agent/turn_phases.go`).** Added deterministic loop detection tracking identical read and search tool calls per non-mutating epoch, appending an advisory notice on the second call and tripping a clean summary wrap-up after 4 identical queries; capped parent read-only exploration at 60 consecutive iterations to prevent runaway search spirals.
+- **Seamless egress trust for configured endpoints under `/auto` (`internal/agent/commands.go`, `internal/agent/role_endpoint.go`, `internal/agent/mashura_google.go`).** Trusted user-configured endpoints in `cfg.Endpoints` and configured Mashūra providers under `/auto` and `/auto destructive` without blocking for interactive egress consent, while strictly preserving fail-closed privacy gates on unconfigured external hosts and ZDR data retention invariants.
+
 ## [0.8.36] - 2026-12-22
 
 Concept C ("Warm Obsidian & Sand Notebook") TUI visual refurbish, simple-mode grouped phase ledger with live toggle, core tools ergonomics (compact inline repo outline without host-path leak, ENOENT sibling hints, edit_file CRLF resilience, noise pruning), and dedicated pricing drawer row.

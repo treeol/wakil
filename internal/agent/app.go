@@ -746,6 +746,9 @@ type App struct {
 	// Used for /model <name> completion; empty when the endpoint is unavailable.
 	ModelList []string
 
+	// Catalog is the multi-endpoint model completion catalog.
+	Catalog *ModelCatalog
+
 	// Trace, when non-nil, receives a rich JSONL record for every turn.
 	// Opened at startup when cfg.Trace is true; nil disables trace capture.
 	Trace *trace.Store

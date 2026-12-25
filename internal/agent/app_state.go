@@ -673,6 +673,18 @@ func (a *App) ModelListLocked() []string {
 	return append([]string(nil), a.ModelList...)
 }
 
+// CatalogCandidates returns completion candidates from Catalog for prefix.
+func (a *App) CatalogCandidates(prefix string) []string {
+	a.stateMu.RLock()
+	cat := a.Catalog
+	ep := a.Cfg.EndpointName
+	a.stateMu.RUnlock()
+	if cat == nil {
+		return nil
+	}
+	return cat.CandidateModels(ep, prefix)
+}
+
 // StateRLock acquires stateMu.RLock. Exported for cross-package callers
 // (wiringFacade) that need to read multiple stateMu-guarded fields
 // atomically under a single lock acquisition. Must not be held across

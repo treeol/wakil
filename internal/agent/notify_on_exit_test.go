@@ -182,8 +182,11 @@ func TestNotifyOnExit_FastExitPublishesCompletion(t *testing.T) {
 	// at launch via registerAsyncOp, so its ID is op-N, not job-bgN).
 	app.bgMu.RLock()
 	entry := app.bgProcs[bgID]
+	if entry == nil {
+		entry = app.finishedBgLocked(bgID)
+	}
 	opID := ""
-	if entry.asyncOp != nil {
+	if entry != nil && entry.asyncOp != nil {
 		opID = entry.asyncOp.id
 	}
 	app.bgMu.RUnlock()

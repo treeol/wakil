@@ -3,6 +3,7 @@ package tui
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -183,6 +184,35 @@ func TestComputeSlashCompletionModelArg(t *testing.T) {
 	// Both claude-* models match "claude" (substring).
 	if len(st.cands) != 2 {
 		t.Errorf("expected 2 claude-* models; got %+v", st.cands)
+	}
+}
+
+func TestComputeSlashCompletionModelRoleSecondArg(t *testing.T) {
+	src := compSources{
+		models:  []string{"gpt-4o-mini"},
+		catalog: []string{"fast-openai:gpt-4o-mini", "or:anthropic/claude-sonnet-4-6"},
+	}
+
+	// 2nd arg for reader
+	stReader := computeSlashCompletion(newTA("/model reader "), src, nil)
+	if !stReader.active {
+		t.Fatal("picker should activate for /model reader ")
+	}
+	candNames := make([]string, len(stReader.cands))
+	for i, c := range stReader.cands {
+		candNames[i] = c.name
+	}
+	if !slices.Contains(candNames, "off") || !slices.Contains(candNames, "or:anthropic/claude-sonnet-4-6") {
+		t.Errorf("expected off and catalog models in reader 2nd arg; got %v", candNames)
+	}
+
+	// 2nd arg for writer
+	stWriter := computeSlashCompletion(newTA("/model writer or"), src, nil)
+	if !stWriter.active {
+		t.Fatal("picker should activate for /model writer or")
+	}
+	if len(stWriter.cands) != 1 || stWriter.cands[0].name != "or:anthropic/claude-sonnet-4-6" {
+		t.Errorf("expected or: candidate for writer; got %+v", stWriter.cands)
 	}
 }
 

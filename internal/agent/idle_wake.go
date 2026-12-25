@@ -55,6 +55,8 @@ const (
 	StopCauseIterationLimit         TurnStopCause = "iteration_limit"
 	StopCauseTurnBudgetExhausted    TurnStopCause = "turn_budget_exhausted"
 	StopCauseConfinementBreaker     TurnStopCause = "confinement_breaker"
+	StopCauseDuplicateReadLoop      TurnStopCause = "duplicate_read_loop"
+	StopCauseReadOnlyStagnation     TurnStopCause = "read_only_stagnation"
 	StopCauseHardMaxShed            TurnStopCause = "hard_max_shed"
 	StopCauseAsyncLost              TurnStopCause = "async_completion_lost"
 )
@@ -91,6 +93,10 @@ func stopCauseFromLegacy(reason string) TurnStopCause {
 		return StopCauseTurnBudgetExhausted
 	case "confinement_breaker":
 		return StopCauseConfinementBreaker
+	case "duplicate_read_loop":
+		return StopCauseDuplicateReadLoop
+	case "read_only_stagnation":
+		return StopCauseReadOnlyStagnation
 	case "hard_max_shed":
 		return StopCauseHardMaxShed
 	default:

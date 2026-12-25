@@ -53,6 +53,7 @@ var outboundAllowlist = map[string]string{
 	// prompt or transcript content. They do send the endpoint API key
 	// (Authorization) to that endpoint host, by design.
 	"internal/agent/backends.go":        "metadata GETs /v1/ilm/backends, /v1/ilm/models, /v1/models to the configured endpoint host; endpoint key in Authorization header; no prompt/session content (no body, no query)",
+	"internal/agent/catalog.go":         "metadata GETs /v1/models and /v1beta/models to configured endpoint hosts; no prompt/session content",
 	"internal/agent/ctxlimit.go":        "metadata GETs context-limit probe to the configured endpoint host with ?backend=&model= query; endpoint key in Authorization header; backend/model names only, no prompt/session content",
 	"internal/agent/google_endpoint.go": "metadata GETs /v1beta/models and /v1beta/models/<model> to the configured Google endpoint host; endpoint key in x-goog-api-key header; model names/limits only, no prompt/session content",
 	// Shared HTTP transport factory: builds the client handed to proxy.Client.
