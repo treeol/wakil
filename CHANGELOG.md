@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.38] - 2026-12-25
+
+Canonical `<provider>:<model>` UX across all roles, multi-endpoint autocomplete catalog hydration, permanent TUI execution line with single Braille wave and clean AUTO alignment, two-stage self-correcting duplicate read/search guard, and graceful `/backend` deprecation.
+
+### Added
+- **Canonical `<provider>:<model>` UX & multi-endpoint catalog hydration (`internal/agent/catalog.go`, `internal/agent/commands.go`, `internal/config/split.go`).** Added first-class support for canonical `<provider>:<model>` completions across all configured endpoints with provider-isolated ambient credentials for inactive Google/OpenRouter/OpenAI endpoints, `/v1` and `/v1beta` base-URL normalization, Google OAuth vs API-key catalog authorization, `google/` vendor-prefix trimming on Google wire IDs, `/submodel <provider>:<model>` splitting, cross-endpoint `RepoState` startup restoration, slug-aware candidate ranking, and bare colon-stump elimination.
+- **Permanent TUI execution line & single-Braille wave (`internal/tui/tui_view.go`, `internal/tui/tui_layout_test.go`).** Reserved a permanent 1-row execution line directly above the status bar to eliminate viewport bounce, left-aligned with `AUTO` mode using a single spaced 2-cell Braille wave (`⣤⣀ <tool>`), and removed the duplicate spinner from the status bar.
+- **Two-stage self-correcting duplicate read/search guard (`internal/agent/loop_breaker.go`, `internal/agent/turn_phases.go`).** Introduced a local soft-intercept on repeated read and search calls (#3–#5) allowing coding turns to self-correct and steer toward remaining work without aborting, backed by a hard `forceFinish` circuit breaker at #6.
+
+### Deprecated
+- **`/backend` command (`internal/agent/commands.go`, `internal/tui/complete.go`).** Deprecated `/backend` in favor of unified `/model <endpoint>:<model>` and `/submodel <endpoint>:<model>`, retaining backward-compatible aliases with a deprecation notice.
+
 ## [0.8.37] - 2026-12-25
 
 Agent read/search duplicate-call and stagnation circuit breaker, unified `<endpoint>:<model>` switching across all roles, multi-endpoint autocomplete catalog, and seamless egress trust for configured endpoints under `/auto`.
