@@ -186,6 +186,8 @@ func TestDeclinedMutationDoesNotResetDuplicateCounter(t *testing.T) {
 		toolCallFrames("s3", "search_files", `{"pattern":"needle","path":"."}`),
 		toolCallFrames("w1", "write_file", `{"path":"out.txt","content":"blocked"}`),
 		toolCallFrames("s4", "search_files", `{"pattern":"needle","path":"."}`),
+		toolCallFrames("s5", "search_files", `{"pattern":"needle","path":"."}`),
+		toolCallFrames("s6", "search_files", `{"pattern":"needle","path":"."}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
@@ -218,19 +220,21 @@ func TestDeclinedMutationDoesNotResetDuplicateCounter(t *testing.T) {
 
 func TestMixedBatchDuplicateThenMutationDoesNotFalseTrip(t *testing.T) {
 	finalMsg := "Edited cleanly in mixed batch."
-	// 3 prior reads, then a single assistant batch with [read_file (4th), edit_file (succeeds)].
+	// 5 prior reads, then a single assistant batch with [read_file (6th), edit_file (succeeds)].
 	// Because the batch concludes with a state-advancing edit, the provisional
 	// duplicate trip must be cleared so the next iteration is not force-finished.
 	twoToolBatch := []string{
-		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r4","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"mix.go\"}"}},{"index":1,"id":"e1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"mix.go\",\"old_string\":\"old\",\"new_string\":\"new\"}"}}]},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r6","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"mix.go\"}"}},{"index":1,"id":"e1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"mix.go\",\"old_string\":\"old\",\"new_string\":\"new\"}"}}]},"finish_reason":null}]}`,
 		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
 	}
 	srv := sseServer(t,
 		toolCallFrames("r1", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r2", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r3", "read_file", `{"path":"mix.go"}`),
-		twoToolBatch,
+		toolCallFrames("r4", "read_file", `{"path":"mix.go"}`),
 		toolCallFrames("r5", "read_file", `{"path":"mix.go"}`),
+		twoToolBatch,
+		toolCallFrames("r7", "read_file", `{"path":"mix.go"}`),
 		[]string{contentChunk(finalMsg)},
 	)
 	defer srv.Close()
