@@ -101,6 +101,13 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		m.dotArmed = false
 		if m.shouldAnimateNib() {
 			m.dotPhase = (m.dotPhase + 1) % dotPhaseModulus
+			if m.brailleGrid == 0 {
+				m.brailleGrid = defaultBrailleGrid()
+			}
+			if m.braillePRNG == 0 {
+				m.braillePRNG = 0x2545F4914F6CDD1D
+			}
+			m.brailleGrid = stepBrailleGrid(m.brailleGrid, &m.braillePRNG)
 			var dotCmd tea.Cmd
 			m, dotCmd = m.startDotTickIfUnarmed()
 			if dotCmd != nil {

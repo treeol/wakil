@@ -21,24 +21,30 @@ func statusSegTexts(in statusLineInput) []string {
 }
 
 func TestStatusSegmentsIdleInitial(t *testing.T) {
-	// Fresh idle (no turn yet): always shows "idle" (never disappears).
+	// Fresh idle (no turn yet): persistent 2-cell braille indicator plus the
+	// fixed-width status word in slot 1 (14 visible columns total).
 	segs := statusSegTexts(statusLineInput{state: stateIdle, hadTurn: false})
-	if len(segs) != 1 || segs[0] != "• idle" {
-		t.Errorf("fresh idle = 'dot idle'; got: %v", segs)
+	if len(segs) != 1 || segs[0] != "⣀⣀ idle       " {
+		t.Errorf("fresh idle = '⣀⣀ idle       '; got: %v", segs)
+	}
+	if w := lipgloss.Width(segs[0]); w != 14 {
+		t.Errorf("slot 1 width = %d, want fixed 14 visible columns", w)
 	}
 }
 
 func TestStatusSegmentsIdleAfterTurn(t *testing.T) {
+	// "awaiting input" truncated to the fixed 11-column word slot.
 	segs := statusSegTexts(statusLineInput{state: stateIdle, hadTurn: true})
-	if len(segs) != 1 || segs[0] != "• awaiting input" {
-		t.Errorf("dot should glue to 'awaiting input' when AUTO is off; got: %v", segs)
+	if len(segs) != 1 || segs[0] != "⣀⣀ awaiting in" {
+		t.Errorf("braille should precede 'awaiting in' when AUTO is off; got: %v", segs)
 	}
 }
 
 func TestStatusSegmentsStreaming(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, tps: 45})
-	if segs[0] != "• streaming" {
-		t.Errorf("head = %q, want '• streaming'", segs[0])
+	// Slot 1: 2-cell braille indicator + " streaming" padded to 11 columns.
+	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " streaming  " {
+		t.Errorf("head = %q, want braille + ' streaming' padded to 14 columns", segs[0])
 	}
 	if len(segs) != 2 || segs[1] != "45 t/s" {
 		t.Errorf("t/s must be its own segment; got: %v", segs)
@@ -47,8 +53,8 @@ func TestStatusSegmentsStreaming(t *testing.T) {
 
 func TestStatusSegmentsReasoning(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, reasoning: true})
-	if segs[0] != "• reasoning" {
-		t.Errorf("reasoning head = %q, want '• reasoning'", segs[0])
+	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " reasoning  " {
+		t.Errorf("reasoning head = %q, want braille + ' reasoning' padded to 14 columns", segs[0])
 	}
 }
 
@@ -57,12 +63,12 @@ func TestStatusSegmentsExecuting(t *testing.T) {
 	// (The tool DETAIL now has its own dedicated row above the status line via
 	// toolActivityRow, not a status-line segment.)
 	segs := statusSegTexts(statusLineInput{state: stateStreaming, runningTool: "tool: run_shell ls -la"})
-	if segs[0] != "• executing" {
-		t.Errorf("executing head = %q, want '• executing'", segs[0])
+	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " executing  " {
+		t.Errorf("executing head = %q, want braille + ' executing' padded to 14 columns", segs[0])
 	}
 	// reasoning takes precedence over executing (thinking before any tool).
 	segs = statusSegTexts(statusLineInput{state: stateStreaming, reasoning: true, runningTool: "tool: read_file x"})
-	if segs[0] != "• reasoning" {
+	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " reasoning  " {
 		t.Errorf("reasoning should beat executing; got %q", segs[0])
 	}
 }
@@ -88,8 +94,8 @@ func TestStatusSegmentsLastTool(t *testing.T) {
 
 func TestStatusSegmentsConfirm(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateConfirm})
-	if segs[0] != "• confirming" {
-		t.Errorf("confirm head = %q, want '• confirming'", segs[0])
+	if runes := []rune(segs[0]); len(runes) < 3 || string(runes[2:]) != " confirming " {
+		t.Errorf("confirm head = %q, want braille + ' confirming' padded to 14 columns", segs[0])
 	}
 }
 
@@ -105,19 +111,18 @@ func TestToolActivityRowEmpty(t *testing.T) {
 func TestToolActivityRowRunningTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.runningTool = &runningToolState{name: "run_shell", command: "ls -la"}
-	// Running tool: 3-space gutter (matching header feather after "── ") + 2-cell braille wave + 1 space gap.
-	wantPrefix := "   " + renderNibProgress(m.dotPhase) + " run_shell ls -la"
-	if got := plain(m.toolActivityRow()); got != wantPrefix {
-		t.Errorf("running tool row = %q, want %q", got, wantPrefix)
+	// Running tool: 3-space indent only — no wave or braille on this row.
+	if got := plain(m.toolActivityRow()); got != "   run_shell ls -la" {
+		t.Errorf("running tool row = %q, want %q", got, "   run_shell ls -la")
 	}
 }
 
 func TestToolActivityRowLastTool(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.lastTool = &runningToolState{name: "read_file", command: "config.go"}
-	// Completed tool: 6-space gutter (3-space feather gutter + 2-cell wave + 1 space), dim text.
-	if got := plain(m.toolActivityRow()); got != "      read_file config.go" {
-		t.Errorf("last tool row = %q, want %q", got, "      read_file config.go")
+	// Completed tool: 3-space indent, dim text (aligned with the running row).
+	if got := plain(m.toolActivityRow()); got != "   read_file config.go" {
+		t.Errorf("last tool row = %q, want %q", got, "   read_file config.go")
 	}
 }
 
@@ -132,8 +137,8 @@ func TestToolActivityRowRunningBeatsLast(t *testing.T) {
 }
 
 // TestToolActivityRowAlignmentConsistency verifies that running and
-// completed tool rows have identical display-width prefix (6 display columns)
-// so the text never shifts horizontally when transitioning between states.
+// completed tool rows share the same 3-space indent, so the tool text never
+// shifts horizontally when transitioning between states.
 func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m := layoutModel(100, 40)
 	m.runningTool = &runningToolState{name: "run_shell", command: "ls -la"}
@@ -141,16 +146,16 @@ func TestToolActivityRowAlignmentConsistency(t *testing.T) {
 	m.runningTool = nil
 	m.lastTool = &runningToolState{name: "run_shell", command: "ls -la"}
 	completedRow := plain(m.toolActivityRow())
-	// Compare text position after 6-column prefix ("   " + wave + " " vs "      ").
-	runPrefixLen := len("   ") + len(renderNibProgress(m.dotPhase)) + 1
-	if lipgloss.Width(runningRow[:runPrefixLen]) != 6 {
-		t.Errorf("running prefix display width != 6; got %d", lipgloss.Width(runningRow[:runPrefixLen]))
-	}
-	if lipgloss.Width(completedRow[:6]) != 6 {
-		t.Errorf("completed prefix display width != 6; got %d", lipgloss.Width(completedRow[:6]))
-	}
-	// No arrow in either state.
-	for _, row := range []string{runningRow, completedRow} {
+	for name, row := range map[string]string{"running": runningRow, "completed": completedRow} {
+		if !strings.HasPrefix(row, "   ") {
+			t.Errorf("%s row should start with 3 spaces; got %q", name, row)
+		}
+		if got := lipgloss.Width(row[:3]); got != 3 {
+			t.Errorf("%s row 3-column prefix display width != 3; got %d (%q)", name, got, row)
+		}
+		if idx := strings.Index(row, "run_shell"); idx != 3 {
+			t.Errorf("%s row tool text at byte %d, want column 3; got %q", name, idx, row)
+		}
 		if strings.Contains(row, "→") {
 			t.Errorf("tool row should not contain arrow; got %q", row)
 		}
@@ -176,9 +181,10 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 		if lipgloss.Width(row) > innerW {
 			t.Errorf("w=%d: row width %d exceeds available %d; got %q", width, lipgloss.Width(row), innerW, row)
 		}
-		// At inner width >= 6, row should start with 3-space gutter + wave + space.
-		if innerW >= 6 && !strings.HasPrefix(row, "   "+renderNibProgress(m.dotPhase)+" ") {
-			t.Errorf("w=%d: row should start with 3-space gutter + wave + space; got %q", width, row)
+		// At inner width >= 12, row should start with the 3-space indent
+		// followed by the tool name ("   run_shell").
+		if innerW >= len("   run_shell") && !strings.HasPrefix(row, "   run_shell") {
+			t.Errorf("w=%d: row should start with '   run_shell' prefix; got %q", width, row)
 		}
 		// No arrow at any width.
 		if strings.Contains(row, "→") {
@@ -188,22 +194,30 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 }
 
 func TestStatusSegmentsAutoGlued(t *testing.T) {
-	// Dot glued to AUTO by a plain space; the state label glued on behind it —
-	// fixed slots 1+2, one head segment.
+	// Fixed slots: slot 1 is braille + status word, slot 2 is AUTO as its
+	// own segment (the status word is not repeated after it).
 	segs := statusSegTexts(statusLineInput{state: stateIdle, autoApprove: true, hadTurn: true})
-	if len(segs) != 1 || segs[0] != "• AUTO awaiting input" {
-		t.Errorf("head must be 'dot AUTO state' glued in fixed order; got: %v", segs)
+	if len(segs) < 2 || segs[0] != "⣀⣀ awaiting in" || segs[1] != "AUTO" {
+		t.Errorf("slot 1 = '⣀⣀ awaiting in', slot 2 = 'AUTO'; got: %v", segs)
 	}
 }
 
 func TestStatusSegmentsAutoDestructive(t *testing.T) {
 	segs := statusSegTexts(statusLineInput{state: stateIdle, autoApprove: true, allowDestructive: true, hadTurn: true})
-	if !strings.Contains(segs[0], "AUTO!") {
-		t.Errorf("AUTO! must appear when allowDestructive; got: %v", segs)
+	found := false
+	for _, seg := range segs {
+		if seg == "AUTO!" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("AUTO! must appear as its own segment when allowDestructive; got: %v", segs)
 	}
 	segs = statusSegTexts(statusLineInput{state: stateIdle, allowDestructive: true, hadTurn: true})
-	if strings.Contains(segs[0], "AUTO") {
-		t.Errorf("no AUTO segment without autoApprove; got: %v", segs)
+	for _, seg := range segs {
+		if strings.Contains(seg, "AUTO") {
+			t.Errorf("no AUTO segment without autoApprove; got: %v", segs)
+		}
 	}
 }
 
@@ -239,11 +253,20 @@ func TestStatusSegmentsVolatileRight(t *testing.T) {
 	}
 }
 
-func TestStatusSegmentsDotAlwaysPresent(t *testing.T) {
+func TestStatusSegmentsBrailleIndicatorAlwaysPresent(t *testing.T) {
 	for _, state := range []agentState{stateIdle, stateStreaming, stateConfirm, stateCompacting} {
 		segs := statusSegTexts(statusLineInput{state: state})
-		if !strings.HasPrefix(segs[0], "•") {
-			t.Errorf("dot missing in state %d: %v", state, segs)
+		runes := []rune(segs[0])
+		if len(runes) < 2 {
+			t.Fatalf("slot 1 too short in state %d: %v", state, segs)
+		}
+		for i := 0; i < 2; i++ {
+			if runes[i] < 0x2800 || runes[i] > 0x28FF {
+				t.Errorf("braille indicator missing in state %d: slot 1 rune %d = %U in %q", state, i, runes[i], segs[0])
+			}
+		}
+		if w := lipgloss.Width(segs[0]); w != 14 {
+			t.Errorf("slot 1 width = %d in state %d, want fixed 14 visible columns", w, state)
 		}
 	}
 }

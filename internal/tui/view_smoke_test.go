@@ -25,24 +25,30 @@ func TestViewSmokeStatusPlacement(t *testing.T) {
 		t.Fatalf("View height %d exceeds 40", lipgloss.Height(v))
 	}
 
-	// Status line = the row containing the dot; it must sit directly above
-	// the textarea (bottom region), NOT at the top.
-	dotRow := -1
+	// Status line = the row containing the braille indicator and a status
+	// word ("idle" before the first turn, "awaiting in" after it); it must
+	// sit directly above the textarea (bottom region), NOT at the top.
+	statusRow := -1
 	for i, ln := range lines {
-		if strings.Contains(plain(ln), "•") {
-			dotRow = i
+		p := plain(ln)
+		if strings.Contains(p, "idle") || strings.Contains(p, "awaiting in") || strings.Contains(p, "⣀⣀") {
+			statusRow = i
 		}
 	}
-	if dotRow < 0 {
-		t.Fatal("no status dot found in View")
+	if statusRow < 0 {
+		t.Fatal("no status braille indicator found in View")
 	}
-	if dotRow < 30 {
-		t.Errorf("status line should be near the bottom (row ≥30), found at row %d", dotRow)
+	if statusRow < 30 {
+		t.Errorf("status line should be near the bottom (row ≥30), found at row %d", statusRow)
 	}
 
 	// At 120 cols everything fits on ONE status row embedded in the horizontal
-	// composer divider rule: ── • ... ───, with no duplicate standalone rule line.
-	row := plain(lines[dotRow])
+	// composer divider rule: ── ⣀⣀ idle ... ───, with no duplicate standalone
+	// rule line.
+	row := plain(lines[statusRow])
+	if !strings.Contains(row, "⣀⣀") || !(strings.Contains(row, "idle") || strings.Contains(row, "awaiting in")) {
+		t.Errorf("status row should contain the braille indicator and a status word; row=%q", row)
+	}
 	if !strings.HasPrefix(row, "── ") || !strings.HasSuffix(row, "─") {
 		t.Errorf("status row should be embedded in horizontal rule ('── ... ─'); row=%q", row)
 	}
@@ -51,8 +57,8 @@ func TestViewSmokeStatusPlacement(t *testing.T) {
 			t.Errorf("status row should contain %q at 120 cols; row=%q", want, row)
 		}
 	}
-	if dotRow+1 < len(lines) {
-		next := plain(lines[dotRow+1])
+	if statusRow+1 < len(lines) {
+		next := plain(lines[statusRow+1])
 		if strings.Trim(next, "─ ") == "" {
 			t.Errorf("found duplicate standalone divider rule directly below embedded status bar: %q", next)
 		}
@@ -86,13 +92,13 @@ func TestViewSmokeNarrowWrapsToTwo(t *testing.T) {
 	// The wrapped status zone must still sit directly above the textarea.
 	v := m.View()
 	lines := strings.Split(v, "\n")
-	dotRow := -1
+	statusRow := -1
 	for i, ln := range lines {
-		if strings.Contains(plain(ln), "•") {
-			dotRow = i
+		if strings.Contains(plain(ln), "streaming") {
+			statusRow = i
 		}
 	}
-	if dotRow < 0 || dotRow < 29 {
-		t.Errorf("2-row status should be near the bottom, dot at row %d", dotRow)
+	if statusRow < 0 || statusRow < 29 {
+		t.Errorf("2-row status should be near the bottom, status at row %d", statusRow)
 	}
 }

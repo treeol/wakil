@@ -570,6 +570,10 @@ type tuiModel struct {
 	// dotPhase cycles 0-3 while the agent is busy, driving the pulsing dot.
 	// Reset to 0 when idle; the tick self-terminates (no re-arm when idle).
 	dotPhase int
+	// brailleGrid holds the 16-bit 4x4 subpixel Braille dot matrix when active.
+	brailleGrid uint16
+	// braillePRNG holds the 64-bit splitmix PRNG state for organic Braille drift.
+	braillePRNG uint64
 	// dotArmed guards the activity-dot tick against duplicate chains. Set true
 	// whenever a tick is armed, cleared at the start of dotTickMsg handling
 	// before deciding whether to re-arm, and cleared on turn end / rotation
