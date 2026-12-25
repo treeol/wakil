@@ -1298,6 +1298,7 @@ func (a *App) InstallSession(s *Session) {
 	a.resetStyleGuides()
 	a.resetWriterRun()
 	a.resetBackendConsent()
+	a.budgetExhausted.Store(false)
 	a.preambleDay = ""
 	a.preambleNet = ""
 }
@@ -1357,6 +1358,7 @@ func (a *App) NewConversationTransition(chatID string) {
 	a.extensionActivated = false
 	a.resetStyleGuides()
 	a.resetWriterRun()
+	a.budgetExhausted.Store(false)
 
 	a.preambleDay = ""
 	a.preambleNet = ""

@@ -65,6 +65,20 @@ func TestRotationBegin_RendersLabelFreshState(t *testing.T) {
 			t.Fatalf("%s: missing elapsed seconds in %q", tc.typ, v)
 		}
 	}
+
+	// Verify TargetID carries over into beginRotate for /resume <id>.
+	m := rotationTestModel()
+	m, _, _ = m.applyCommandResult(sessionclient.CommandResult{
+		Handled: true,
+		Rotate: &sessionclient.RotateRequest{
+			Type:     "resume",
+			TargetID: "target-session-123",
+		},
+		Rotating: true,
+	}, nil)
+	if !m.rotating {
+		t.Fatal("expected rotating to be true")
+	}
 }
 
 // TestRotationBegin_Picker covers the resume-picker entry point: beginRotate

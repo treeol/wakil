@@ -193,6 +193,24 @@ func TestBackgroundProcessLifecycle(t *testing.T) {
 	}
 }
 
+func TestKillPgidGuardsAgainstNonPositive(t *testing.T) {
+	ex, _ := newDirectExec(t)
+	dockerEx := &DockerExecutor{workspaceRoot: "/tmp"}
+	backendEx := &BackendExecutor{}
+
+	for _, pgid := range []int{0, -1, -42} {
+		if err := ex.KillPgid(context.Background(), pgid, 9); err == nil {
+			t.Errorf("DirectExecutor.KillPgid(%d) expected error, got nil", pgid)
+		}
+		if err := dockerEx.KillPgid(context.Background(), pgid, 9); err == nil {
+			t.Errorf("DockerExecutor.KillPgid(%d) expected error, got nil", pgid)
+		}
+		if err := backendEx.KillPgid(context.Background(), pgid, 9); err == nil {
+			t.Errorf("BackendExecutor.KillPgid(%d) expected error, got nil", pgid)
+		}
+	}
+}
+
 // TestDirectExecutor_StartBackgroundRunsInRoot verifies that StartBackground
 // runs the command with cmd.Dir set to the executor root.
 func TestDirectExecutor_StartBackgroundRunsInRoot(t *testing.T) {

@@ -1823,6 +1823,9 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 				usage.ProviderCostUSD = *chunk.Usage.Cost
 				usage.HasProviderCost = true
 			}
+			if chunk.Usage.ServerToolUse != nil {
+				usage.WebSearchRequests = int64(chunk.Usage.ServerToolUse.WebSearchRequests)
+			}
 		}
 		if len(chunk.Choices) > 0 {
 			choice := chunk.Choices[0]

@@ -171,14 +171,15 @@ func (f *wiringFacade) Subscribe(ctx context.Context, principal core.Principal, 
 
 // StartEventPump runs the facade's event pump in a goroutine until it is
 // stopped (Close or rotation). No-op when no pump exists (Subscribe not
-// called). It is separate from Subscribe so the caller controls when
-// delivery begins (e.g. after the TUI program is constructed).
+// called) or if the pump has already been started. It is separate from
+// Subscribe so the caller controls when delivery begins (e.g. after the TUI
+// program is constructed).
 func (f *wiringFacade) StartEventPump(ctx context.Context) {
 	f.mu.Lock()
 	pump := f.pump
 	f.mu.Unlock()
 	if pump != nil {
-		go pump.Run(ctx)
+		pump.Start(ctx)
 	}
 }
 
@@ -786,8 +787,9 @@ func (f *wiringFacade) dispatchResume(fields []string) sessionclient.CommandResu
 	return sessionclient.CommandResult{
 		Handled: true,
 		Rotate: &sessionclient.RotateRequest{
-			Type:    "resume",
-			Session: nil, // resolved by the manager from the id/prefix
+			Type:     "resume",
+			TargetID: fields[1],
+			Session:  nil, // resolved by the manager from the id/prefix
 		},
 		Rotating: true,
 	}

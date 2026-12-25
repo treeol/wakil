@@ -129,6 +129,9 @@ func TestDispatchResumeClassifications(t *testing.T) {
 	if cr.Rotate == nil || cr.Rotate.Type != "resume" {
 		t.Fatalf("/resume <id>: %+v — want Rotate{resume}", cr)
 	}
+	if cr.Rotate.TargetID != "someid" {
+		t.Errorf("/resume <id>: got TargetID %q, want %q", cr.Rotate.TargetID, "someid")
+	}
 	if !cr.Rotating {
 		t.Error("/resume <id> must set Rotating")
 	}

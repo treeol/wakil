@@ -657,6 +657,9 @@ func (e *BackendExecutor) StartBackground(ctx context.Context, command, logPath 
 
 // KillPgid implements Executor.
 func (e *BackendExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
+	if pgid <= 0 {
+		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
+	}
 	_, err := e.sh(ctx, fmt.Sprintf("kill -%d -%d 2>/dev/null; exit 0", sig, pgid))
 	return err
 }

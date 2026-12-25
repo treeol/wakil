@@ -426,6 +426,9 @@ func (e *DirectExecutor) StartBackground(_ context.Context, command, logPath str
 }
 
 func (d *DockerExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
+	if pgid <= 0 {
+		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
+	}
 	// Use "kill -SIG -PGID" (no --); dash's kill builtin rejects "-- -N".
 	script := fmt.Sprintf("kill -%d -%d 2>/dev/null; exit 0", sig, pgid)
 	_, err := d.execCtx(ctx, false, "sh", "-c", script)
@@ -433,6 +436,9 @@ func (d *DockerExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
 }
 
 func (e *DirectExecutor) KillPgid(_ context.Context, pgid, sig int) error {
+	if pgid <= 0 {
+		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
+	}
 	err := syscall.Kill(-pgid, syscall.Signal(sig))
 	if err != nil && errors.Is(err, syscall.ESRCH) {
 		return nil // already gone

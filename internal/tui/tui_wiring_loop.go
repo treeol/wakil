@@ -130,12 +130,10 @@ func (m tuiModel) applyCommandResult(cr sessionclient.CommandResult, cmds []tea.
 		case "new":
 			m, rotateCmd = m.beginRotate(rotateNew, rotationRequest{kind: rotateNew})
 		case "resume":
-			// The id/prefix travels via Rotate.Session when the manager
-			// resolved it; /resume <id> dispatch left it nil — the manager
-			// re-resolves from Rotate.Session.ChatID only when present, so
-			// carry what we have.
-			id := ""
-			if cr.Rotate.Session != nil {
+			// TargetID takes precedence (e.g. typed /resume <id>); otherwise
+			// fall back to Rotate.Session.ChatID when resolved.
+			id := cr.Rotate.TargetID
+			if id == "" && cr.Rotate.Session != nil {
 				id = cr.Rotate.Session.ChatID
 			}
 			m, rotateCmd = m.beginRotate(rotateResume, rotationRequest{kind: rotateResume, sessionID: id})

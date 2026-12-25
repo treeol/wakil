@@ -574,3 +574,30 @@ func TestStreamReasoningField(t *testing.T) {
 		t.Errorf("content = %v, want %q", msg.Content, "answer")
 	}
 }
+
+// TestStreamWebSearchRequestsUsage verifies that ServerToolUse.WebSearchRequests
+// in the trailing usage chunk is propagated to LastUsage in primary streaming.
+func TestStreamWebSearchRequestsUsage(t *testing.T) {
+	body := "data: {\"choices\":[{\"delta\":{\"content\":\"search results\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"server_tool_use\":{\"web_search_requests\":3}}}\n\n" +
+		"data: [DONE]\n\n"
+	rt := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       &chunkReader{chunks: splitEvery(body, 8)},
+		}, nil
+	})
+	c := &Client{BaseURL: "http://r.test", Model: "m", HTTP: &http.Client{Transport: rt}}
+	_, err := c.Stream(t.Context(), []Message{{Role: "user", Content: strPtr("search")}}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	u := c.LastUsage()
+	if u.WebSearchRequests != 3 {
+		t.Errorf("LastUsage.WebSearchRequests = %d, want 3", u.WebSearchRequests)
+	}
+	if u.InputTok != 10 || u.OutputTok != 5 {
+		t.Errorf("LastUsage tokens = in:%d out:%d, want 10 and 5", u.InputTok, u.OutputTok)
+	}
+}

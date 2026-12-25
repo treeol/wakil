@@ -39,6 +39,7 @@ type EventPump struct {
 	lastSeq   event.Seq         // durable cursor for gap recovery
 
 	stopped atomic.Bool
+	started atomic.Bool
 	done    chan struct{}
 }
 
@@ -66,6 +67,23 @@ func NewEventPump(sub core.EventSubscription, host *sessionhost.Host, principal 
 	}
 }
 
+// currentSub returns the active subscription synchronized under p.mu.
+func (p *EventPump) currentSub() core.EventSubscription {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sub
+}
+
+// Start runs the pump loop in a new goroutine if it has not already been
+// started. Returns true if started, false if already running or stopped.
+func (p *EventPump) Start(ctx context.Context) bool {
+	if p.stopped.Load() || !p.started.CompareAndSwap(false, true) {
+		return false
+	}
+	go p.Run(ctx)
+	return true
+}
+
 // Run starts the pump loop. It blocks until the subscription is closed, the
 // context is cancelled, or Stop is called. It should be called in its own
 // goroutine.
@@ -75,7 +93,11 @@ func (p *EventPump) Run(ctx context.Context) {
 		if p.stopped.Load() {
 			return
 		}
-		ev, err := p.sub.Next(ctx)
+		sub := p.currentSub()
+		if sub == nil {
+			return
+		}
+		ev, err := sub.Next(ctx)
 		if err != nil {
 			if p.stopped.Load() {
 				return

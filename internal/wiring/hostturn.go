@@ -437,9 +437,12 @@ func (ht *hostTurn) run(ctx context.Context, in sessionhost.TurnInput) (text str
 				agent.SubagentStartMsg, agent.SubagentDoneMsg:
 				ht.mu.Lock()
 				te, teTurn := ht.turnEmit, ht.turnEmitTurnID
+				se := ht.sessionEmit
 				ht.mu.Unlock()
 				if te != nil {
 					projectAgentEvent(te, teTurn, msg)
+				} else if se != nil {
+					projectAgentEvent(se, "", msg)
 				}
 				return
 			}
