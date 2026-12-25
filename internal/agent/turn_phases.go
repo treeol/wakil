@@ -704,10 +704,11 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			} else if isTrackedReadLoopTool(effectiveName) && toolResultStatus(result) != "declined" {
 				key := a.canonicalReadLoopKey(effectiveName, effectiveTC.Function.Arguments)
 				batchKeySummary[key] = formatReadLoopCallSummary(effectiveName, effectiveTC.Function.Arguments)
+				isSuppressed := strings.HasPrefix(result.text, "[duplicate read/search suppressed:")
 				stamp := makeReadLoopOutputStamp(result.text)
 				prevStamp, seenBefore := readCallOutputs[key]
 				sameErrorClass := prevStamp.isError && stamp.isError
-				if !seenBefore || prevStamp.hash == stamp.hash || sameErrorClass || result.dedupRefusal {
+				if isSuppressed || !seenBefore || prevStamp.hash == stamp.hash || sameErrorClass || result.dedupRefusal {
 					// Count each key at most once per assistant iteration so an assistant
 					// batch emitting parallel calls sees the first result + advisory note
 					// before tripping on a subsequent iteration.
@@ -722,7 +723,7 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 					readCallCounts[key] = 1
 					batchKeysCounted[key] = true
 				}
-				if !result.dedupRefusal {
+				if !result.dedupRefusal && !isSuppressed {
 					readCallOutputs[key] = stamp
 				}
 			}
@@ -902,7 +903,26 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 				continue
 			}
 			startSingle := time.Now()
-			result := a.handleToolCall(ctx, tc)
+			var result toolResult
+			singleEffTC := tc
+			if singleEffTC.Function.Name == "call_tool" && a.Modules != nil {
+				if unwrapped, gateErr := a.callToolGate(tc); gateErr == nil {
+					singleEffTC = unwrapped
+				}
+			}
+			singleEffName := singleEffTC.Function.Name
+			if isTrackedReadLoopTool(singleEffName) {
+				singleKey := a.canonicalReadLoopKey(singleEffName, singleEffTC.Function.Arguments)
+				if readCallCounts[singleKey] >= duplicateSoftInterceptThreshold && readCallCounts[singleKey] < duplicateLoopThreshold {
+					result = toolResult{
+						ok:   true,
+						text: duplicateReadSuppressedMessage(singleEffName),
+					}
+				}
+			}
+			if result.text == "" {
+				result = a.handleToolCall(ctx, tc)
+			}
 			durSingle := time.Since(startSingle).Milliseconds()
 			if durSingle < 0 {
 				durSingle = 0
