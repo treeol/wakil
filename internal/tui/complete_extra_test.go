@@ -138,7 +138,7 @@ func TestComputeSlashCompletionCommandPicker(t *testing.T) {
 	for _, c := range st.cands {
 		names[c.name] = true
 	}
-	for _, want := range []string{"/backend", "/new", "/model", "/resume", "/help"} {
+	for _, want := range []string{"/new", "/model", "/resume", "/help"} {
 		if !names[want] {
 			t.Errorf("command picker missing %q; got %v", want, names)
 		}
@@ -147,17 +147,21 @@ func TestComputeSlashCompletionCommandPicker(t *testing.T) {
 
 func TestComputeSlashCompletionCommandNarrowing(t *testing.T) {
 	src := compSources{}
-	st := computeSlashCompletion(newTA("/ba"), src, nil)
+	st := computeSlashCompletion(newTA("/mod"), src, nil)
 	if !st.active {
-		t.Fatal("picker should activate for /ba")
+		t.Fatal("picker should activate for /mod")
 	}
-	// Only /backend starts with /ba.
-	if len(st.cands) != 1 || st.cands[0].name != "/backend" {
-		t.Errorf("expected only /backend; got %+v", st.cands)
+	// Only /mode and /model match /mod.
+	names := map[string]bool{}
+	for _, c := range st.cands {
+		names[c.name] = true
 	}
-	// leafLen covers "/ba" (3 runes) so accepting replaces the whole prefix.
-	if st.leafLen != 3 {
-		t.Errorf("leafLen = %d, want 3", st.leafLen)
+	if !names["/model"] || !names["/mode"] {
+		t.Errorf("expected /model and /mode; got %+v", st.cands)
+	}
+	// leafLen covers "/mod" (4 runes) so accepting replaces the whole prefix.
+	if st.leafLen != 4 {
+		t.Errorf("leafLen = %d, want 4", st.leafLen)
 	}
 }
 
@@ -332,42 +336,42 @@ func TestSlashPickerLiveCommandFires(t *testing.T) {
 	for _, c := range m.comp.cands {
 		names[c.name] = true
 	}
-	for _, want := range []string{"/backend", "/new", "/model", "/resume", "/help"} {
+	for _, want := range []string{"/new", "/model", "/resume", "/help"} {
 		if !names[want] {
 			t.Errorf("command picker missing %q; got %v", want, names)
 		}
 	}
-	// The rendered picker box must contain the first visible candidates (only the
-	// first compMaxVisible=8 are shown; /new is beyond that window).
+	// The rendered picker box must contain the first visible candidates (compMaxVisible=8).
+	// With /backend removed, the first visible commands start with /ask, /auto, /compact, /counsel, /cwd, /exit, /grants, /handoff.
 	rc := plain(m.renderCompletion())
-	if !strings.Contains(rc, "/backend") {
+	if !strings.Contains(rc, "/auto") {
 		snip := rc
 		if len(snip) > 200 {
 			snip = snip[:200]
 		}
-		t.Errorf("renderCompletion missing /backend; got: %q", snip)
+		t.Errorf("renderCompletion missing /auto; got: %q", snip)
 	}
 	// View includes the picker.
-	if !strings.Contains(plain(m.View()), "/backend") {
+	if !strings.Contains(plain(m.View()), "/auto") {
 		t.Errorf("View() missing completion picker content")
 	}
 }
 
 func TestSlashPickerLiveCommandNarrows(t *testing.T) {
 	m := slashModel(t, nil, nil)
-	m = typeString(m, "/b")
+	m = typeString(m, "/m")
 
 	if !m.comp.active {
-		t.Fatal("picker should be active after /b")
+		t.Fatal("picker should be active after /m")
 	}
 	for _, c := range m.comp.cands {
-		if !strings.HasPrefix(c.name, "/b") {
-			t.Errorf("unexpected candidate %q when leaf is '/b'", c.name)
+		if !strings.HasPrefix(c.name, "/m") {
+			t.Errorf("unexpected candidate %q when leaf is '/m'", c.name)
 		}
 	}
 	// Rendered view must show the narrowed candidates.
-	if !strings.Contains(plain(m.View()), "/backend") {
-		t.Errorf("View() missing /backend after narrowing to /b")
+	if !strings.Contains(plain(m.View()), "/model") {
+		t.Errorf("View() missing /model after narrowing to /m")
 	}
 }
 
@@ -445,29 +449,30 @@ func TestSlashPickerLiveResumeFires(t *testing.T) {
 }
 
 func TestSlashPickerTabAcceptsCommandAndOpensArgPicker(t *testing.T) {
-	m := slashModel(t, []string{"llama", "openrouter"}, nil)
+	m := slashModel(t, nil, []string{"claude-sonnet-4-6", "gpt-4o"})
 
-	// Type "/b" so only "/backend" matches, then Tab to accept.
-	m = typeString(m, "/b")
+	// Type "/mode" so only "/model" matches among /mode* with args, then Tab to accept.
+	// Specifically, type "/mode" -> candidates "/mode", "/model". Let's type "/mod" and select "/model".
+	m = typeString(m, "/model")
 	if !m.comp.active {
-		t.Fatal("picker should be active after /b")
+		t.Fatal("picker should be active after /model")
 	}
 	m = step(m, tea.KeyMsg{Type: tea.KeyTab})
 
-	// After accepting "/backend", the textarea should contain "/backend "
-	// and the backend argument picker should be open.
-	if got := m.ta.Value(); got != "/backend " {
-		t.Errorf("textarea after Tab = %q, want %q", got, "/backend ")
+	// After accepting "/model", the textarea should contain "/model "
+	// and the model argument picker should be open.
+	if got := m.ta.Value(); got != "/model " {
+		t.Errorf("textarea after Tab = %q, want %q", got, "/model ")
 	}
 	if !m.comp.active {
-		t.Fatal("backend arg picker should re-open after accepting /backend")
+		t.Fatal("model arg picker should re-open after accepting /model")
 	}
 	names := map[string]bool{}
 	for _, c := range m.comp.cands {
 		names[c.name] = true
 	}
-	if !names["llama"] || !names["openrouter"] {
-		t.Errorf("backend arg picker missing names; got %v", names)
+	if !names["claude-sonnet-4-6"] || !names["gpt-4o"] {
+		t.Errorf("model arg picker missing names; got %v", names)
 	}
 }
 

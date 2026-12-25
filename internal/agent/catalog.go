@@ -332,24 +332,10 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		}
 	}
 
-	// Build reverse mapping of endpoint -> canonical alias ("or", "google", "openai")
-	epToAlias := make(map[string]string, len(c.aliasToEndpoint))
-	for alias, ep := range c.aliasToEndpoint {
-		if _, exists := epToAlias[ep]; !exists {
-			epToAlias[ep] = alias
-		}
-	}
-
 	// Qualified endpoint entries.
-	// When an endpoint has a canonical alias (e.g. "or"), emit only the canonical
-	// <alias>:<model> entries unless the user explicitly typed the raw endpoint prefix.
 	for name := range c.endpoints {
-		_, hasAlias := epToAlias[name]
-		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
-		if !hasAlias || userTypedRaw {
-			for m := range c.modelsForLocked(name) {
-				pool[name+":"+m] = true
-			}
+		for m := range c.modelsForLocked(name) {
+			pool[name+":"+m] = true
 		}
 	}
 	// Fetched-only endpoints (AsyncRefresh before any seed).
@@ -357,12 +343,8 @@ func (c *ModelCatalog) CandidateModels(activeEndpoint string, prefix string) []s
 		if c.endpoints[name] {
 			continue
 		}
-		_, hasAlias := epToAlias[name]
-		userTypedRaw := prefix != "" && strings.HasPrefix(prefix, name+":")
-		if !hasAlias || userTypedRaw {
-			for m := range c.modelsForLocked(name) {
-				pool[name+":"+m] = true
-			}
+		for m := range c.modelsForLocked(name) {
+			pool[name+":"+m] = true
 		}
 	}
 
