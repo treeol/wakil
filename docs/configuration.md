@@ -87,6 +87,11 @@ change. Nothing is written.
 | `--ssh-signing` | — | `off` | SSH commit signing in the sandbox: `off`\|`auto`\|`<path>`. Under `sandbox.hisn`: `auto` resolves the key **per repo, on the host, at plan time** — the repo's effective `commit.gpgsign`/`user.signingkey` decide (repo-local config wins, exactly as a host commit would); `commit.gpgsign` not true → no signing injected; `true` with an unset or unloadable key fails the plan. `sandbox.hisn.ssh_keys` gates only agent *forwarding*, not signing |
 | `--config` | `WAKIL_CONFIG` | `$XDG_CONFIG_HOME/wakil/config.json` *(if `XDG_CONFIG_HOME` is absolute-set, else `~/.config/wakil/config.json`)* | JSON config file path |
 | `--context-mode` | `WAKIL_CONTEXT_MODE` | `long-session` | context mode: `standard` (full history sent) \| `long-session` (collapse finished requests to question + answer + note); persisted per repo, beats the config file |
+| `--prompt-mode` | `WAKIL_PROMPT_MODE` | `full` | prompt mode: `full` (complete system prompt) \| `core` (core preamble only, lazy loads extension on task detection) |
+| `--context-modules` | `WAKIL_CONTEXT_MODULES` | `off` | context modules: `off` (full tool array in system prompt) \| `on` (core tools inline, deferred tools loaded via `load_module`/`call_tool`) |
+| `--think` | — | *unset* | session reasoning/thinking effort for the main model: `off`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max` (overrides config and `/think`) |
+| `--output-mode` | `WAKIL_OUTPUT_MODE` | `debug` | TUI output mode: `debug` (shows all conversation items) \| `simple` (compact Grouped Phase Ledger; live toggle via `Alt+V`, `F3`, or `/output`) |
+| — | `WAKIL_CLIPBOARD_MODE` | `auto` | TUI copy transport: `auto` tries native clipboard tools (`wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe`) then OSC 52; `native` never emits OSC 52; `osc52` never runs a local tool |
 
 `lsp_enabled` is config-file only, no flag — see [LSP code intelligence](features.md#lsp-code-intelligence).
 

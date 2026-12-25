@@ -2525,7 +2525,7 @@ func LoadConfig(argv []string) (Config, error) {
 	// feature (RestoreRepoState): a --model/ILM_MODEL or --auto set for THIS
 	// invocation always wins over a remembered folder preference.
 	cfg.ModelExplicit = flagsSet["model"] || os.Getenv("ILM_MODEL") != "" || os.Getenv("WAKIL_MODEL") != ""
-	cfg.EndpointExplicit = flagsSet["endpoint"] || flagsSet["backend"] || flagsSet["base-url"] || flagsSet["host"] || flagsSet["port"] ||
+	cfg.EndpointExplicit = flagsSet["base-url"] || flagsSet["host"] || flagsSet["port"] ||
 		os.Getenv("WAKIL_ENDPOINT") != "" || os.Getenv("ILM_ENDPOINT") != "" ||
 		os.Getenv("WAKIL_BASE_URL") != "" || os.Getenv("ILM_BASE_URL") != ""
 	cfg.AutoExplicit = flagsSet["auto"]
@@ -3848,10 +3848,10 @@ func (c Config) workDirSource() string {
 // HisnAvailability is what a probe of the hisn binary found. Reason is empty
 // exactly when hisn is usable as the default backend.
 type HisnAvailability struct {
-	// Version is the parsed `hisn --version` (e.g. "0.6.1") when known.
+	// Version is the parsed `hisn --version` (e.g. "0.7.2") when known.
 	Version string
 	// Reason says why hisn cannot be the default ("hisn not found in PATH",
-	// "hisn 0.3.3 is older than 0.6.1", "hisn check failed: ..."), or "".
+	// "hisn 0.6.7 is older than 0.7.2", "hisn check failed: ..."), or "".
 	Reason string
 }
 

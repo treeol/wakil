@@ -1073,7 +1073,7 @@ func NewDockerExecutor(opts DockerOpts) (*DockerExecutor, error) {
 	if kvrEnabled {
 		d.kvrSocket = filepath.Join(opts.StagingMount, "kvr.sock")
 		if kvrErr != nil {
-			msg := fmt.Sprintf("kvr: staging store not ready after %s — staging tools disabled. KVR requires the wakil Docker image with entrypoint.sh and kvr-server. Set kvr_disabled:true or exec_mode:\"direct\" if running outside Docker. Error: %v", kvrTimeout, kvrErr)
+			msg := fmt.Sprintf("kvr: staging store not ready after %s — staging tools disabled. KVR requires the wakil Docker image with entrypoint.sh and kvr-server. Set kvr_disabled:true or sandbox.backend:\"direct\" if running outside Docker. Error: %v", kvrTimeout, kvrErr)
 			if kvrLogs != "" {
 				msg += "\nContainer logs (last 20 lines):\n" + kvrLogs
 			}
