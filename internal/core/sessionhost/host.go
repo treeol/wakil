@@ -164,6 +164,9 @@ type TurnInput struct {
 	// for lifecycle-only tests and the headless sync path (which uses the
 	// inline resolver, not async parking).
 	ParkApproval ApprovalParkFunc
+	// RegisterApproval pre-registers an approval ID before ApprovalRequested is emitted (G3.2).
+	// This prevents the race where an immediate subscriber approval arrives before ParkApproval.
+	RegisterApproval func(approvalID event.ApprovalID) error
 	// EnqueueInput is the workflow-continuation hook (7b3 m4, plan decision
 	// "host enqueues"). The adapter calls it AFTER a successful turn when the
 	// workflow engine wants a follow-up turn (HandleWorkflowTransition returned
@@ -209,15 +212,15 @@ var hostReservedKinds = map[event.Kind]bool{
 // the session-scoped SessionEmitter (7b2 D24). The session emitter rejects
 // them to preserve terminal turn ordering: an approval or tool-call event
 // must not be appended after its turn's TurnCompleted. The session emitter
-// is for detached work (async jobs, side questions) and post-turn signals
-// (tok_rate, learn_nudge, workflow transitions) only.
+// is for detached work (async jobs, side questions, subagents outliving a turn)
+// and post-turn signals (tok_rate, learn_nudge, workflow transitions).
+// Subagents may legally complete after their parent turn concludes; their
+// lifecycle events are permitted through SessionEmitter (M5).
 var turnScopedKinds = map[event.Kind]bool{
 	event.KindApprovalRequested: true,
 	event.KindApprovalResolved:  true,
 	event.KindToolCallStarted:   true,
 	event.KindToolCallCompleted: true,
-	event.KindSubagentSpawned:   true,
-	event.KindSubagentCompleted: true,
 }
 
 // Emitter lets a turn publish events while it runs. It is safe for concurrent
@@ -1120,11 +1123,20 @@ func (h *Host) handleInput(s *session, input inputEnvelope) bool {
 	// Emitted from the executor goroutine (not SubmitInput) so the ordering
 	// invariant holds: UserMessageCommitted(turn X) < TurnStarted(turn X),
 	// and concurrent submissions append in FIFO queue order.
-	_ = h.emitDraft(s, event.KindUserMessageCommitted, event.UserMessageCommitted{
+	//
+	// G3.1: If either append fails (e.g. disk full / store failure), do not execute
+	// the turn detached from durable history. Transition the session to error.
+	if err := h.emitDraft(s, event.KindUserMessageCommitted, event.UserMessageCommitted{
 		TurnID: input.turnID,
 		Text:   input.text,
-	})
-	_ = h.emitDraft(s, event.KindTurnStarted, event.TurnStarted{TurnID: input.turnID, TurnIndex: turnIdx})
+	}); err != nil {
+		em := newEmitter(h, s)
+		return h.finishTurn(s, input.turnID, turnCtx, em, "", fmt.Errorf("%w: user message append failed: %w", ErrEmitFailed, err))
+	}
+	if err := h.emitDraft(s, event.KindTurnStarted, event.TurnStarted{TurnID: input.turnID, TurnIndex: turnIdx}); err != nil {
+		em := newEmitter(h, s)
+		return h.finishTurn(s, input.turnID, turnCtx, em, "", fmt.Errorf("%w: turn started append failed: %w", ErrEmitFailed, err))
+	}
 
 	// The turn-scoped emitter: built per turn and fenced at finalization so no
 	// turn-emitted durable event can outlive its TurnCompleted (terminal ordering).
@@ -1135,6 +1147,9 @@ func (h *Host) handleInput(s *session, input inputEnvelope) bool {
 	// block until RespondToApproval or ctx cancellation (7b2 D25).
 	park := func(ctx context.Context, approvalID event.ApprovalID) (string, string, event.UserID) {
 		return h.parkApproval(s, ctx, approvalID)
+	}
+	register := func(approvalID event.ApprovalID) error {
+		return h.registerApproval(s, approvalID)
 	}
 
 	// The workflow-continuation enqueue hook (7b3 m4): the adapter calls it
@@ -1149,16 +1164,17 @@ func (h *Host) handleInput(s *session, input inputEnvelope) bool {
 	}
 
 	text, err := h.turn(turnCtx, TurnInput{
-		SessionID:    s.sid,
-		TurnID:       input.turnID,
-		TurnIndex:    turnIdx,
-		Text:         input.text,
-		ReadAction:   input.readAction,
-		UserID:       input.userID,
-		Emit:         em,
-		SessionEmit:  s.sessionEmit,
-		ParkApproval: park,
-		EnqueueInput: enqueue,
+		SessionID:        s.sid,
+		TurnID:           input.turnID,
+		TurnIndex:        turnIdx,
+		Text:             input.text,
+		ReadAction:       input.readAction,
+		UserID:           input.userID,
+		Emit:             em,
+		SessionEmit:      s.sessionEmit,
+		ParkApproval:     park,
+		RegisterApproval: register,
+		EnqueueInput:     enqueue,
 	})
 
 	return h.finishTurn(s, input.turnID, turnCtx, em, text, err)
@@ -1273,6 +1289,10 @@ func (h *Host) finishTurn(s *session, turnID event.TurnID, turnCtx context.Conte
 // finalizeClose abandons queued inputs (emitting TurnCompleted{cancelled} for
 // each acked turn), emits SessionClosed, and sets the terminal state. It is the
 // only place SessionClosed is produced. Called from the executor goroutine only.
+//
+// M8: SessionClosed emission and s.sessionEmit.close() are performed atomically
+// under s.emitMu so concurrent background goroutines calling sessionEmit.Emit
+// cannot interleave an event after KindSessionClosed in the durable log.
 func (h *Host) finalizeClose(s *session) {
 	s.mu.Lock()
 	reason := s.closing
@@ -1286,11 +1306,23 @@ func (h *Host) finalizeClose(s *session) {
 	for _, q := range queued {
 		_ = h.emitDraft(s, event.KindTurnCompleted, event.TurnCompleted{TurnID: q.turnID, Outcome: "cancelled"})
 	}
-	_ = h.emitDraft(s, event.KindSessionClosed, event.SessionClosed{Reason: reason})
 
-	// Fence the session-scoped emitter AFTER all host-emitted events are
-	// appended, so no detached work can append after SessionClosed (7b2 D24).
+	// Fence sessionEmit and append KindSessionClosed within a single critical section
+	// under emitMu, guaranteeing KindSessionClosed is strictly terminal.
+	s.emitMu.Lock()
 	s.sessionEmit.close()
+	closedDraft := event.Event{
+		TenantID:  s.tenant,
+		SessionID: s.sid,
+		Ts:        h.now(),
+		Kind:      event.KindSessionClosed,
+		Payload:   event.SessionClosed{Reason: reason},
+	}
+	committed, err := h.store.Append(context.Background(), closedDraft)
+	if err == nil {
+		h.notify(s, committed)
+	}
+	s.emitMu.Unlock()
 }
 
 // requestClose initiates session closure. It only sets a flag, cancels the
@@ -1311,9 +1343,26 @@ func (h *Host) requestClose(s *session, reason string) {
 	s.signalKick()
 }
 
-// parkApproval transitions the session to awaiting_approval, registers the
-// pending approval, and blocks the turn goroutine until a decision arrives
-// via RespondToApproval or ctx is cancelled (7b2 D25).
+// RegisterApproval pre-registers an approval ID before ApprovalRequested is emitted (G3.2).
+// This prevents the race where an immediate subscriber approval arrives before ParkApproval blocks.
+func (h *Host) registerApproval(s *session, approvalID event.ApprovalID) error {
+	pa := &pendingApproval{
+		approvalID: approvalID,
+		decisionCh: make(chan approvalDecision, 1),
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing != "" {
+		return core.ErrSessionClosed
+	}
+	s.setStateLocked(core.SessionAwaitingApproval)
+	s.pendingApproval = pa
+	return nil
+}
+
+// parkApproval transitions the session to awaiting_approval (if not already pre-registered
+// via registerApproval), registers the pending approval, and blocks the turn goroutine
+// until a decision arrives via RespondToApproval or ctx is cancelled (7b2 D25).
 //
 // Called from the adapter's async confirmer (via TurnInput.ParkApproval) after
 // ApprovalRequested is emitted. The turn goroutine blocks here; the Bubble
@@ -1323,20 +1372,22 @@ func (h *Host) requestClose(s *session, reason string) {
 // so the turn goroutine can emit ApprovalResolved{declined, "cancelled"}
 // before the emitter is fenced.
 func (h *Host) parkApproval(s *session, ctx context.Context, approvalID event.ApprovalID) (string, string, event.UserID) {
-	pa := &pendingApproval{
-		approvalID: approvalID,
-		decisionCh: make(chan approvalDecision, 1),
-	}
-
 	s.mu.Lock()
-	// Transition running → awaiting_approval. If the session is closing or
-	// already cancelled, don't park — return a forced decline immediately.
+	// If the session is closing or already cancelled, don't park — return a forced decline immediately.
 	if s.closing != "" || ctx.Err() != nil {
+		s.pendingApproval = nil
 		s.mu.Unlock()
 		return "declined", "cancelled", ""
 	}
+	pa := s.pendingApproval
+	if pa == nil || pa.approvalID != approvalID {
+		pa = &pendingApproval{
+			approvalID: approvalID,
+			decisionCh: make(chan approvalDecision, 1),
+		}
+		s.pendingApproval = pa
+	}
 	s.setStateLocked(core.SessionAwaitingApproval)
-	s.pendingApproval = pa
 	s.mu.Unlock()
 
 	// Block the turn goroutine until a decision arrives or ctx is cancelled.
