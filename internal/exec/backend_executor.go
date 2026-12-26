@@ -639,7 +639,11 @@ func (e *BackendExecutor) MovePath(ctx context.Context, src, dst string) error {
 
 // StartBackground implements Executor.
 func (e *BackendExecutor) StartBackground(ctx context.Context, command, logPath string) (pid, pgid int, err error) {
-	script := fmt.Sprintf(`setsid nohup sh -c %s > %s 2>&1 & echo $!`, shQuote(command), shQuote(logPath))
+	cdPrefix := ""
+	if e.root != "" {
+		cdPrefix = fmt.Sprintf("cd %s || exit 1; ", shQuote(e.root))
+	}
+	script := fmt.Sprintf(`%ssetsid nohup sh -c %s > %s 2>&1 & echo $!`, cdPrefix, shQuote(command), shQuote(logPath))
 	// The script carries the model's command: no helper locale pin.
 	r, _, rerr := e.run(ctx, []string{"sh", "-c", script}, runOpts{})
 	out, serr := r.out, rerr
@@ -647,7 +651,11 @@ func (e *BackendExecutor) StartBackground(ctx context.Context, command, logPath 
 		serr = e.exitErr(r)
 	}
 	if serr != nil {
-		return 0, 0, fmt.Errorf("starting background process: %s", strings.TrimSpace(out))
+		trimOut := strings.TrimSpace(out)
+		if trimOut != "" {
+			return 0, 0, fmt.Errorf("starting background process: %s: %w", trimOut, serr)
+		}
+		return 0, 0, fmt.Errorf("starting background process: %w", serr)
 	}
 	if n, _ := fmt.Sscan(strings.TrimSpace(out), &pid); n != 1 || pid <= 0 {
 		return 0, 0, fmt.Errorf("unexpected PID output from background start: %q", strings.TrimSpace(out))
@@ -660,8 +668,21 @@ func (e *BackendExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
 	if pgid <= 0 {
 		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
 	}
-	_, err := e.sh(ctx, fmt.Sprintf("kill -%d -%d 2>/dev/null; exit 0", sig, pgid))
-	return err
+	// POSIX/dash-safe kill with ESRCH parity:
+	// If kill -<sig> -<pgid> succeeds -> exit 0.
+	// Else, test if the group still exists with kill -0 -<pgid> 2>/dev/null:
+	//   if it does -> group is still alive, so kill failed due to EPERM or invalid sig; preserve kill's exit code.
+	//   if it doesn't -> group does not exist (ESRCH), treat as clean success (exit 0).
+	script := fmt.Sprintf("kill -%[1]d -%[2]d 2>&1 || { kill -0 -%[2]d 2>/dev/null || exit 0; exit 1; }", sig, pgid)
+	out, err := e.sh(ctx, script)
+	if err != nil {
+		trimOut := strings.TrimSpace(out)
+		if trimOut != "" {
+			return fmt.Errorf("kill pgid %d: %s: %w", pgid, trimOut, err)
+		}
+		return fmt.Errorf("kill pgid %d: %w", pgid, err)
+	}
+	return nil
 }
 
 // IsProcessAlive implements Executor.

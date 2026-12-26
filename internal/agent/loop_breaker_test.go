@@ -329,6 +329,29 @@ func TestReadOnlyStagnationBackstopWarnsAndTrips(t *testing.T) {
 	if !sawStagnationPrompt {
 		t.Error("expected readStagnationBreakerPrompt injected on forced wrap-up")
 	}
+
+	// M9: Verify SendOutcome produces TurnFinal when forceFinish synthesizes non-empty summary
+	srv2 := sseServer(t, frames...)
+	defer srv2.Close()
+	app2 := &App{
+		Cfg:     cfg,
+		Client:  newTestClient(srv2.URL),
+		Exec:    exec,
+		Tools:   wtools.DefaultTools("/work"),
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Out:     io.Discard,
+	}
+	app2.readStagnationLimitOverride = 6
+	out, err2 := app2.SendOutcome(context.Background(), "audit internal symbols")
+	if err2 != nil {
+		t.Fatalf("SendOutcome returned unexpected error: %v", err2)
+	}
+	if out.Kind != TurnFinal {
+		t.Errorf("SendOutcome.Kind = %v, want TurnFinal after successful forceFinish summary", out.Kind)
+	}
+	if out.Text != finalMsg {
+		t.Errorf("SendOutcome.Text = %q, want %q", out.Text, finalMsg)
+	}
 }
 
 func TestReadStagnationWarnThresholdDefault60Is45(t *testing.T) {

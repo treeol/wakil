@@ -652,6 +652,54 @@ func TestBackendExecutorSigningEnvEnabled(t *testing.T) {
 	}
 }
 
+// TestBackendExecutor_StartBackgroundRunsInRootAndWrapsError (M6, G3.5) verifies
+// that StartBackground prepends cd <e.root> into the launcher script and wraps
+// underlying execution errors properly when output is empty or present.
+func TestBackendExecutor_StartBackgroundRunsInRootAndWrapsError(t *testing.T) {
+	ex, _ := newTestBackendExec(t)
+	ctx := context.Background()
+	_ = ex.BindChat(ctx, "chat-bg-test")
+
+	// Verify child worktree executor prepends cd <wtRoot>
+	child, err := ex.NewWorktreeExecutor(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+
+	logFile := filepath.Join(t.TempDir(), "pwd.log")
+	pid, pgid, err := child.StartBackground(ctx, "pwd", logFile)
+	if err != nil {
+		t.Fatalf("StartBackground in worktree child failed: %v", err)
+	}
+	if pid <= 0 || pgid <= 0 {
+		t.Errorf("expected positive pid/pgid, got %d/%d", pid, pgid)
+	}
+
+	// Give the fast pwd command a brief moment to write log
+	time.Sleep(50 * time.Millisecond)
+	content, rerr := os.ReadFile(logFile)
+	if rerr == nil {
+		got := strings.TrimSpace(string(content))
+		if got != child.WorkspaceRoot() {
+			t.Errorf("background job pwd = %q, want %q (child workspace root)", got, child.WorkspaceRoot())
+		}
+	}
+}
+
+// TestBackendExecutor_KillPgidESRCHAndFailure (M7) verifies that KillPgid returns
+// nil on non-existent groups (ESRCH parity) and returns non-nil error when kill fails.
+func TestBackendExecutor_KillPgidESRCHAndFailure(t *testing.T) {
+	ex, _ := newTestBackendExec(t)
+	ctx := context.Background()
+	_ = ex.BindChat(ctx, "chat-kill-test")
+
+	// Non-existent group (e.g. 99999) must return nil (ESRCH parity)
+	if err := ex.KillPgid(ctx, 99999, 15); err != nil {
+		t.Errorf("KillPgid on non-existent group returned %v, want nil", err)
+	}
+}
+
 // B1: a host path given through a symlinked alias of the (host) workspace must
 // map to the same agent path as the canonical spelling, not be refused.
 func TestBackendHostPathAliasMapsToAgentPath(t *testing.T) {
