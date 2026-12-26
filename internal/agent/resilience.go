@@ -150,8 +150,8 @@ func HandleStreamError(ctx context.Context, app *App, err error) error {
 	if lastErr != nil {
 		status = lastErr.Error()
 	}
-	if len(status) > 80 {
-		status = status[:80]
+	if r := []rune(status); len(r) > 80 {
+		status = string(r[:80])
 	}
 	if allStreamErrors && app.NearContextLimit() {
 		backendNote(app, fmt.Sprintf("⚠ gave up after %d attempts — last status: %s. Next step: /compact (near the context limit)", maxRetries, status))

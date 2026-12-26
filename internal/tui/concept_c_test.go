@@ -551,7 +551,7 @@ func TestDotTick_MultiTurnLifecycle(t *testing.T) {
 	if cmd != nil || m.dotArmed || m.dotPhase != 0 {
 		t.Fatalf("stale turn 1 tick must be ignored: cmd=%v dotArmed=%v dotPhase=%d", cmd, m.dotArmed, m.dotPhase)
 	}
-	next, cmd = m.Update(dotTickMsg{})
+	next, cmd = m.Update(dotTickMsg{gen: m.dotTickGen})
 	m = next.(tuiModel)
 	if cmd != nil || m.dotArmed {
 		t.Fatalf("idle dotTickMsg must not re-arm: cmd=%v dotArmed=%v", cmd, m.dotArmed)
@@ -626,6 +626,59 @@ func TestDotTick_MultiTurnLifecycle(t *testing.T) {
 		if m.dotPhase != i {
 			t.Fatalf("turn 3 tick %d: dotPhase=%d, want %d", i, m.dotPhase, i)
 		}
+	}
+}
+
+// TestStaleDotTickDoesNotSpawnSecondLoop verifies that an in-flight tick from
+// Turn 1 (with an older generation) arriving after Turn 2 has already started
+// (and bumped dotTickGen) is ignored and does NOT clear dotArmed or arm a second loop.
+func TestStaleDotTickDoesNotSpawnSecondLoop(t *testing.T) {
+	m, _ := modelWithOutputMode(config.OutputModeSimple)
+	m = step(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.hadTurn = true
+
+	// Turn 1 starts: arms dot tick at gen 1 (or current gen).
+	next, cmd := m.Update(event.Event{Kind: event.KindTurnStarted})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("turn 1 start: dotArmed=%v, cmd=%v", m.dotArmed, cmd)
+	}
+	turn1Gen := m.dotTickGen
+
+	// Turn 1 finishes: clears wiring turn state and bumps dotTickGen.
+	next, _ = m.Update(event.Event{
+		Kind:    event.KindTurnCompleted,
+		Payload: event.TurnCompleted{Outcome: "ok"},
+	})
+	m = next.(tuiModel)
+	if m.dotArmed {
+		t.Fatalf("after turn 1 completion: dotArmed=%v, want false", m.dotArmed)
+	}
+
+	// Turn 2 starts immediately and arms dot tick at turn2Gen.
+	next, cmd = m.Update(event.Event{Kind: event.KindTurnStarted})
+	m = next.(tuiModel)
+	if !m.dotArmed || cmd == nil {
+		t.Fatalf("turn 2 start: dotArmed=%v, cmd=%v", m.dotArmed, cmd)
+	}
+	turn2Gen := m.dotTickGen
+	if turn2Gen <= turn1Gen {
+		t.Fatalf("turn 2 gen %d must be greater than turn 1 gen %d", turn2Gen, turn1Gen)
+	}
+
+	// In-flight tick from turn 1 arrives during turn 2.
+	next, cmd = m.Update(dotTickMsg{gen: turn1Gen})
+	m = next.(tuiModel)
+
+	// It must be rejected: no new command returned, dotArmed remains true for turn 2.
+	if cmd != nil {
+		t.Fatalf("stale turn 1 tick produced a command: %v", cmd)
+	}
+	if !m.dotArmed {
+		t.Fatal("stale turn 1 tick cleared dotArmed of active turn 2")
+	}
+	if m.dotTickGen != turn2Gen {
+		t.Fatalf("dotTickGen corrupted: got %d, want %d", m.dotTickGen, turn2Gen)
 	}
 }
 

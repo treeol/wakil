@@ -802,8 +802,8 @@ func statusSegments(in statusLineInput) []string {
 			if len(in.asyncProgress) > 0 {
 				op := in.asyncProgress[0] // oldest op (sorted by createdAt)
 				label := op.Label
-				if len(label) > 30 {
-					label = label[:27] + "…"
+				if r := []rune(label); len(r) > 30 {
+					label = string(r[:27]) + "…"
 				}
 				detail := op.Activity
 				if op.Stalled {
@@ -1039,9 +1039,20 @@ func ctxSegmentSimple(info sessionclient.InfoSnapshot) string {
 	return label + valStyle.Render(sprint("%d%% · %s", pct, usedStr))
 }
 
-// formatTruncate mirrors agent.Truncate without the agent import (status-line
-// command previews).
+// formatTruncate sanitizes multiline/control whitespace into a clean single line
+// representation and caps rune length at n with an ellipsis.
 func formatTruncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	// Fold \r\n, \r, and \n to single-line markers so commands with newlines
+	// never wrap or break single-line terminal row calculations.
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ↵ ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.Join(strings.Fields(s), " ")
+
 	r := []rune(s)
 	if len(r) <= n {
 		return s

@@ -136,14 +136,14 @@ func TestRotationTick_ReArmsAndAnimates(t *testing.T) {
 	if m.dotPhase != 0 {
 		t.Fatalf("setup: dotPhase = %d, want 0", m.dotPhase)
 	}
-	m = step(m, dotTickMsg{})
+	m = step(m, dotTickMsg{gen: m.dotTickGen})
 	if !m.dotArmed {
 		t.Fatal("tick chain must re-arm while rotating")
 	}
 	if m.dotPhase != 1 {
 		t.Fatalf("dotPhase = %d, want 1 after first tick", m.dotPhase)
 	}
-	m = step(m, dotTickMsg{})
+	m = step(m, dotTickMsg{gen: m.dotTickGen})
 	if m.dotPhase != 2 {
 		t.Fatalf("dotPhase = %d, want 2 after second tick", m.dotPhase)
 	}

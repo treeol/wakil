@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treeol/wakil/internal/proxy"
 )
@@ -224,6 +225,39 @@ func TestHandleStreamError_PersistentResetNote(t *testing.T) {
 	note := out.String()
 	if !strings.Contains(note, "persistent") {
 		t.Errorf("exhausted-all-stream-errors should emit persistent note; got: %q", note)
+	}
+}
+
+func TestHandleStreamError_MultiByteErrorStatusTruncation(t *testing.T) {
+	// Multi-byte error status exceeding 80 runes: ensure rune-safe truncation does not panic or split UTF-8 bytes.
+	longMultiByteMsg := strings.Repeat("こんにちは世界", 20) // 140 runes, 420 bytes
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, longMultiByteMsg, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	var out strings.Builder
+	app := newResilienceApp(srv.URL)
+	app.SetAutoApprove(true)
+	app.Cfg.BackendMaxRetries = 2
+	app.Out = &writerAdapter{&out}
+
+	// Trigger Send so it gets an ErrBackendFatal wrapping longMultiByteMsg on retry.
+	// Initial error is ErrBackendStream to enter retry loop.
+	initialStreamErr := fmt.Errorf("%w: initial stream failure", proxy.ErrBackendStream)
+	HandleStreamError(context.Background(), app, initialStreamErr)
+
+	note := out.String()
+	if !strings.Contains(note, "last status:") {
+		t.Fatalf("expected last status in note, got: %q", note)
+	}
+	expectedStatusPrefix := "HTTP status before stream data: backend fatal error: 400 Bad Request: こんにちは世界"
+	if !strings.Contains(note, expectedStatusPrefix) {
+		t.Errorf("expected note to contain truncated rune prefix %q, got: %q", expectedStatusPrefix, note)
+	}
+	// Verify that the note is valid UTF-8.
+	if !utf8.ValidString(note) {
+		t.Errorf("note is not valid UTF-8: %q", note)
 	}
 }
 
