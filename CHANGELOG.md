@@ -7,7 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.38] - 2026-12-25
+## [0.8.39] - 2026-12-26
+
+TUI ruled status bar with organic random phosphor Braille capsule, clean composer breathing gap, core lifecycle budget reset, typed `/resume <id>`, exec and event-pump hardening, non-blocking `@`-mention indexing, slash argument completions, and docs alignment.
+
+### Added
+- **TUI Ruled Status Bar & Organic Phosphor Braille Capsule (`internal/tui/braille.go`, `internal/tui/tui_view.go`, `internal/tui/tui.go`).** Embedded the status bar directly into the horizontal divider rule, preceded by an aligned 1-row execution line and followed by a clean 1-row vertical breathing gap above the composer input. Anchored at visible column 3 beneath the top header feather (`🪶`), a fixed-width 17-cell centered Braille capsule renders an organic random 2D phosphor field where newly spawned sparks take the color of the active action (`thinking`/cyan, `streaming`/amber, `executing`/teal, `waiting`/sand) and decay naturally along their original birth color ramp into the dim resting baseline (`⣀⣀ idle`) without horizontal jitter across status transitions.
+- **Non-Blocking `@`-File Indexing & Slash Argument Completions (`internal/tui/complete.go`, `internal/tui/tui.go`, `internal/agent/commands.go`).** Replaced synchronous `git ls-files` on keystroke with a thread-safe, single-flight in-flight cache delivering non-blocking background refreshes. Added first-argument autocomplete for active slash commands (`/network`, `/region`, `/zdr`, `/prune`, `/mcp`), and cleared `subagentLimitsCachePtr` when modifying `/subagent` overrides.
+
+### Fixed
+- **Core Lifecycle, Exec, Wiring & Proxy Hardening (`internal/agent/app.go`, `internal/wiring/facade.go`, `internal/exec/exec_ops.go`, `internal/wiring/hostturn.go`, `internal/wiring/event_pump.go`, `internal/proxy/client.go`).**
+  - Reset `budgetExhausted` across `/new` and session installation so new or resumed conversations recover cleanly after reaching `--budget`.
+  - Preserved typed target session IDs on `/resume <id>` through `RotateRequest.TargetID` to resume specific conversations.
+  - Guarded all `KillPgid` implementations against `pgid <= 0` to prevent accidental signaling of Wakil's own process group or container init.
+  - Routed post-turn detached tool and subagent events to `sessionEmit` when `turnEmit` is nil.
+  - Fixed data races on `EventPump.sub` during gap-resubscription and added an idempotent start guard on `StartEventPump`.
+  - Propagated `ServerToolUse.WebSearchRequests` in primary streaming chunk parsing.
+
+### Changed
+- **CLI, Diagnostics & Documentation Upkeep (`cmd/wakil/doctor.go`, `internal/wiring/bootstrap.go`, `internal/config/config.go`, `README.md`, `docs/configuration.md`).**
+  - Raised top-level `wakil doctor` timeout to 35s to allow cold `hisn` probes to complete reliably.
+  - Updated stale `exec_mode` error and bootstrap diagnostic wording to reference `sandbox.backend`.
+  - Removed dead unregistered flag lookups (`flagsSet["endpoint"]`, `flagsSet["backend"]`) in `EndpointExplicit`.
+  - Synced `README.md` to require `hisn 0.7.2+` (`MinHisnVersion`), updated comment versions, and documented missing registered CLI flags in `docs/configuration.md`.
 
 Canonical `<provider>:<model>` UX across all roles, multi-endpoint autocomplete catalog hydration, permanent TUI execution line with single Braille wave and clean AUTO alignment, two-stage self-correcting duplicate read/search guard, and graceful `/backend` deprecation.
 
