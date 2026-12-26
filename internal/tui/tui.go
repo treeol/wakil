@@ -3202,13 +3202,12 @@ func (m tuiModel) sizes() (vpW, vpH, inputOuterH int) {
 // — it is 0 when hidden, otherwise len(statusLines()). sizes() delegates here
 // with effectiveStatusRows(), which applies the same visibility gate.
 func (m tuiModel) sizesWithStatusHeight(statusH int) (vpW, vpH, inputOuterH int) {
-	// Input box = border (borderH) + textarea; when the status zone is visible
-	// (statusH > 0), the final status line is embedded directly into the top
-	// composer divider rule, reclaiming 1 row for the viewport.
+	// Input box = border (borderH) + textarea + 1-row breathing spacer above
+	// the composer input when the status zone is visible. When statusH > 0,
+	// the final status line embeds into the horizontal divider rule, but we
+	// preserve topBorderH = borderH (or borderH - 1 + 1 spacer row) so
+	// descenders and lower Braille dots have breathing room from the input line.
 	topBorderH := borderH
-	if statusH > 0 {
-		topBorderH = borderH - 1
-	}
 	inputOuterH = m.ta.Height() + topBorderH + statusH
 	tabH := 0
 	if len(m.subTabs) > 0 {

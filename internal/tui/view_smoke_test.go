@@ -58,9 +58,11 @@ func TestViewSmokeStatusPlacement(t *testing.T) {
 		}
 	}
 	if statusRow+1 < len(lines) {
-		next := plain(lines[statusRow+1])
-		if strings.Trim(next, "─ ") == "" {
-			t.Errorf("found duplicate standalone divider rule directly below embedded status bar: %q", next)
+		// Row statusRow+1 is the 1-row vertical breathing spacer between the ruled
+		// status bar and the composer input.
+		spacer := plain(lines[statusRow+1])
+		if strings.TrimSpace(spacer) != "" {
+			t.Errorf("expected clean blank spacer row below ruled status bar, got: %q", spacer)
 		}
 	}
 }

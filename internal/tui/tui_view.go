@@ -371,6 +371,8 @@ func (m tuiModel) view() string {
 				sections = append(sections, lipgloss.NewStyle().Width(m.width).Render(ln))
 			}
 		}
+		// 1-row vertical breathing spacer between the ruled status line and composer input.
+		sections = append(sections, "")
 		input = styleInputBorder.Width(m.width - borderW).Render(m.renderInputRows())
 	} else {
 		input = m.renderInput()

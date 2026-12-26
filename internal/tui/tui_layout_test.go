@@ -41,14 +41,13 @@ func TestLayoutFillsHeightNoGap(t *testing.T) {
 		t.Fatalf("idle layout leaves a gap: top=%d input=%d sum=%d want %d",
 			topOuterH, inputOuterH, topOuterH+inputOuterH, h)
 	}
-	// Input = bottom border (1) + textarea (3) + status rows (embedded in top
-	// divider rule when statusRows() > 0, reclaiming 1 row).
-	wantInputH := idle.ta.Height() + 1 + idle.statusRows()
+	// Input = bottom border (1) + textarea (3) + 1-row spacer (1) + status rows
+	wantInputH := idle.ta.Height() + 2 + idle.statusRows()
 	if idle.statusRows() == 0 {
 		wantInputH = idle.ta.Height() + 2
 	}
 	if inputOuterH != wantInputH {
-		t.Fatalf("idle input height = %d, want %d (textarea+bottom-border+status)",
+		t.Fatalf("idle input height = %d, want %d (textarea+bottom-border+spacer+status)",
 			inputOuterH, wantInputH)
 	}
 
