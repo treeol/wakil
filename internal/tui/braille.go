@@ -239,17 +239,6 @@ func stepBrailleGrid(grid uint16, prngState *uint64) uint16 {
 	return next
 }
 
-// renderBrailleField renders the two cells: the left cell in
-// styleState (tokenAmber) and the right cell in styleSand
-// (tokenSand) when active, or an idle sand pair otherwise.
-func renderBrailleField(grid uint16, active bool) string {
-	if !active {
-		return styleSand.Render("⣀⣀")
-	}
-	left, right := gridToRunes(grid)
-	return styleState.Render(string(left)) + styleSand.Render(string(right))
-}
-
 // defaultBrailleGrid returns a well-formed starting field: the
 // central 2x2 block (0x0660), with dots in both cells.
 func defaultBrailleGrid() uint16 {
@@ -266,23 +255,11 @@ const statusCapsuleWidth = 17
 // always carries these dots, anchoring the capsule's left edge.
 const brailleVerticalAnchorBit uint16 = 0x47
 
-// brailleCapsuleSubColumnBits maps a sub-column side (0 = left,
-// 1 = right) to its four Braille dot bits, top to bottom.
-var brailleCapsuleSubColumnBits = [2][brailleHeight]uint16{
-	{0x01, 0x02, 0x04, 0x40},
-	{0x08, 0x10, 0x20, 0x80},
-}
-
 // brailleCapsuleLatticeBits is the subtle background lattice shown in
 // unfilled and idle cells: dots 3 and 6 (0x04 | 0x20, ⣀).
 const brailleCapsuleLatticeBits uint16 = 0x24
 
 var (
-	// styleBrailleCool is the cool cyan/teal used for the
-	// input/context/prefill/execution kinds.
-	styleBrailleCool = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
-	// styleBrailleAmber is the warm amber used for the output kind.
-	styleBrailleAmber = lipgloss.NewStyle().Foreground(tokenAmber)
 	// styleBrailleDim is the dim lattice background for unfilled and
 	// idle cells.
 	styleBrailleDim = lipgloss.NewStyle().Foreground(lipgloss.Color("237"))

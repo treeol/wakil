@@ -763,13 +763,6 @@ func (m tuiModel) currentStatusWord() string {
 	}
 }
 
-// word inside the Slot 1 capsule (see statusCapsuleWidth in braille.go):
-// renderBrailleCapsule truncates the word to this width and fills the
-// remaining cells with Braille wings, so Slot 1 always occupies exactly
-// statusCapsuleWidth (17) visible columns and nothing after it ever
-// shifts horizontally when the state changes.
-const statusWordWidth = 11
-
 // statusSegments builds the ordered identity segment list: slot 1 is the
 // fixed-width 17-cell centered Braille meter capsule, slot 2 (when
 // enabled) is AUTO as its own segment, then the volatile stateDetail,
