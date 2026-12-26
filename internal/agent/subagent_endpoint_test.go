@@ -682,6 +682,27 @@ func TestSubmodelCommandSetsOverride(t *testing.T) {
 	}
 }
 
+// TestSubagentCommandClearsLimitsCache verifies that /subagent <endpoint> and
+// /subagent inherit both clear app.subagentLimitsCachePtr.
+func TestSubagentCommandClearsLimitsCache(t *testing.T) {
+	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })
+	app.Cfg.Endpoints = map[string]config.EndpointConfig{
+		"fast": {Kind: "openai", BaseURL: "http://fast.test/v1", Model: "fast-model"},
+	}
+
+	app.ensureSubagentLimitsCache()
+	HandleTUICommand("/subagent fast", app)
+	if app.subagentLimitsCachePtr != nil {
+		t.Error("limits cache should be cleared after /subagent <endpoint>")
+	}
+
+	app.ensureSubagentLimitsCache()
+	HandleTUICommand("/subagent inherit", app)
+	if app.subagentLimitsCachePtr != nil {
+		t.Error("limits cache should be cleared after /subagent inherit")
+	}
+}
+
 // TestSubmodelCommandInheritResets: /submodel inherit clears the override.
 func TestSubmodelCommandInheritResets(t *testing.T) {
 	app := newTestApp("http://unused", newFakeExecutor(), func(_, _, _ string, _ bool) bool { return true })

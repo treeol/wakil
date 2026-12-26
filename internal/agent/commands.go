@@ -1184,6 +1184,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			name := fields[1]
 			if name == "inherit" {
 				app.SetSubagentEndpointOverride("")
+				app.subagentLimitsCachePtr = nil
 				app.saveRepoState(func(s *RepoState) { s.SubagentEndpoint = "" })
 				return true, false, note("subagent endpoint: inherit (parent endpoint)")
 			}
@@ -1191,6 +1192,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 				return true, false, note(fmt.Sprintf("subagent endpoint %q: %v — not set", name, err))
 			}
 			app.SetSubagentEndpointOverride(name)
+			app.subagentLimitsCachePtr = nil
 			app.saveRepoState(func(s *RepoState) { s.SubagentEndpoint = name })
 			return true, false, note("subagent endpoint: set to " + name)
 		}

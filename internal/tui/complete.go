@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/treeol/wakil/internal/core/sessionclient"
@@ -186,6 +187,18 @@ func computeCompletion(ta textarea.Model, src compSources, fetchSessions func() 
 	return computeSlashCompletion(ta, src, fetchSessions)
 }
 
+// computeCompletionNonBlocking is the Bubble Tea Update-goroutine variant of
+// computeCompletion: on a cold or expired @-mention file index, it returns
+// immediately with whatever cached entries exist (stale-while-revalidate, or
+// empty on first cold hit) and a single-flight tea.Cmd that refreshes the index
+// in the background and delivers fileIndexReadyMsg.
+func computeCompletionNonBlocking(ta textarea.Model, src compSources, fetchSessions func() []string) (completionState, tea.Cmd) {
+	if st, cmd := computeAtCompletionNonBlocking(ta, src.mentionBase); st.active {
+		return st, cmd
+	}
+	return computeSlashCompletion(ta, src, fetchSessions), nil
+}
+
 // computeAtCompletion handles "@token" file-mention completion. When the query
 // has no "/" (bare leaf like "@store"), it uses recursive repo-wide matching to
 // surface files in subdirectories. When the query contains a "/" (like
@@ -193,10 +206,19 @@ func computeCompletion(ta textarea.Model, src compSources, fetchSessions func() 
 // single-level behavior. The cursor must be inside a whitespace-bounded
 // @token for this to activate.
 func computeAtCompletion(ta textarea.Model, base string) completionState {
+	st, _ := computeAtCompletionWithMode(ta, base, false)
+	return st
+}
+
+func computeAtCompletionNonBlocking(ta textarea.Model, base string) (completionState, tea.Cmd) {
+	return computeAtCompletionWithMode(ta, base, true)
+}
+
+func computeAtCompletionWithMode(ta textarea.Model, base string, nonBlocking bool) (completionState, tea.Cmd) {
 	lines := strings.Split(ta.Value(), "\n")
 	row := ta.Line()
 	if row < 0 || row >= len(lines) {
-		return completionState{}
+		return completionState{}, nil
 	}
 	runes := []rune(lines[row])
 	col := cursorColInLine(ta)
@@ -216,22 +238,29 @@ func computeAtCompletion(ta textarea.Model, base string) completionState {
 		}
 	}
 	if start < 0 {
-		return completionState{}
+		return completionState{}, nil
 	}
 	// '@' must begin a token (start of line or after whitespace) — avoids emails.
 	if start > 0 {
 		if p := runes[start-1]; p != ' ' && p != '\t' {
-			return completionState{}
+			return completionState{}, nil
 		}
 	}
 
 	query := string(runes[start+1 : col])
 	dirPrefix, leaf := SplitMentionQuery(query)
 	var cands []candidate
+	var cmd tea.Cmd
 	if dirPrefix == "" {
 		// No explicit directory prefix → recursive repo-wide fuzzy match so
 		// typing "@store" surfaces internal/memory/store.go without drilling.
-		cands = listCandidatesRecursive(base, leaf)
+		if nonBlocking {
+			var entries []indexEntry
+			entries, cmd = getFileIndexNonBlocking(base)
+			cands = matchCandidatesRecursive(entries, leaf)
+		} else {
+			cands = listCandidatesRecursive(base, leaf)
+		}
 	} else {
 		// User typed a "/" → drill into the specified subdirectory (existing behavior).
 		dir := dirPrefix
@@ -245,7 +274,7 @@ func computeAtCompletion(ta textarea.Model, base string) completionState {
 		kind:    compKindFile,
 		leafLen: len([]rune(leaf)),
 		cands:   cands,
-	}
+	}, cmd
 }
 
 // computeSlashCompletion handles "/" command and argument completion. It
@@ -420,6 +449,16 @@ func computeSlashCompletion(ta textarea.Model, src compSources, fetchSessions fu
 		cands = listNameCandidates(argLeaf, []string{"clipboard"})
 	case "/output":
 		cands = listNameCandidates(argLeaf, []string{"debug", "simple"})
+	case "/network":
+		cands = listNameCandidates(argLeaf, []string{"host", "open", "reset"})
+	case "/region":
+		cands = listNameCandidates(argLeaf, []string{"eu", "us", "off", "reset"})
+	case "/zdr":
+		cands = listNameCandidates(argLeaf, []string{"on", "off", "auto", "reset"})
+	case "/prune":
+		cands = listNameCandidates(argLeaf, []string{"on", "off", "status"})
+	case "/mcp":
+		cands = listNameCandidates(argLeaf, []string{"list", "reconnect"})
 	default:
 		return completionState{} // no argument completion for other commands
 	}
@@ -478,11 +517,94 @@ type indexEntry struct {
 
 const fileIndexTTL = 30 * time.Second
 
-// globalFileIndex is the shared cache for the recursive file index. It is
-// per-mentionBase; switching workspaces (different mentionBase) triggers a
-// rebuild. Safe for concurrent reads (computeCompletion runs on the TUI
-// goroutine; the index is not accessed from subagents).
-var globalFileIndex repoFileIndex
+// fileIndexReadyMsg is delivered to Bubble Tea Update when a background
+// file-index refresh completes for base.
+type fileIndexReadyMsg struct {
+	base string
+}
+
+// repoFileIndexCache caches repo-relative file paths keyed by base directory
+// with single-flight in-flight deduplication so rapid keystrokes never spawn
+// concurrent git ls-files processes or block the Bubble Tea Update goroutine.
+type repoFileIndexCache struct {
+	mu       sync.Mutex
+	entries  map[string]repoFileIndex
+	inFlight map[string]bool
+	builder  func(string) []indexEntry // defaults to buildFileIndex; injectable in tests
+}
+
+func newRepoFileIndexCache() *repoFileIndexCache {
+	return &repoFileIndexCache{
+		entries:  make(map[string]repoFileIndex),
+		inFlight: make(map[string]bool),
+		builder:  buildFileIndex,
+	}
+}
+
+func (c *repoFileIndexCache) get(base string) (entries []indexEntry, fresh bool, hasCached bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rec, ok := c.entries[base]; ok {
+		return rec.entries, time.Now().Before(rec.expires), true
+	}
+	return nil, false, false
+}
+
+// startRefresh claims the single-flight slot for base and returns a tea.Cmd
+// that rebuilds the index in the background and delivers fileIndexReadyMsg.
+// Returns nil if a refresh for base is already in flight or the cache is fresh.
+func (c *repoFileIndexCache) startRefresh(base string) tea.Cmd {
+	if base == "" {
+		return nil
+	}
+	c.mu.Lock()
+	if rec, ok := c.entries[base]; ok && time.Now().Before(rec.expires) {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.inFlight[base] {
+		c.mu.Unlock()
+		return nil
+	}
+	c.inFlight[base] = true
+	build := c.builder
+	c.mu.Unlock()
+
+	return func() tea.Msg {
+		entries := build(base)
+		c.mu.Lock()
+		c.entries[base] = repoFileIndex{
+			entries: entries,
+			base:    base,
+			expires: time.Now().Add(fileIndexTTL),
+		}
+		delete(c.inFlight, base)
+		c.mu.Unlock()
+		return fileIndexReadyMsg{base: base}
+	}
+}
+
+// getOrBuildSync returns cached entries if fresh, otherwise builds synchronously
+// and populates the cache. Used by direct/synchronous callers and tests.
+func (c *repoFileIndexCache) getOrBuildSync(base string) []indexEntry {
+	if entries, fresh, _ := c.get(base); fresh {
+		return entries
+	}
+	c.mu.Lock()
+	build := c.builder
+	c.mu.Unlock()
+	entries := build(base)
+	c.mu.Lock()
+	c.entries[base] = repoFileIndex{
+		entries: entries,
+		base:    base,
+		expires: time.Now().Add(fileIndexTTL),
+	}
+	c.mu.Unlock()
+	return entries
+}
+
+var globalFileIndexCache = newRepoFileIndexCache()
 
 // buildFileIndex walks the base directory and returns a sorted list of
 // workspace-relative paths. Skips skipDirs entries, dotfiles, and respects a
@@ -606,20 +728,21 @@ func buildFileIndexWalk(base string) []indexEntry {
 	return entries
 }
 
-// getFileIndex returns a cached file index for base, rebuilding if the cache
-// is stale or for a different base.
+// getFileIndex returns a cached file index for base, rebuilding synchronously
+// when stale or absent. Used by direct/synchronous callers and tests.
 func getFileIndex(base string) []indexEntry {
-	now := time.Now()
-	if globalFileIndex.base == base && now.Before(globalFileIndex.expires) {
-		return globalFileIndex.entries
+	return globalFileIndexCache.getOrBuildSync(base)
+}
+
+// getFileIndexNonBlocking returns whatever cached entries exist for base
+// (stale-while-revalidate, or nil on cold miss) without blocking, plus a
+// background refresh tea.Cmd if the cache is absent or expired (single-flight).
+func getFileIndexNonBlocking(base string) ([]indexEntry, tea.Cmd) {
+	entries, fresh, _ := globalFileIndexCache.get(base)
+	if fresh {
+		return entries, nil
 	}
-	entries := buildFileIndex(base)
-	globalFileIndex = repoFileIndex{
-		entries: entries,
-		base:    base,
-		expires: now.Add(fileIndexTTL),
-	}
-	return entries
+	return entries, globalFileIndexCache.startRefresh(base)
 }
 
 // listCandidatesRecursive lists files/dirs across the entire repo whose basename
@@ -633,6 +756,10 @@ func getFileIndex(base string) []indexEntry {
 // in with "/" appended.
 func listCandidatesRecursive(base, leaf string) []candidate {
 	entries := getFileIndex(base)
+	return matchCandidatesRecursive(entries, leaf)
+}
+
+func matchCandidatesRecursive(entries []indexEntry, leaf string) []candidate {
 	leafLower := strings.ToLower(leaf)
 	var cands []candidate
 	for _, e := range entries {
@@ -791,7 +918,14 @@ func (m tuiModel) fetchSessionShortIDs() []string {
 // For /command completions, Enter is NOT consumed so it falls through to
 // handleKey and executes the command directly; Tab always accepts.
 func (m tuiModel) handleCompletionKey(msg tea.KeyMsg) (tuiModel, bool) {
-	if !m.comp.active || len(m.comp.cands) == 0 {
+	if !m.comp.active {
+		return m, false
+	}
+	if msg.String() == "esc" {
+		m.comp = completionState{}
+		return m, true
+	}
+	if len(m.comp.cands) == 0 {
 		return m, false
 	}
 	switch msg.String() {

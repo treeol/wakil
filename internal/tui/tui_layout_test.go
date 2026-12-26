@@ -41,11 +41,14 @@ func TestLayoutFillsHeightNoGap(t *testing.T) {
 		t.Fatalf("idle layout leaves a gap: top=%d input=%d sum=%d want %d",
 			topOuterH, inputOuterH, topOuterH+inputOuterH, h)
 	}
-	// Input = border (2) + textarea (3) + status rows (1 for the bare model —
-	// no app → dot only).
-	if inputOuterH != idle.ta.Height()+2+idle.statusRows() {
-		t.Fatalf("idle input height = %d, want %d (textarea+border+status)",
-			inputOuterH, idle.ta.Height()+2+idle.statusRows())
+	// Input = bottom border (1) + textarea (3) + 1-row spacer (1) + status rows
+	wantInputH := idle.ta.Height() + 2 + idle.statusRows()
+	if idle.statusRows() == 0 {
+		wantInputH = idle.ta.Height() + 2
+	}
+	if inputOuterH != wantInputH {
+		t.Fatalf("idle input height = %d, want %d (textarea+bottom-border+spacer+status)",
+			inputOuterH, wantInputH)
 	}
 
 	streaming := layoutModel(w, h)

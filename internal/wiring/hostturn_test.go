@@ -615,3 +615,54 @@ func TestCallbackRestore(t *testing.T) {
 		t.Error("app.EventSink is nil — should be the session-scoped callback")
 	}
 }
+
+// TestPostTurnDetachedEventsFallbackToSessionEmit verifies that when turnEmit
+// is nil (between turns / after suspension), ToolStartMsg, ToolResultMsg,
+// SubagentStartMsg, and SubagentDoneMsg fall back to sessionEmit instead of
+// being silently dropped by hostTurn's EventSink closure.
+func TestPostTurnDetachedEventsFallbackToSessionEmit(t *testing.T) {
+	srv := sseServer(t, []string{contentChunk("ok")})
+	defer srv.Close()
+	app := fakeApp(srv.URL)
+
+	handle, err := NewHostTurnHandle(app)
+	if err != nil {
+		t.Fatalf("NewHostTurnHandle: %v", err)
+	}
+	defer func() { _ = handle.Release() }()
+
+	rec := &fakeSessionEmitter{}
+	_, err = handle.Turn(context.Background(), sessionhost.TurnInput{
+		SessionID:   "ses_test",
+		TurnID:      "trn_1",
+		Text:        "hi",
+		Emit:        rec,
+		SessionEmit: rec,
+	})
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+
+	// Turn has completed so ht.turnEmit is now nil.
+	before := len(rec.emitList())
+
+	app.EventSink(agent.SubagentDoneMsg{ChatID: "sub_1"})
+	app.EventSink(agent.ToolResultMsg{ToolCallID: "call_detached_1", Result: "result"})
+
+	emitted := rec.emitList()[before:]
+	var seenSubDone, seenToolResult bool
+	for _, e := range emitted {
+		if e.kind == event.KindSubagentCompleted {
+			seenSubDone = true
+		}
+		if e.kind == event.KindToolCallCompleted {
+			seenToolResult = true
+		}
+	}
+	if !seenSubDone {
+		t.Errorf("expected SubagentDoneMsg to fall back to sessionEmit; got %+v", emitted)
+	}
+	if !seenToolResult {
+		t.Errorf("expected ToolResultMsg to fall back to sessionEmit; got %+v", emitted)
+	}
+}

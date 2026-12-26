@@ -293,6 +293,9 @@ type RotateRequest struct {
 	// which build a fresh App). Only the fields the TUI needs to display are
 	// carried; the facade constructs the new App internally.
 	Session *SessionSummary
+	// TargetID is the explicit session ID or prefix requested for /resume (e.g.
+	// /resume <id>). When set, it takes precedence over Session.ChatID.
+	TargetID string
 	// HandoffContext is the folded context for /handoff's continuation turn
 	// (non-empty only when Proceed is true).
 	HandoffContext string

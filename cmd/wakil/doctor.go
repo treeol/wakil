@@ -37,7 +37,7 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	if err := fs.Parse(argv); err != nil {
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
 	// 0. The default sandbox: hisn when it is usable and nothing in the config

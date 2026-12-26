@@ -613,15 +613,22 @@ func NewExecutor(cfg config.Config) (exec.Executor, error) {
 	switch cfg.ExecMode {
 	case "direct":
 		if cfg.DockerIOUring {
-			fmt.Fprintln(os.Stderr, "warning: docker_io_uring is set but exec_mode is direct — io_uring setting has no effect in direct mode")
+			fmt.Fprintln(os.Stderr, "warning: docker_io_uring is set but sandbox.backend is direct — io_uring setting has no effect in direct mode")
 		}
 		if cfg.DockerAllowUserns {
-			fmt.Fprintln(os.Stderr, "warning: docker_allow_userns is set but exec_mode is direct — the setting has no effect in direct mode")
+			fmt.Fprintln(os.Stderr, "warning: docker_allow_userns is set but sandbox.backend is direct — the setting has no effect in direct mode")
 		}
 		return exec.NewDirectExecutor(cfg.WorkDir)
 	default:
-		if cfg.Sandbox.Backend == config.SandboxBackendHisn {
+		switch cfg.Sandbox.Backend {
+		case config.SandboxBackendHisn:
 			return newHisnExecutor(cfg)
+		case config.SandboxBackendDocker, "":
+			// Proceed to Docker setup below.
+		case config.SandboxBackendDirect:
+			return exec.NewDirectExecutor(cfg.WorkDir)
+		default:
+			return nil, fmt.Errorf("unrecognized sandbox.backend: %q (expected direct, docker, or hisn)", cfg.Sandbox.Backend)
 		}
 		if cfg.DockerAllowUserns {
 			fmt.Fprintln(os.Stderr, "warning: docker sandbox isolation reduced: user namespaces enabled (sandbox.docker.allow_userns)")

@@ -148,6 +148,100 @@ func TestEventPumpCtxCancel(t *testing.T) {
 	}
 }
 
+func TestEventPumpRaceStopAndResubscribe(t *testing.T) {
+	turn := func(ctx context.Context, in sessionhost.TurnInput) (string, error) {
+		return "", nil
+	}
+	host := sessionhost.New(turn)
+	defer host.Close(context.Background())
+
+	principal := core.Principal{
+		TenantID: event.EmbeddedTenantID,
+		UserID:   event.EmbeddedUserID,
+		Role:     core.RoleOwner,
+	}
+
+	ws, _ := event.NewWorkspaceID("wsp_test")
+	sess, _ := host.CreateSession(context.Background(), principal, core.CreateSessionRequest{Workspace: ws})
+	sub, _ := host.Subscribe(context.Background(), principal, sess.ID, 0)
+
+	pump := NewEventPump(sub, host, principal, sess.ID, 0, func(event.Event) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+		pump.Run(ctx)
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			pump.mu.Lock()
+			newSub, err := host.Subscribe(ctx, principal, sess.ID, 0)
+			if err == nil {
+				old := pump.sub
+				pump.sub = newSub
+				pump.mu.Unlock()
+				if old != nil {
+					_ = old.Close()
+				}
+			} else {
+				pump.mu.Unlock()
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond)
+		pump.Stop()
+	}()
+
+	wg.Wait()
+}
+
+func TestStartEventPumpIdempotency(t *testing.T) {
+	srv := sseServer(t, []string{contentChunk("ok")})
+	defer srv.Close()
+	app := fakeApp(srv.URL)
+
+	handle, err := NewHostTurnHandle(app)
+	if err != nil {
+		t.Fatalf("NewHostTurnHandle: %v", err)
+	}
+	h := sessionhost.New(handle.Turn)
+	p := core.Principal{TenantID: "tnt_test", UserID: "usr_test", Role: core.RoleOwner}
+	defer h.Close(context.Background())
+
+	s := createSessionT(t, h, p)
+	f := newWiringFacade(app, handle, h, nil, p)
+	f.sessionID = s.ID
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if _, err := f.Subscribe(ctx, p, s.ID, 0, func(event.Event) {}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	// Repeated concurrent calls to StartEventPump must be idempotent and race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f.StartEventPump(ctx)
+		}()
+	}
+	wg.Wait()
+	_ = f.Close()
+}
+
 // TestFacadeSatisfiesInterface verifies compile-time that wiringFacade
 // satisfies sessionclient.Facade.
 func TestFacadeSatisfiesInterface(t *testing.T) {

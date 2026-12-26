@@ -570,6 +570,12 @@ type tuiModel struct {
 	// dotPhase cycles 0-3 while the agent is busy, driving the pulsing dot.
 	// Reset to 0 when idle; the tick self-terminates (no re-arm when idle).
 	dotPhase int
+	// brailleGrid holds the 16-bit 4x4 subpixel Braille dot matrix when active.
+	brailleGrid uint16
+	// braillePRNG holds the 64-bit splitmix PRNG state for organic Braille drift.
+	braillePRNG uint64
+	// brailleCapsule tracks the phosphor spark field across the 17 cells.
+	brailleCapsule brailleCapsuleState
 	// dotArmed guards the activity-dot tick against duplicate chains. Set true
 	// whenever a tick is armed, cleared at the start of dotTickMsg handling
 	// before deciding whether to re-arm, and cleared on turn end / rotation
@@ -1263,7 +1269,11 @@ func (m tuiModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		prevComp := m.comp.active
 		prevCompH := m.completionHeight()
-		m.comp = computeCompletion(m.ta, m.compSources(), m.fetchSessionShortIDs)
+		var compCmd tea.Cmd
+		m.comp, compCmd = computeCompletionNonBlocking(m.ta, m.compSources(), m.fetchSessionShortIDs)
+		if compCmd != nil {
+			cmds = append(cmds, compCmd)
+		}
 		// Picker opened or closed, or its visible row count changed:
 		// reflow so the viewport height tracks the change. Without this the
 		// stale viewport overflows View() and Bubble Tea's cursor tracker
@@ -1286,6 +1296,20 @@ func (m tuiModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, tea.Tick(pasteIdleScanGap, func(time.Time) tea.Msg {
 				return pasteIdleTickMsg{}
 			}))
+		}
+		return m, tea.Batch(cmds...)
+
+	case fileIndexReadyMsg:
+		if m.comp.active && m.comp.kind == compKindFile {
+			prevH := m.completionHeight()
+			var compCmd tea.Cmd
+			m.comp, compCmd = computeCompletionNonBlocking(m.ta, m.compSources(), m.fetchSessionShortIDs)
+			if compCmd != nil {
+				cmds = append(cmds, compCmd)
+			}
+			if m.completionHeight() != prevH {
+				m = m.reflow()
+			}
 		}
 		return m, tea.Batch(cmds...)
 
@@ -3178,11 +3202,13 @@ func (m tuiModel) sizes() (vpW, vpH, inputOuterH int) {
 // — it is 0 when hidden, otherwise len(statusLines()). sizes() delegates here
 // with effectiveStatusRows(), which applies the same visibility gate.
 func (m tuiModel) sizesWithStatusHeight(statusH int) (vpW, vpH, inputOuterH int) {
-	// Input box = border (borderH) + textarea; the status line sits directly
-	// above it (0–5 rows, content-dependent — the caller supplies the count:
-	// 0 when hidden, otherwise tool-activity row (0–1) + flowSegmentsN rows
-	// (1–2 collapsed, 1–4 expanded)).
-	inputOuterH = m.ta.Height() + borderH + statusH
+	// Input box = border (borderH) + textarea + 1-row breathing spacer above
+	// the composer input when the status zone is visible. When statusH > 0,
+	// the final status line embeds into the horizontal divider rule, but we
+	// preserve topBorderH = borderH (or borderH - 1 + 1 spacer row) so
+	// descenders and lower Braille dots have breathing room from the input line.
+	topBorderH := borderH
+	inputOuterH = m.ta.Height() + topBorderH + statusH
 	tabH := 0
 	if len(m.subTabs) > 0 {
 		tabH = 1

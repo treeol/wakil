@@ -337,8 +337,6 @@ func (m tuiModel) view() string {
 	// Textarea is the full inner width — the hist/ctx gauge and the status
 	// line moved to the status zone directly above this box, so the input box
 	// is just the textarea + border.
-	input := m.renderInput()
-
 	// The "@"/"/" completion picker sits between the conversation and the
 	// input; the resume picker is a modal over the conversation pane instead
 	// (opening it closes the completion picker; see openResumePicker).
@@ -351,14 +349,33 @@ func (m tuiModel) view() string {
 	if m.comp.active {
 		sections = append(sections, m.renderCompletion())
 	}
-	// Hide the status line until the user has sent their first message
-	// (hadTurn) or a turn is in-flight (streaming). Before that, the
-	// conversation pane shows the wakīl splash and only the textarea is
-	// visible — clean, no chrome. The status line appears once the first
-	// turn is submitted, with zero rearrangement of the textarea (it was
-	// already at the bottom).
-	if visible {
-		sections = append(sections, lipgloss.NewStyle().Width(m.width-borderW).Render(strings.Join(statusZone, "\n")))
+	var input string
+	if visible && len(statusZone) > 0 {
+		// Split the permanent execution line (row 0) from the status bar line(s)
+		// when search prompt is not active; embed the final status bar line into
+		// the horizontal composer divider rule so we reclaim 1 row for the viewport.
+		var execRows, barLines []string
+		if m.searchPrompt() != "" {
+			barLines = statusZone
+		} else {
+			execRows = statusZone[:1]
+			barLines = statusZone[1:]
+		}
+		if len(execRows) > 0 {
+			sections = append(sections, lipgloss.NewStyle().Width(m.width-borderW).Render(strings.Join(execRows, "\n")))
+		}
+		for i, ln := range barLines {
+			if i == len(barLines)-1 {
+				sections = append(sections, renderRuledStatusLine(ln, m.width))
+			} else {
+				sections = append(sections, lipgloss.NewStyle().Width(m.width).Render(ln))
+			}
+		}
+		// 1-row vertical breathing spacer between the ruled status line and composer input.
+		sections = append(sections, "")
+		input = styleInputBorder.Width(m.width - borderW).Render(m.renderInputRows())
+	} else {
+		input = m.renderInput()
 	}
 	sections = append(sections, input)
 	if len(m.subTabs) > 0 {
@@ -572,41 +589,75 @@ func (m tuiModel) effectiveStatusRows() int {
 // costs/grounding/…) are preserved in-line rather than dropped.
 const statusMaxRows = 4
 
+// renderRuledStatusLine embeds a status bar line inside the horizontal composer
+// divider rule symmetrically with the top header bar:
+//
+//	── <line> ──────
+//
+// It never exceeds width columns (ANSI-aware via lipgloss.Width / ansi.Truncate).
+func renderRuledStatusLine(line string, width int) string {
+	if width < 1 {
+		return ""
+	}
+	body := " " + line + " "
+	lead := styleHairline.Render("──")
+	content := lead + body
+	if w := lipgloss.Width(content); w > width {
+		return ansi.Truncate(content, width, "")
+	} else if rem := width - w; rem > 0 {
+		content += styleHairline.Render(strings.Repeat("─", rem))
+	}
+	return content
+}
+
 // toolActivityRow returns a single line showing the execution status
 // (running or last-completed tool), rendered permanently ABOVE the status bar.
 //
-// When active (running tool): "⣤⣀ <text>" (2-cell braille wave + 1 space gap).
-// When completed (last tool): "   <text>" (3 spaces: 2-cell wave + 1 space gap, dim text).
-// When idle: "" (empty line, so statusLines reserves the 1 row without jitter).
+// Display only active tool / command / settled last-tool / background job text,
+// indented cleanly by 3 spaces to align with the header feather / prompt border.
+// When idle or pure thinking with no tool label, returns "" (reserving 1 empty
+// row without jitter, and without rendering braille or "thinking…").
 func (m tuiModel) toolActivityRow() string {
-	tool := m.runningTool
-	if tool != nil {
+	if tool := m.runningTool; tool != nil {
 		text := tool.name
 		if tool.command != "" {
-			text += " " + formatTruncate(tool.command, 40)
+			if text != "" {
+				text += " "
+			}
+			text += formatTruncate(tool.command, 40)
 		}
-		wave := renderNibProgress(m.dotPhase)
-		return wave + " " + styleState.Render(text)
+		if text != "" {
+			return "   " + styleState.Render(text)
+		}
 	}
 
-	// When streaming/thinking without a running tool in simple mode, display the wave with active state
-	if m.state == stateStreaming || m.state == stateWaiting || m.state == stateCompacting {
-		wave := renderNibProgress(m.dotPhase)
-		label := "thinking…"
-		if m.state == stateWaiting {
-			label = "waiting…"
-		} else if m.state == stateCompacting {
-			label = "compacting…"
+	// A still-running background (async) job outranks the settled last tool:
+	// it is live work, whereas lastTool is already complete.
+	for _, tab := range m.subTabs {
+		if tab == nil || tab.kind != subTabAsyncJob || tab.done {
+			continue
 		}
-		return wave + " " + styleState.Render(label)
+		text := tab.task
+		if text == "" {
+			text = tab.opID
+		}
+		if text == "" {
+			text = "background job"
+		}
+		return "   " + styleState.Render(formatTruncate(text, 40))
 	}
 
-	if m.lastTool != nil {
-		text := m.lastTool.name
-		if m.lastTool.command != "" {
-			text += " " + formatTruncate(m.lastTool.command, 40)
+	if tool := m.lastTool; tool != nil {
+		text := tool.name
+		if tool.command != "" {
+			if text != "" {
+				text += " "
+			}
+			text += formatTruncate(tool.command, 40)
 		}
-		return "   " + dim2(text)
+		if text != "" {
+			return "   " + dim2(text)
+		}
 	}
 
 	return ""
@@ -681,66 +732,73 @@ func (m tuiModel) statusLines() []string {
 	return rows
 }
 
-// statusSegments builds the ordered identity segment list: dot glued to
-// AUTO/state first (fixed slots 1+2), then least → most volatile:
-// model, sub, plan, raw, backend, t/s, flash.
-//
-// In simple mode (in.useNib), the duplicate braille spinner is omitted from the
-// status bar because the single braille wave lives on the execution line above.
-// In standard/debug mode, the dot indicator "•" is retained.
+// currentStatusWord derives the status word for the current model state.
+func (m tuiModel) currentStatusWord() string {
+	if m.rotating {
+		return "rotating"
+	}
+	switch m.state {
+	case stateStreaming:
+		switch {
+		case m.reasoning != nil && m.reasoning.Len() > 0 && !m.reasoningDone:
+			return "reasoning"
+		case m.runningTool != nil:
+			return "executing"
+		default:
+			return "streaming"
+		}
+	case stateWaiting:
+		return "waiting"
+	case stateConfirm:
+		return "confirming"
+	case stateCompacting:
+		return "compacting"
+	case stateIdle:
+		if m.hadTurn {
+			return "awaiting input"
+		}
+		return "idle"
+	default:
+		return "idle"
+	}
+}
+
+// statusSegments builds the ordered identity segment list: slot 1 is the
+// fixed-width 17-cell centered Braille meter capsule, slot 2 (when
+// enabled) is AUTO as its own segment, then the volatile stateDetail,
+// then least → most volatile: model, sub, plan, raw, backend, t/s, flash.
 func statusSegments(in statusLineInput) []string {
-	var head []string
-	if in.useNib {
-		// Single braille indicator is on the execution line above.
-	} else {
-		head = []string{renderStatusDot(in.state, in.dotPhase, in.rotating)}
-	}
-	if in.autoApprove {
-		label := "AUTO"
-		if in.allowDestructive {
-			label = "AUTO!"
-		}
-		if in.pendingDestructiveGrant {
-			label = "AUTO!*"
-		} else if in.pendingAutoGrant {
-			label = "AUTO*"
-		}
-		head = append(head, lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true).Render(label))
-	} else if in.pendingAutoGrant {
-		// Auto is OFF but a grant is pending (deferred from mid-turn). Show a
-		// dim indicator so the user knows the grant will apply at next idle.
-		label := "AUTO*"
-		if in.pendingDestructiveGrant {
-			label = "AUTO!*"
-		}
-		head = append(head, dim2(label))
-	}
-	var stateSeg string
+	var stateWord, stateDetail string
 	if in.rotating {
 		// Rotation label wins over any agentState label — a turn may still
 		// be streaming underneath a rotation (failure-path reconciliation),
-		// and the rotation is what the user must see.
-		stateSeg = styleState.Render(rotationLabel(in.rotationKind) + fmt.Sprintf("… %ds", int(in.rotationElapsed.Seconds())))
+		// and the rotation is what the user must see. The distinguishing
+		// label rides in its own detail segment after slot 1/AUTO so the
+		// fixed-width word stays "rotating".
+		stateWord = "rotating"
+		stateDetail = rotationLabel(in.rotationKind) + fmt.Sprintf("… %ds", int(in.rotationElapsed.Seconds()))
 	} else {
 		switch in.state {
 		case stateStreaming:
 			switch {
 			case in.reasoning:
 				// extended thinking is actively streaming
-				stateSeg = styleState.Render("reasoning")
+				stateWord = "reasoning"
 			case in.runningTool != "":
 				// a tool is currently executing (e.g. "run_shell ls -la")
-				stateSeg = styleState.Render("executing")
+				stateWord = "executing"
 			default:
 				// generating the textual answer
-				stateSeg = styleState.Render("streaming")
+				stateWord = "streaming"
 			}
 		case stateWaiting:
 			// The turn is suspended on pending async work (Mashūra panel,
 			// detached shell, discovery subagent). The model produced its
 			// interim answer; the turn will resume when a completion arrives,
 			// or the user can type Enter to cancel-and-send a new prompt.
-			// If we have a live progress snapshot, show a dynamic detail.
+			// If we have a live progress snapshot, show it as a detail
+			// segment after the fixed slot, keeping the word "waiting".
+			stateWord = "waiting"
 			if len(in.asyncProgress) > 0 {
 				op := in.asyncProgress[0] // oldest op (sorted by createdAt)
 				label := op.Label
@@ -751,31 +809,54 @@ func statusSegments(in statusLineInput) []string {
 				if op.Stalled {
 					detail = "⚠ " + detail
 				}
-				stateSeg = styleState.Render(fmt.Sprintf("waiting · %s %s (%s, %s)",
-					op.Kind, label, op.Elapsed, detail))
-			} else {
-				stateSeg = styleState.Render("waiting")
+				stateDetail = fmt.Sprintf("%s %s (%s, %s)", op.Kind, label, op.Elapsed, detail)
 			}
 		case stateConfirm:
-			stateSeg = styleState.Render("confirming")
+			stateWord = "confirming"
 		case stateCompacting:
-			stateSeg = styleState.Render("compacting")
+			stateWord = "compacting"
 		case stateIdle:
-			if !in.compactStatus {
-				// Always show a state label at idle — "awaiting input" after the first
-				// turn, "idle" before it. Never disappears in debug mode.
-				if in.hadTurn {
-					stateSeg = dim2("awaiting input")
-				} else {
-					stateSeg = dim2("idle")
-				}
+			// Always show a state word at idle — "awaiting input" after the
+			// first turn, "idle" before it — padded/truncated to the fixed
+			// width so the slot never shrinks away.
+			if in.hadTurn {
+				stateWord = "awaiting input"
+			} else {
+				stateWord = "idle"
 			}
 		}
 	}
-	if stateSeg != "" {
-		head = append(head, stateSeg)
+	// Slot 1: the 17-cell centered Braille meter capsule. Its visible
+	// width is exactly statusCapsuleWidth; the capsule truncates the
+	// word and centers it between Braille wings, so nothing after it
+	// shifts horizontally when the state (or word length) changes.
+	segs := []string{renderBrailleCapsule(stateWord, in.state, in.rotating, in.brailleCapsule)}
+
+	// Slot 2: AUTO / AUTO! as its own segment. The status word is not
+	// repeated after it; slot 1 already carries it.
+	if in.autoApprove {
+		label := "AUTO"
+		if in.allowDestructive {
+			label = "AUTO!"
+		}
+		if in.pendingDestructiveGrant {
+			label = "AUTO!*"
+		} else if in.pendingAutoGrant {
+			label = "AUTO*"
+		}
+		segs = append(segs, lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true).Render(label))
+	} else if in.pendingAutoGrant {
+		// Auto is OFF but a grant is pending (deferred from mid-turn). Show a
+		// dim indicator so the user knows the grant will apply at next idle.
+		label := "AUTO*"
+		if in.pendingDestructiveGrant {
+			label = "AUTO!*"
+		}
+		segs = append(segs, dim2(label))
 	}
-	segs := []string{strings.Join(head, " ")}
+	if stateDetail != "" {
+		segs = append(segs, styleState.Render(stateDetail))
+	}
 	// The double-press arm notice goes first among the volatile segments so it's
 	// never pushed off by flowSegmentsN's cap — it's the one thing the user must
 	// see to know a destructive key is awaiting confirmation.
@@ -1027,6 +1108,8 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		useNib:                  m.outputMode == config.OutputModeSimple,
 		compactRoles:            m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
 		compactStatus:           m.outputMode == config.OutputModeSimple && !m.infoPanel.active,
+		brailleGrid:             m.brailleGrid,
+		brailleCapsule:          &m.brailleCapsule,
 	}
 	if m.rotating {
 		in.rotationElapsed = time.Since(m.rotationStart)
@@ -1249,7 +1332,9 @@ type statusLineInput struct {
 	// after the tool completes, until the turn ends). It is NOT rendered as a
 	// status-line segment — toolActivityRow owns the tool detail row above the
 	// status line. Kept for potential future use and test compatibility.
-	lastToolText string
+	lastToolText   string
+	brailleGrid    uint16
+	brailleCapsule *brailleCapsuleState
 
 	// lastLatencyMs is the time-to-first-byte latency from the most recent
 	// stream call. 0 = no measurement yet. Always shown when > 0.

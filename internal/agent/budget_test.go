@@ -257,3 +257,36 @@ func TestBudgetStreamTurnSkipsOnExhausted(t *testing.T) {
 		t.Error("should not be suspended when budget is exhausted")
 	}
 }
+
+func TestBudgetExhaustedResetOnNewConversationAndInstallSession(t *testing.T) {
+	app := &App{
+		Cfg:    config.DefaultConfig(),
+		Out:    io.Discard,
+		Client: &proxy.Client{ChatID: "test-budget-reset"},
+		costState: costState{
+			Costs: proxy.NewCostTracker(),
+		},
+	}
+
+	app.budgetExhausted.Store(true)
+	if !app.BudgetExhausted() {
+		t.Fatal("expected budget to be exhausted")
+	}
+
+	app.NewConversationTransition("new-session-id")
+	if app.BudgetExhausted() {
+		t.Errorf("expected budgetExhausted to be reset after NewConversationTransition")
+	}
+
+	app.budgetExhausted.Store(true)
+	if !app.BudgetExhausted() {
+		t.Fatal("expected budget to be exhausted")
+	}
+
+	app.InstallSession(&Session{
+		ChatID: "resumed-session-id",
+	})
+	if app.BudgetExhausted() {
+		t.Errorf("expected budgetExhausted to be reset after InstallSession")
+	}
+}
