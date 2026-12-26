@@ -9,6 +9,10 @@ import (
 // StreamChunkMsg is an SSE content delta posted to the TUI event loop.
 type StreamChunkMsg struct{ Text string }
 
+// StreamResetMsg signals that a partial uncommitted stream buffer should be
+// cleared (M1) before starting an automatic retry attempt.
+type StreamResetMsg struct{}
+
 // ReasoningChunkMsg is an SSE reasoning_content delta.
 type ReasoningChunkMsg struct{ Text string }
 

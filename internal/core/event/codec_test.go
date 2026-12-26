@@ -260,6 +260,8 @@ func payloadsEqual(kind Kind, want, got any) bool {
 		return true // empty struct — always equal
 	case KindTurnResumed:
 		return true // empty struct — always equal
+	case KindStreamReset:
+		return true // empty struct — always equal
 	case KindAsyncProgress:
 		w, g := want.(AsyncProgress), got.(AsyncProgress)
 		if len(w.Ops) != len(g.Ops) {
@@ -364,6 +366,8 @@ func samplePayload(kind Kind) any {
 		return TurnSuspended{}
 	case KindTurnResumed:
 		return TurnResumed{}
+	case KindStreamReset:
+		return StreamReset{}
 	case KindAsyncProgress:
 		return AsyncProgress{Ops: []AsyncProgressItem{
 			{OpID: "op-1", Kind: "run_background", Label: "npm run dev", Elapsed: "2m30s", Activity: "log growing", Stalled: false},

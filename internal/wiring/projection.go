@@ -273,6 +273,11 @@ func projectAgentEvent(emit sessionhost.SessionEmitter, turnID event.TurnID, msg
 
 	// ---- Other agent messages (client-local, no domain event) ----
 
+	case agent.StreamResetMsg:
+		// Ephemeral: stream_reset (M1). Signals subscribers to clear uncommitted
+		// partial stream buffer before a retry begins.
+		emit.Notify(event.KindStreamReset, event.StreamReset{})
+
 	case agent.SysNoteMsg:
 		// Ephemeral session note (7b3 m4): status/progress lines that occur
 		// during a turn — workflow progress (wfProgNote), handoff progress

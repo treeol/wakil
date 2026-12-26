@@ -512,6 +512,16 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m = m.reflowIfStatusHeightChanged(before)
 		}
 
+	case event.KindStreamReset:
+		// M1: Transient stream failure triggered an automatic retry attempt.
+		// Discard partial uncommitted stream text from pacer and streaming buffer
+		// so the retry response begins on a clean slate.
+		m.pacer.reset()
+		if m.streaming != nil {
+			m.streaming.Reset()
+		}
+		m.refreshViewport()
+
 	case event.KindMessageDelta:
 		p := ev.Payload.(event.MessageDelta)
 		// First content after reasoning collapses the thinking block (same

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/treeol/wakil/internal/proxy"
+	"github.com/treeol/wakil/internal/workflow"
 )
 
 // errorServer returns a test HTTP server whose handler is selected per-call via
@@ -364,5 +365,66 @@ func TestHandleStreamError_FatalMidRetryStopsLoop(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Errorf("500 → 400 must make exactly 2 calls (no third request); made %d", got)
+	}
+}
+
+// TestHandleEmptyResponse_PropagatesRetryError (G3.3) verifies that when HandleEmptyResponse
+// retries an empty completion and app.Send returns an error (e.g. cancellation),
+// that error is returned rather than swallowed.
+func TestHandleEmptyResponse_PropagatesRetryError(t *testing.T) {
+	srv := errorServer(t, sseSuccess) // initial server
+	defer srv.Close()
+
+	app := newResilienceApp(srv.URL)
+	app.Workflow = &workflow.WorkflowState{Phase: workflow.WFImplement}
+	// Conv has an assistant message with empty content → IsEmptyTurn is true
+	app.Conv = []proxy.Message{
+		{Role: "user", Content: StrPtr("do something")},
+		{Role: "assistant", Content: StrPtr("")},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // pre-cancel context
+
+	err := HandleEmptyResponse(ctx, app)
+	if err == nil {
+		t.Fatal("expected non-nil error when retry Send fails, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+// TestHandleStreamError_EmitsStreamResetAndDiscardsBuffer (M1) verifies that before
+// each retry attempt, StreamResetMsg is delivered via EventSink so the TUI / consumer
+// can discard uncommitted partial chunks.
+func TestHandleStreamError_EmitsStreamResetAndDiscardsBuffer(t *testing.T) {
+	srv := errorServer(t, http500, sseSuccess)
+	defer srv.Close()
+
+	app := newResilienceApp(srv.URL)
+	app.SetAutoApprove(true)
+	app.Cfg.BackendMaxRetries = 2
+
+	var events []any
+	app.EventSink = func(msg any) {
+		events = append(events, msg)
+	}
+
+	initialErr := fmt.Errorf("%w: 500 error", proxy.ErrBackendStream)
+	err := HandleStreamError(context.Background(), app, initialErr)
+	if err != nil {
+		t.Fatalf("HandleStreamError failed: %v", err)
+	}
+
+	var sawReset bool
+	for _, ev := range events {
+		if _, ok := ev.(StreamResetMsg); ok {
+			sawReset = true
+			break
+		}
+	}
+	if !sawReset {
+		t.Errorf("expected StreamResetMsg before retry attempt, but got events: %+v", events)
 	}
 }

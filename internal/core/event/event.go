@@ -104,6 +104,7 @@ const (
 	KindTurnSuspended         Kind = "turn_suspended"          // ephemeral: turn paused on async work
 	KindTurnResumed           Kind = "turn_resumed"            // ephemeral: turn resumed after async completion
 	KindAsyncProgress         Kind = "async_progress"          // ephemeral: heartbeat progress for suspended turns
+	KindStreamReset           Kind = "stream_reset"            // ephemeral: discard partial stream on retry (M1)
 )
 
 // Class returns the durability class of k.
@@ -112,7 +113,8 @@ func (k Kind) Class() Class {
 	case KindMessageDelta, KindReasoningDelta, KindSubagentProgress,
 		KindTokRate, KindAsyncJobProgress, KindSideQuestionProgress,
 		KindLearnNudge, KindSessionNote, KindWorkflowWarning,
-		KindTurnSuspended, KindTurnResumed, KindAsyncProgress:
+		KindTurnSuspended, KindTurnResumed, KindAsyncProgress,
+		KindStreamReset:
 		return ClassEphemeral
 	default:
 		return ClassDurable
