@@ -779,6 +779,11 @@ type ToolTraceEntry struct {
 	// uses it to give the diagnosis a fuller view of failing output than the normal
 	// 4-line cap allows.
 	ErrorTail string
+
+	// Edit region metadata (populated for edit_file / write_file).
+	StartLine   int  // 1-based start line of edit span
+	EndLine     int  // 1-based end line of edit span
+	IsFullWrite bool // true for full-file writes (write_file)
 }
 
 // bgEntry tracks a single background process started with run_background.
@@ -3562,6 +3567,33 @@ func MakeTraceEntry(tc proxy.ToolCall, result toolResult) ToolTraceEntry {
 			}
 		}
 	}
+	// Populate edit region metadata for edit_file and write_file.
+	switch tc.Function.Name {
+	case "write_file", "write_binary_file":
+		e.IsFullWrite = true
+	case "edit_file":
+		var ea struct {
+			Path      string `json:"path"`
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+			StartLine int    `json:"start_line"`
+			EndLine   int    `json:"end_line"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &ea) == nil && ea.Path != "" {
+			e.Command = ea.Path
+			if ea.StartLine > 0 {
+				e.StartLine = ea.StartLine
+				e.EndLine = ea.EndLine
+				if e.EndLine < e.StartLine {
+					e.EndLine = e.StartLine
+				}
+			} else if ea.OldString != "" {
+				count := strings.Count(ea.OldString, "\n")
+				e.StartLine = 1
+				e.EndLine = 1 + count
+			}
+		}
+	}
 	// Scrub known secret patterns from the Command (e.g. a shell command may
 	// contain an embedded API key or bearer token) and from the tool output
 	// before line selection/truncation. Scrubbing before truncation is critical:
@@ -3633,6 +3665,9 @@ func (a *App) recordRecentTrace(tc proxy.ToolCall, result toolResult) {
 	// model is debugging, and counting them would pollute the struggle signal.
 	if wtools.IsMashuraTool(tc.Function.Name) {
 		return
+	}
+	if a.counselCooldownTraces > 0 {
+		a.counselCooldownTraces--
 	}
 	a.recentTraces = append(a.recentTraces, MakeTraceEntry(tc, result))
 	if n := len(a.recentTraces); n > mashuraRecentTraceCap {

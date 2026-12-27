@@ -1385,8 +1385,71 @@ func struggleKey(rule string, last ToolTraceEntry, path string) string {
 		if last.Abbrev == "write" || last.Abbrev == "edit" {
 			return "rewrite:" + last.Command
 		}
+	case "repeated failures":
+		if last.Abbrev == "write" || last.Abbrev == "edit" {
+			return "rewrite:" + last.Command
+		}
+	case "edit_thrashing":
+		return "rewrite:" + path
+	case "cycle":
+		return "cycle:edit_fail"
 	}
 	return "command:" + last.Abbrev + ":" + last.Command
+}
+
+// isVerificationShellCommand reports whether a shell command is a genuine
+// verification or build check (e.g. go test/build/vet, npm test, cargo test, make test, etc.)
+// rather than a trivial command (ls, pwd, echo, cat, git status).
+func isVerificationShellCommand(cmd string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return false
+	}
+	// Trivial commands are never verification commands.
+	trivial := []string{"ls", "pwd", "echo", "cat", "git status", "git diff", "git log"}
+	for _, t := range trivial {
+		if cmd == t || strings.HasPrefix(cmd, t+" ") {
+			return false
+		}
+	}
+	// Recognized test/build/lint tools and scripts.
+	checkPrefixes := []string{
+		"go test", "go build", "go vet", "golangci-lint", "govulncheck",
+		"cargo test", "cargo check", "cargo build", "cargo clippy",
+		"pytest", "python -m pytest", "python3 -m pytest",
+		"npm test", "npm run test", "npm run build", "npm run check", "npm run lint", "npm run typecheck",
+		"pnpm test", "pnpm run test", "pnpm run build", "pnpm run check", "pnpm run lint", "pnpm run typecheck",
+		"yarn test", "yarn run test", "yarn run build", "yarn run check", "yarn run lint", "yarn run typecheck",
+		"bun test", "bun run test", "bun run build",
+		"make test", "make check", "make build",
+		"tsc", "eslint",
+		"sh scripts/check_", "bash scripts/check_", "./scripts/check_",
+	}
+	for _, p := range checkPrefixes {
+		if cmd == p || strings.HasPrefix(cmd, p+" ") || strings.Contains(cmd, "scripts/check_") {
+			return true
+		}
+	}
+	return false
+}
+
+// spansOverlap reports whether two line spans [s1, e1] and [s2, e2] overlap
+// within a margin of ±5 lines. Full-file writes (isFullWrite) overlap everything.
+func spansOverlap(s1, e1, s2, e2 int, full1, full2 bool) bool {
+	if full1 || full2 {
+		return true
+	}
+	// If spans are uninitialized (e.g. hand-built test traces with 0,0), treat as overlap.
+	if (s1 == 0 && e1 == 0) || (s2 == 0 && e2 == 0) {
+		return true
+	}
+	const margin = 5
+	minStart := s1 - margin
+	if minStart < 1 {
+		minStart = 1
+	}
+	maxEnd := e1 + margin
+	return maxEnd >= s2 && minStart <= e2
 }
 
 // detectStruggleScan is the scanner behind the struggle gate and the
@@ -1438,8 +1501,8 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 	// EXIT≠0 streak: the two most recent calls both failed. Pure read-only
 	// exploration misses (e.g. probing a nonexistent file path, even right
 	// after an earlier failure) are not a build/edit struggle and must not
-	// start an automatic Mashūra round.
-	if last.ExitErr && prev.ExitErr && !isReadOnlyExplorationTrace(last) {
+	// start an automatic Mashūra round. Both last and prev must not be read-only (S3).
+	if last.ExitErr && prev.ExitErr && !isReadOnlyExplorationTrace(last) && !isReadOnlyExplorationTrace(prev) {
 		s := fmt.Sprintf("repeated failures: %s %q keeps exiting non-zero", displayAbbrev(last.Abbrev), last.Command)
 		if last.FirstLine != "" {
 			s += " — " + last.FirstLine
@@ -1454,7 +1517,11 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 	// exploration calls (reading files, paginated reads, searches, listings,
 	// git/LSP inspection) do not indicate a struggle; only non-read-only calls
 	// (or an explicit ToolCache dedup refusal) trigger the repeat rule.
+	// S1: Successful edit_file calls (!last.ExitErr) do NOT trigger repeat just
+	// because two consecutive edits touch the same file path.
+	isSuccessfulEdit := last.Abbrev == "edit" && !last.ExitErr
 	if last.Command != "" && last.Command == prev.Command && last.Abbrev == prev.Abbrev &&
+		!isSuccessfulEdit &&
 		(!isReadOnlyExplorationTrace(last) || isDedupRefusal(last)) {
 		results = append(results, struct {
 			symptom string
@@ -1462,32 +1529,121 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 			key     string
 		}{fmt.Sprintf("ran %s %q twice with no progress", displayAbbrev(last.Abbrev), last.Command), "repeat", struggleKey("repeat", last, "")})
 	}
-	// Repeated rewrites of the same file across the window. The symptom
-	// names the file and the rule, not the running count: the count grows
-	// with every further rewrite, and rule 4 (one automatic round per
-	// symptom per turn) compares symptoms — a count-carrying symptom would
-	// make every further rewrite a "different" symptom and defeat the
-	// one-round-per-symptom bound.
-	counts := map[string]int{}
-	var paths []string
-	for _, e := range traces {
-		if (e.Abbrev == "write" || e.Abbrev == "edit") && e.Command != "" {
-			if _, ok := counts[e.Command]; !ok {
-				paths = append(paths, e.Command)
-			}
-			counts[e.Command]++
+
+	// Find the index of the most recent passing verification shell command.
+	// Any edit churn prior to this passing verification was resolved.
+	lastVerificationIdx := -1
+	for i := len(traces) - 1; i >= 0; i-- {
+		e := traces[i]
+		if e.Abbrev == "shell" && isVerificationShellCommand(e.Command) && !e.ExitErr {
+			lastVerificationIdx = i
+			break
 		}
 	}
+	window := traces
+	if lastVerificationIdx >= 0 {
+		window = traces[lastVerificationIdx+1:]
+	}
+
+	// Repeated rewrites / edit thrashing on the same file since last green verification.
+	// Evaluates per-file:
+	// a) >= 2 failed edit/write attempts (ExitErr == true) on that file, OR
+	// b) >= 3 edits whose line spans overlap (margin ±5 lines, or write_file full write)
+	// without an intervening passing verification command (S2).
+	type fileEditRecord struct {
+		startLine int
+		endLine   int
+		fullWrite bool
+		exitErr   bool
+	}
+	fileEdits := map[string][]fileEditRecord{}
+	var paths []string
+	for _, e := range window {
+		if (e.Abbrev == "write" || e.Abbrev == "edit") && e.Command != "" {
+			if _, ok := fileEdits[e.Command]; !ok {
+				paths = append(paths, e.Command)
+			}
+			fileEdits[e.Command] = append(fileEdits[e.Command], fileEditRecord{
+				startLine: e.StartLine,
+				endLine:   e.EndLine,
+				fullWrite: e.IsFullWrite,
+				exitErr:   e.ExitErr,
+			})
+		}
+	}
+
 	for _, path := range paths {
-		if n := counts[path]; n >= 3 {
+		records := fileEdits[path]
+		failedCount := 0
+		for _, r := range records {
+			if r.exitErr {
+				failedCount++
+			}
+		}
+		if failedCount >= 2 {
 			results = append(results, struct {
 				symptom string
 				rule    string
 				key     string
-			}{fmt.Sprintf("rewrote %q at least 3 times — the fix may not be landing", path), "rewrites", struggleKey("rewrites", last, path)})
-			break
+			}{fmt.Sprintf("repeated failed edits on %q (%d failures) — the edit may not be landing", path, failedCount), "edit_thrashing", struggleKey("edit_thrashing", last, path)})
+			continue
+		}
+
+		// Check for overlapping edits. Find if any cluster of overlapping edits has count >= 3.
+		if len(records) >= 3 {
+			// Find max overlapping edits in records
+			hasOverlapping3 := false
+			for i := 0; i < len(records); i++ {
+				overlapCount := 1
+				for j := 0; j < len(records); j++ {
+					if i == j {
+						continue
+					}
+					if spansOverlap(records[i].startLine, records[i].endLine, records[j].startLine, records[j].endLine, records[i].fullWrite, records[j].fullWrite) {
+						overlapCount++
+					}
+				}
+				if overlapCount >= 3 {
+					hasOverlapping3 = true
+					break
+				}
+			}
+			if hasOverlapping3 {
+				results = append(results, struct {
+					symptom string
+					rule    string
+					key     string
+				}{fmt.Sprintf("rewrote %q at least 3 times — the fix may not be landing", path), "rewrites", struggleKey("rewrites", last, path)})
+			}
 		}
 	}
+
+	// S6: Cross-file edit -> test-failure thrashing cycle.
+	// Detect multi-file edit/fail churn where no single file hits 3 overlapping rewrites:
+	// if the trace window since the last passing verification command contains
+	// >= 3 cycles of (edit/write on any file) -> failing shell command (ExitErr == true)
+	// across at least 2 distinct files.
+	cycleCount := 0
+	cycleFiles := map[string]bool{}
+	lastEditFile := ""
+	for _, e := range window {
+		if (e.Abbrev == "write" || e.Abbrev == "edit") && e.Command != "" {
+			lastEditFile = e.Command
+		} else if lastEditFile != "" && e.Abbrev == "shell" && e.ExitErr {
+			cycleCount++
+			cycleFiles[lastEditFile] = true
+			lastEditFile = ""
+		}
+	}
+	if cycleCount >= 3 && len(cycleFiles) >= 2 {
+		results = append(results, struct {
+			symptom string
+			rule    string
+			key     string
+		}{fmt.Sprintf("edit-and-fail cycle repeated %d times across %d files with no passing verification", cycleCount, len(cycleFiles)), "cycle", struggleKey("cycle", last, "")})
+	}
+
+	// Select first result that has not already been shown (S4: do not break prematurely!)
 	for _, r := range results {
 		if len(alreadyShown) == 0 || !alreadyShown[0](r.symptom, r.key) {
 			return r.symptom, true, r.rule, r.key
@@ -1749,6 +1905,13 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 	eval := a.struggleEvaluationSnapshot()
 	defer func() { a.setLastStruggleEval(eval) }()
 
+	// Post-counsel grace cooldown (S5): ignore automatic struggle triggers
+	// on the counseled target while in cooldown so the model has room to apply advice.
+	if a.counselCooldownTraces > 0 && a.counselCooldownKey != "" && eval.SymptomKey == a.counselCooldownKey {
+		eval.ActionTaken = "nothing shown: post-counsel grace cooldown active"
+		return
+	}
+
 	// Reuse the snapshot's detection so symptom and rule never disagree —
 	// the snapshot already ran detectStruggleScan synchronously on this
 	// goroutine, so no re-scan is needed.
@@ -1807,6 +1970,17 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 	mode := eval.ResolvedMode
 	if mode == "auto" {
 		capMax := a.autoCounselCap()
+		// S8: Budget/cap check MUST precede egress consent prompts so users are
+		// never prompted for external egress consent when the cap is already reached.
+		if a.counselCalls >= capMax {
+			eval.ActionTaken = ""
+			reason := fmt.Sprintf("cap %d/%d reached", a.counselCalls, capMax)
+			if capMax <= 0 {
+				reason = "cap set to 0 — automatic rounds disabled"
+			}
+			suggestNote(reason)
+			return
+		}
 		// Blocked cases: no members/key (mashuraAvailable false while the
 		// level is on), no consent to skip the gate, and the per-turn cap.
 		if !a.mashuraAvailable() {
@@ -1822,15 +1996,6 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 		if declinedHost, ok := a.mashuraEgressConsentForPanel(debugPanel); !ok {
 			eval.ActionTaken = ""
 			suggestNote("no consent in this session to send to external host " + declinedHost)
-			return
-		}
-		if a.counselCalls >= capMax {
-			eval.ActionTaken = ""
-			reason := fmt.Sprintf("cap %d/%d reached", a.counselCalls, capMax)
-			if capMax <= 0 {
-				reason = "cap set to 0 — automatic rounds disabled"
-			}
-			suggestNote(reason)
 			return
 		}
 		skipGate := a.Consent().AutoApprove
@@ -1855,12 +2020,20 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 		a.autoCounselSkipGate = skipGate
 		// Automatic rounds are single-pass at every level (A2).
 		a.autoCounselSinglePass = true
+
+		// S7: Use strict JSON marshaling rather than %q so control chars,
+		// ANSI escapes (\x1b), or quotes serialize as strict RFC 8259 JSON.
+		debugArgsBytes, _ := json.Marshal(struct {
+			Symptom string `json:"symptom"`
+		}{
+			Symptom: "auto-counsel: " + symptom,
+		})
 		fakeTC := proxy.ToolCall{
 			ID:   fmt.Sprintf("%s%d", magicToolCallPrefix, a.counselCalls),
 			Type: "function",
 			Function: proxy.FunctionCall{
 				Name:      "mashura__debug",
-				Arguments: fmt.Sprintf(`{"symptom":%q}`, "auto-counsel: "+symptom),
+				Arguments: string(debugArgsBytes),
 			},
 		}
 		// auto-counsel stays SYNCHRONOUS — its diagnosis must be
@@ -1958,6 +2131,8 @@ func (a *App) maybeSuggestDebug(ctx context.Context) {
 		a.autoCounselDone[doneKey] = eval.RuleMatched
 		if !void {
 			eval.ActionTaken = fmt.Sprintf("auto-fired mashura__debug (%d/%d)", a.counselCalls, capMax)
+			a.counselCooldownTraces = 4
+			a.counselCooldownKey = doneKey
 		}
 		return
 	}

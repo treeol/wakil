@@ -21,6 +21,12 @@ type counselState struct {
 	// struggleSuggested in prepareTurn.
 	autoCounselDone map[string]string
 
+	// counselCooldownTraces counts how many subsequent tool trace entries must
+	// elapse after a Mashūra counsel round before automatic struggle detection
+	// can fire again (post-counsel grace cooldown).
+	counselCooldownTraces int
+	counselCooldownKey    string
+
 	// autoCounselSkipGate, when true, tells the next handleMashura call to
 	// bypass the a.Confirm gate. Set immediately before an auto-counsel fire
 	// when AutoApprove=true; consumed (cleared) by handleMashura.
