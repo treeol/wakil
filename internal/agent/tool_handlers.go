@@ -2122,7 +2122,6 @@ func (a *App) handleReadProcessLog(ctx context.Context, tc proxy.ToolCall) strin
 				status = "exited (code unknown)"
 			} else if running {
 				status = "running"
-				alive = true
 			} else {
 				status = fmt.Sprintf("exited (code %d)", code)
 			}

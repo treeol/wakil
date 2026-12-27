@@ -715,11 +715,10 @@ type subTab struct {
 	followBottom bool // auto-follow live tail
 
 	// Render cache for renderSubTabContent. Invalidated when contentRev, buf length, scrollOffset, or vpW changes.
-	cachedLines       []string
-	cacheVpW          int
-	cacheContentRev   uint64
-	cacheBufLen       int
-	cacheScrollOffset int
+	cachedLines     []string
+	cacheVpW        int
+	cacheContentRev uint64
+	cacheBufLen     int
 }
 
 // pruneSubTabs caps the retained subagent tabs at max, dropping the oldest
