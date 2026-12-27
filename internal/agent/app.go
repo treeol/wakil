@@ -779,6 +779,11 @@ type ToolTraceEntry struct {
 	// uses it to give the diagnosis a fuller view of failing output than the normal
 	// 4-line cap allows.
 	ErrorTail string
+
+	// Edit region metadata (populated for edit_file / write_file).
+	StartLine   int  // 1-based start line of edit span
+	EndLine     int  // 1-based end line of edit span
+	IsFullWrite bool // true for full-file writes (write_file)
 }
 
 // bgEntry tracks a single background process started with run_background.
@@ -920,19 +925,10 @@ func (a *App) EffectiveSubagentModel() string {
 	return view.model
 }
 
-// EffectiveModel returns the model that will be sent in the next request:
-// SelectedModel if set, otherwise Client.Model. Acquires stateMu.RLock for
-// a consistent read — both SelectedModel and Client.Model are under stateMu.
+// EffectiveModel returns the model that will be sent in the next request.
+// Delegates to EffectiveModelLocked so all callers share one canonical view.
 func (a *App) EffectiveModel() string {
-	a.stateMu.RLock()
-	defer a.stateMu.RUnlock()
-	if a.SelectedModel != "" {
-		return a.SelectedModel
-	}
-	if a.Client != nil {
-		return a.Client.Model
-	}
-	return ""
+	return a.EffectiveModelLocked()
 }
 
 // SetEventSink installs the EventSink callback under callbackMu so a
@@ -3562,6 +3558,35 @@ func MakeTraceEntry(tc proxy.ToolCall, result toolResult) ToolTraceEntry {
 			}
 		}
 	}
+	// Populate edit region metadata for edit_file and write_file.
+	switch tc.Function.Name {
+	case "write_file", "write_binary_file":
+		e.IsFullWrite = true
+	case "edit_file":
+		var ea struct {
+			Path      string `json:"path"`
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+			StartLine int    `json:"start_line"`
+			EndLine   int    `json:"end_line"`
+		}
+		if json.Unmarshal([]byte(tc.Function.Arguments), &ea) == nil && ea.Path != "" {
+			e.Command = ea.Path
+			if ea.StartLine > 0 {
+				e.StartLine = ea.StartLine
+				e.EndLine = ea.EndLine
+				if e.EndLine < e.StartLine {
+					e.EndLine = e.StartLine
+				}
+			} else if result.editStartLine > 0 {
+				e.StartLine = result.editStartLine
+				e.EndLine = result.editEndLine
+				if e.EndLine < e.StartLine {
+					e.EndLine = e.StartLine
+				}
+			}
+		}
+	}
 	// Scrub known secret patterns from the Command (e.g. a shell command may
 	// contain an embedded API key or bearer token) and from the tool output
 	// before line selection/truncation. Scrubbing before truncation is critical:
@@ -3633,6 +3658,9 @@ func (a *App) recordRecentTrace(tc proxy.ToolCall, result toolResult) {
 	// model is debugging, and counting them would pollute the struggle signal.
 	if wtools.IsMashuraTool(tc.Function.Name) {
 		return
+	}
+	if a.counselCooldownTraces > 0 {
+		a.counselCooldownTraces--
 	}
 	a.recentTraces = append(a.recentTraces, MakeTraceEntry(tc, result))
 	if n := len(a.recentTraces); n > mashuraRecentTraceCap {
@@ -4013,7 +4041,7 @@ func (a *App) executeToolCall(ctx context.Context, tc proxy.ToolCall) toolResult
 	case "write_binary_file":
 		return stringToToolResult(a.handleWriteBinaryFile(ctx, tc))
 	case "edit_file":
-		return stringToToolResult(a.handleEditFile(ctx, tc))
+		return a.handleEditFileResult(ctx, tc)
 	case "delete_file":
 		return stringToToolResult(a.handleDeleteFile(ctx, tc))
 	case "move_file":
@@ -4434,6 +4462,23 @@ func formatFileView(content string, offset, limit int) string {
 // confirmation that shows a -/+ diff preview. old_string must be present (and
 // unique unless replace_all) or a corrective error is returned for the model.
 func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
+	return a.handleEditFileResult(ctx, tc).text
+}
+
+// lineSpanExtra returns the number of additional lines beyond the start line
+// covered by s, ignoring a trailing newline so an edit ending in '\n' does not
+// spuriously claim the following untouched line.
+func lineSpanExtra(s string) int {
+	if s == "" {
+		return 0
+	}
+	if strings.HasSuffix(s, "\n") {
+		return strings.Count(s[:len(s)-1], "\n")
+	}
+	return strings.Count(s, "\n")
+}
+
+func (a *App) handleEditFileResult(ctx context.Context, tc proxy.ToolCall) toolResult {
 	var args struct {
 		Path       string `json:"path"`
 		OldString  string `json:"old_string"`
@@ -4441,22 +4486,22 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		ReplaceAll bool   `json:"replace_all"`
 	}
 	if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-		return fmt.Sprintf("ERROR: could not parse arguments: %v", err)
+		return stringToToolResult(fmt.Sprintf("ERROR: could not parse arguments: %v", err))
 	}
 	if args.Path == "" || args.OldString == "" {
-		return "ERROR: path and old_string are required"
+		return stringToToolResult("ERROR: path and old_string are required")
 	}
 	if args.OldString == args.NewString {
-		return "ERROR: old_string and new_string are identical — nothing to change"
+		return stringToToolResult("ERROR: old_string and new_string are identical — nothing to change")
 	}
 	// Confine the path to the workspace (P0-3: path confinement).
 	canonical, err := a.Exec.ConfinePath(ctx, args.Path)
 	if err != nil {
-		return "ERROR: " + err.Error()
+		return stringToToolResult("ERROR: " + err.Error())
 	}
 	cur, err := a.Exec.ReadFile(ctx, canonical)
 	if err != nil {
-		return "ERROR: could not read " + args.Path + ": " + err.Error()
+		return stringToToolResult("ERROR: could not read " + args.Path + ": " + err.Error())
 	}
 	// In uniform CRLF or uniform LF files, normalize both oldString and newString
 	// to the file's line-ending convention before counting and replacing.
@@ -4476,9 +4521,9 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		}
 		lineNum, contextSnippet := findNearestContextHint(cur, args.OldString)
 		if contextSnippet != "" {
-			return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s Nearest match around line %d:\n%s", args.Path, hint, lineNum, contextSnippet)
+			return stringToToolResult(fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s Nearest match around line %d:\n%s", args.Path, hint, lineNum, contextSnippet))
 		}
-		return fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint)
+		return stringToToolResult(fmt.Sprintf("ERROR: old_string not found in %s — read the file and copy the exact text (including whitespace, without the line-number prefix).%s", args.Path, hint))
 	}
 	if count > 1 && !args.ReplaceAll {
 		locs := findOccurrenceStartLines(cur, args.OldString)
@@ -4486,7 +4531,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		if locStr != "" {
 			locStr = " (" + locStr + ")"
 		}
-		return fmt.Sprintf("ERROR: old_string appears %d times in %s%s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path, locStr)
+		return stringToToolResult(fmt.Sprintf("ERROR: old_string appears %d times in %s%s — add surrounding context to make it unique, or set replace_all=true.", count, args.Path, locStr))
 	}
 	// Direct-edit gate (Block 4): while the writer role is on, main may
 	// edit directly using edit_file. When direct_edit_max_lines == 0, direct
@@ -4497,7 +4542,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if writerActive {
 		limit := a.Cfg.EffectiveWriterDirectEditMaxLines()
 		if limit <= 0 {
-			return "ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks)"
+			return stringToToolResult("ERROR: direct edits are disabled while the writer role is active (roles.writer.direct_edit_max_lines=0) — use write(spec, files, checks)")
 		}
 		changed := editChangedLines(args.OldString, args.NewString)
 		if args.ReplaceAll {
@@ -4505,6 +4550,22 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 		}
 		if changed > limit {
 			softNote = fmt.Sprintf(" (note: edit changed %d lines, exceeding soft threshold of %d; consider write(...) for larger structural changes)", changed, limit)
+		}
+	}
+
+	// Compute the conservative 1-based affected line span (covering the larger of
+	// the old and new extents) for single-match edits. Multi-match replace_all
+	// edits are left at 0 rather than fabricating a bounding box across distant
+	// occurrences.
+	var editStart, editEnd int
+	if count == 1 {
+		if idx := strings.Index(cur, args.OldString); idx >= 0 {
+			editStart = 1 + strings.Count(cur[:idx], "\n")
+			extra := lineSpanExtra(args.OldString)
+			if newExtra := lineSpanExtra(args.NewString); newExtra > extra {
+				extra = newExtra
+			}
+			editEnd = editStart + extra
 		}
 	}
 
@@ -4516,7 +4577,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	}
 
 	if !a.Confirm("edit_file", "Apply edit?", editDiffPreview(args.Path, args.OldString, args.NewString, count, args.ReplaceAll, a.Exec.Describe()), false) {
-		return "[declined by user]"
+		return stringToToolResult("[declined by user]")
 	}
 	// Snapshot pre-edit state for restore (copy-on-first-write, edit-tier only).
 	// The file content hasn't been mutated yet (WriteFile is below), so this
@@ -4524,7 +4585,7 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	a.captureFileOriginal(ctx, canonical)
 	out, err := a.Exec.WriteFile(ctx, canonical, updated)
 	if err != nil {
-		return formatResult(out, err)
+		return stringToToolResult(formatResult(out, err))
 	}
 	// LSP file-sync: notify gopls of the change (didChange).
 	if a.LSP != nil {
@@ -4540,7 +4601,10 @@ func (a *App) handleEditFile(ctx context.Context, tc proxy.ToolCall) string {
 	if args.ReplaceAll {
 		n = count
 	}
-	return fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote)
+	res := stringToToolResult(fmt.Sprintf("edited %s — %d replacement(s)%s", args.Path, n, softNote))
+	res.editStartLine = editStart
+	res.editEndLine = editEnd
+	return res
 }
 
 // toCRLF converts newlines in s to \r\n idempotently.

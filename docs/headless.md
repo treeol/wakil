@@ -75,11 +75,17 @@ One JSON object per line. The event types in `internal/wiring/headless.go` are
 one plain line for each collapse notice and each "async results delivered"
 notice, never inside an answer line and without escape sequences; the other
 status notes of the interactive UI, such as the auto-approval lines, are not
-printed), `warning`, `error`, `tokens` (input and
+printed), `stream_reset` (`{"type":"stream_reset"}`, emitted when a streaming
+response retries after complete `output` lines were already emitted in the
+current stream attempt; consumers should discard the partial attempt's lines
+and expect the retried stream to follow), `warning`, `error`, `tokens` (input and
 output token counts, plus `cost_usd` and budget fields when pricing or `--budget` is set; not emitted by `--plan`), and a final
 `done` record whose `outcome` is `pass`, `declined`, `backend_failure` (with a
 `resume_id`), `token_limit` (the model hit the token limit twice; exit code 5, with a
 `resume_id`) or, for `--plan`, `gaps` or `verify_failed`. In `--continue` mode
 the `done` record carries `schema_version`, `mode`, `outcome`, `reason`,
 `turns`, `model_calls`, `elapsed_ms`, `resumable` (always false), `exit_code`
-and `verification`; `turn` and `verify` events appear along the way.
+and `verification`; `turn` and `verify` events appear along the way. When
+`--result-json` is set in `--continue` mode, `exit_reason` records the concrete
+terminal reason or outcome (for example `max_turns`, `max_time`, `budget`,
+`complete_unverified`, `interrupted`, or `pass`).

@@ -206,23 +206,7 @@ func listEndpoints(app *App) string {
 // SelectedModel, and defaultModel writes are synchronized with the turn
 // goroutine's prepareTurn reads.
 func ApplyModelOverride(app *App, model string) {
-	app.stateMu.Lock()
-	defer app.stateMu.Unlock()
-	if isDirectEndpointKind(app.Cfg.ActiveEndpoint().Kind) {
-		app.Client.ConfiguredModel = model
-		app.Client.Model = model
-		app.Cfg.Endpoint.Model = model
-		app.SelectedModel = "" // direct mode: ConfiguredModel is the single source
-		app.defaultModel = model
-		if app.Session != nil {
-			app.Session.Model = model
-		}
-		return
-	}
-	app.SelectedModel = model
-	if app.Session != nil {
-		app.Session.Model = model
-	}
+	app.SetModelOverride(model)
 }
 
 // shellCmdFromDetail extracts the raw shell command from the detail string that

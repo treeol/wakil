@@ -41,6 +41,11 @@ type toolResult struct {
 	// ...]"), so the trace entry built from it says so by a field rather than
 	// by matching the text.
 	dedupRefusal bool
+	// editStartLine and editEndLine record the 1-based inclusive line span
+	// affected by a single-match old_string edit_file call so MakeTraceEntry
+	// can populate ToolTraceEntry.StartLine/EndLine without fabricating line 1.
+	editStartLine int
+	editEndLine   int
 }
 
 // String renders the toolResult to its string form for the transcript, TUI,

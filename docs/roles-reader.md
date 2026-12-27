@@ -14,7 +14,7 @@ Two ways to turn it on:
 
 ```json
 "roles": {
-  "reader": { "model": "anthropic/claude-haiku-4-5-20251001", "threshold_tokens": 8000 }
+  "reader": { "model": "provider/fast-model", "threshold_tokens": 8000 }
 }
 ```
 
