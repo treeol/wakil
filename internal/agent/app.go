@@ -3587,11 +3587,9 @@ func MakeTraceEntry(tc proxy.ToolCall, result toolResult) ToolTraceEntry {
 				if e.EndLine < e.StartLine {
 					e.EndLine = e.StartLine
 				}
-			} else if ea.OldString != "" {
-				count := strings.Count(ea.OldString, "\n")
-				e.StartLine = 1
-				e.EndLine = 1 + count
 			}
+			// Note: when StartLine is 0 (standard old_string/new_string edit),
+			// leave StartLine/EndLine as 0 rather than fabricating line 1.
 		}
 	}
 	// Scrub known secret patterns from the Command (e.g. a shell command may

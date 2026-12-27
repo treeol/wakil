@@ -1398,17 +1398,56 @@ func struggleKey(rule string, last ToolTraceEntry, path string) string {
 }
 
 // isVerificationShellCommand reports whether a shell command is a genuine
-// verification or build check (e.g. go test/build/vet, npm test, cargo test, make test, etc.)
-// rather than a trivial command (ls, pwd, echo, cat, git status).
+// verification or build check (e.g. go test/build/vet, npm test, cargo test,
+// make test, etc.) rather than a trivial command (ls, pwd, echo, cat, git status).
+// It handles leading environment variable assignments (e.g. ENV=1 go test),
+// compound `cd dir && ...` chains, and rejects exit-masking forms (`|| true`,
+// `|| :`, `; echo ...`, or pipelines).
 func isVerificationShellCommand(cmd string) bool {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return false
 	}
+	// Reject exit-masking or pipelined commands whose exit code may not reflect
+	// the verification command's real exit status.
+	if strings.Contains(cmd, "||") || strings.Contains(cmd, "|") || strings.Contains(cmd, ";") {
+		return false
+	}
+	// Split on `&&` so `cd foo && go test ./...` or `echo hi && go test ./...`
+	// inspects each chained segment.
+	segments := strings.Split(cmd, "&&")
+	for _, seg := range segments {
+		if isSingleVerificationSegment(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSingleVerificationSegment checks one shell command segment (without &&, ||,
+// |, or ;) after stripping leading VAR=VAL environment assignments and `env`.
+func isSingleVerificationSegment(seg string) bool {
+	fields := strings.Fields(seg)
+	// Strip leading VAR=VAL assignments and optional `env` wrapper.
+	for len(fields) > 0 {
+		if fields[0] == "env" {
+			fields = fields[1:]
+			continue
+		}
+		if eq := strings.IndexByte(fields[0], '='); eq > 0 && !strings.HasPrefix(fields[0], "-") {
+			fields = fields[1:]
+			continue
+		}
+		break
+	}
+	if len(fields) == 0 {
+		return false
+	}
+	normalized := strings.Join(fields, " ")
 	// Trivial commands are never verification commands.
-	trivial := []string{"ls", "pwd", "echo", "cat", "git status", "git diff", "git log"}
+	trivial := []string{"ls", "pwd", "echo", "cat", "git status", "git diff", "git log", "grep", "head", "tail", "printf", "cd"}
 	for _, t := range trivial {
-		if cmd == t || strings.HasPrefix(cmd, t+" ") {
+		if normalized == t || strings.HasPrefix(normalized, t+" ") {
 			return false
 		}
 	}
@@ -1426,7 +1465,7 @@ func isVerificationShellCommand(cmd string) bool {
 		"sh scripts/check_", "bash scripts/check_", "./scripts/check_",
 	}
 	for _, p := range checkPrefixes {
-		if cmd == p || strings.HasPrefix(cmd, p+" ") || strings.Contains(cmd, "scripts/check_") {
+		if normalized == p || strings.HasPrefix(normalized, p+" ") || strings.HasPrefix(normalized, p) && strings.HasSuffix(p, "_") {
 			return true
 		}
 	}
@@ -1517,11 +1556,13 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 	// exploration calls (reading files, paginated reads, searches, listings,
 	// git/LSP inspection) do not indicate a struggle; only non-read-only calls
 	// (or an explicit ToolCache dedup refusal) trigger the repeat rule.
-	// S1: Successful edit_file calls (!last.ExitErr) do NOT trigger repeat just
-	// because two consecutive edits touch the same file path.
-	isSuccessfulEdit := last.Abbrev == "edit" && !last.ExitErr
+	// S1: edit_file calls do not trigger the naive repeat rule unless both
+	// consecutive edits failed (prev.ExitErr && last.ExitErr). A normal
+	// successful edit followed by a single failed edit is handled by
+	// edit_thrashing (>= 2 failures), not an immediate repeat.
+	isNonThrashingEdit := last.Abbrev == "edit" && (!last.ExitErr || !prev.ExitErr)
 	if last.Command != "" && last.Command == prev.Command && last.Abbrev == prev.Abbrev &&
-		!isSuccessfulEdit &&
+		!isNonThrashingEdit &&
 		(!isReadOnlyExplorationTrace(last) || isDedupRefusal(last)) {
 		results = append(results, struct {
 			symptom string
@@ -1621,18 +1662,20 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 	// S6: Cross-file edit -> test-failure thrashing cycle.
 	// Detect multi-file edit/fail churn where no single file hits 3 overlapping rewrites:
 	// if the trace window since the last passing verification command contains
-	// >= 3 cycles of (edit/write on any file) -> failing shell command (ExitErr == true)
+	// >= 3 cycles of (one or more edits/writes) -> failing non-read-only shell command
 	// across at least 2 distinct files.
 	cycleCount := 0
 	cycleFiles := map[string]bool{}
-	lastEditFile := ""
+	pendingEditFiles := map[string]bool{}
 	for _, e := range window {
 		if (e.Abbrev == "write" || e.Abbrev == "edit") && e.Command != "" {
-			lastEditFile = e.Command
-		} else if lastEditFile != "" && e.Abbrev == "shell" && e.ExitErr {
+			pendingEditFiles[e.Command] = true
+		} else if len(pendingEditFiles) > 0 && e.Abbrev == "shell" && e.ExitErr && !isReadOnlyExplorationTrace(e) {
 			cycleCount++
-			cycleFiles[lastEditFile] = true
-			lastEditFile = ""
+			for f := range pendingEditFiles {
+				cycleFiles[f] = true
+			}
+			clear(pendingEditFiles)
 		}
 	}
 	if cycleCount >= 3 && len(cycleFiles) >= 2 {
@@ -1640,7 +1683,7 @@ func detectStruggleScan(traces []ToolTraceEntry, alreadyShown ...func(symptom, k
 			symptom string
 			rule    string
 			key     string
-		}{fmt.Sprintf("edit-and-fail cycle repeated %d times across %d files with no passing verification", cycleCount, len(cycleFiles)), "cycle", struggleKey("cycle", last, "")})
+		}{"repeated edit-and-fail cycle across multiple files with no passing verification", "cycle", struggleKey("cycle", last, "")})
 	}
 
 	// Select first result that has not already been shown (S4: do not break prematurely!)
@@ -1705,6 +1748,9 @@ func (a *App) struggleEvaluationSnapshot() struggleEvaluation {
 	eval := struggleEvaluation{TraceWindow: formatTraceWindow(a.recentTraces)}
 	symptom, detected, rule, key := detectStruggleScan(a.recentTraces, func(s, k string) bool {
 		if a.struggleSuggested[s] {
+			return true
+		}
+		if a.counselCooldownTraces > 0 && a.counselCooldownKey != "" && k == a.counselCooldownKey {
 			return true
 		}
 		_, fired := a.autoCounselDone[k]

@@ -184,6 +184,16 @@ func (h *HeadlessWriter) Flush() {
 	h.buf.Reset()
 }
 
+// ClearStreamAttempt resets the per-attempt emitted flag at a committed
+// boundary (such as after a tool call completes) so a later stream retry that
+// has not yet emitted any complete line does not emit a spurious stream_reset
+// invalidating earlier committed output.
+func (h *HeadlessWriter) ClearStreamAttempt() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.emitted = false
+}
+
 // ResetStream discards any unflushed partial line bytes on a mid-stream retry
 // (KindStreamReset). If complete lines were already emitted during the failed
 // attempt, it emits a structured stream_reset record so consumers know the
@@ -287,6 +297,9 @@ func headlessDecision(app *agent.App, opts HeadlessOptions, req ApprovalRequest)
 func RunHeadless(cfg config.Config, task string, opts HeadlessOptions) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore default signal handling immediately on first cancellation so a
+	// second SIGINT/SIGTERM can terminate the process if a sub-operation hangs.
+	context.AfterFunc(ctx, stop)
 	started := time.Now()
 	ran := false
 
@@ -793,6 +806,7 @@ func consumeWorkflowEvents(ctx context.Context, sub core.EventSubscription, hw *
 				hw.Flush()
 				_, _ = hw.Write([]byte(tl + "\n"))
 			}
+			hw.ClearStreamAttempt()
 		case event.KindSessionNote:
 			writeNotice(hw, ev.Payload.(event.SessionNote))
 		case event.KindWorkflowWarning:
@@ -892,6 +906,7 @@ func consumeTurnEvents(ctx context.Context, sub core.EventSubscription, hw *Head
 				hw.Flush()
 				_, _ = hw.Write([]byte(tl + "\n"))
 			}
+			hw.ClearStreamAttempt()
 		case event.KindSessionNote:
 			writeNotice(hw, ev.Payload.(event.SessionNote))
 		case event.KindApprovalResolved:

@@ -384,4 +384,62 @@ func TestStruggleScanDefects(t *testing.T) {
 			t.Errorf("cap reached: ActionTaken = %q, want it to name the cap", got)
 		}
 	})
+
+	// Mashūra review regressions: compound/env verification commands, S1 single-failure
+	// edit after success, and S6 multi-file batch cycle.
+	t.Run("isVerificationShellCommand_compound_and_env", func(t *testing.T) {
+		wantTrue := []string{
+			"go test ./...",
+			"cd foo && go test ./...",
+			"ENV=1 go test ./...",
+			"WAKIL_TEST_ALLOW_REAL_DIR_CHANGES=1 go test -count=1 -race ./...",
+			"env GOOS=linux go build ./...",
+			"echo running && go test ./internal/agent",
+		}
+		for _, cmd := range wantTrue {
+			if !isVerificationShellCommand(cmd) {
+				t.Errorf("isVerificationShellCommand(%q) = false, want true", cmd)
+			}
+		}
+		wantFalse := []string{
+			"go test ./... || true",
+			"go test ./...; echo done",
+			"go test ./... | tail -n 20",
+			"grep foo scripts/check_config_docs.sh",
+			"printf '%s' scripts/check_config_docs.sh",
+		}
+		for _, cmd := range wantFalse {
+			if isVerificationShellCommand(cmd) {
+				t.Errorf("isVerificationShellCommand(%q) = true, want false", cmd)
+			}
+		}
+	})
+
+	t.Run("S1_single_failed_edit_after_success_no_repeat", func(t *testing.T) {
+		failedEdit := sdEdit("a.go", 10, 12)
+		failedEdit.ExitErr = true
+		traces := []ToolTraceEntry{
+			sdEdit("a.go", 10, 12),
+			failedEdit,
+		}
+		if _, ok, rule, _ := detectStruggleScan(traces); ok {
+			t.Errorf("single failed edit after successful edit should not trigger %q", rule)
+		}
+	})
+
+	t.Run("S6_multi_file_batch_cycle", func(t *testing.T) {
+		var traces []ToolTraceEntry
+		for i := range 3 {
+			base := 10 + i*100
+			traces = append(traces,
+				sdEdit("a.go", base, base+2),
+				sdEdit("b.go", base+20, base+22),
+				sdShell("go test ./...", true, "FAIL"),
+			)
+		}
+		_, ok, rule, key := detectStruggleScan(traces)
+		if !ok || rule != "cycle" || key != "cycle:edit_fail" {
+			t.Errorf("multi-file batch cycle: got ok=%v rule=%q key=%q, want ok=true rule=cycle key=cycle:edit_fail", ok, rule, key)
+		}
+	})
 }
