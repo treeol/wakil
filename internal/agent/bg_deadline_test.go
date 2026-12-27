@@ -65,12 +65,12 @@ func TestShellCompletingAtDeadlineIsNotLost(t *testing.T) {
 	if !strings.Contains(res, "finished-at-deadline") {
 		t.Errorf("the job's output must come back with the deadline result: %s", res)
 	}
-	// The deadline branch consumed the job: no retained entry, no registry entry.
+	// The deadline branch consumed the job: retained entry is preserved for read_process_log (J4).
 	app.bgMu.RLock()
 	nFin, nLive := len(app.bgFinished), len(app.bgProcs)
 	app.bgMu.RUnlock()
-	if nFin != 0 || nLive != 0 {
-		t.Errorf("job not released after the deadline result: retained=%d live=%d", nFin, nLive)
+	if nFin != 1 || nLive != 0 {
+		t.Errorf("job not retained after the deadline result: retained=%d live=%d", nFin, nLive)
 	}
 }
 

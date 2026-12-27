@@ -2050,5 +2050,6 @@ or switch sessions mid-run with /resume inside the TUI
 
 scroll the conversation with the mouse wheel or PgUp/PgDn
 drag with the mouse to select text — it's copied to the clipboard on release
+tabs: Alt+1 (main), Alt+2..9 (subtabs), Alt+]/Alt+[ (cycle tabs), Alt+w (close finished subtab)
 ctrl+y copies the last assistant response; alt+t hands the mouse to the terminal's own selection (hold Shift while dragging on most terminals);
 ctrl+r searches history (ctrl+g/esc aborts); ctrl+e expands collapsed reasoning; ctrl+d/ctrl+c quit from idle (double press).`

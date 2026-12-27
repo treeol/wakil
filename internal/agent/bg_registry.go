@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 )
 
 // bgRegistry is the B3 background-process registry, extracted from the App god
@@ -36,7 +37,24 @@ type bgRegistry struct {
 	// detachedRecs holds the durable detached-exec records by bgN id.
 	// Guarded by bgMu; persisted via SaveSession into Session.DetachedExecs.
 	detachedRecs map[string]*DetachedExecRecord
+
+	// bgReservedSlots tracks atomically reserved background slots in flight
+	// before an entry is registered in bgProcs (J7). Guarded by bgMu.
+	bgReservedSlots int
+
+	// bgSessionGen is an App-level background generation counter bumped on
+	// session rotation (NewConversationTransition / InstallSession) to isolate
+	// background processes and prevent prior-session completion callbacks and
+	// notices from leaking into a rotated session (J8). Guarded by bgMu.
+	bgSessionGen int
+
+	// bgTailCancel stops the live tail supervision loop when rotation or shutdown occurs.
+	bgTailCancel context.CancelFunc
 }
+
+// maxBgProcs is the hard limit on concurrent background jobs across
+// run_background and auto-backgrounded run_shell (J7).
+const maxBgProcs = 5
 
 // Retention bounds for finished jobs (T2, 0.4.4). Variables so tests can shrink
 // them.
@@ -210,6 +228,178 @@ func (a *App) removeFinishedBgLogs() {
 	for _, l := range logs {
 		a.removeBgLog(l)
 	}
+}
+
+// probeProcessGroupAlive performs a bounded liveness probe outside bgMu with a
+// 2.5s timeout. If the probe context times out or fails repeatedly, it treats
+// the process group as alive to fail closed against premature reaping (J1, J6).
+func (a *App) probeProcessGroupAlive(ctx context.Context, pgid int) bool {
+	if pgid <= 0 || a.Exec == nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	if a.Exec.IsProcessGroupAlive(probeCtx, pgid) {
+		return true
+	}
+	// Fall back to IsProcessAlive on pgid (which equals pid when pgid wasn't set or in tests)
+	return a.Exec.IsProcessAlive(probeCtx, pgid)
+}
+
+// bgCandidate holds a snapshot of a background entry for out-of-lock probing (J1).
+type bgCandidate struct {
+	id         string
+	pgid       int
+	generation int
+	entry      *bgEntry
+}
+
+// reserveBgSlotLocked attempts to reserve one background process slot atomically.
+// If the live count + reserved slots exceeds maxBgProcs, it returns false and candidates
+// to probe outside bgMu. If reserved successfully, it returns true, reservation ID n,
+// and a release function (J1, J7). Caller holds bgMu (write).
+func (a *App) tryReserveBgSlotLocked() (reserved bool, n int, release func(), candidates []bgCandidate) {
+	if a.bgProcs == nil {
+		a.bgProcs = make(map[string]*bgEntry)
+	}
+	currGen := 0
+	if a.Exec != nil {
+		currGen = a.Exec.Generation()
+	}
+	liveKnown := a.bgReservedSlots
+	for id, e := range a.bgProcs {
+		if e.id == "" {
+			e.id = id
+		}
+		if e.detachedExec != nil {
+			if e.generation == currGen && !isDetachedTerminal(e.detachedState) {
+				liveKnown++
+			}
+			continue
+		}
+		if e.generation == currGen {
+			targetPgid := e.pgid
+			if targetPgid == 0 && e.pid != 0 {
+				targetPgid = e.pid
+			}
+			candidates = append(candidates, bgCandidate{
+				id:         id,
+				pgid:       targetPgid,
+				generation: e.generation,
+				entry:      e,
+			})
+		}
+	}
+	// If definitely at or over cap even without counting unknown pgid candidates:
+	if liveKnown >= maxBgProcs {
+		return false, 0, nil, nil
+	}
+	// If there are no candidate processes that need probing, we can reserve immediately.
+	if liveKnown+len(candidates) < maxBgProcs {
+		a.bgReservedSlots++
+		a.bgCounter++
+		idNum := a.bgCounter
+		var once sync.Once
+		gen := a.bgSessionGen
+		rel := func() {
+			once.Do(func() {
+				a.bgMu.Lock()
+				if a.bgSessionGen == gen && a.bgReservedSlots > 0 {
+					a.bgReservedSlots--
+				}
+				a.bgMu.Unlock()
+			})
+		}
+		return true, idNum, rel, nil
+	}
+	return false, 0, nil, candidates
+}
+
+// acquireBgSlot reserves one background process slot, performing any needed
+// subprocess liveness probes strictly OUTSIDE a.bgMu (J1, J6, J7).
+func (a *App) acquireBgSlot(ctx context.Context) (n int, release func(), err error) {
+	a.bgMu.Lock()
+	reserved, n, release, candidates := a.tryReserveBgSlotLocked()
+	if reserved {
+		a.bgMu.Unlock()
+		return n, release, nil
+	}
+	if candidates == nil {
+		a.bgMu.Unlock()
+		return 0, nil, fmt.Errorf("limit reached")
+	}
+	a.bgMu.Unlock()
+
+	// Probe candidates outside bgMu with bounded timeout (J1, J6).
+	type probeResult struct {
+		cand  bgCandidate
+		alive bool
+	}
+	results := make([]probeResult, len(candidates))
+	for i, c := range candidates {
+		results[i] = probeResult{
+			cand:  c,
+			alive: a.probeProcessGroupAlive(ctx, c.pgid),
+		}
+	}
+
+	// Reconcile under bgMu.Lock()
+	a.bgMu.Lock()
+	defer a.bgMu.Unlock()
+
+	// Re-evaluate live count using probe results for entries that haven't changed identity/generation
+	currGen := 0
+	if a.Exec != nil {
+		currGen = a.Exec.Generation()
+	}
+	probedAlive := make(map[string]bool, len(results))
+	for _, r := range results {
+		probedAlive[r.cand.id] = r.alive
+	}
+
+	live := a.bgReservedSlots
+	for _, e := range a.bgProcs {
+		if e.detachedExec != nil {
+			if e.generation == currGen && !isDetachedTerminal(e.detachedState) {
+				live++
+			}
+			continue
+		}
+		if e.generation != currGen {
+			continue
+		}
+		if alive, ok := probedAlive[e.id]; ok {
+			if alive {
+				live++
+			} else {
+				// Entry was confirmed dead during probe: retire it cleanly
+				a.finishBgLocked(e)
+			}
+		} else {
+			// Entry was added during probe; count as live
+			live++
+		}
+	}
+
+	if live >= maxBgProcs {
+		return 0, nil, fmt.Errorf("limit reached")
+	}
+
+	a.bgReservedSlots++
+	a.bgCounter++
+	idNum := a.bgCounter
+	var once sync.Once
+	gen := a.bgSessionGen
+	rel := func() {
+		once.Do(func() {
+			a.bgMu.Lock()
+			if a.bgSessionGen == gen && a.bgReservedSlots > 0 {
+				a.bgReservedSlots--
+			}
+			a.bgMu.Unlock()
+		})
+	}
+	return idNum, rel, nil
 }
 
 // bgLogPath generates a collision-resistant log path for a background process.

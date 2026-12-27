@@ -120,34 +120,11 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 	deadline := a.shellDetachDuration()
 
 	// Reuse the existing bg machinery: log dir, registry, 5-proc limit.
-	a.bgMu.Lock()
-	if a.bgProcs == nil {
-		a.bgProcs = make(map[string]*bgEntry)
-	}
-	live := 0
-	for _, e := range a.bgProcs {
-		if e.detachedExec != nil {
-			// Detached entries have no pgid: the live count uses the
-			// entry's terminal state, never a subprocess probe (B8).
-			if e.generation == a.Exec.Generation() && !isDetachedTerminal(e.detachedState) {
-				live++
-			}
-			continue
-		}
-		if e.generation == a.Exec.Generation() && a.Exec.IsProcessGroupAlive(ctx, e.pgid) {
-			live++
-		}
-	}
-	if live >= 5 {
-		a.bgMu.Unlock()
-		// fail closed instead of silently blocking. run_background
-		// shares this same 5-proc limit, so the honest remediation is to free a
-		// slot (kill_process) or wait — not to block the turn.
+	n, relSlot, err := a.acquireBgSlot(ctx)
+	if err != nil {
 		return "ERROR: background process limit reached (5 live) — free a slot with kill_process(bgN) or wait for a running process to finish; auto-backgrounding is unavailable until then"
 	}
-	a.bgCounter++
-	n := a.bgCounter
-	a.bgMu.Unlock()
+	defer relSlot()
 
 	// Use a flat path in /tmp (no subdirectory) for the log file. In Docker
 	// mode the container's /tmp is a writable tmpfs, and the shell redirect
@@ -202,6 +179,7 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 		originChatID: a.chatID(),
 	}
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 
@@ -245,7 +223,7 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 				}
 				return
 			}
-			if !a.Exec.IsProcessGroupAlive(bgCtx, pgid) {
+			if !a.probeProcessGroupAlive(bgCtx, pgid) {
 				close(done)
 				// decouple the TUI tab lifecycle from the model-notify
 				// flag. The reaper captures the bgEntry pointer (not a fresh map
@@ -256,7 +234,8 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 				// inbox completion notice ("the ping"). Flags are read under bgMu;
 				// the emit happens after the unlock (announce* take bgMu).
 				a.bgMu.Lock()
-				notify := entry.notifyOnExit && !entry.notified
+				staleSession := entry.sessionGen != a.bgSessionGen
+				notify := !staleSession && entry.notifyOnExit && !entry.notified
 				if notify {
 					entry.notified = true
 				}
@@ -448,13 +427,13 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 			} else {
 				a.notifyDetachedShellExit(bgID, notifyEntry)
 			}
-			// The output is returned in this result (and in the queued notice),
-			// so the job is consumed: release its registry entry and retained log
-			// rather than leave a finished job behind for a read nobody will make.
+			// The output is returned in this result (and in the queued notice).
+			// Retain the completed entry in bgFinished so read_process_log("bgN")
+			// works as advertised and no log file leaks on disk (J4).
 			a.bgMu.Lock()
-			delete(a.bgProcs, bgID)
-			a.dropFinishedLocked(bgID)
+			a.retireBgLocked(bgID)
 			a.bgMu.Unlock()
+			a.trimBgFinished()
 			// If stopping, the inbox notice was suppressed — return the
 			// output inline so it is not lost.
 			if regReason == "stopping" {
@@ -499,7 +478,11 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 			a.armShellWatchdog(regOp, a.bgShellTimeout())
 		}
 		a.bgMu.Lock()
-		if e := a.bgProcs[bgID]; e != nil {
+		e := a.bgProcs[bgID]
+		if e == nil {
+			e = a.finishedBgLocked(bgID)
+		}
+		if e != nil {
 			e.notifyOnExit = true
 			e.detached = true
 			if regOp != nil {
@@ -577,12 +560,22 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 	if label == "" {
 		label = e.cmdDigest
 	}
+	cmd := e.cmdDigest
+	pid := e.pid
+	logPath := e.logPath
+	startedAt := e.startedAt
+	a.ensureLiveTailSupervisionLocked()
 	a.bgMu.Unlock()
 	a.sendEvent(AsyncJobStartMsg{
 		OpID:         "job-" + bgID,
 		Label:        label,
 		ToolName:     tool,
 		OriginChatID: origin,
+		JobID:        bgID,
+		Command:      cmd,
+		PID:          pid,
+		LogPath:      logPath,
+		StartedAt:    startedAt,
 	})
 }
 
@@ -591,6 +584,8 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 // authoritative model delivery (drainAsyncInbox / check_pending) is unchanged.
 // result/errStr are already bounded; this applies marker-neutralization.
 func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) {
+	a.flushLiveJobTailFinal(bgID, e)
+
 	a.bgMu.Lock()
 	if e.tabDoneSent {
 		a.bgMu.Unlock()
@@ -603,11 +598,33 @@ func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) 
 	if label == "" {
 		label = e.cmdDigest
 	}
+	exitCode := e.detachedExitCode
+	exitKnown := e.detachedExitKnown
 	a.bgMu.Unlock()
+
 	result = neutralizeAsyncMarker(result)
 	if len(result) > asyncJobTabPreviewMaxBytes {
 		result = truncateUTF8(result, asyncJobTabPreviewMaxBytes)
 	}
+	if !exitKnown {
+		if strings.Contains(result, "exited OK") {
+			exitCode = 0
+			exitKnown = true
+		} else if strings.Contains(result, "exited with code ") {
+			parts := strings.Split(result, "exited with code ")
+			if len(parts) > 1 {
+				var code int
+				if n, _ := fmt.Sscanf(parts[1], "%d", &code); n == 1 {
+					exitCode = code
+					exitKnown = true
+				}
+			}
+		}
+	}
+	if exitKnown && exitCode != 0 && errStr == "" {
+		errStr = fmt.Sprintf("exit status %d", exitCode)
+	}
+
 	a.sendEvent(AsyncJobDoneMsg{
 		OpID:         "job-" + bgID,
 		Label:        label,
@@ -615,6 +632,8 @@ func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) 
 		Result:       result,
 		Err:          errStr,
 		OriginChatID: origin,
+		ExitCode:     exitCode,
+		ExitKnown:    exitKnown,
 	})
 }
 
@@ -1690,30 +1709,14 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 	// Mark checkpoint — background processes may modify files outside the
 	// file snapshot system's capture.
 	a.markCheckpointShell()
-	a.bgMu.Lock()
-	if a.bgProcs == nil {
-		a.bgProcs = make(map[string]*bgEntry)
-	}
-	// Count live processes (those matching the current generation).
-	live := 0
-	for _, e := range a.bgProcs {
-		if e.detachedExec != nil {
-			if e.generation == a.Exec.Generation() && !isDetachedTerminal(e.detachedState) {
-				live++
-			}
-			continue
-		}
-		if e.generation == a.Exec.Generation() && a.Exec.IsProcessGroupAlive(ctx, e.pgid) {
-			live++
-		}
-	}
-	if live >= 5 {
-		a.bgMu.Unlock()
+
+	// Atomically reserve a background slot (J1, J6, J7).
+	n, relSlot, err := a.acquireBgSlot(ctx)
+	if err != nil {
 		return "ERROR: maximum of 5 concurrent background processes reached — kill one first"
 	}
-	a.bgCounter++
-	n := a.bgCounter
-	a.bgMu.Unlock()
+	defer relSlot()
+
 	// Use a flat path in /tmp (no subdirectory) for the log file. In Docker
 	// mode the container's /tmp is a writable tmpfs, and the shell redirect
 	// creates the file directly — no directory creation needed. A host-side
@@ -1768,6 +1771,14 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 			// need to poll read_process_log manually (same as default).
 			entry.notifyOnExit = false
 		} else if reason == "stopping" {
+			// J2: Prevent orphaned background processes when registerAsyncOp rejects
+			// during shutdown. Kill the newly spawned process group immediately.
+			_ = a.Exec.KillPgid(ctx, pgid, 15)
+			time.Sleep(50 * time.Millisecond)
+			if a.probeProcessGroupAlive(ctx, pgid) {
+				_ = a.Exec.KillPgid(ctx, pgid, 9)
+			}
+			a.removeBgLog(logPath)
 			return "ERROR: session is shutting down — cannot start background process"
 		} else {
 			entry.asyncOp = op
@@ -1776,6 +1787,7 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 		}
 	}
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 	// a run_background job surfaces as a TUI tab (display-only).
@@ -1816,7 +1828,7 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 				}
 				return
 			}
-			if !a.Exec.IsProcessGroupAlive(bgCtx, pgid) {
+			if !a.probeProcessGroupAlive(bgCtx, pgid) {
 				close(done)
 				// Read only the TAIL of the log (multi-GB safe); emit tab Done.
 				statusLine, tail := a.shellTailPreview(entry)
@@ -1824,7 +1836,8 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 				// publishBgCompletion BEFORE announceShellDone —
 				// the slot release must not be blocked by UI delivery.
 				a.bgMu.Lock()
-				notify := entry.notifyOnExit && !entry.notified
+				staleSession := entry.sessionGen != a.bgSessionGen
+				notify := !staleSession && entry.notifyOnExit && !entry.notified
 				if notify {
 					entry.notified = true
 				}
@@ -1886,6 +1899,19 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 	if !a.Confirm("kill_process", "Kill background process?", detail, false) {
 		return "[declined by user]"
 	}
+	if ctx.Err() != nil {
+		a.bgMu.Lock()
+		asyncOp := entry.asyncOp
+		tabStarted := entry.tabStarted
+		a.bgMu.Unlock()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, args.ID, "kill_process cancelled: "+ctx.Err().Error())
+		}
+		if tabStarted {
+			a.announceShellDone(args.ID, entry, "kill_process cancelled: "+ctx.Err().Error(), "kill_process cancelled: "+ctx.Err().Error())
+		}
+		return "ERROR: kill_process cancelled: " + ctx.Err().Error()
+	}
 	if entry.detachedExec != nil {
 		// Detached kill: exec-signal TERM, 5s poll of exec-status, then
 		// exec-signal KILL — the same escalation as SIGTERM→SIGKILL.
@@ -1893,6 +1919,7 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 		entry.notifyOnExit = false
 		entry.detachedSignalled = true
 		asyncOp := entry.asyncOp
+		tabStarted := entry.tabStarted
 		a.bgMu.Unlock()
 		de, _ := a.Exec.(exec.DetachedExecer)
 		rec := entry.detachedExec
@@ -1901,6 +1928,13 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 		for time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
+				// J3: Guaranteed asyncOp cleanup on cancellation so asyncActive doesn't leak.
+				if asyncOp != nil {
+					a.cancelBgAsyncOp(asyncOp, args.ID, "kill_process cancelled: "+ctx.Err().Error())
+				}
+				if tabStarted {
+					a.announceShellDone(args.ID, entry, "kill_process cancelled: "+ctx.Err().Error(), "kill_process cancelled: "+ctx.Err().Error())
+				}
 				return "ERROR: kill_process cancelled: " + ctx.Err().Error()
 			case <-time.After(200 * time.Millisecond):
 			}
@@ -1913,10 +1947,24 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 				if asyncOp != nil {
 					a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGTERM)")
 				}
+				if tabStarted {
+					a.announceShellDone(args.ID, entry, "terminated (SIGTERM)", "terminated (SIGTERM)")
+				}
 				return fmt.Sprintf("[%s] terminated (SIGTERM)", args.ID)
 			}
 		}
 		_ = de.DetachedSignal(ctx, rec.ExecID, rec.Incarnation, "KILL")
+		// J9: verify actual termination rather than unconditionally reporting killed
+		killDeadline := time.Now().Add(2 * time.Second)
+		termVerified := false
+		for time.Now().Before(killDeadline) {
+			running, _, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+			if err == nil && !running {
+				termVerified = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		a.bgMu.Lock()
 		a.retireBgLocked(args.ID)
 		a.bgMu.Unlock()
@@ -1924,18 +1972,28 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 		if asyncOp != nil {
 			a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGKILL after 5s timeout)")
 		}
+		if tabStarted {
+			a.announceShellDone(args.ID, entry, "killed (SIGKILL after 5s timeout)", "killed (SIGKILL after 5s timeout)")
+		}
+		if !termVerified {
+			return fmt.Sprintf("[%s] kill signal sent (SIGKILL after 5s timeout), process status unverified", args.ID)
+		}
 		return fmt.Sprintf("[%s] killed (SIGKILL after 5s timeout)", args.ID)
 	}
-	if !a.Exec.IsProcessGroupAlive(ctx, entry.pgid) {
+	if !a.probeProcessGroupAlive(ctx, entry.pgid) {
 		a.bgMu.Lock()
 		a.retireBgLocked(args.ID)
 		// Capture and clear the async op so the reaper won't double-publish.
 		asyncOp := entry.asyncOp
 		entry.notifyOnExit = false
+		tabStarted := entry.tabStarted
 		a.bgMu.Unlock()
 		a.trimBgFinished()
 		if asyncOp != nil {
 			a.cancelBgAsyncOp(asyncOp, args.ID, "already exited")
+		}
+		if tabStarted {
+			a.announceShellDone(args.ID, entry, "already exited", "")
 		}
 		return fmt.Sprintf("[%s] already exited", args.ID)
 	}
@@ -1945,6 +2003,7 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 	a.bgMu.Lock()
 	entry.notifyOnExit = false
 	asyncOp := entry.asyncOp
+	tabStarted := entry.tabStarted
 	a.bgMu.Unlock()
 	_ = a.Exec.KillPgid(ctx, entry.pgid, 15) // SIGTERM
 	// Wait up to 5s for the GROUP to exit, then SIGKILL. Group check (not the
@@ -1955,10 +2014,17 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
+			// J3: Guaranteed asyncOp cleanup on cancellation so asyncActive doesn't leak.
+			if asyncOp != nil {
+				a.cancelBgAsyncOp(asyncOp, args.ID, "kill_process cancelled: "+ctx.Err().Error())
+			}
+			if tabStarted {
+				a.announceShellDone(args.ID, entry, "kill_process cancelled: "+ctx.Err().Error(), "kill_process cancelled: "+ctx.Err().Error())
+			}
 			return "ERROR: kill_process cancelled: " + ctx.Err().Error()
 		case <-time.After(200 * time.Millisecond):
 		}
-		if !a.Exec.IsProcessGroupAlive(ctx, entry.pgid) {
+		if !a.probeProcessGroupAlive(ctx, entry.pgid) {
 			a.bgMu.Lock()
 			a.retireBgLocked(args.ID)
 			a.bgMu.Unlock()
@@ -1966,16 +2032,35 @@ func (a *App) handleKillProcess(ctx context.Context, tc proxy.ToolCall) string {
 			if asyncOp != nil {
 				a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGTERM)")
 			}
+			if tabStarted {
+				a.announceShellDone(args.ID, entry, "terminated (SIGTERM)", "terminated (SIGTERM)")
+			}
 			return fmt.Sprintf("[%s] terminated (SIGTERM)", args.ID)
 		}
 	}
 	_ = a.Exec.KillPgid(ctx, entry.pgid, 9) // SIGKILL
+	// J9: verify actual termination rather than unconditionally reporting killed
+	killDeadline := time.Now().Add(2 * time.Second)
+	termVerified := false
+	for time.Now().Before(killDeadline) {
+		if !a.probeProcessGroupAlive(ctx, entry.pgid) {
+			termVerified = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	a.bgMu.Lock()
 	a.retireBgLocked(args.ID)
 	a.bgMu.Unlock()
 	a.trimBgFinished()
 	if asyncOp != nil {
 		a.cancelBgAsyncOp(asyncOp, args.ID, "killed (SIGKILL after 5s timeout)")
+	}
+	if tabStarted {
+		a.announceShellDone(args.ID, entry, "killed (SIGKILL after 5s timeout)", "killed (SIGKILL after 5s timeout)")
+	}
+	if !termVerified {
+		return fmt.Sprintf("[%s] kill signal sent (SIGKILL after 5s timeout), process group still alive", args.ID)
 	}
 	return fmt.Sprintf("[%s] killed (SIGKILL after 5s timeout)", args.ID)
 }
@@ -2024,14 +2109,11 @@ func (a *App) handleReadProcessLog(ctx context.Context, tc proxy.ToolCall) strin
 		}
 		return fmt.Sprintf("[%s] process lost (container restarted)", args.ID)
 	}
-	alive := !finished && a.Exec.IsProcessGroupAlive(ctx, entry.pgid)
+	alive := false
 	status := "running"
-	if !alive {
-		status = "exited"
-	}
 	const maxLogBytes = 8 * 1024
 	if entry.detachedExec != nil {
-		// Detached entries have no log file: status via exec-status,
+		// Detached entries have no log file or pgid: status via exec-status,
 		// output via exec-output (both capped by the 8KB read cap below).
 		rec := entry.detachedExec
 		if d, ok := a.Exec.(exec.DetachedExecer); ok {
@@ -2055,6 +2137,11 @@ func (a *App) handleReadProcessLog(ctx context.Context, tc proxy.ToolCall) strin
 				result = result[:maxLogBytes+256]
 			}
 			return result
+		}
+	} else {
+		alive = !finished && a.probeProcessGroupAlive(ctx, entry.pgid)
+		if !alive {
+			status = "exited"
 		}
 	}
 	tail, err := a.Exec.ReadFileTail(ctx, entry.logPath, maxLogBytes)

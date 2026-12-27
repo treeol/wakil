@@ -868,6 +868,17 @@ type bgEntry struct {
 	detachedExitCode  int
 	detachedExitKnown bool
 	detachedErr       error
+
+	// sessionGen records the bgSessionGen at the time this entry was spawned
+	// so reapers and callbacks can drop actions if the session was rotated (J8).
+	sessionGen int
+
+	// Live tailing state (T6).
+	tailRevision  uint64
+	lastTailText  string
+	lastTailSize  int64
+	lastTailMod   time.Time
+	lastTailTrunc bool
 }
 
 // CounselCallsCount returns how many auto-counsel calls have fired this session.
@@ -1255,6 +1266,9 @@ func (a *App) InstallSession(s *Session) {
 	// grant, which never travels across sessions.
 	a.SetAllowDestructive(false)
 
+	// Clean up background jobs from prior session and advance generation (J8).
+	a.StopAllBackgroundProcs()
+
 	a.setChatID(s.ChatID)
 
 	a.convMu.Lock()
@@ -1353,6 +1367,9 @@ func (a *App) NewConversationTransition(chatID string) {
 	a.turnSeq = 0
 	a.curTurn = 0
 	a.lastOutcomeSuspended = false
+
+	// Clean up background jobs from prior session and advance generation (J8).
+	a.StopAllBackgroundProcs()
 
 	// Reset split-prompt activation so a new session re-classifies.
 	a.extensionActivated = false
@@ -4212,7 +4229,23 @@ func (a *App) StopAllBackgroundProcs() {
 		if entry.asyncOp != nil {
 			a.cancelBgAsyncOp(entry.asyncOp, entry.id, "stopped (shutdown)")
 		}
+		// T7: guarantee matching AsyncJobDoneMsg for every job that started a tab
+		a.bgMu.Lock()
+		tabStarted := entry.tabStarted
+		tabDoneSent := entry.tabDoneSent
+		a.bgMu.Unlock()
+		if tabStarted && !tabDoneSent {
+			a.announceShellDone(entry.id, entry, "stopped (shutdown)", "stopped (shutdown)")
+		}
 	}
+	// Advance background session generation and reset active procs (J8).
+	a.bgMu.Lock()
+	a.stopLiveTailSupervisionLocked()
+	a.bgSessionGen++
+	a.bgProcs = make(map[string]*bgEntry)
+	a.bgReservedSlots = 0
+	a.bgMu.Unlock()
+
 	// Retained logs of finished jobs are removed with the session.
 	a.removeFinishedBgLogs()
 }

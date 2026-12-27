@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.41] - 2026-12-27
+
+Live background-job tabs and TUI tab modernization, ephemeral 64-KiB stdout/stderr tailing pipeline across sandbox backends, and background-job engine lifecycle hardening.
+
+### Added
+- **Live Background-Job Tabs & TUI Tab Modernization (`internal/tui/`, `internal/exec/bg_tail.go`, `internal/agent/bg_tail_supervision.go`).**
+  - Added ephemeral 64-KiB bounded live stdout/stderr tail streaming across `direct`, `docker`, and `hisn` (`DetachedOutputWindow`) with zero SQLite bloat, terminal-safe `\r` progress-bar folding, dangerous ANSI/OSC control stripping, and `[wakil-exit:...]` marker hiding.
+  - Implemented 1-row tab metadata headers rendering job ID (`bgN`), command, PID, elapsed time, exit code, `[last 64 KiB]`, and `[PAUSED ↑]`.
+  - Added revision-keyed render caching and dedicated per-tab scrollback with auto-follow that strictly preserves main viewport position.
+  - Rendered accurate un-truncated `bgN`/`sN`/`jN` tab pills, added keyboard navigation (`Alt+1..9`, `Alt+]`/`Alt+[`, `Ctrl+PgDn`/`Ctrl+PgUp`, `Alt+w`), and deferred auto-close on focused tabs.
+
+### Fixed
+- **Background-Job Engine Lifecycle Hardening (`internal/agent/`, `internal/exec/`).**
+  - Moved subprocess and RPC liveness probes outside `bgMu` with bounded timeouts to prevent lock contention and probe deadlocks.
+  - Added atomic slot reservation for `maxBgProcs` with session-generation validation.
+  - Prevented shutdown process leaks and `kill_process` cancellation async-slot leaks, and verified true process exit on kill.
+  - Retained deadline-race completed logs in `bgFinished` for `read_process_log` retrieval.
+  - Fixed detached `pgid == 0` liveness reporting across backends, and ensured clean termination of active background jobs across `/new` and `/resume` session rotations.
+
 ## [0.8.40] - 2026-12-27
 
 Runtime anomalies and state synchronization hardening across TUI, session host, process execution, agent resilience, and loop-breaker lifecycle.

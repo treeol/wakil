@@ -2,6 +2,7 @@ package event
 
 import (
 	"fmt"
+	"time"
 )
 
 // Payloads for every event kind. These are plain data — no channels, no
@@ -413,8 +414,13 @@ func (p WorkflowFinalReview) Validate() error {
 // carries the operation ID and a bounded description. Detached jobs outlive the
 // turn and emit through the session-scoped emitter.
 type AsyncJobStarted struct {
-	OpID  OpID
-	Label string
+	OpID      OpID
+	Label     string
+	JobID     string    `json:",omitempty"`
+	Command   string    `json:",omitempty"`
+	PID       int       `json:",omitempty"`
+	LogPath   string    `json:",omitempty"`
+	StartedAt time.Time `json:",omitempty"`
 }
 
 func (p AsyncJobStarted) Validate() error {
@@ -429,7 +435,9 @@ type AsyncJobCompleted struct {
 	SummaryPreview string
 	// Err is the failure diagnostics on error (display; 7b3 m4 parity with the
 	// old AsyncJobDoneMsg.Err). Empty on ok/cancelled.
-	Err string
+	Err       string
+	ExitCode  int  `json:",omitempty"`
+	ExitKnown bool `json:",omitempty"`
 }
 
 func (p AsyncJobCompleted) Validate() error {
@@ -472,8 +480,12 @@ type TokRate struct {
 
 // AsyncJobProgress is the ephemeral detached-job progress payload (D29).
 type AsyncJobProgress struct {
-	OpID OpID
-	Text string
+	OpID           OpID
+	Text           string
+	Revision       uint64 `json:",omitempty"`
+	TailText       string `json:",omitempty"`
+	Truncated      bool   `json:",omitempty"`
+	IsTailSnapshot bool   `json:",omitempty"`
 }
 
 // SideQuestionProgress is the ephemeral side-question progress payload (D29).

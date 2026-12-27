@@ -302,7 +302,15 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		for i, t := range m.subTabs {
 			match := (lm.ChatID != "" && t.kind == subTabSubagent && t.chatID == lm.ChatID) ||
 				(lm.OpID != "" && t.kind == subTabAsyncJob && t.opID == lm.OpID)
-			if match && t.done && t.n != focusN {
+			if match && t.done {
+				if t.n == focusN {
+					// Auto-close courtesy rule: if the user is actively viewing this
+					// completed tab, do not yank it away. Re-arm the auto-close timer.
+					cmds = append(cmds, tea.Tick(subTabAutoCloseDelay, func(time.Time) tea.Msg {
+						return lm
+					}))
+					break
+				}
 				m.subTabs = append(m.subTabs[:i], m.subTabs[i+1:]...)
 				removed = true
 				break
@@ -779,7 +787,18 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		for _, t := range m.subTabs {
 			if t.kind == subTabAsyncJob && t.opID == string(p.OpID) {
 				if !t.done {
-					appendAsyncJobStatus(t, p.Text)
+					if p.IsTailSnapshot {
+						if p.Revision >= t.lastTailRev {
+							t.lastTailRev = p.Revision
+							t.tailText = p.TailText
+							t.tailTruncated = p.Truncated
+							t.hasLiveTail = true
+							t.contentRev++
+						}
+					} else {
+						appendAsyncJobStatus(t, p.Text)
+						t.contentRev++
+					}
 				}
 				break
 			}
