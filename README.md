@@ -41,7 +41,7 @@ Then install [hisn](https://github.com/treeol/hisn) 0.7.2 or newer (`hisn check`
 wakil init
 ```
 
-It asks for a provider (OpenRouter, or any OpenAI-compatible server), a key, and a model, writes `~/.config/wakil/config.json`, and makes one test call. Then:
+It asks for a provider (OpenRouter, or any standard chat-completions server), a key, and a model, writes `~/.config/wakil/config.json`, and makes one test call. Then:
 
 ```sh
 cd your-project && wakil
@@ -74,8 +74,8 @@ Both are off by default — with them unset, Wakil is byte-identical to having n
 
 ```json
 "roles": {
-  "reader": { "model": "anthropic/claude-haiku-4-5-20251001", "endpoint": "fast" },
-  "writer": { "model": "anthropic/claude-sonnet-4-6", "endpoint": "strong" }
+  "reader": { "model": "provider/fast-model", "endpoint": "fast" },
+  "writer": { "model": "provider/strong-coding-model", "endpoint": "strong" }
 }
 ```
 

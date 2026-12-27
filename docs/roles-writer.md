@@ -19,7 +19,7 @@ Two ways to enable the writer role:
 ```json
 "roles": {
   "writer": {
-    "model": "anthropic/claude-sonnet-4-6",
+    "model": "provider/strong-coding-model",
     "max_rounds": 3,
     "timeout_seconds": 300
   }
