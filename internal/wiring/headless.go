@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
@@ -129,16 +131,17 @@ func emitEvent(w io.Writer, ev map[string]any) {
 	fmt.Fprintf(w, "%s\n", b)
 }
 
-// headlessWriter adapts the free-form io.Writer interface (used by app.Out) to a
+// HeadlessWriter adapts the free-form io.Writer interface (used by app.Out) to a
 // JSON-lines event stream. Text is accumulated until a newline, then flushed as
 // {"type":"output","line":"..."}. ANSI escape codes are stripped.
 //
 // In the host re-route the writer is fed from MessageDelta events (via its Write
 // method), not directly from App.Out.
 type HeadlessWriter struct {
-	mu  sync.Mutex
-	buf strings.Builder
-	w   io.Writer
+	mu      sync.Mutex
+	buf     strings.Builder
+	w       io.Writer
+	emitted bool // true once at least one output line was emitted in the current stream attempt
 }
 
 // NewHeadlessWriter returns a HeadlessWriter writing JSON-lines events to w.
@@ -162,20 +165,38 @@ func (h *HeadlessWriter) Write(p []byte) (int, error) {
 		if strings.TrimSpace(line) != "" {
 			b, _ := json.Marshal(map[string]any{"type": "output", "line": line})
 			fmt.Fprintf(h.w, "%s\n", b)
+			h.emitted = true
 		}
 	}
 	return len(p), nil
 }
 
-// Flush emits any partial (newline-free) buffered content. Called on exit.
+// Flush emits any partial (newline-free) buffered content. Called before
+// interleaved structured lines (tools, notices) and before terminal records.
 func (h *HeadlessWriter) Flush() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if line := strings.TrimSpace(h.buf.String()); line != "" {
 		b, _ := json.Marshal(map[string]any{"type": "output", "line": line})
 		fmt.Fprintf(h.w, "%s\n", b)
+		h.emitted = true
 	}
 	h.buf.Reset()
+}
+
+// ResetStream discards any unflushed partial line bytes on a mid-stream retry
+// (KindStreamReset). If complete lines were already emitted during the failed
+// attempt, it emits a structured stream_reset record so consumers know the
+// prior lines belonged to an aborted attempt.
+func (h *HeadlessWriter) ResetStream() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.buf.Reset()
+	if h.emitted {
+		b, _ := json.Marshal(map[string]any{"type": "stream_reset"})
+		fmt.Fprintf(h.w, "%s\n", b)
+		h.emitted = false
+	}
 }
 
 // headlessResolver builds the wiring ApprovalResolver for a single-task headless
@@ -264,7 +285,8 @@ func headlessDecision(app *agent.App, opts HeadlessOptions, req ApprovalRequest)
 // cmd/wakil can call it from a thin shim. task is the single task string;
 // HeadlessOptions carries the flag-derived policy. Returns the process exit code.
 func RunHeadless(cfg config.Config, task string, opts HeadlessOptions) int {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	started := time.Now()
 	ran := false
 
@@ -451,7 +473,8 @@ func dispatchHeadlessMode(ctx context.Context, app *agent.App, task string, plan
 		if opts.Verify {
 			return ExitError, "", fmt.Errorf("--continue cannot be combined with --verify; use --verify-cmd so the acceptance contract is explicit")
 		}
-		return runContinuousTask(ctx, app, task, opts, *opts.Continuous, out), "", nil
+		code, outcome := runContinuousTask(ctx, app, task, opts, *opts.Continuous, out)
+		return code, outcome, nil
 	}
 	if !planMode {
 		code, outcome := runSingleTask(ctx, app, task, opts, out)
@@ -511,6 +534,17 @@ func runSingleTask(ctx context.Context, app *agent.App, task string, opts Headle
 	// Returns (exit code, message) where message is the decline reason or error
 	// text for the single terminal record.
 	code, msg := consumeTurnEvents(ctx, sub, hw)
+
+	// Flush any trailing partial assistant output BEFORE emitting terminal records
+	// so trailing prose without a final newline never lands after done/tokens.
+	hw.Flush()
+
+	// Ensure durable session state is persisted whenever a resume_id is reported
+	// (even when --transcript was not passed) so the printed resume_id is actually
+	// resumable from disk.
+	if code == ExitBackendFailure || code == ExitIncomplete {
+		app.SaveSession()
+	}
 
 	// Emit the single terminal record based on outcome + decline latch.
 	// Precedence: backend_failure > request_error > declined > pass.
@@ -666,6 +700,16 @@ func runPlanSession(ctx context.Context, app *agent.App, opts HeadlessOptions, o
 
 	code, msg := consumeWorkflowEvents(ctx, sub, hw, out)
 
+	// Flush any trailing partial assistant output BEFORE emitting terminal records.
+	hw.Flush()
+
+	// Ensure durable session state is persisted whenever a resume_id is reported
+	// (even when --transcript was not passed) so the printed resume_id is actually
+	// resumable from disk.
+	if code == ExitBackendFailure || code == ExitIncomplete {
+		app.SaveSession()
+	}
+
 	// Terminal record — byte parity with the legacy records.
 	switch code {
 	case ExitBackendFailure:
@@ -737,17 +781,22 @@ func consumeWorkflowEvents(ctx context.Context, sub core.EventSubscription, hw *
 			return ExitError, err.Error()
 		}
 		switch ev.Kind {
+		case event.KindStreamReset:
+			hw.ResetStream()
 		case event.KindMessageDelta:
 			_, _ = hw.Write([]byte(ev.Payload.(event.MessageDelta).Text))
 		case event.KindToolCallCompleted:
 			// Tool-call summaries ride the completion event (see
-			// consumeTurnEvents for rationale). Render exactly once per call.
+			// consumeTurnEvents for rationale). Flush any buffered partial
+			// assistant prose first so it never merges onto the tool line.
 			if tl := ev.Payload.(event.ToolCallCompleted).ToolLine; tl != "" {
+				hw.Flush()
 				_, _ = hw.Write([]byte(tl + "\n"))
 			}
 		case event.KindSessionNote:
 			writeNotice(hw, ev.Payload.(event.SessionNote))
 		case event.KindWorkflowWarning:
+			hw.Flush()
 			emitEvent(rawOut, map[string]any{
 				"type":    "warning",
 				"message": ev.Payload.(event.WorkflowWarning).Message,
@@ -829,14 +878,18 @@ func consumeTurnEvents(ctx context.Context, sub core.EventSubscription, hw *Head
 			return ExitError, err.Error()
 		}
 		switch ev.Kind {
+		case event.KindStreamReset:
+			hw.ResetStream()
 		case event.KindMessageDelta:
 			_, _ = hw.Write([]byte(ev.Payload.(event.MessageDelta).Text))
 		case event.KindToolCallCompleted:
 			// Tool-call summaries now arrive on the completion event (the
 			// agent stopped writing them through a.Out → MessageDelta, which
-			// mixed them into the prose stream with raw ANSI). Render exactly
-			// once per call; ToolLine is empty on legacy/replayed events.
+			// mixed them into the prose stream with raw ANSI). Flush any
+			// buffered partial assistant prose first so it never merges onto
+			// the tool line; ToolLine is empty on legacy/replayed events.
 			if tl := ev.Payload.(event.ToolCallCompleted).ToolLine; tl != "" {
+				hw.Flush()
 				_, _ = hw.Write([]byte(tl + "\n"))
 			}
 		case event.KindSessionNote:

@@ -89,8 +89,8 @@ func (s *continuousState) submit(ctx context.Context, p core.Principal, id event
 // runContinuousTask drives the bounded continuous loop. It mirrors
 // runSingleTask's bootstrap (host turn function, session, subscription) and
 // then admits successive turns until the coordinator reaches exactly one
-// terminal decision.
-func runContinuousTask(ctx context.Context, app *agent.App, task string, opts HeadlessOptions, cont ContinuousOptions, out io.Writer) int {
+// terminal decision. Returns the exit code and concrete terminal outcome string.
+func runContinuousTask(ctx context.Context, app *agent.App, task string, opts HeadlessOptions, cont ContinuousOptions, out io.Writer) (int, string) {
 	hw := NewHeadlessWriter(out)
 	if opts.TranscriptFile != "" {
 		defer app.SaveSession()
@@ -112,7 +112,7 @@ func runContinuousTask(ctx context.Context, app *agent.App, task string, opts He
 	turnFn, err := HostTurnFunc(app, WithResolver(headlessResolver(app, opts)), withHeadlessBackgroundWriter(app, opts))
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
-		return ExitError
+		return ExitError, "error"
 	}
 	state.hw = hw
 	h := sessionhost.New(turnFn, headlessStoreOpts(app.SessionWorkspace())...)
@@ -125,12 +125,12 @@ func runContinuousTask(ctx context.Context, app *agent.App, task string, opts He
 	})
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
-		return ExitError
+		return ExitError, "error"
 	}
 	sub, err := h.Subscribe(runCtx, p, sess.ID, 0)
 	if err != nil {
 		emitEvent(out, map[string]any{"type": "error", "message": err.Error()})
-		return ExitError
+		return ExitError, "error"
 	}
 	defer sub.Close()
 
@@ -142,6 +142,7 @@ func runContinuousTask(ctx context.Context, app *agent.App, task string, opts He
 	})
 
 	code := state.loop(h, sub, sess, p, task)
+	hw.Flush()
 	term := state.finish()
 	state.emitTerminal(term, code)
 
@@ -164,7 +165,11 @@ func runContinuousTask(ctx context.Context, app *agent.App, task string, opts He
 		}
 		emitEvent(out, record)
 	}
-	return code
+	outcome := term.Outcome
+	if term.Reason != "" && (outcome == "incomplete" || outcome == "failed") {
+		outcome = term.Reason
+	}
+	return code, outcome
 }
 
 // continuousState is the per-run coordinator state. All of it lives in memory

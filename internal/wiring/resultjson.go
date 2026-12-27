@@ -114,8 +114,8 @@ func exitReasonName(code int, outcome string) string {
 	case ExitError:
 		return "error"
 	case ExitIncomplete:
-		if outcome == "token_limit" {
-			return "token_limit"
+		if outcome != "" {
+			return outcome
 		}
 		return "incomplete"
 	default:

@@ -53,7 +53,7 @@ func TestContinuousCompleteWithoutVerifierIsNotSuccess(t *testing.T) {
 
 	app := fakeApp(srv.URL)
 	var out strings.Builder
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(3), &out)
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(3), &out)
 
 	if code != ExitIncomplete {
 		t.Fatalf("exit = %d, want %d (complete_unverified); out: %s", code, ExitIncomplete, out.String())
@@ -77,7 +77,7 @@ func TestContinuousCompleteVerified(t *testing.T) {
 	var out strings.Builder
 	// The fake executor returns "" with a nil error, so runOneVerifyCommand
 	// records StatusPass.
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true},
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true},
 		contOpts(3, "true"), &out)
 
 	if code != ExitOK {
@@ -129,7 +129,7 @@ func TestContinuousTokenLimitStopsIncomplete(t *testing.T) {
 	app.Cfg.EndpointName = "test-ep"
 
 	var out strings.Builder
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(3), &out)
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(3), &out)
 
 	if code != ExitIncomplete {
 		t.Fatalf("exit = %d, want %d; out: %s", code, ExitIncomplete, out.String())
@@ -160,7 +160,7 @@ func TestContinuousBlockedRequiresUser(t *testing.T) {
 
 	app := fakeApp(srv.URL)
 	var out strings.Builder
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(2), &out)
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(2), &out)
 
 	if code != ExitDeclined {
 		t.Fatalf("exit = %d, want %d; out: %s", code, ExitDeclined, out.String())
@@ -183,7 +183,7 @@ func TestContinuousMaxTurnsBoundary(t *testing.T) {
 
 	app := fakeApp(srv.URL)
 	var out strings.Builder
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(2), &out)
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(2), &out)
 
 	if code != ExitIncomplete {
 		t.Fatalf("exit = %d, want %d; out: %s", code, ExitIncomplete, out.String())
@@ -205,7 +205,7 @@ func TestContinuousProseWithoutProposalIsNotSuccess(t *testing.T) {
 
 	app := fakeApp(srv.URL)
 	var out strings.Builder
-	code := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(5), &out)
+	code, _ := runContinuousTask(context.Background(), app, "go", HeadlessOptions{Auto: true}, contOpts(5), &out)
 
 	if code == ExitOK {
 		t.Fatalf("prose without finalize_goal must not exit 0; out: %s", out.String())
