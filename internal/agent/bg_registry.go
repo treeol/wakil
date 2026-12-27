@@ -297,10 +297,11 @@ func (a *App) tryReserveBgSlotLocked() (reserved bool, n int, release func(), ca
 		a.bgCounter++
 		idNum := a.bgCounter
 		var once sync.Once
+		gen := a.bgSessionGen
 		rel := func() {
 			once.Do(func() {
 				a.bgMu.Lock()
-				if a.bgReservedSlots > 0 {
+				if a.bgSessionGen == gen && a.bgReservedSlots > 0 {
 					a.bgReservedSlots--
 				}
 				a.bgMu.Unlock()
@@ -385,10 +386,11 @@ func (a *App) acquireBgSlot(ctx context.Context) (n int, release func(), err err
 	a.bgCounter++
 	idNum := a.bgCounter
 	var once sync.Once
+	gen := a.bgSessionGen
 	rel := func() {
 		once.Do(func() {
 			a.bgMu.Lock()
-			if a.bgReservedSlots > 0 {
+			if a.bgSessionGen == gen && a.bgReservedSlots > 0 {
 				a.bgReservedSlots--
 			}
 			a.bgMu.Unlock()

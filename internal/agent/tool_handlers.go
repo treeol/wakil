@@ -177,9 +177,9 @@ func (a *App) runShellWithDeadline(ctx context.Context, command string, readActi
 		done:         done,
 		toolName:     "run_shell",
 		originChatID: a.chatID(),
-		sessionGen:   a.bgSessionGen,
 	}
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 
@@ -1786,8 +1786,8 @@ func (a *App) handleRunBackground(ctx context.Context, tc proxy.ToolCall) string
 			a.armShellWatchdog(op, a.bgShellTimeout())
 		}
 	}
-	entry.sessionGen = a.bgSessionGen
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 	// a run_background job surfaces as a TUI tab (display-only).

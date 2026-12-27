@@ -174,11 +174,15 @@ func stripExitMarkers(s string, exitNonce string) string {
 	} else if loc := tailPartialMarkerRe.FindStringSubmatchIndex(s); loc != nil {
 		full := s[loc[0]:loc[1]]
 		nonce := ""
-		if idx := strings.LastIndex(full, ":"); idx >= 0 {
-			nonce = strings.TrimSuffix(full[idx+1:], "]")
+		colonCount := strings.Count(full, ":")
+		if colonCount >= 2 {
+			if idx := strings.LastIndex(full, ":"); idx >= 0 {
+				nonce = strings.TrimSuffix(full[idx+1:], "]")
+			}
 		}
-		// For a partial, the nonce tail may be a prefix of the real nonce.
-		if exitNonce == "" || nonce == exitNonce || strings.HasPrefix(exitNonce, nonce) {
+		// If at least two colons are present, verify that the partial nonce matches exitNonce.
+		// If fewer than two colons are present (e.g. "[wakil-exit:0"), it is an in-progress marker before the nonce.
+		if colonCount < 2 || exitNonce == "" || nonce == exitNonce || strings.HasPrefix(exitNonce, nonce) {
 			start := loc[0]
 			hadNL := start < len(s) && s[start] == '\n'
 			body := s[:start]
@@ -195,15 +199,22 @@ func stripExitMarkers(s string, exitNonce string) string {
 	} else {
 		// Trailing cut-off literal: last line is a non-empty prefix of
 		// "[wakil-exit:" (e.g. "[wakil-ex" split by the tail window).
-		if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
-			last := strings.TrimLeft(s[idx+1:], " \t")
-			if len(last) > 0 && len(last) < len(exitMarkerLiteral) && strings.HasPrefix(exitMarkerLiteral, last) {
+		idx := strings.LastIndexByte(s, '\n')
+		lineStart := 0
+		if idx >= 0 {
+			lineStart = idx + 1
+		}
+		last := strings.TrimLeft(s[lineStart:], " \t")
+		if len(last) > 0 && len(last) < len(exitMarkerLiteral) && strings.HasPrefix(exitMarkerLiteral, last) {
+			if idx >= 0 {
 				body := strings.TrimRight(s[:idx], "\n")
 				if body != "" {
 					s = body + "\n"
 				} else {
 					s = "\n"
 				}
+			} else {
+				s = ""
 			}
 		}
 	}

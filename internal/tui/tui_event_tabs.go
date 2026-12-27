@@ -26,14 +26,15 @@ func (m tuiModel) spawnSubTab(p event.SubagentSpawned, cmds []tea.Cmd) (tuiModel
 	}
 	m.subSeq++
 	tab := &subTab{
-		n:          m.subSeq,
-		task:       p.Task,
-		chatID:     string(p.SubagentID), // domain ID is the tab identity
-		backend:    p.Backend,
-		capability: p.Capability,
-		model:      p.Model,
-		toolNames:  p.ToolNames,
-		buf:        new(strings.Builder),
+		n:            m.subSeq,
+		task:         p.Task,
+		chatID:       string(p.SubagentID), // domain ID is the tab identity
+		backend:      p.Backend,
+		capability:   p.Capability,
+		model:        p.Model,
+		toolNames:    p.ToolNames,
+		followBottom: true,
+		buf:          new(strings.Builder),
 	}
 	m.subTabs = append(m.subTabs, tab)
 	m.subTabs = pruneSubTabs(m.subTabs, focusN, maxSubTabs)

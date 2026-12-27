@@ -425,7 +425,9 @@ func (m tuiModel) renderSubTabHeader(tab *subTab, vpW int) string {
 		if cmd == "" {
 			cmd = tab.task
 		}
-		// Single-line sanitized command preview.
+		// Single-line sanitized command preview (strip newlines, tabs, and carriage returns).
+		cmd = strings.ReplaceAll(cmd, "\r", " ")
+		cmd = strings.ReplaceAll(cmd, "\t", " ")
 		cmd = strings.ReplaceAll(cmd, "\n", " ")
 		cmd = strings.TrimSpace(cmd)
 		if cmd != "" {
@@ -454,8 +456,10 @@ func (m tuiModel) renderSubTabHeader(tab *subTab, vpW int) string {
 					codeStr = sprint("EXIT %d", tab.exitCode)
 				}
 				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render(codeStr))
-			} else {
+			} else if tab.exitKnown && tab.exitCode == 0 {
 				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render("EXIT 0"))
+			} else {
+				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render("DONE"))
 			}
 		} else {
 			parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")).Render("RUNNING"))
@@ -469,7 +473,10 @@ func (m tuiModel) renderSubTabHeader(tab *subTab, vpW int) string {
 		tag := sprint("s%d", tab.n)
 		parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("33")).Render(tag))
 		if tab.task != "" {
-			parts = append(parts, headerStyle.Render(ansi.Truncate(strings.ReplaceAll(tab.task, "\n", " "), 32, "…")))
+			taskSanitized := strings.ReplaceAll(tab.task, "\r", " ")
+			taskSanitized = strings.ReplaceAll(taskSanitized, "\t", " ")
+			taskSanitized = strings.ReplaceAll(taskSanitized, "\n", " ")
+			parts = append(parts, headerStyle.Render(ansi.Truncate(taskSanitized, 32, "…")))
 		}
 		if tab.model != "" {
 			parts = append(parts, headerStyle.Render(tab.model))
