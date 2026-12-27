@@ -267,7 +267,10 @@ func (a *App) tryReserveBgSlotLocked() (reserved bool, n int, release func(), ca
 		currGen = a.Exec.Generation()
 	}
 	liveKnown := a.bgReservedSlots
-	for _, e := range a.bgProcs {
+	for id, e := range a.bgProcs {
+		if e.id == "" {
+			e.id = id
+		}
 		if e.detachedExec != nil {
 			if e.generation == currGen && !isDetachedTerminal(e.detachedState) {
 				liveKnown++
@@ -280,7 +283,7 @@ func (a *App) tryReserveBgSlotLocked() (reserved bool, n int, release func(), ca
 				targetPgid = e.pid
 			}
 			candidates = append(candidates, bgCandidate{
-				id:         e.id,
+				id:         id,
 				pgid:       targetPgid,
 				generation: e.generation,
 				entry:      e,
