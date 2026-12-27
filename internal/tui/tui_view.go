@@ -273,11 +273,16 @@ func (m tuiModel) view() string {
 	// allocations per frame at 2000 messages).
 	var tabBuf *strings.Builder
 	var tabBufLen int
+	var tabRev uint64
+	var tabScrollOff int
 	if m.subCur >= 0 && m.subCur < len(m.subTabs) {
-		tabBuf = m.subTabs[m.subCur].buf
+		t := m.subTabs[m.subCur]
+		tabBuf = t.buf
 		if tabBuf != nil {
 			tabBufLen = tabBuf.Len()
 		}
+		tabRev = t.contentRev
+		tabScrollOff = t.scrollOffset
 	}
 	nItems := -1
 	if m.items != nil {
@@ -290,7 +295,8 @@ func (m tuiModel) view() string {
 	}
 	key := convPaneKey{
 		ver: m.vpContentVer, yOff: m.vp.YOffset, w: vpW, h: vpH,
-		tabBuf: tabBuf, tabBufLen: tabBufLen, nItems: nItems, splash: splash, boot: boot,
+		tabBuf: tabBuf, tabBufLen: tabBufLen, tabRev: tabRev, tabScrollOff: tabScrollOff,
+		nItems: nItems, splash: splash, boot: boot,
 	}
 	var conv string
 	if m.convCacheBox != nil && m.convCacheBox.key == key {
@@ -402,33 +408,160 @@ func (m tuiModel) view() string {
 	return out
 }
 
-// renderSubTabContent renders the subagent's tool-call output and final
-// summary into the conversation-pane area.
+// renderSubTabHeader renders a styled 1-row metadata header at the top of a subtab.
+func (m tuiModel) renderSubTabHeader(tab *subTab, vpW int) string {
+	var parts []string
+	headerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	dimSep := lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render(" · ")
+
+	if tab.kind == subTabAsyncJob {
+		tag := tab.jobID
+		if tag == "" {
+			tag = sprint("j%d", tab.n)
+		}
+		parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("33")).Render(tag))
+
+		cmd := tab.command
+		if cmd == "" {
+			cmd = tab.task
+		}
+		// Single-line sanitized command preview.
+		cmd = strings.ReplaceAll(cmd, "\n", " ")
+		cmd = strings.TrimSpace(cmd)
+		if cmd != "" {
+			parts = append(parts, headerStyle.Render(ansi.Truncate(cmd, 32, "…")))
+		}
+
+		if tab.pid > 0 {
+			parts = append(parts, headerStyle.Render(sprint("pid %d", tab.pid)))
+		}
+
+		// Elapsed time.
+		if !tab.startedAt.IsZero() {
+			end := tab.finishedAt
+			if end.IsZero() {
+				end = time.Now()
+			}
+			dur := end.Sub(tab.startedAt).Round(time.Second)
+			parts = append(parts, headerStyle.Render(dur.String()))
+		}
+
+		// Status badge.
+		if tab.done || tab.finished {
+			if (tab.exitKnown && tab.exitCode != 0) || tab.finErr != "" {
+				codeStr := "ERR"
+				if tab.exitKnown {
+					codeStr = sprint("EXIT %d", tab.exitCode)
+				}
+				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render(codeStr))
+			} else {
+				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render("EXIT 0"))
+			}
+		} else {
+			parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")).Render("RUNNING"))
+		}
+
+		if tab.tailTruncated {
+			parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("[last 64 KiB]"))
+		}
+	} else {
+		// Subagent tab.
+		tag := sprint("s%d", tab.n)
+		parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("33")).Render(tag))
+		if tab.task != "" {
+			parts = append(parts, headerStyle.Render(ansi.Truncate(strings.ReplaceAll(tab.task, "\n", " "), 32, "…")))
+		}
+		if tab.model != "" {
+			parts = append(parts, headerStyle.Render(tab.model))
+		}
+		if tab.done || tab.finished {
+			if tab.finErr != "" {
+				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render("ERR"))
+			} else {
+				parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render("DONE"))
+			}
+		} else {
+			parts = append(parts, lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")).Render("RUNNING"))
+		}
+	}
+
+	if !tab.followBottom {
+		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("220")).Render("[PAUSED ↑]"))
+	}
+
+	line := strings.Join(parts, dimSep)
+	return ansi.Truncate(line, vpW, "")
+}
+
+// renderSubTabContent renders the subagent's tool-call output or live background-job tail
+// into the conversation-pane area.
 func (m tuiModel) renderSubTabContent(tab *subTab, vpW, vpH int) string {
-	// Rebuild wrapped lines only when the buffer grew or the width changed.
-	bufLen := tab.buf.Len()
-	if tab.cachedLines == nil || tab.cacheBufLen != bufLen || tab.cacheVpW != vpW {
+	if vpH < 1 {
+		return ""
+	}
+	header := m.renderSubTabHeader(tab, vpW)
+	contentH := vpH - 1
+	if contentH < 1 {
+		return header
+	}
+
+	// Rebuild wrapped lines only when contentRev, buf.Len() or vpW changes.
+	bufLen := 0
+	if tab.buf != nil {
+		bufLen = tab.buf.Len()
+	}
+	if tab.cachedLines == nil || tab.cacheContentRev != tab.contentRev || tab.cacheBufLen != bufLen || tab.cacheVpW != vpW {
+		var raw string
+		if tab.hasLiveTail {
+			raw = tab.tailText
+		} else if tab.buf != nil {
+			raw = tab.buf.String()
+		}
+
 		var lines []string
-		for _, ln := range strings.Split(tab.buf.String(), "\n") {
-			if strings.TrimSpace(ansi.Strip(ln)) != "" {
-				lines = append(lines, wrapAnsi(ln, vpW))
+		for _, ln := range strings.Split(raw, "\n") {
+			wrapped := wrapAnsi(ln, vpW)
+			for _, sub := range strings.Split(wrapped, "\n") {
+				// Reset ANSI at end of each physical row so unclosed styles never bleed into TUI chrome.
+				if strings.Contains(sub, "\x1b[") {
+					sub += "\x1b[0m"
+				}
+				lines = append(lines, sub)
 			}
 		}
 		tab.cachedLines = lines
+		tab.cacheContentRev = tab.contentRev
 		tab.cacheBufLen = bufLen
 		tab.cacheVpW = vpW
 	}
+
 	lines := tab.cachedLines
-	// Pad from top (bottom-anchored like the main viewport).
-	pad := vpH - len(lines)
-	if pad > 0 {
-		prefix := make([]string, pad)
-		lines = append(prefix, lines...)
+	totalLines := len(lines)
+
+	var visible []string
+	if totalLines <= contentH {
+		// All lines fit. Pad from top so content sits flush against bottom.
+		pad := contentH - totalLines
+		if pad > 0 {
+			visible = append(visible, make([]string, pad)...)
+		}
+		visible = append(visible, lines...)
+	} else {
+		// More lines than height. Apply scrollOffset.
+		maxScroll := totalLines - contentH
+		scroll := tab.scrollOffset
+		if tab.followBottom || scroll < 0 {
+			scroll = 0
+		}
+		if scroll > maxScroll {
+			scroll = maxScroll
+		}
+		start := maxScroll - scroll
+		end := start + contentH
+		visible = lines[start:end]
 	}
-	if len(lines) > vpH {
-		lines = lines[len(lines)-vpH:]
-	}
-	return strings.Join(lines, "\n")
+
+	return header + "\n" + strings.Join(visible, "\n")
 }
 
 // bottomAlignViewport takes the viewport's top-aligned View() output (which
@@ -1560,11 +1693,14 @@ var subTabPulseShades = []lipgloss.Color{"94", "172", "214", "220"}
 func subTabDotSpec(tab *subTab, phase int) (glyph string, color lipgloss.Color) {
 	switch {
 	case tab.done:
-		if tab.finErr != "" {
-			return "✗", "1" // red: failed (timeout, panic, refusal)
+		if (tab.exitKnown && tab.exitCode != 0) || tab.finErr != "" {
+			return "✗", "1" // red: failed (non-zero exit code, timeout, panic, refusal)
 		}
 		return "✓", "2"
 	case tab.finished:
+		if (tab.exitKnown && tab.exitCode != 0) || tab.finErr != "" {
+			return "✗", "1"
+		}
 		return "✓", "242" // dim green: landed but not yet authoritatively done
 	case tab.active:
 		return "●", subTabPulseShades[phase%len(subTabPulseShades)]
@@ -1576,6 +1712,17 @@ func subTabDotSpec(tab *subTab, phase int) (glyph string, color lipgloss.Color) 
 func renderSubTabDot(tab *subTab, phase int) string {
 	glyph, color := subTabDotSpec(tab, phase)
 	return lipgloss.NewStyle().Foreground(color).Render(glyph)
+}
+
+// subTabDisplayLabel formats the short pill label for a subtab (e.g. "bg1", "s10", "j2").
+func subTabDisplayLabel(tab *subTab) string {
+	if tab.kind == subTabAsyncJob {
+		if tab.jobID != "" {
+			return tab.jobID
+		}
+		return sprint("j%d", tab.n)
+	}
+	return sprint("s%d", tab.n)
 }
 
 // renderMainTabBar draws the full-width tab bar that appears below the
@@ -1605,19 +1752,21 @@ func (m tuiModel) renderMainTabBar() string {
 		bar += lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(more)
 	}
 
-	// Sub tabs. Slot layout: " "(1) + dot(1) + " "(1) + label(2) + " "(1) + task(N) + " "(1) + "×"(1) = 8+N
-	// For slot = tabSubW = 18: N = tabSubW-8 = 10.
+	// Sub tabs. Slot layout: " "(1) + dot(1) + " "(1) + label(L) + " "(1) + task(N) + " "(1) + "×"(1)
+	// Fixed elements occupy: 1 + 1 + 1 + L + 1 + 1 + 1 = 6 + L cells.
+	// For slot = tabSubW = 18: taskMax = tabSubW - (6 + L) = 12 - L.
 	for slot := 0; slot < count; slot++ {
 		i := start + slot
 		tab := m.subTabs[i]
 		dot := renderSubTabDot(tab, m.dotPhase)
-		label := sprint("s%d", tab.n)
-		if len(label) > 2 {
-			label = label[:2]
+		label := subTabDisplayLabel(tab)
+		labelW := lipgloss.Width(label)
+		taskMax := tabSubW - (6 + labelW)
+		if taskMax < 1 {
+			taskMax = 1
 		}
-		taskMax := tabSubW - 8 // 8 fixed chars + taskMax = tabSubW exactly
 		taskStr := ansi.Truncate(tab.task, taskMax, "…")
-		// Pad task to taskMax so the × stays in a fixed column.
+		// Pad task to taskMax so the × stays in a fixed column at slot width.
 		taskStr = taskStr + strings.Repeat(" ", taskMax-lipgloss.Width(ansi.Strip(taskStr)))
 		xStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 
@@ -1636,6 +1785,13 @@ func (m tuiModel) renderMainTabBar() string {
 			closeChar = lipgloss.NewStyle().Foreground(lipgloss.Color("237")).Render("·")
 		}
 		cell := " " + dot + " " + labelPart + " " + taskStr + " " + closeChar
+		// Ensure cell visual width is clamped/padded to tabSubW so alignment never drifts.
+		cellW := lipgloss.Width(ansi.Strip(cell))
+		if cellW < tabSubW {
+			cell += strings.Repeat(" ", tabSubW-cellW)
+		} else if cellW > tabSubW {
+			cell = ansi.Truncate(cell, tabSubW, "")
+		}
 		bar += cell + strings.Repeat(" ", tabGap)
 	}
 	return lipgloss.NewStyle().Width(m.width).Render(bar)

@@ -305,7 +305,7 @@ func TestAsyncJobRenderTabBar(t *testing.T) {
 	if !strings.Contains(bar, "panel Rev") {
 		t.Errorf("tab bar missing job label prefix: %q", bar)
 	}
-	if !strings.Contains(bar, "s1") {
+	if !strings.Contains(bar, "j1") {
 		t.Errorf("tab bar missing job sequence label: %q", bar)
 	}
 }

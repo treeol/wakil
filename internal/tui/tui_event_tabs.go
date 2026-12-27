@@ -102,12 +102,21 @@ func (m tuiModel) startJobTab(p event.AsyncJobStarted, cmds []tea.Cmd) (tuiModel
 	}
 	m.subSeq++
 	tab := &subTab{
-		kind:   subTabAsyncJob,
-		n:      m.subSeq,
-		task:   p.Label,
-		opID:   string(p.OpID),
-		active: true,
-		buf:    new(strings.Builder),
+		kind:         subTabAsyncJob,
+		n:            m.subSeq,
+		task:         p.Label,
+		opID:         string(p.OpID),
+		jobID:        p.JobID,
+		command:      p.Command,
+		pid:          p.PID,
+		startedAt:    p.StartedAt,
+		active:       true,
+		followBottom: true,
+		contentRev:   1,
+		buf:          new(strings.Builder),
+	}
+	if tab.startedAt.IsZero() {
+		tab.startedAt = time.Now()
 	}
 	m.subTabs = append(m.subTabs, tab)
 	m.subTabs = pruneSubTabs(m.subTabs, focusN, maxSubTabs)
@@ -138,11 +147,15 @@ func (m tuiModel) completeJobTab(p event.AsyncJobCompleted, cmds []tea.Cmd) (tui
 			t.done = true
 			t.finished = true
 			t.active = false
+			t.finishedAt = time.Now()
+			t.exitCode = p.ExitCode
+			t.exitKnown = p.ExitKnown
+			t.contentRev++
 			becameDone = true
 			if p.Err != "" {
 				t.finErr = p.Err
 			}
-			if p.SummaryPreview != "" {
+			if p.SummaryPreview != "" && !t.hasLiveTail {
 				if t.buf.Len() > 0 && t.statusLines > 0 {
 					t.buf.WriteString("\n\n")
 				}
@@ -156,14 +169,19 @@ func (m tuiModel) completeJobTab(p event.AsyncJobCompleted, cmds []tea.Cmd) (tui
 		// Done-before-Start: surface the result in a fresh terminal tab.
 		m.subSeq++
 		tab := &subTab{
-			kind:     subTabAsyncJob,
-			n:        m.subSeq,
-			task:     "job",
-			opID:     string(p.OpID),
-			active:   false,
-			done:     true,
-			finished: true,
-			buf:      new(strings.Builder),
+			kind:         subTabAsyncJob,
+			n:            m.subSeq,
+			task:         "job",
+			opID:         string(p.OpID),
+			active:       false,
+			done:         true,
+			finished:     true,
+			finishedAt:   time.Now(),
+			exitCode:     p.ExitCode,
+			exitKnown:    p.ExitKnown,
+			followBottom: true,
+			contentRev:   1,
+			buf:          new(strings.Builder),
 		}
 		if p.Err != "" {
 			tab.finErr = p.Err

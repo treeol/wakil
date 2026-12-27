@@ -697,10 +697,29 @@ type subTab struct {
 	// (async-job tabs only). Bounds the tab buffer independently of panel size.
 	statusLines int
 
-	// Render cache for renderSubTabContent. Invalidated when buf grows or vpW changes.
-	cachedLines []string
-	cacheVpW    int
-	cacheBufLen int
+	// Live background-job metadata and 64 KiB tail snapshot state.
+	jobID         string
+	command       string
+	pid           int
+	startedAt     time.Time
+	exitCode      int
+	exitKnown     bool
+	contentRev    uint64 // incremented on every tail replacement, status append, or completion
+	lastTailRev   uint64 // highest Revision seen from event.AsyncJobProgress
+	hasLiveTail   bool
+	tailText      string
+	tailTruncated bool
+
+	// Dedicated subtab scroll state.
+	scrollOffset int  // lines scrolled up from bottom (0 = pinned to bottom)
+	followBottom bool // auto-follow live tail
+
+	// Render cache for renderSubTabContent. Invalidated when contentRev, buf length, scrollOffset, or vpW changes.
+	cachedLines       []string
+	cacheVpW          int
+	cacheContentRev   uint64
+	cacheBufLen       int
+	cacheScrollOffset int
 }
 
 // pruneSubTabs caps the retained subagent tabs at max, dropping the oldest
@@ -1598,6 +1617,70 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		m, cmd = m.toggleNativeSelection()
 		return m, []tea.Cmd{cmd}, true
 
+	case "alt+1":
+		// Focus main conversation tab.
+		if m.subCur != -1 {
+			m.subCur = -1
+		}
+		return m, nil, true
+
+	case "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9":
+		// Focus subtab 0..7 if present.
+		idx := int(msg.String()[4] - '2')
+		if idx < len(m.subTabs) {
+			m.subCur = idx
+		}
+		return m, nil, true
+
+	case "alt+]", "ctrl+pgdown":
+		// Cycle next tab (main -> sub0 -> sub1 ... -> main).
+		if total := len(m.subTabs); total > 0 {
+			if m.subCur < total-1 {
+				m.subCur++
+			} else {
+				m.subCur = -1
+			}
+		}
+		return m, nil, true
+
+	case "alt+[", "ctrl+pgup":
+		// Cycle previous tab.
+		if total := len(m.subTabs); total > 0 {
+			if m.subCur > 0 {
+				m.subCur--
+			} else if m.subCur == 0 {
+				m.subCur = -1
+			} else {
+				m.subCur = total - 1
+			}
+		}
+		return m, nil, true
+
+	case "alt+w":
+		// Close active completed subtab.
+		if m.subCur >= 0 && m.subCur < len(m.subTabs) {
+			tab := m.subTabs[m.subCur]
+			if tab.done || tab.finished {
+				k := m.subCur
+				m.subTabs = append(m.subTabs[:k], m.subTabs[k+1:]...)
+				if m.subCur >= len(m.subTabs) {
+					m.subCur = len(m.subTabs) - 1
+				}
+				if len(m.subTabs) == 0 {
+					m.subCur = -1
+					m = m.reflow()
+				}
+				return m, nil, true
+			}
+		}
+		return m, nil, true
+
+	case "pgup", "pgdown", "home", "end":
+		if m.subCur >= 0 {
+			m, _ = m.updateViewport(msg)
+			return m, nil, true
+		}
+
 	case "up":
 		if m.searchActive {
 			// Exit search keeping the match, then navigate history normally.
@@ -2442,6 +2525,70 @@ func (m *tuiModel) flushStreaming() {
 //   - Any other message (stream chunks, tool results, resize, unrelated keys)
 //     does NOT change the latch — only explicit user scroll intent does.
 func (m tuiModel) updateViewport(msg tea.Msg) (tuiModel, tea.Cmd) {
+	if m.subCur >= 0 && m.subCur < len(m.subTabs) {
+		tab := m.subTabs[m.subCur]
+		_, vpH, _ := m.sizes()
+		contentH := vpH - 1
+		if contentH < 1 {
+			contentH = 1
+		}
+		maxScroll := len(tab.cachedLines) - contentH
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+
+		delta := 3
+		switch ev := msg.(type) {
+		case tea.MouseMsg:
+			if ev.Action == tea.MouseActionPress {
+				switch ev.Button {
+				case tea.MouseButtonWheelUp:
+					tab.scrollOffset += delta
+					if tab.scrollOffset > maxScroll {
+						tab.scrollOffset = maxScroll
+					}
+					tab.followBottom = false
+				case tea.MouseButtonWheelDown:
+					tab.scrollOffset -= delta
+					if tab.scrollOffset <= 0 {
+						tab.scrollOffset = 0
+						tab.followBottom = true
+					}
+				}
+			}
+		case tea.KeyMsg:
+			switch ev.String() {
+			case "pgup":
+				page := contentH / 2
+				if page < 1 {
+					page = 1
+				}
+				tab.scrollOffset += page
+				if tab.scrollOffset > maxScroll {
+					tab.scrollOffset = maxScroll
+				}
+				tab.followBottom = false
+			case "pgdown":
+				page := contentH / 2
+				if page < 1 {
+					page = 1
+				}
+				tab.scrollOffset -= page
+				if tab.scrollOffset <= 0 {
+					tab.scrollOffset = 0
+					tab.followBottom = true
+				}
+			case "home":
+				tab.scrollOffset = maxScroll
+				tab.followBottom = false
+			case "end":
+				tab.scrollOffset = 0
+				tab.followBottom = true
+			}
+		}
+		return m, nil
+	}
+
 	before := m.vp.YOffset
 	var cmd tea.Cmd
 	m.vp, cmd = m.vp.Update(msg)
@@ -3268,13 +3415,14 @@ func (m tuiModel) reflow() tuiModel {
 // tab can put a different tab at the same index with an equal
 // buffer length, and index+length would serve its output from
 // the cache under the new tab (a stale pane aliasing). tabBufLen
-// (the active tab buffer's byte length) is carried too: sub-tab
-// output is appended to tabBuf in place (SubagentProgress /
-// AsyncJobProgress handlers), which changes neither the pointer
-// nor any other key field — without the length the cache would
-// serve the stale pane while the watched tab streams.
+// (the active tab buffer's byte length) and tabRev (content revision)
+// are carried too: sub-tab output is appended or updated in place,
+// and fixed 64KiB snapshots can have identical lengths with incremented
+// revisions — tabRev ensures cache invalidation.
 type convPaneKey struct {
 	ver, yOff, w, h, nItems, tabBufLen int
+	tabRev                             uint64
+	tabScrollOff                       int
 	tabBuf                             *strings.Builder
 	splash                             bool
 	boot                               string // start-up status drawn on the splash's last row
