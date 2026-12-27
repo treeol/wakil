@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.42] - 2026-12-27
+
+Direct-endpoint (`google`) model-routing synchronization across startup and session transitions, span- and verification-aware struggle detection, headless CLI signal and stream hardening, and vendor-neutral documentation hygiene.
+
+### Fixed
+- **Direct-Endpoint (`google`) Model-Routing Sync (`internal/agent/app_state.go`, `internal/agent/commands.go`, `internal/agent/app.go`, `internal/wiring/`).**
+  - Unified model override application across `isDirectEndpointKind` (`openai` and `google`), resolving a silent desync where persisted repo state or `/model` selections showed in the TUI status bar but were ignored in outbound wire requests to Google.
+  - Routed startup `RepoState` restoration, `/new`, `/handoff`, `/resume`, and interactive `/model` through canonical application so `Client.ConfiguredModel`, `Client.Model`, `Cfg.Endpoint.Model`, `Cfg.Model`, and the TUI status bar strictly share the same wire model.
+  - Derived TUI status bar effective model directly from wire client configuration for direct endpoints.
+- **Span- & Verification-Aware Struggle Detection (`internal/agent/mashura.go`, `internal/agent/app.go`, `internal/agent/tool_result.go`).**
+  - Replaced naive per-file edit counters with 1-based edit line-span overlap tracking, including exact spans for single-match `old_string` edits while safely leaving multi-match `replace_all` at zero to avoid false bounding boxes.
+  - Added verification-reset tracking so successful checks clear accumulated struggle counters.
+  - Added cross-file edit/failure cycle detection and symmetric read-miss filtering.
+  - Unified per-file cooldown keys with 4-trace grace windows, serialized RFC 8259 JSON symptoms, and enforced pre-consent counsel cap checks.
+- **Headless CLI Hardening (`internal/wiring/headless.go`, `docs/headless.md`).**
+  - Added graceful `SIGINT`/`SIGTERM` signal teardown using `signal.NotifyContext` with second-signal immediate abort.
+  - Discarded partial-line streaming buffers and emitted explicit `{"type":"stream_reset"}` JSONL demarcation on stream retry attempts.
+  - Enforced explicit `HeadlessWriter.Flush()` ordering before tool execution events and terminal `done`/`tokens` records.
+  - Persisted session state whenever `resume_id` is emitted without `--transcript`.
+  - Propagated continuous-mode terminal `outcome` into `--result-json` records with documented `exit_reason` values.
+
+### Changed
+- **Documentation & Prompt Hygiene (`README.md`, `docs/`, `prompts/`).**
+  - Removed third-party vendor and competitor branding from narrative docs and examples.
+  - Added prompt guardrails forbidding `Co-authored-by` AI trailers in generated commits.
+
 ## [0.8.41] - 2026-12-27
 
 Live background-job tabs and TUI tab modernization, ephemeral 64-KiB stdout/stderr tailing pipeline across sandbox backends, and background-job engine lifecycle hardening.
