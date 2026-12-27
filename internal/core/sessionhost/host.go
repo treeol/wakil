@@ -167,6 +167,8 @@ type TurnInput struct {
 	// RegisterApproval pre-registers an approval ID before ApprovalRequested is emitted (G3.2).
 	// This prevents the race where an immediate subscriber approval arrives before ParkApproval.
 	RegisterApproval func(approvalID event.ApprovalID) error
+	// UnregisterApproval cleans up pre-registered approval state if emission fails.
+	UnregisterApproval func(approvalID event.ApprovalID)
 	// EnqueueInput is the workflow-continuation hook (7b3 m4, plan decision
 	// "host enqueues"). The adapter calls it AFTER a successful turn when the
 	// workflow engine wants a follow-up turn (HandleWorkflowTransition returned
@@ -1151,6 +1153,9 @@ func (h *Host) handleInput(s *session, input inputEnvelope) bool {
 	register := func(approvalID event.ApprovalID) error {
 		return h.registerApproval(s, approvalID)
 	}
+	unregister := func(approvalID event.ApprovalID) {
+		h.unregisterApproval(s, approvalID)
+	}
 
 	// The workflow-continuation enqueue hook (7b3 m4): the adapter calls it
 	// after a successful turn when the workflow engine produced a follow-up
@@ -1164,17 +1169,18 @@ func (h *Host) handleInput(s *session, input inputEnvelope) bool {
 	}
 
 	text, err := h.turn(turnCtx, TurnInput{
-		SessionID:        s.sid,
-		TurnID:           input.turnID,
-		TurnIndex:        turnIdx,
-		Text:             input.text,
-		ReadAction:       input.readAction,
-		UserID:           input.userID,
-		Emit:             em,
-		SessionEmit:      s.sessionEmit,
-		ParkApproval:     park,
-		RegisterApproval: register,
-		EnqueueInput:     enqueue,
+		SessionID:          s.sid,
+		TurnID:             input.turnID,
+		TurnIndex:          turnIdx,
+		Text:               input.text,
+		ReadAction:         input.readAction,
+		UserID:             input.userID,
+		Emit:               em,
+		SessionEmit:        s.sessionEmit,
+		ParkApproval:       park,
+		RegisterApproval:   register,
+		UnregisterApproval: unregister,
+		EnqueueInput:       enqueue,
 	})
 
 	return h.finishTurn(s, input.turnID, turnCtx, em, text, err)
@@ -1198,6 +1204,7 @@ func (h *Host) finishTurn(s *session, turnID event.TurnID, turnCtx context.Conte
 	s.interrupted = false
 	s.current = nil
 	s.pending--
+	s.pendingApproval = nil // Clear any unresolved or failed pre-registered approval on turn boundary
 
 	var outcome string
 	switch {
@@ -1358,6 +1365,18 @@ func (h *Host) registerApproval(s *session, approvalID event.ApprovalID) error {
 	s.setStateLocked(core.SessionAwaitingApproval)
 	s.pendingApproval = pa
 	return nil
+}
+
+// unregisterApproval cleans up a pre-registered approval if emitting ApprovalRequested fails (G3.2).
+func (h *Host) unregisterApproval(s *session, approvalID event.ApprovalID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingApproval != nil && s.pendingApproval.approvalID == approvalID {
+		s.pendingApproval = nil
+		if s.state == core.SessionAwaitingApproval {
+			s.setStateLocked(core.SessionRunning)
+		}
+	}
 }
 
 // parkApproval transitions the session to awaiting_approval (if not already pre-registered

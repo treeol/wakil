@@ -437,12 +437,17 @@ func (d *DockerExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
 	if pgid <= 0 {
 		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
 	}
-	// POSIX/dash-safe kill with ESRCH parity:
-	// If kill -<sig> -<pgid> succeeds -> exit 0.
-	// Else, test if the group still exists with kill -0 -<pgid> 2>/dev/null:
-	//   if it does -> group is still alive, so kill failed due to EPERM or invalid sig; preserve kill's exit code.
-	//   if it doesn't -> group does not exist (ESRCH), treat as clean success (exit 0).
-	script := fmt.Sprintf("kill -%[1]d -%[2]d 2>&1 || { kill -0 -%[2]d 2>/dev/null || exit 0; exit 1; }", sig, pgid)
+	// POSIX/dash/busybox-safe kill with true ESRCH parity:
+	// Runs under LC_ALL=C so diagnostic messages are deterministic.
+	// If kill succeeds -> exit 0.
+	// If kill fails, check stderr: if it matches "No such process" (ESRCH), exit 0.
+	// Otherwise (EPERM, invalid signal, transport error), print stderr and exit 1.
+	script := fmt.Sprintf(`err=$(LC_ALL=C kill -%[1]d -%[2]d 2>&1) || {
+case "$err" in
+  *[Nn]"o such process"*) exit 0;;
+  *) printf '%%s\n' "$err" >&2; exit 1;;
+esac
+}`, sig, pgid)
 	out, err := d.execCtx(ctx, false, "sh", "-c", script)
 	if err != nil {
 		trimOut := strings.TrimSpace(out)

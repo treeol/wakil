@@ -1045,9 +1045,9 @@ func formatTruncate(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	// Fold \r\n, \r, and \n to single-line markers so commands with newlines
-	// never wrap or break single-line terminal row calculations.
-	s = strings.ReplaceAll(s, "\r\n", " ")
+	// Fold line breaks so commands with newlines never wrap or break single-line
+	// terminal row calculations, converting CRLF and LF consistently to " ↵ ".
+	s = strings.ReplaceAll(s, "\r\n", " ↵ ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ↵ ")
 	s = strings.ReplaceAll(s, "\t", " ")

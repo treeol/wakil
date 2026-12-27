@@ -514,12 +514,17 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 
 	case event.KindStreamReset:
 		// M1: Transient stream failure triggered an automatic retry attempt.
-		// Discard partial uncommitted stream text from pacer and streaming buffer
-		// so the retry response begins on a clean slate.
+		// Discard partial uncommitted stream text from pacer, streaming buffer,
+		// and reasoning builder so the retry response begins on a clean slate.
 		m.pacer.reset()
 		if m.streaming != nil {
 			m.streaming.Reset()
 		}
+		if m.reasoning != nil {
+			m.reasoning.Reset()
+		}
+		m.reasoningDone = false
+		m.reasoningExpanded = false
 		m.refreshViewport()
 
 	case event.KindMessageDelta:
