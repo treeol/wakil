@@ -131,21 +131,32 @@ func (a *App) SetModelOverride(model string) {
 	a.applyModelOverrideLocked(model)
 }
 
-// applyModelOverrideLocked is the unexported version for callers that
-// already hold stateMu. This is the existing ApplyModelOverride logic
-// moved under the lock.
+// applyModelOverrideLocked is the unexported canonical helper for callers that
+// already hold stateMu. Shared by SetModelOverride, ApplyModelOverride, and
+// RestoreRepoStateApply so direct endpoints (openai and google) always update
+// Client.ConfiguredModel, Client.Model, Cfg.Endpoint.Model, Cfg.Model, and
+// Session.Model atomically.
 func (a *App) applyModelOverrideLocked(model string) {
 	// New model: invalidate any in-flight startup probe (see endpointGen).
 	a.endpointGen.Add(1)
-	if a.Cfg.ActiveEndpoint().Kind == "openai" {
-		a.Client.ConfiguredModel = model
-		a.Client.Model = model
+	if isDirectEndpointKind(a.Cfg.ActiveEndpoint().Kind) {
+		if a.Client != nil {
+			a.Client.ConfiguredModel = model
+			a.Client.Model = model
+		}
 		a.Cfg.Endpoint.Model = model
-		a.SelectedModel = ""
+		a.Cfg.Model = model
+		a.SelectedModel = "" // direct mode: ConfiguredModel is the single source
 		a.defaultModel = model
+		if a.Session != nil {
+			a.Session.Model = model
+		}
 		return
 	}
 	a.SelectedModel = model
+	if a.Session != nil {
+		a.Session.Model = model
+	}
 }
 
 // SetBackendSelection writes the backend and optional model-path selection
@@ -623,10 +634,24 @@ func (a *App) WorkflowLocked() *workflow.WorkflowState {
 	return a.Workflow
 }
 
-// EffectiveModelLocked returns the effective model under stateMu.RLock.
+// EffectiveModelLocked returns the effective wire model under stateMu.RLock.
+// For direct endpoints (openai/google), Client.ConfiguredModel takes precedence
+// on the wire, so we return it when non-empty to keep the TUI status bar
+// truthful to outbound requests.
 func (a *App) EffectiveModelLocked() string {
 	a.stateMu.RLock()
 	defer a.stateMu.RUnlock()
+	if isDirectEndpointKind(a.Cfg.ActiveEndpoint().Kind) {
+		if a.Client != nil {
+			if a.Client.ConfiguredModel != "" {
+				return a.Client.ConfiguredModel
+			}
+			if a.Client.Model != "" {
+				return a.Client.Model
+			}
+		}
+		return a.Cfg.Endpoint.Model
+	}
 	if a.SelectedModel != "" {
 		return a.SelectedModel
 	}
