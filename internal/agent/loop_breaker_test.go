@@ -502,3 +502,100 @@ func TestSingleBatchParallelDuplicatesDoNotImmediateTrip(t *testing.T) {
 		t.Errorf("stopReason = %q, want empty (single-batch parallel duplicates count as 1 iteration)", app.stopReason)
 	}
 }
+
+// TestLoopBreaker_ReReadAllowedAfterInterveningProgress (M9) verifies that re-reading
+// a target after exploring 10+ distinct intervening targets or after wait_for_completion
+// does not trigger duplicate_read_loop or soft suppression.
+func TestLoopBreaker_ReReadAllowedAfterInterveningProgress(t *testing.T) {
+	finalMsg := "Final summary after broad discovery."
+	// Target file "main.go" is read at iter 1.
+	// Then 10 distinct files "f1.go".."f10.go" are read.
+	// Then "main.go" is re-read at iter 12.
+	// Since 10 distinct files intervened, "main.go"'s repeat count was reset.
+	var frames [][]string
+	frames = append(frames, toolCallFrames("c0", "read_file", `{"path":"main.go"}`))
+	for i := 1; i <= 10; i++ {
+		frames = append(frames, toolCallFrames(fmt.Sprintf("c%d", i), "read_file", fmt.Sprintf(`{"path":"f%d.go"}`, i)))
+	}
+	frames = append(frames, toolCallFrames("c11", "read_file", `{"path":"main.go"}`))
+	frames = append(frames, []string{contentChunk(finalMsg)})
+
+	srv := sseServer(t, frames...)
+	defer srv.Close()
+
+	exec := newFakeExecutor()
+	exec.files["main.go"] = "package main\n"
+	for i := 1; i <= 10; i++ {
+		exec.files[fmt.Sprintf("f%d.go", i)] = fmt.Sprintf("package p%d\n", i)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.MaxToolIterations = 0
+	app := &App{
+		Cfg:     cfg,
+		Client:  newTestClient(srv.URL),
+		Exec:    exec,
+		Tools:   wtools.DefaultTools("/work"),
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Out:     io.Discard,
+	}
+
+	final, err := app.Send(context.Background(), "read main, explore, re-read main")
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if final != finalMsg {
+		t.Errorf("final = %q, want %q", final, finalMsg)
+	}
+	if app.stopReason != "" {
+		t.Errorf("stopReason = %q, want empty (re-read after 10 distinct targets allowed)", app.stopReason)
+	}
+	for _, m := range app.Conv {
+		if m.Role == "tool" && strings.Contains(DerefStr(m.Content), "[duplicate read/search suppressed:") {
+			t.Errorf("unexpected soft-suppression found in tool message: %s", DerefStr(m.Content))
+		}
+	}
+}
+
+// TestLoopBreaker_TwoFilePingPongStillTrips (M9) verifies that tight 2-file
+// A -> B -> A -> B oscillation without 10 distinct intervening targets still trips
+// duplicateLoopThreshold and triggers forceFinish.
+func TestLoopBreaker_TwoFilePingPongStillTrips(t *testing.T) {
+	finalMsg := "Ping pong stopped."
+	// Alternate between A and B 6 times each (12 iterations total).
+	var frames [][]string
+	for i := 1; i <= 6; i++ {
+		frames = append(frames, toolCallFrames(fmt.Sprintf("a%d", i), "read_file", `{"path":"a.go"}`))
+		frames = append(frames, toolCallFrames(fmt.Sprintf("b%d", i), "read_file", `{"path":"b.go"}`))
+	}
+	frames = append(frames, []string{contentChunk(finalMsg)})
+
+	srv := sseServer(t, frames...)
+	defer srv.Close()
+
+	exec := newFakeExecutor()
+	exec.files["a.go"] = "package a\n"
+	exec.files["b.go"] = "package b\n"
+
+	cfg := config.DefaultConfig()
+	cfg.MaxToolIterations = 0
+	app := &App{
+		Cfg:     cfg,
+		Client:  newTestClient(srv.URL),
+		Exec:    exec,
+		Tools:   wtools.DefaultTools("/work"),
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Out:     io.Discard,
+	}
+
+	final, err := app.Send(context.Background(), "ping pong read")
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if final != finalMsg {
+		t.Errorf("final = %q, want %q", final, finalMsg)
+	}
+	if app.stopReason != "duplicate_read_loop" {
+		t.Errorf("stopReason = %q, want %q", app.stopReason, "duplicate_read_loop")
+	}
+}
