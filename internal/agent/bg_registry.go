@@ -47,6 +47,9 @@ type bgRegistry struct {
 	// background processes and prevent prior-session completion callbacks and
 	// notices from leaking into a rotated session (J8). Guarded by bgMu.
 	bgSessionGen int
+
+	// bgTailCancel stops the live tail supervision loop when rotation or shutdown occurs.
+	bgTailCancel context.CancelFunc
 }
 
 // maxBgProcs is the hard limit on concurrent background jobs across
@@ -236,7 +239,11 @@ func (a *App) probeProcessGroupAlive(ctx context.Context, pgid int) bool {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
-	return a.Exec.IsProcessGroupAlive(probeCtx, pgid)
+	if a.Exec.IsProcessGroupAlive(probeCtx, pgid) {
+		return true
+	}
+	// Fall back to IsProcessAlive on pgid (which equals pid when pgid wasn't set or in tests)
+	return a.Exec.IsProcessAlive(probeCtx, pgid)
 }
 
 // bgCandidate holds a snapshot of a background entry for out-of-lock probing (J1).

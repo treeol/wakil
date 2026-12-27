@@ -194,6 +194,11 @@ type AsyncJobStartMsg struct {
 	Label        string // human label (panel name / shell command or label)
 	ToolName     string // originating tool (mashura__review, run_shell, run_background, ...)
 	OriginChatID string
+	JobID        string
+	Command      string
+	PID          int
+	LogPath      string
+	StartedAt    time.Time
 }
 
 // AsyncJobDoneMsg terminalizes an async-job tab. Result is a bounded, marker-
@@ -210,6 +215,8 @@ type AsyncJobDoneMsg struct {
 	Result       string
 	Err          string
 	OriginChatID string
+	ExitCode     int
+	ExitKnown    bool
 }
 
 // AsyncJobChunkMsg delivers a live progress/status line for an async-job tab
@@ -221,9 +228,13 @@ type AsyncJobDoneMsg struct {
 // inbox. Ordering among parallel members is unspecified; each member's own
 // start→terminal order is preserved, and every Chunk precedes the Done message.
 type AsyncJobChunkMsg struct {
-	OpID         string
-	OriginChatID string
-	Text         string
+	OpID           string
+	OriginChatID   string
+	Text           string
+	Revision       uint64
+	TailText       string
+	Truncated      bool
+	IsTailSnapshot bool
 }
 
 // SysNoteMsg delivers a status line into the viewport. Notice marks the few

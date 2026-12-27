@@ -220,16 +220,25 @@ func projectAgentEvent(emit sessionhost.SessionEmitter, turnID event.TurnID, msg
 		// Durable: async_job_started.
 		opID := opIDFromString(m.OpID)
 		_ = emit.Emit(event.KindAsyncJobStarted, event.AsyncJobStarted{
-			OpID:  opID,
-			Label: m.Label,
+			OpID:      opID,
+			Label:     m.Label,
+			JobID:     m.JobID,
+			Command:   m.Command,
+			PID:       m.PID,
+			LogPath:   m.LogPath,
+			StartedAt: m.StartedAt,
 		})
 
 	case agent.AsyncJobChunkMsg:
-		// Ephemeral: async_job_progress.
+		// Ephemeral via Notify (NOT durable Emit): async_job_progress.
 		opID := opIDFromString(m.OpID)
 		emit.Notify(event.KindAsyncJobProgress, event.AsyncJobProgress{
-			OpID: opID,
-			Text: m.Text,
+			OpID:           opID,
+			Text:           m.Text,
+			Revision:       m.Revision,
+			TailText:       m.TailText,
+			Truncated:      m.Truncated,
+			IsTailSnapshot: m.IsTailSnapshot,
 		})
 
 	case agent.AsyncJobDoneMsg:
@@ -244,6 +253,8 @@ func projectAgentEvent(emit sessionhost.SessionEmitter, turnID event.TurnID, msg
 			Status:         status,
 			SummaryPreview: m.Result,
 			Err:            m.Err,
+			ExitCode:       m.ExitCode,
+			ExitKnown:      m.ExitKnown,
 		})
 
 	// ---- Side question events ----

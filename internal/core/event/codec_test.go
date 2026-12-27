@@ -5,6 +5,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // TestCodecRoundTripAllDurableKinds verifies that every durable event kind's
@@ -227,11 +228,11 @@ func payloadsEqual(kind Kind, want, got any) bool {
 	case KindAsyncJobStarted:
 		w := want.(AsyncJobStarted)
 		g := got.(AsyncJobStarted)
-		return w.OpID == g.OpID && w.Label == g.Label
+		return w.OpID == g.OpID && w.Label == g.Label && w.JobID == g.JobID && w.Command == g.Command && w.PID == g.PID && w.LogPath == g.LogPath && w.StartedAt.Equal(g.StartedAt)
 	case KindAsyncJobCompleted:
 		w := want.(AsyncJobCompleted)
 		g := got.(AsyncJobCompleted)
-		return w.OpID == g.OpID && w.Status == g.Status && w.SummaryPreview == g.SummaryPreview && w.Err == g.Err
+		return w.OpID == g.OpID && w.Status == g.Status && w.SummaryPreview == g.SummaryPreview && w.Err == g.Err && w.ExitCode == g.ExitCode && w.ExitKnown == g.ExitKnown
 	case KindSideQuestionCompleted:
 		w := want.(SideQuestionCompleted)
 		g := got.(SideQuestionCompleted)
@@ -241,7 +242,7 @@ func payloadsEqual(kind Kind, want, got any) bool {
 	case KindAsyncJobProgress:
 		w := want.(AsyncJobProgress)
 		g := got.(AsyncJobProgress)
-		return w.OpID == g.OpID && w.Text == g.Text
+		return w.OpID == g.OpID && w.Text == g.Text && w.Revision == g.Revision && w.TailText == g.TailText && w.Truncated == g.Truncated && w.IsTailSnapshot == g.IsTailSnapshot
 	case KindSideQuestionProgress:
 		w := want.(SideQuestionProgress)
 		g := got.(SideQuestionProgress)
@@ -343,15 +344,15 @@ func samplePayload(kind Kind) any {
 	case KindWorkflowFinalReview:
 		return WorkflowFinalReview{TurnID: "trn_test1"}
 	case KindAsyncJobStarted:
-		return AsyncJobStarted{OpID: "op_test1", Label: "build"}
+		return AsyncJobStarted{OpID: "op_test1", Label: "build", JobID: "bg1", Command: "make", PID: 1234, LogPath: "/tmp/bg.log", StartedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	case KindAsyncJobCompleted:
-		return AsyncJobCompleted{OpID: "op_test1", Status: "ok", SummaryPreview: "built", Err: ""}
+		return AsyncJobCompleted{OpID: "op_test1", Status: "ok", SummaryPreview: "built", Err: "", ExitCode: 0, ExitKnown: true}
 	case KindSideQuestionCompleted:
 		return SideQuestionCompleted{OpID: "op_test1", Status: "ok", AnswerPreview: "answer"}
 	case KindTokRate:
 		return TokRate{Rate: 42.5}
 	case KindAsyncJobProgress:
-		return AsyncJobProgress{OpID: "op_test1", Text: "building…"}
+		return AsyncJobProgress{OpID: "op_test1", Text: "building…", Revision: 1, TailText: "building…", Truncated: false, IsTailSnapshot: true}
 	case KindSideQuestionProgress:
 		return SideQuestionProgress{OpID: "op_test1", Text: "asking…"}
 	case KindLearnNudge:

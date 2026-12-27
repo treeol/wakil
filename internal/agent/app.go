@@ -872,6 +872,13 @@ type bgEntry struct {
 	// sessionGen records the bgSessionGen at the time this entry was spawned
 	// so reapers and callbacks can drop actions if the session was rotated (J8).
 	sessionGen int
+
+	// Live tailing state (T6).
+	tailRevision  uint64
+	lastTailText  string
+	lastTailSize  int64
+	lastTailMod   time.Time
+	lastTailTrunc bool
 }
 
 // CounselCallsCount returns how many auto-counsel calls have fired this session.
@@ -4233,6 +4240,7 @@ func (a *App) StopAllBackgroundProcs() {
 	}
 	// Advance background session generation and reset active procs (J8).
 	a.bgMu.Lock()
+	a.stopLiveTailSupervisionLocked()
 	a.bgSessionGen++
 	a.bgProcs = make(map[string]*bgEntry)
 	a.bgReservedSlots = 0

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/core/event"
@@ -168,7 +169,11 @@ func TestProjectSubagentDoneFailed(t *testing.T) {
 
 func TestProjectAsyncJobStart(t *testing.T) {
 	emit := &fakeSessionEmitter{}
-	projectAgentEvent(emit, "", agent.AsyncJobStartMsg{OpID: "op-1", Label: "panel A"})
+	startedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	projectAgentEvent(emit, "", agent.AsyncJobStartMsg{
+		OpID: "op-1", Label: "panel A", JobID: "bg1", Command: "make",
+		PID: 1234, LogPath: "/tmp/bg.log", StartedAt: startedAt,
+	})
 	got := emit.emitList()
 	if len(got) != 1 {
 		t.Fatalf("want 1 emit, got %d", len(got))
@@ -183,24 +188,50 @@ func TestProjectAsyncJobStart(t *testing.T) {
 	if p.OpID != "op_op-1" {
 		t.Errorf("OpID = %q, want %q", p.OpID, "op_op-1")
 	}
+	if p.JobID != "bg1" || p.Command != "make" || p.PID != 1234 || p.LogPath != "/tmp/bg.log" || !p.StartedAt.Equal(startedAt) {
+		t.Errorf("enriched fields not projected faithfully: %+v", p)
+	}
 }
 
 func TestProjectAsyncJobChunk(t *testing.T) {
 	emit := &fakeSessionEmitter{}
-	projectAgentEvent(emit, "", agent.AsyncJobChunkMsg{OpID: "op-1", Text: "calling"})
+	projectAgentEvent(emit, "", agent.AsyncJobChunkMsg{
+		OpID: "op-1", Text: "calling", Revision: 7, TailText: "tail",
+		Truncated: true, IsTailSnapshot: true,
+	})
+	// Progress is ephemeral: via Notify, never Emit (0 durable events).
+	if n := len(emit.emitList()); n != 0 {
+		t.Errorf("AsyncJobChunkMsg must not Emit; got %d durable events", n)
+	}
+	for _, e := range emit.emitList() {
+		if e.kind == event.KindAsyncJobProgress {
+			t.Error("KindAsyncJobProgress must have 0 durable emitted events")
+		}
+	}
 	got := emit.notifyList()
 	if len(got) != 1 {
 		t.Fatalf("want 1 notify, got %d", len(got))
+	}
+	if got[0].kind != event.KindAsyncJobProgress {
+		t.Errorf("kind = %s, want %s", got[0].kind, event.KindAsyncJobProgress)
 	}
 	p := got[0].payload.(event.AsyncJobProgress)
 	if p.Text != "calling" {
 		t.Errorf("Text = %q, want %q", p.Text, "calling")
 	}
+	if p.Revision != 7 || p.TailText != "tail" || !p.Truncated || !p.IsTailSnapshot {
+		t.Errorf("enriched fields not projected faithfully: %+v", p)
+	}
+	if p.OpID != "op_op-1" {
+		t.Errorf("OpID = %q, want %q", p.OpID, "op_op-1")
+	}
 }
 
 func TestProjectAsyncJobDone(t *testing.T) {
 	emit := &fakeSessionEmitter{}
-	projectAgentEvent(emit, "", agent.AsyncJobDoneMsg{OpID: "op-1", Result: "the answer"})
+	projectAgentEvent(emit, "", agent.AsyncJobDoneMsg{
+		OpID: "op-1", Result: "the answer", ExitCode: 3, ExitKnown: true,
+	})
 	got := emit.emitList()
 	if len(got) != 1 {
 		t.Fatalf("want 1 emit, got %d", len(got))
@@ -212,14 +243,22 @@ func TestProjectAsyncJobDone(t *testing.T) {
 	if p.SummaryPreview != "the answer" {
 		t.Errorf("SummaryPreview = %q, want %q", p.SummaryPreview, "the answer")
 	}
+	if p.ExitCode != 3 || !p.ExitKnown {
+		t.Errorf("enriched fields not projected faithfully: %+v", p)
+	}
 }
 
 func TestProjectAsyncJobDoneError(t *testing.T) {
 	emit := &fakeSessionEmitter{}
-	projectAgentEvent(emit, "", agent.AsyncJobDoneMsg{OpID: "op-1", Err: "boom"})
+	projectAgentEvent(emit, "", agent.AsyncJobDoneMsg{
+		OpID: "op-1", Err: "boom", ExitCode: 1, ExitKnown: true,
+	})
 	p := emit.emitList()[0].payload.(event.AsyncJobCompleted)
 	if p.Status != "error" {
 		t.Errorf("Status = %q, want %q", p.Status, "error")
+	}
+	if p.Err != "boom" || p.ExitCode != 1 || !p.ExitKnown {
+		t.Errorf("enriched fields not projected faithfully: %+v", p)
 	}
 }
 

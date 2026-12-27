@@ -560,12 +560,22 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 	if label == "" {
 		label = e.cmdDigest
 	}
+	cmd := e.cmdDigest
+	pid := e.pid
+	logPath := e.logPath
+	startedAt := e.startedAt
+	a.ensureLiveTailSupervisionLocked()
 	a.bgMu.Unlock()
 	a.sendEvent(AsyncJobStartMsg{
 		OpID:         "job-" + bgID,
 		Label:        label,
 		ToolName:     tool,
 		OriginChatID: origin,
+		JobID:        bgID,
+		Command:      cmd,
+		PID:          pid,
+		LogPath:      logPath,
+		StartedAt:    startedAt,
 	})
 }
 
@@ -574,6 +584,8 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 // authoritative model delivery (drainAsyncInbox / check_pending) is unchanged.
 // result/errStr are already bounded; this applies marker-neutralization.
 func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) {
+	a.flushLiveJobTailFinal(bgID, e)
+
 	a.bgMu.Lock()
 	if e.tabDoneSent {
 		a.bgMu.Unlock()
@@ -586,11 +598,33 @@ func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) 
 	if label == "" {
 		label = e.cmdDigest
 	}
+	exitCode := e.detachedExitCode
+	exitKnown := e.detachedExitKnown
 	a.bgMu.Unlock()
+
 	result = neutralizeAsyncMarker(result)
 	if len(result) > asyncJobTabPreviewMaxBytes {
 		result = truncateUTF8(result, asyncJobTabPreviewMaxBytes)
 	}
+	if !exitKnown {
+		if strings.Contains(result, "exited OK") {
+			exitCode = 0
+			exitKnown = true
+		} else if strings.Contains(result, "exited with code ") {
+			parts := strings.Split(result, "exited with code ")
+			if len(parts) > 1 {
+				var code int
+				if n, _ := fmt.Sscanf(parts[1], "%d", &code); n == 1 {
+					exitCode = code
+					exitKnown = true
+				}
+			}
+		}
+	}
+	if exitKnown && exitCode != 0 && errStr == "" {
+		errStr = fmt.Sprintf("exit status %d", exitCode)
+	}
+
 	a.sendEvent(AsyncJobDoneMsg{
 		OpID:         "job-" + bgID,
 		Label:        label,
@@ -598,6 +632,8 @@ func (a *App) announceShellDone(bgID string, e *bgEntry, result, errStr string) 
 		Result:       result,
 		Err:          errStr,
 		OriginChatID: origin,
+		ExitCode:     exitCode,
+		ExitKnown:    exitKnown,
 	})
 }
 
