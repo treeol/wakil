@@ -4553,9 +4553,10 @@ func (a *App) handleEditFileResult(ctx context.Context, tc proxy.ToolCall) toolR
 		}
 	}
 
-	// Compute the exact 1-based pre-edit line span for single-match edits.
-	// Multi-match replace_all edits are left at 0 rather than fabricating a
-	// bounding box across distant occurrences.
+	// Compute the conservative 1-based affected line span (covering the larger of
+	// the old and new extents) for single-match edits. Multi-match replace_all
+	// edits are left at 0 rather than fabricating a bounding box across distant
+	// occurrences.
 	var editStart, editEnd int
 	if count == 1 {
 		if idx := strings.Index(cur, args.OldString); idx >= 0 {

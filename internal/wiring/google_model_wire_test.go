@@ -14,9 +14,9 @@ import (
 	"github.com/treeol/wakil/internal/config"
 )
 
-// newGoogleMockServer records every request path and answers with a minimal
-// valid Google Gemini SSE response.
-func newGoogleMockServer(t *testing.T) (*httptest.Server, *[]string) {
+// newGoogleMockServer records every request path under a mutex and answers
+// with a minimal valid Google Gemini SSE response.
+func newGoogleMockServer(t *testing.T) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	paths := []string{}
@@ -29,7 +29,12 @@ func newGoogleMockServer(t *testing.T) (*httptest.Server, *[]string) {
 		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &paths
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), paths...)
+	}
+	return srv, snapshot
 }
 
 func googleTestConfig(ws string, srv *httptest.Server) config.Config {
@@ -74,42 +79,49 @@ func setupGoogleManager(t *testing.T, cfg config.Config) *conversationManager {
 	return cm
 }
 
-func snapshotPaths(paths *[]string) []string {
-	return append([]string(nil), (*paths)...)
-}
-
-func assertWireModel(t *testing.T, paths *[]string, since int) {
+func assertWireModel(t *testing.T, snapshot func() []string, since int) {
 	t.Helper()
-	got := snapshotPaths(paths)
+	got := snapshot()
 	if since < 0 || since > len(got) {
 		since = 0
 	}
 	recent := got[since:]
 	want := "/models/gemini-4-neon:streamGenerateContent"
+	matched := 0
 	for _, p := range recent {
-		if strings.Contains(p, want) {
-			return
+		if !strings.Contains(p, ":streamGenerateContent") {
+			continue
 		}
+		if !strings.HasSuffix(p, want) {
+			t.Fatalf("unexpected streamGenerateContent wire path %q (want suffix %q); all paths=%v", p, want, got)
+		}
+		matched++
 	}
-	t.Fatalf("no wire request to %s since index %d; all paths=%v recent=%v", want, since, got, recent)
+	if matched == 0 {
+		t.Fatalf("no wire request to %s since index %d; all paths=%v recent=%v", want, since, got, recent)
+	}
 }
 
-func sendAndAssertWireModel(t *testing.T, app *agent.App, paths *[]string) {
+func sendAndAssertWireModel(t *testing.T, app *agent.App, snapshot func() []string) {
 	t.Helper()
 	if got := app.EffectiveModel(); got != "gemini-4-neon" {
 		t.Fatalf("EffectiveModel() = %q, want gemini-4-neon", got)
 	}
-	since := len(snapshotPaths(paths))
-	if _, err := app.Send(context.Background(), "hi"); err != nil {
-		t.Logf("Send returned error (path assertion still applies): %v", err)
+	since := len(snapshot())
+	ans, err := app.Send(context.Background(), "hi")
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
 	}
-	assertWireModel(t, paths, since)
+	if strings.TrimSpace(ans) != "ok" {
+		t.Fatalf("Send answer = %q, want %q", ans, "ok")
+	}
+	assertWireModel(t, snapshot, since)
 }
 
 func TestFreshStartupRepoStateModelMatchesWireRequest(t *testing.T) {
 	t.Setenv("WAKIL_SESSIONS_DIR", t.TempDir())
 	t.Setenv("WAKIL_REPO_STATE_DIR", t.TempDir())
-	srv, paths := newGoogleMockServer(t)
+	srv, snapshot := newGoogleMockServer(t)
 	ws := t.TempDir()
 	saveGoogleRepoState(t, ws, false)
 
@@ -122,33 +134,16 @@ func TestFreshStartupRepoStateModelMatchesWireRequest(t *testing.T) {
 	defer func() { _ = cm.Close(f) }()
 	wf := f.(*wiringFacade)
 
-	// Manager startup restore applies RepoState; also exercise the explicit
-	// exported apply path idempotently before sending.
-	st, err := agent.LoadRepoState(ws)
-	if err != nil {
-		t.Fatalf("LoadRepoState: %v", err)
+	if got := f.Info().EffectiveModel; got != "gemini-4-neon" {
+		t.Fatalf("facade Info().EffectiveModel = %q, want gemini-4-neon", got)
 	}
-	agent.RestoreRepoStateApply(wf.app, st)
-
-	if got := wf.app.EffectiveModel(); got != "gemini-4-neon" {
-		t.Fatalf("EffectiveModel() = %q, want gemini-4-neon", got)
-	}
-	since := len(snapshotPaths(paths))
-	if _, err := wf.app.Send(ctx, "hi"); err != nil {
-		t.Logf("Send returned error (path assertion still applies): %v", err)
-	}
-	assertWireModel(t, paths, since)
-	for _, p := range snapshotPaths(paths) {
-		if strings.Contains(p, "/models/gemini-flash-latest:streamGenerateContent") {
-			t.Fatalf("wire hit configured flash model, paths=%v", snapshotPaths(paths))
-		}
-	}
+	sendAndAssertWireModel(t, wf.app, snapshot)
 }
 
 func TestNewAndHandoffPreserveActiveWireModel(t *testing.T) {
 	t.Setenv("WAKIL_SESSIONS_DIR", t.TempDir())
 	t.Setenv("WAKIL_REPO_STATE_DIR", t.TempDir())
-	srv, paths := newGoogleMockServer(t)
+	srv, snapshot := newGoogleMockServer(t)
 	ws := t.TempDir()
 	saveGoogleRepoState(t, ws, false)
 
@@ -160,7 +155,7 @@ func TestNewAndHandoffPreserveActiveWireModel(t *testing.T) {
 		t.Fatalf("first NewConversation: %v", err)
 	}
 	defer func() { _ = cm.Close(f1) }()
-	sendAndAssertWireModel(t, f1.(*wiringFacade).app, paths)
+	sendAndAssertWireModel(t, f1.(*wiringFacade).app, snapshot)
 
 	// /new rotation.
 	f2, err := cm.NewConversation(ctx, managerPrincipal(), f1)
@@ -168,7 +163,7 @@ func TestNewAndHandoffPreserveActiveWireModel(t *testing.T) {
 		t.Fatalf("rotated NewConversation (/new): %v", err)
 	}
 	defer func() { _ = cm.Close(f2) }()
-	sendAndAssertWireModel(t, f2.(*wiringFacade).app, paths)
+	sendAndAssertWireModel(t, f2.(*wiringFacade).app, snapshot)
 
 	// /handoff rotation.
 	f3, err := cm.HandoffConversation(ctx, managerPrincipal(), f2, false)
@@ -176,13 +171,13 @@ func TestNewAndHandoffPreserveActiveWireModel(t *testing.T) {
 		t.Fatalf("HandoffConversation: %v", err)
 	}
 	defer func() { _ = cm.Close(f3) }()
-	sendAndAssertWireModel(t, f3.(*wiringFacade).app, paths)
+	sendAndAssertWireModel(t, f3.(*wiringFacade).app, snapshot)
 }
 
 func TestAutoModeDisplayedModelMatchesDispatchedWireModel(t *testing.T) {
 	t.Setenv("WAKIL_SESSIONS_DIR", t.TempDir())
 	t.Setenv("WAKIL_REPO_STATE_DIR", t.TempDir())
-	srv, paths := newGoogleMockServer(t)
+	srv, snapshot := newGoogleMockServer(t)
 	ws := t.TempDir()
 	saveGoogleRepoState(t, ws, true)
 
@@ -195,15 +190,11 @@ func TestAutoModeDisplayedModelMatchesDispatchedWireModel(t *testing.T) {
 	defer func() { _ = cm.Close(f) }()
 	wf := f.(*wiringFacade)
 
-	if wf.app.Consent().AutoApprove != true {
-		// Fallback explicitly sanctioned by the spec if restore did not apply it.
-		wf.app.SetAutoApprove(true)
-	}
 	if !f.Consent().AutoApprove {
-		t.Fatalf("facade Consent().AutoApprove = false, want true")
+		t.Fatalf("facade Consent().AutoApprove = false, want true (restored from RepoState)")
 	}
 	if got := f.Info().EffectiveModel; got != "gemini-4-neon" {
 		t.Fatalf("facade Info().EffectiveModel = %q, want gemini-4-neon", got)
 	}
-	sendAndAssertWireModel(t, wf.app, paths)
+	sendAndAssertWireModel(t, wf.app, snapshot)
 }

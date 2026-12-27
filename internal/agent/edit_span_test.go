@@ -89,12 +89,13 @@ func TestOldStringEditFileRecordsRealLineSpansAndTriggersS2(t *testing.T) {
 	// Overlaps edit 2: lines 124-128 now read "edited-b …".
 	executeEditSpan(t, app, editSpanToolCall(editedRange("edited-b", 124, 128), editedRange("edited-c", 124, 128), false))
 
-	if len(app.recentTraces) != 3 {
-		t.Fatalf("recentTraces = %d, want 3", len(app.recentTraces))
+	wantSpans := [][2]int{{120, 125}, {123, 128}, {124, 128}}
+	if len(app.recentTraces) != len(wantSpans) {
+		t.Fatalf("recentTraces = %d, want %d", len(app.recentTraces), len(wantSpans))
 	}
 	for i, e := range app.recentTraces {
-		if e.StartLine < 120 || e.EndLine > 136 || e.StartLine > e.EndLine {
-			t.Errorf("trace %d span = [%d,%d], want within [120,136]", i, e.StartLine, e.EndLine)
+		if e.StartLine != wantSpans[i][0] || e.EndLine != wantSpans[i][1] {
+			t.Errorf("trace %d span = [%d,%d], want %v", i, e.StartLine, e.EndLine, wantSpans[i])
 		}
 	}
 	symptom, detected, rule, _ := detectStruggleScan(app.recentTraces)
