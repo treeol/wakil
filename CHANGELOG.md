@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.40] - 2026-12-27
+
+Runtime anomalies and state synchronization hardening across TUI, session host, process execution, agent resilience, and loop-breaker lifecycle.
+
+### Added
+- **Stream-Retry Demarcation & Reasoning Cleanup (`internal/agent/resilience.go`, `internal/wiring/projection.go`, `internal/core/event/`, `internal/tui/tui_events.go`).** Added ephemeral `KindStreamReset` event and `StreamResetMsg` agent message emitted prior to stream retry attempts. Drains and resets `m.pacer`, `m.streaming`, and `m.reasoning` buffers so retries begin with a clean slate and do not duplicate or merge partial failed attempts with fresh output.
+- **Pre-Registered Async Approvals (`internal/core/sessionhost/host.go`, `internal/wiring/hostturn.go`).** Added approval ID pre-registration (`in.RegisterApproval`) invoked prior to publishing `KindApprovalRequested`, eliminating race conditions where fast subscriber responses hit `ErrApprovalNotFound`. Handled registration rollback (`in.UnregisterApproval`) and turn-completion cleanup cleanly.
+- **Loop-Breaker Progress Credit & Re-Read Recency Window (`internal/agent/loop_breaker.go`, `internal/agent/turn_phases.go`, `internal/agent/app.go`).** Added intervening distinct-target tracking allowing legitimate file re-reads after exploring 10+ distinct files or running `wait_for_completion`, while strictly stopping 2-file ping-pong loops. Extended read-only discovery budget up to 180 iterations during broad codebase exploration across unseen files, and normalized successful `forceFinish` wrap-up summaries to `TurnFinal` (`err == nil`) without red error banners.
+
+### Fixed
+- **TUI Tick Lifecycle, Status Formatting & UTF-8 Slicing (`internal/tui/tui.go`, `internal/tui/tui_events.go`, `internal/tui/tui_view.go`, `internal/agent/resilience.go`).**
+  - Eliminated `dotTickGen == 0` bypass to prevent duplicate runaway `tea.Tick` chains and CPU spinning when idle.
+  - Guarded `sideQuestionCancel()` execution to matching operation IDs so stale background completions do not cancel active queries.
+  - Replaced raw byte slicing with UTF-8 rune-safe slicing across status segments and resilience handlers, eliminating character splitting on multi-byte boundaries.
+  - Sanitized multiline command newlines (`\r\n`, `\n`) to `" ↵ "` in `formatTruncate` to ensure status lines strictly occupy 1 physical terminal row without layout distortion.
+- **SessionHost Concurrency & Detached Subagent Lifecycle (`internal/core/sessionhost/host.go`, `internal/core/sessionhost/emit.go`, `internal/wiring/hostturn.go`, `internal/tui/tui_event_tabs.go`).**
+  - Permitted `KindSubagentSpawned` and `KindSubagentCompleted` on `SessionEmitter` so subagents completing after parent turn finalization persist and publish cleanly, allowing TUI subtabs to close without wedging.
+  - Atomically fenced `sessionEmit` and appended `KindSessionClosed` under `s.emitMu`, guaranteeing `KindSessionClosed` is strictly terminal in the store log.
+  - Checked store error returns on `UserMessageCommitted` and `TurnStarted` instead of silently continuing unpersisted turns.
+- **Process Execution & Signal Handling (`internal/exec/backend_executor.go`, `internal/exec/exec_ops.go`).**
+  - Prepended `cd <root> || exit 1; ` to background process launchers in `BackendExecutor` and `DockerExecutor` so background jobs execute in the child worktree directory rather than the host repository root.
+  - Replaced unconditional `; exit 0` in `KillPgid` with POSIX-safe `LC_ALL=C` stderr matching, preserving `ESRCH` parity on reaped processes while propagating non-zero errors on `EPERM` and invalid signals.
+  - Preserved underlying `%w` errors when background process startup fails with empty stdout/stderr.
+- **Stream Resilience & Empty-Response Handling (`internal/agent/resilience.go`).**
+  - Re-routed backend retry notes to `app.emitNotice` instead of `app.Out`, preventing retry diagnostics from streaming into assistant markdown.
+  - Propagated errors returned from `HandleEmptyResponse` retry attempts.
+
 ## [0.8.39] - 2026-12-26
 
 TUI ruled status bar with organic random phosphor Braille capsule, clean composer breathing gap, core lifecycle budget reset, typed `/resume <id>`, exec and event-pump hardening, non-blocking `@`-mention indexing, slash argument completions, and docs alignment.
