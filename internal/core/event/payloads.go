@@ -574,3 +574,8 @@ type AsyncProgressItem struct {
 	Activity string
 	Stalled  bool
 }
+
+// StreamReset is the ephemeral payload for KindStreamReset (M1): emitted when
+// a transient stream failure triggers an automatic retry, signaling subscribers
+// to discard partial uncommitted streaming deltas before the retry attempt begins.
+type StreamReset struct{}

@@ -1563,13 +1563,21 @@ func (a *App) SendOutcome(ctx context.Context, userText string) (outcome TurnOut
 
 // turnOutcome builds the typed contract after finalization. Causes that mean
 // the invocation ended abnormally are normalized to TurnAborted; only a clean
-// stop may remain TurnFinal. This prevents callers from accepting a final-looking
-// response carrying an iteration, confinement, hard-max, or budget cause.
+// stop may remain TurnFinal.
+//
+// M9: If forceFinish completed successfully (text is non-empty and no execution error)
+// after a loopBreaker trip (such as read_only_stagnation or duplicate_read_loop),
+// the model successfully synthesized a complete final answer as requested by the breaker
+// prompt. In that case, normalize to TurnFinal so the user receives a clean completion
+// without a red "error: turn aborted: read_only_stagnation" banner.
 func turnOutcome(text string, suspended bool, cause TurnStopCause) TurnOutcome {
 	if suspended {
 		return TurnOutcome{Kind: TurnSuspended, Text: text, Cause: cause}
 	}
 	if cause != StopCauseNone {
+		if (cause == StopCauseReadOnlyStagnation || cause == StopCauseDuplicateReadLoop) && strings.TrimSpace(text) != "" {
+			return TurnOutcome{Kind: TurnFinal, Text: text, Cause: cause}
+		}
 		return TurnOutcome{Kind: TurnAborted, Text: text, Cause: cause}
 	}
 	return TurnOutcome{Kind: TurnFinal, Text: text}

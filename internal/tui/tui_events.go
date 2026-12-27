@@ -90,9 +90,12 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		return m, cmds, true
 	case dotTickMsg:
 		// Discard stale ticks from a prior turn/generation so they cannot
-		// clear dotArmed for a newly armed chain. Zero gen is accepted so
-		// direct unit tests sending dotTickMsg{} continue to drive the loop.
-		if lm.gen != 0 && lm.gen != m.dotTickGen {
+		// clear dotArmed for a newly armed chain or spawn duplicate tick loops.
+		// If the model had dotTickGen uninitialized (0), normalize it to 1.
+		if m.dotTickGen == 0 {
+			m.dotTickGen = 1
+		}
+		if lm.gen != m.dotTickGen {
 			return m, cmds, true
 		}
 		// Clear dotArmed BEFORE deciding whether to re-arm. Previously
@@ -509,6 +512,21 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m = m.reflowIfStatusHeightChanged(before)
 		}
 
+	case event.KindStreamReset:
+		// M1: Transient stream failure triggered an automatic retry attempt.
+		// Discard partial uncommitted stream text from pacer, streaming buffer,
+		// and reasoning builder so the retry response begins on a clean slate.
+		m.pacer.reset()
+		if m.streaming != nil {
+			m.streaming.Reset()
+		}
+		if m.reasoning != nil {
+			m.reasoning.Reset()
+		}
+		m.reasoningDone = false
+		m.reasoningExpanded = false
+		m.refreshViewport()
+
 	case event.KindMessageDelta:
 		p := ev.Payload.(event.MessageDelta)
 		// First content after reasoning collapses the thinking block (same
@@ -780,7 +798,8 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 	case event.KindSideQuestionCompleted:
 		p := ev.Payload.(event.SideQuestionCompleted)
 		// Only handle if this completion matches the active side question's OpID.
-		// A late completion from a cancelled question is ignored (stale).
+		// A late completion from a cancelled question is ignored (stale) and
+		// must never cancel or mutate a newer active side question.
 		if m.sideQuestion != nil && string(m.sideQuestion.opID) == string(p.OpID) {
 			switch p.Status {
 			case "error":
@@ -795,10 +814,10 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 				}
 			}
 			m.sideQuestion = nil
-		}
-		if m.sideQuestionCancel != nil {
-			m.sideQuestionCancel()
-			m.sideQuestionCancel = nil
+			if m.sideQuestionCancel != nil {
+				m.sideQuestionCancel()
+				m.sideQuestionCancel = nil
+			}
 		}
 
 	case event.KindSessionNote:

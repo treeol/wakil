@@ -438,7 +438,7 @@ func TestBenchSoak(t *testing.T) {
 	// model-level test never runs the Cmd, so drive it once per chain.
 	// A leaked chain would re-arm forever instead of clearing dotArmed.
 	for i := 0; i < 2 && m.dotArmed; i++ {
-		m = step(m, dotTickMsg{})
+		m = step(m, dotTickMsg{gen: m.dotTickGen})
 	}
 	if m.dotArmed {
 		t.Error("dotArmed stuck true after soak (tick chain never terminated)")

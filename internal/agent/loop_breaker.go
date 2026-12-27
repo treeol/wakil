@@ -19,11 +19,21 @@ const (
 	// breaker forces a wrap-up on the next iteration.
 	duplicateLoopThreshold = 6
 
-	// parentReadStagnationLimit is the maximum number of consecutive pure
-	// read-only tool iterations allowed in an unlimited turn
-	// (MaxToolIterations == 0) before the stagnation backstop forces a clean
-	// wrap-up to prevent multi-hundred-iteration runaway search spirals.
+	// parentReadStagnationLimit is the default limit of consecutive read-only
+	// tool iterations before the stagnation backstop forces a clean wrap-up
+	// when no new progress is observed.
 	parentReadStagnationLimit = 60
+
+	// parentReadStagnationHardCeiling is the absolute hard ceiling of read-only
+	// iterations allowed in an unlimited turn (MaxToolIterations == 0) even when
+	// continually discovering distinct targets, preventing unbounded discovery spirals.
+	parentReadStagnationHardCeiling = 180
+
+	// duplicateReadInterveningDistinctResetThreshold is the number of distinct
+	// intervening read/search targets that must be seen since a key was last queried
+	// before that key's repeat counter resets, allowing legitimate re-reads much later
+	// in a long turn after broad exploration while still trapping 2-file ping-pong loops.
+	duplicateReadInterveningDistinctResetThreshold = 10
 
 	// duplicateReadAdvisoryNote is appended on the 2nd identical read/search
 	// call within the same non-mutating epoch.
@@ -108,6 +118,8 @@ func isEpochResetTool(name string, result toolResult) bool {
 		if !result.ok && strings.HasPrefix(result.text, "ERROR:") {
 			return false
 		}
+		return true
+	case "wait_for_completion":
 		return true
 	case "edit_file", "write_file", "write_binary_file", "delete_file", "move_file",
 		"write", "revise",

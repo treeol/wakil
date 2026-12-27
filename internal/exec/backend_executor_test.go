@@ -652,6 +652,85 @@ func TestBackendExecutorSigningEnvEnabled(t *testing.T) {
 	}
 }
 
+// TestBackendExecutor_StartBackgroundRunsInRootAndWrapsError (M6, G3.5) verifies
+// that StartBackground prepends cd <e.root> into the launcher script and wraps
+// underlying execution errors properly when output is empty or present.
+func TestBackendExecutor_StartBackgroundRunsInRootAndWrapsError(t *testing.T) {
+	ex, _ := newTestBackendExec(t)
+	ctx := context.Background()
+	_ = ex.BindChat(ctx, "chat-bg-test")
+
+	// Verify child worktree executor prepends cd <wtRoot>
+	child, err := ex.NewWorktreeExecutor(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+
+	logFile := filepath.Join(t.TempDir(), "pwd.log")
+	pid, pgid, err := child.StartBackground(ctx, "pwd", logFile)
+	if err != nil {
+		t.Fatalf("StartBackground in worktree child failed: %v", err)
+	}
+	if pid <= 0 || pgid <= 0 {
+		t.Errorf("expected positive pid/pgid, got %d/%d", pid, pgid)
+	}
+
+	// Poll boundedly for log file content
+	deadline := time.Now().Add(2 * time.Second)
+	var got string
+	for time.Now().Before(deadline) {
+		content, rerr := os.ReadFile(logFile)
+		if rerr == nil && len(content) > 0 {
+			got = strings.TrimSpace(string(content))
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != child.WorkspaceRoot() {
+		t.Errorf("background job pwd = %q, want %q (child workspace root)", got, child.WorkspaceRoot())
+	}
+
+	// Verify error wrapping when execution fails (e.g. backend reported session dead)
+	sb := ex.b.(*shBackend)
+	sb.dead = true
+	_, _, err = child.StartBackground(ctx, "true", filepath.Join(t.TempDir(), "dead.log"))
+	if err == nil {
+		t.Fatal("StartBackground with dead backend should return error")
+	}
+	if !strings.Contains(err.Error(), "starting background process:") {
+		t.Errorf("expected wrapped error prefix 'starting background process:', got %v", err)
+	}
+	if !errors.Is(err, sandbox.ErrSessionDead) {
+		t.Errorf("expected wrapped ErrSessionDead, got %v", err)
+	}
+}
+
+// TestBackendExecutor_KillPgidESRCHAndFailure (M7) verifies that KillPgid returns
+// nil on non-existent groups (ESRCH parity) and returns non-nil error when kill fails.
+func TestBackendExecutor_KillPgidESRCHAndFailure(t *testing.T) {
+	ex, _ := newTestBackendExec(t)
+	ctx := context.Background()
+	_ = ex.BindChat(ctx, "chat-kill-test")
+
+	// 1. Genuine ESRCH: spawn a short-lived process, wait for it to fully exit, and verify KillPgid returns nil
+	cmd := osexec.Command("sh", "-c", "sleep 0.05")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reapedPid := cmd.Process.Pid
+	_ = cmd.Wait()
+
+	if err := ex.KillPgid(ctx, reapedPid, 15); err != nil {
+		t.Errorf("KillPgid on reaped group returned %v, want nil (ESRCH parity)", err)
+	}
+
+	// 2. Failure: invalid signal number must return non-nil error
+	if err := ex.KillPgid(ctx, os.Getpid(), 9999); err == nil {
+		t.Error("KillPgid with invalid signal number expected error, got nil")
+	}
+}
+
 // B1: a host path given through a symlinked alias of the (host) workspace must
 // map to the same agent path as the canonical spelling, not be refused.
 func TestBackendHostPathAliasMapsToAgentPath(t *testing.T) {

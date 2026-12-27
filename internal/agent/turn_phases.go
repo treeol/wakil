@@ -288,12 +288,16 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	// readCallCounts tracks identical (toolName + "\x00" + canonicalArgs) calls
 	// within the current non-mutating epoch; readCallOutputs stores the previous
 	// raw output per key so polling tools whose output changed don't false-trip.
+	// readCallInterveningDistinct tracks distinct read targets observed since each
+	// key was last queried, allowing legitimate re-reads much later in a long turn.
 	// Any mutating or state-advancing tool execution (or async inbox delivery)
 	// resets the epoch. consecutiveReadOnlyIters guards MaxToolIterations == 0
 	// turns against multi-hundred-iteration read-only spirals.
 	readCallCounts := map[string]int{}
 	readCallOutputs := map[string]readLoopOutputStamp{}
+	readCallInterveningDistinct := map[string]map[string]bool{}
 	consecutiveReadOnlyIters := 0
+	readOnlyDistinctTargetsSeen := map[string]bool{}
 	stagnationWarnedInEpoch := false
 	loopBreakerTrip := false
 	loopBreakerReason := ""
@@ -302,7 +306,9 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	resetReadLoopEpoch := func() {
 		clear(readCallCounts)
 		clear(readCallOutputs)
+		clear(readCallInterveningDistinct)
 		consecutiveReadOnlyIters = 0
+		clear(readOnlyDistinctTargetsSeen)
 		stagnationWarnedInEpoch = false
 		loopBreakerTrip = false
 		loopBreakerReason = ""
@@ -708,6 +714,27 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 				stamp := makeReadLoopOutputStamp(result.text)
 				prevStamp, seenBefore := readCallOutputs[key]
 				sameErrorClass := prevStamp.isError && stamp.isError
+
+				// Intervening distinct target tracking: if enough distinct other targets
+				// were queried since this key was last seen, reset its counter so legitimate
+				// re-reads much later in a long turn after broad exploration are permitted,
+				// while 2-file ping-pong loops (A->B->A->B) continue accumulating repeats.
+				if seenBefore && len(readCallInterveningDistinct[key]) >= duplicateReadInterveningDistinctResetThreshold {
+					readCallCounts[key] = 0
+					delete(readCallInterveningDistinct, key)
+				}
+
+				// Update intervening distinct sets for all other keys seen in this epoch.
+				for otherKey := range readCallOutputs {
+					if otherKey != key {
+						if readCallInterveningDistinct[otherKey] == nil {
+							readCallInterveningDistinct[otherKey] = make(map[string]bool)
+						}
+						readCallInterveningDistinct[otherKey][key] = true
+					}
+				}
+				readOnlyDistinctTargetsSeen[key] = true
+
 				if isSuppressed || !seenBefore || prevStamp.hash == stamp.hash || sameErrorClass || result.dedupRefusal {
 					// Count each key at most once per assistant iteration so an assistant
 					// batch emitting parallel calls sees the first result + advisory note
@@ -979,16 +1006,33 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 		} else if batchAllPureRead && batchSawPureRead && !wantsSuspend {
 			consecutiveReadOnlyIters++
 			if a.Cfg.MaxToolIterations == 0 {
-				if limit := a.effectiveReadStagnationLimit(); limit > 0 {
-					if consecutiveReadOnlyIters >= limit {
+				limit := a.effectiveReadStagnationLimit()
+				if limit > 0 {
+					effectiveLimit := limit
+					// If running at the default parent limit (60) or higher, award
+					// bonus headroom for discovering distinct targets up to the hard ceiling.
+					// If the caller explicitly configured a small test override (limit < 60),
+					// respect that exact limit so unit test fixtures behave deterministically.
+					if limit >= parentReadStagnationLimit {
+						distinctCount := len(readOnlyDistinctTargetsSeen)
+						if distinctCount > limit/2 {
+							bonus := distinctCount - (limit / 2)
+							effectiveLimit += bonus
+							if effectiveLimit > parentReadStagnationHardCeiling {
+								effectiveLimit = parentReadStagnationHardCeiling
+							}
+						}
+					}
+
+					if consecutiveReadOnlyIters >= effectiveLimit {
 						loopBreakerTrip = true
 						loopBreakerReason = "read_stagnation"
-					} else if warnAt := readStagnationWarnThreshold(limit); warnAt > 0 && consecutiveReadOnlyIters == warnAt && !stagnationWarnedInEpoch {
+					} else if warnAt := readStagnationWarnThreshold(effectiveLimit); warnAt > 0 && consecutiveReadOnlyIters == warnAt && !stagnationWarnedInEpoch {
 						stagnationWarnedInEpoch = true
 						a.convMu.Lock()
 						for idx := len(a.Conv) - 1; idx >= 0; idx-- {
 							if a.Conv[idx].Role == "tool" && a.Conv[idx].Content != nil {
-								updated := *a.Conv[idx].Content + readStagnationWarningNote(consecutiveReadOnlyIters, limit-consecutiveReadOnlyIters)
+								updated := *a.Conv[idx].Content + readStagnationWarningNote(consecutiveReadOnlyIters, effectiveLimit-consecutiveReadOnlyIters)
 								a.Conv[idx].Content = &updated
 								break
 							}

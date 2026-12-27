@@ -133,3 +133,28 @@ func TestSideQuestionStaleCompletionIgnored(t *testing.T) {
 		t.Errorf("sideQuestion.buf = %q, want %q (B's buffer should be intact)", got, "answer from B")
 	}
 }
+
+// TestStaleSideQuestionCompletionDoesNotCancelActive verifies that when side-question
+// B is actively running with a cancel function, a late completion from side-question
+// A (mismatched OpID) does NOT call B's cancel function or clear it.
+func TestStaleSideQuestionCompletionDoesNotCancelActive(t *testing.T) {
+	m, f := sqModel(t)
+	cancelled := false
+	m.sideQuestionCancel = func() {
+		cancelled = true
+	}
+	m.sideQuestion = &sideQuestionState{buf: &strings.Builder{}, opID: "op_sq2"}
+
+	// Stale completion event for op_sq1 arrives.
+	m = step(m, sqDone("ok", "answer A", f))
+
+	if cancelled {
+		t.Fatal("stale side question completion invoked active side question's cancel function")
+	}
+	if m.sideQuestionCancel == nil {
+		t.Fatal("stale side question completion cleared active side question's cancel function")
+	}
+	if m.sideQuestion == nil || m.sideQuestion.opID != "op_sq2" {
+		t.Fatal("stale side question completion cleared active side question")
+	}
+}

@@ -191,3 +191,37 @@ func TestSubagentDoneArmsExactlyOneCloseTimer(t *testing.T) {
 		t.Error("duplicate Done armed an additional auto-close timer (regression)")
 	}
 }
+
+// TestPostTurnSubagentCompletedClosesSubTab (M5) verifies that a subagent completing
+// after the parent turn finishes marks the subtab done so it can auto-close cleanly.
+func TestPostTurnSubagentCompletedClosesSubTab(t *testing.T) {
+	m := newTabModel()
+	m = step(m, evt(event.KindSubagentSpawned, event.SubagentSpawned{SubagentID: "sub_chat-post", Task: "detached subagent", Capability: "discovery"}, tabSID))
+	m = step(m, evt(event.KindSubagentProgress, event.SubagentProgress{SubagentID: "sub_chat-post", Text: "[active]"}, tabSID))
+
+	tab := findSubTab(m, "sub_chat-post")
+	if tab == nil {
+		t.Fatal("subagent tab not created")
+	}
+	if tab.done {
+		t.Fatal("subTab started in done state")
+	}
+
+	// Post-turn SubagentCompleted arrives
+	mu, cmd := m.Update(evt(event.KindSubagentCompleted, event.SubagentCompleted{
+		SubagentID: "sub_chat-post",
+		Status:     "ok",
+	}, tabSID))
+	m = mu.(tuiModel)
+
+	tab = findSubTab(m, "sub_chat-post")
+	if tab == nil {
+		t.Fatal("tab missing after SubagentCompleted")
+	}
+	if !tab.done {
+		t.Error("subTab.done is false after KindSubagentCompleted; expected true")
+	}
+	if cmd == nil {
+		t.Error("expected non-nil auto-close command on subtab completion")
+	}
+}

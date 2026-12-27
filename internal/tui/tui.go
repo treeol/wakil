@@ -823,6 +823,7 @@ func newBaseModel() tuiModel {
 	return tuiModel{
 		outputMode:    config.OutputModeDebug,
 		clipboardMode: config.ClipboardModeAuto,
+		dotTickGen:    1,
 		vp:            vp,
 		ta:            ta,
 		state:         stateIdle,

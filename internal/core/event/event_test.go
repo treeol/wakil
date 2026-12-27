@@ -79,6 +79,8 @@ func TestRegistryCompleteness(t *testing.T) {
 		KindTurnSuspended, KindTurnResumed,
 		// async progress heartbeat
 		KindAsyncProgress,
+		// stream reset
+		KindStreamReset,
 	}
 	seen := map[Kind]bool{}
 	for _, k := range allKinds {
@@ -123,6 +125,7 @@ func TestValidateAcceptsEphemeralKinds(t *testing.T) {
 		KindWorkflowWarning:      WorkflowWarning{Message: "oracle unavailable"},
 		KindTurnSuspended:        TurnSuspended{},
 		KindTurnResumed:          TurnResumed{},
+		KindStreamReset:          StreamReset{},
 	}
 	for kind, payload := range ephemeral {
 		if err := validDraft(kind, payload).ValidateDraft(); err != nil {

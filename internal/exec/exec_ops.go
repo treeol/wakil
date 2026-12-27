@@ -391,12 +391,20 @@ func crossDeviceCopy(src, dst string) error {
 func (d *DockerExecutor) StartBackground(ctx context.Context, command, logPath string) (pid, pgid int, err error) {
 	// setsid creates a new session so PGID == PID of the setsid process.
 	// The & sends it to the background; echo $! captures its PID.
+	cdPrefix := ""
+	if d.workspaceRoot != "" {
+		cdPrefix = fmt.Sprintf("cd %s || exit 1; ", shQuote(d.workspaceRoot))
+	}
 	script := fmt.Sprintf(
-		`setsid nohup sh -c %s > %s 2>&1 & echo $!`,
-		shQuote(command), shQuote(logPath))
+		`%ssetsid nohup sh -c %s > %s 2>&1 & echo $!`,
+		cdPrefix, shQuote(command), shQuote(logPath))
 	out, execErr := d.execUser(ctx, "sh", "-c", script) // carries the model's command: user locale
 	if execErr != nil {
-		return 0, 0, fmt.Errorf("starting background process: %s", strings.TrimSpace(out))
+		trimOut := strings.TrimSpace(out)
+		if trimOut != "" {
+			return 0, 0, fmt.Errorf("starting background process: %s: %w", trimOut, execErr)
+		}
+		return 0, 0, fmt.Errorf("starting background process: %w", execErr)
 	}
 	if n, _ := fmt.Sscan(strings.TrimSpace(out), &pid); n != 1 || pid <= 0 {
 		return 0, 0, fmt.Errorf("unexpected PID output from background start: %q", strings.TrimSpace(out))
@@ -429,10 +437,26 @@ func (d *DockerExecutor) KillPgid(ctx context.Context, pgid, sig int) error {
 	if pgid <= 0 {
 		return fmt.Errorf("kill pgid: invalid pgid %d", pgid)
 	}
-	// Use "kill -SIG -PGID" (no --); dash's kill builtin rejects "-- -N".
-	script := fmt.Sprintf("kill -%d -%d 2>/dev/null; exit 0", sig, pgid)
-	_, err := d.execCtx(ctx, false, "sh", "-c", script)
-	return err
+	// POSIX/dash/busybox-safe kill with true ESRCH parity:
+	// Runs under LC_ALL=C so diagnostic messages are deterministic.
+	// If kill succeeds -> exit 0.
+	// If kill fails, check stderr: if it matches "No such process" (ESRCH), exit 0.
+	// Otherwise (EPERM, invalid signal, transport error), print stderr and exit 1.
+	script := fmt.Sprintf(`err=$(LC_ALL=C kill -%[1]d -%[2]d 2>&1) || {
+case "$err" in
+  *[Nn]"o such process"*) exit 0;;
+  *) printf '%%s\n' "$err" >&2; exit 1;;
+esac
+}`, sig, pgid)
+	out, err := d.execCtx(ctx, false, "sh", "-c", script)
+	if err != nil {
+		trimOut := strings.TrimSpace(out)
+		if trimOut != "" {
+			return fmt.Errorf("kill pgid %d: %s: %w", pgid, trimOut, err)
+		}
+		return fmt.Errorf("kill pgid %d: %w", pgid, err)
+	}
+	return nil
 }
 
 func (e *DirectExecutor) KillPgid(_ context.Context, pgid, sig int) error {

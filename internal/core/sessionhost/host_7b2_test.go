@@ -3,8 +3,10 @@ package sessionhost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -707,13 +709,195 @@ func TestSessionEmitterRejectsTurnScopedKinds(t *testing.T) {
 		{event.KindApprovalResolved, event.ApprovalResolved{ApprovalID: "apr_1", Outcome: "approved"}},
 		{event.KindToolCallStarted, event.ToolCallStarted{TurnID: "trn_1", ToolCallID: "tcl_1", Name: "x"}},
 		{event.KindToolCallCompleted, event.ToolCallCompleted{ToolCallID: "tcl_1", Name: "x", Status: "ok"}},
-		{event.KindSubagentSpawned, event.SubagentSpawned{SubagentID: "sub_1", Task: "t", Capability: "discovery"}},
-		{event.KindSubagentCompleted, event.SubagentCompleted{SubagentID: "sub_1", Status: "ok"}},
 	}
 	for _, tc := range turnScoped {
 		err := sessionEmit.Emit(tc.kind, tc.payload)
 		if err == nil || !strings.Contains(err.Error(), "turn-scoped") {
 			t.Errorf("Emit turn-scoped %s = %v, want turn-scoped error", tc.kind, err)
+		}
+	}
+
+	// M5: Subagent completion events are legal on SessionEmitter when outliving a turn
+	subDone := event.SubagentCompleted{SubagentID: "sub_1", Status: "ok"}
+	if err := sessionEmit.Emit(event.KindSubagentCompleted, subDone); err != nil {
+		t.Errorf("Emit KindSubagentCompleted on SessionEmitter = %v, want nil", err)
+	}
+}
+
+// TestAsyncApprovalPreRegistrationImmediateResponse (G3.2) verifies that when a subscriber
+// immediately responds to KindApprovalRequested (or even before ParkApproval blocks),
+// the decision succeeds without racing into ErrApprovalNotFound.
+func TestAsyncApprovalPreRegistrationImmediateResponse(t *testing.T) {
+	approvalDone := make(chan struct{})
+	h := New(func(ctx context.Context, in TurnInput) (string, error) {
+		approvalID := event.ApprovalID("apr_fast_1")
+
+		// 1. Pre-register the approval ID before emitting KindApprovalRequested (G3.2)
+		if err := in.RegisterApproval(approvalID); err != nil {
+			return "", err
+		}
+
+		// 2. Emit KindApprovalRequested
+		if err := in.Emit.Emit(event.KindApprovalRequested, event.ApprovalRequested{
+			ApprovalID: approvalID,
+			ToolName:   "run_shell",
+			Headline:   "immediate",
+		}); err != nil {
+			return "", err
+		}
+
+		// 3. Park the approval (subscriber may have already responded synchronously upon receiving event!)
+		outcome, reason, _ := in.ParkApproval(ctx, approvalID)
+		if outcome != "approved" {
+			return "", fmt.Errorf("expected approved, got %s (%s)", outcome, reason)
+		}
+		close(approvalDone)
+		return "done", nil
+	}, WithAgentName("test"))
+
+	defer h.Close(context.Background())
+	p := testPrincipal()
+	s := createSession(t, h, p)
+
+	sub, err := h.Subscribe(context.Background(), p, s.ID, 0)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	// Goroutine acting as a fast subscriber that responds immediately upon seeing KindApprovalRequested
+	go func() {
+		for {
+			ev, err := sub.Next(context.Background())
+			if err != nil {
+				return
+			}
+			if ev.Kind == event.KindApprovalRequested {
+				pld := ev.Payload.(event.ApprovalRequested)
+				if err := h.RespondToApproval(context.Background(), p, core.ApprovalDecision{
+					SessionID:  s.ID,
+					ApprovalID: pld.ApprovalID,
+					Outcome:    core.ApprovalAllowOnce,
+				}); err != nil {
+					t.Errorf("fast subscriber RespondToApproval failed: %v", err)
+				}
+				return
+			}
+		}
+	}()
+
+	_, err = h.SubmitInput(context.Background(), p, core.SubmitInputRequest{
+		SessionID: s.ID,
+		Text:      "fast approval test",
+	})
+	if err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+
+	select {
+	case <-approvalDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for approval to resolve")
+	}
+
+	waitFor(t, func() bool {
+		g, _ := h.GetSession(context.Background(), p, s.ID)
+		return g.State == core.SessionIdle
+	})
+}
+
+// TestSessionClosedIsStrictlyTerminalUnderConcurrency (M8) verifies that under concurrent
+// sessionEmit.Emit calls racing against finalizeClose/CloseSession, KindSessionClosed is
+// strictly the final durable event in the store.
+func TestSessionClosedIsStrictlyTerminalUnderConcurrency(t *testing.T) {
+	for run := 0; run < 5; run++ {
+		var sessionEmit SessionEmitter
+		h := New(func(ctx context.Context, in TurnInput) (string, error) {
+			sessionEmit = in.SessionEmit
+			return "ok", nil
+		}, WithAgentName("test"))
+
+		p := testPrincipal()
+		s := createSession(t, h, p)
+
+		_, err := h.SubmitInput(context.Background(), p, core.SubmitInputRequest{
+			SessionID: s.ID,
+			Text:      "init",
+		})
+		if err != nil {
+			t.Fatalf("SubmitInput: %v", err)
+		}
+
+		waitFor(t, func() bool {
+			g, _ := h.GetSession(context.Background(), p, s.ID)
+			return g.State == core.SessionIdle
+		})
+
+		if sessionEmit == nil {
+			t.Fatal("sessionEmit is nil")
+		}
+
+		var stop atomic.Bool
+		var wg sync.WaitGroup
+		numWorkers := 8
+		for i := 0; i < numWorkers; i++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				seq := 0
+				for !stop.Load() {
+					seq++
+					_ = sessionEmit.Emit(event.KindAsyncJobStarted, event.AsyncJobStarted{
+						OpID:  event.OpID(fmt.Sprintf("op_%d_%d", workerID, seq)),
+						Label: "worker-job",
+					})
+				}
+			}(i)
+		}
+
+		// Race CloseSession against the concurrent emitters
+		time.Sleep(5 * time.Millisecond)
+		if err := h.CloseSession(context.Background(), p, s.ID); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+
+		waitFor(t, func() bool {
+			g, _ := h.GetSession(context.Background(), p, s.ID)
+			return g.State == core.SessionClosed
+		})
+
+		stop.Store(true)
+		wg.Wait()
+		_ = h.Close(context.Background())
+
+		// Inspect the persisted event log from store
+		events, err := h.store.Read(context.Background(), s.ID, 0, 0)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+
+		if len(events) == 0 {
+			t.Fatal("expected events, got 0")
+		}
+		lastEv := events[len(events)-1]
+		if lastEv.Kind != event.KindSessionClosed {
+			t.Fatalf("run %d: expected strictly terminal KindSessionClosed, but last event is %s (seq %d)",
+				run, lastEv.Kind, lastEv.Seq)
+		}
+
+		// Ensure KindSessionClosed appears exactly once and nowhere else
+		closedCount := 0
+		for idx, ev := range events {
+			if ev.Kind == event.KindSessionClosed {
+				closedCount++
+				if idx != len(events)-1 {
+					t.Fatalf("run %d: KindSessionClosed appeared at index %d of %d (followed by %s)",
+						run, idx, len(events), events[idx+1].Kind)
+				}
+			}
+		}
+		if closedCount != 1 {
+			t.Fatalf("run %d: expected exactly 1 KindSessionClosed, found %d", run, closedCount)
 		}
 	}
 }

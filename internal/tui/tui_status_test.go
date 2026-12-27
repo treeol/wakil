@@ -4,7 +4,9 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/treeol/wakil/internal/core/event"
 )
 
 // plain strips ANSI codes so we can check segment content as plain text.
@@ -113,6 +115,32 @@ func TestStatusSegmentsConfirm(t *testing.T) {
 	}
 }
 
+func TestStatusSegmentsWaitingMultiByteTruncation(t *testing.T) {
+	// 32 multi-byte runes: ensure rune-safe truncation does not panic or split UTF-8 bytes.
+	longMultiByte := "こんにちは世界日本東京京都大阪北海道沖縄東北関東中部近畿中国四国九州"
+	segs := statusSegTexts(statusLineInput{
+		state: stateWaiting,
+		asyncProgress: []event.AsyncProgressItem{
+			{
+				Kind:     "mashura",
+				Label:    longMultiByte,
+				Activity: "running",
+				Elapsed:  "3s",
+			},
+		},
+	})
+	if len(segs) < 2 {
+		t.Fatalf("expected state detail segment for waiting state; got: %v", segs)
+	}
+	detail := segs[1]
+	if !strings.Contains(detail, "…") {
+		t.Errorf("expected truncated label with ellipsis, got: %q", detail)
+	}
+	if !strings.HasPrefix(detail, "mashura ") {
+		t.Errorf("expected detail starting with 'mashura ', got: %q", detail)
+	}
+}
+
 // --- toolActivityRow (line above the status line) ---
 
 func TestToolActivityRowEmpty(t *testing.T) {
@@ -203,6 +231,39 @@ func TestToolActivityRowNarrowWidth(t *testing.T) {
 		// No arrow at any width.
 		if strings.Contains(row, "→") {
 			t.Errorf("w=%d: row should not contain arrow; got %q", width, row)
+		}
+	}
+}
+
+// TestToolActivityRowMultilineCommandStaysSingleRow verifies that multiline command
+// strings (embedded \n, \r\n, \t) are sanitized into a single-line summary with zero
+// newline characters in statusLines(), keeping total View() height exactly bounded
+// to m.height.
+func TestToolActivityRowMultilineCommandStaysSingleRow(t *testing.T) {
+	for _, cmd := range []string{
+		"sh -c 'set -e\necho ok'",
+		"python3 -c '\r\nimport sys\r\nprint(sys.version)'",
+		"cat <<EOF > test.txt\nline1\nline2\nEOF",
+	} {
+		f := &fakeFacade{sid: "sess_tui_test", chatID: "chat123"}
+		m := newWiringModel(f)
+		m = step(m, tea.WindowSizeMsg{Width: 100, Height: 40})
+		m.runningTool = &runningToolState{name: "run_shell", command: cmd}
+		lines := m.statusLines()
+		for i, line := range lines {
+			if strings.Contains(line, "\n") || strings.Contains(line, "\r") {
+				t.Errorf("statusLines[%d] contains newline for command %q: %q", i, cmd, line)
+			}
+		}
+		row := m.toolActivityRow()
+		if strings.Contains(row, "\n") || strings.Contains(row, "\r") {
+			t.Errorf("toolActivityRow contains newline for command %q: %q", cmd, row)
+		}
+		// Total rendered View() must preserve m.height lines exactly.
+		v := m.View()
+		gotLines := len(strings.Split(v, "\n"))
+		if gotLines != m.height {
+			t.Errorf("View() height = %d, want %d for command %q", gotLines, m.height, cmd)
 		}
 	}
 }

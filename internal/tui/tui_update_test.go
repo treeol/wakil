@@ -94,6 +94,34 @@ func TestUpdateStreamingAndTokRate(t *testing.T) {
 	}
 }
 
+// TestUpdateStreamResetDiscardsPartialBuffer (M1) verifies that receiving
+// KindStreamReset empties both pacer and streaming buffer before retry stream starts.
+func TestUpdateStreamResetDiscardsPartialBuffer(t *testing.T) {
+	m, f := newTestTUI(t)
+	// Accumulate partial stream chunk from a failed attempt
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "failed attempt text"}, f.sid))
+	m.drainPacer()
+	if m.streaming.String() != "failed attempt text" {
+		t.Fatalf("expected streaming buffer 'failed attempt text', got %q", m.streaming.String())
+	}
+
+	// StreamReset arrives due to retry attempt
+	m = step(m, evt(event.KindStreamReset, event.StreamReset{}, f.sid))
+	if m.streaming.Len() != 0 {
+		t.Errorf("expected streaming buffer reset, got len %d (%q)", m.streaming.Len(), m.streaming.String())
+	}
+	if m.hasStreaming() {
+		t.Error("expected hasStreaming == false after StreamReset")
+	}
+
+	// Fresh chunk from the retry attempt streams cleanly
+	m = step(m, evt(event.KindMessageDelta, event.MessageDelta{Text: "clean retry response"}, f.sid))
+	m.drainPacer()
+	if got := m.streaming.String(); got != "clean retry response" {
+		t.Errorf("expected clean retry response, got %q", got)
+	}
+}
+
 func TestUpdateReasoningCollapsesOnFirstContent(t *testing.T) {
 	m, f := newTestTUI(t)
 	m = step(m, evt(event.KindReasoningDelta, event.ReasoningDelta{Text: "thinking hard about it"}, f.sid))

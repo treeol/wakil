@@ -25,18 +25,22 @@ func IsEmptyTurn(conv []proxy.Message) bool {
 	return false
 }
 
-// handleEmptyResponse detects an empty-completion turn and, in IMPLEMENT phases,
+// HandleEmptyResponse detects an empty-completion turn and, in IMPLEMENT phases,
 // retries exactly once with a directive noting the truncation. A second empty
 // response surfaces the condition to the user without touching workflow state
 // (no phase or step transition fires from an empty response).
-func HandleEmptyResponse(ctx context.Context, app *App) {
+//
+// G3.3: If the automatic retry attempt returns a non-nil error (such as context
+// cancellation or transport failure), it is returned directly so callers can
+// abort rather than swallowing the failure and proceeding as if err == nil.
+func HandleEmptyResponse(ctx context.Context, app *App) error {
 	if !IsEmptyTurn(app.Conv) {
-		return
+		return nil
 	}
 	wfProgNote(app, "⚠ empty response (likely token-limit truncation)")
 
 	if app.Workflow == nil || app.Workflow.Phase != workflow.WFImplement {
-		return
+		return nil
 	}
 
 	// Single automatic retry: reset the step-evidence trace so it reflects
@@ -47,6 +51,7 @@ func HandleEmptyResponse(ctx context.Context, app *App) {
 	_, err := app.Send(ctx, retryHint)
 	if err != nil {
 		wfProgNote(app, "⚠ retry failed: "+err.Error())
+		return err
 	}
 
 	if IsEmptyTurn(app.Conv) {
@@ -54,6 +59,7 @@ func HandleEmptyResponse(ctx context.Context, app *App) {
 		wfProgNote(app, "⚠ retry also returned empty — "+
 			"check token budget; workflow state unchanged")
 	}
+	return nil
 }
 
 // streamRetryHint is sent as the user turn on each automatic retry after a
@@ -128,6 +134,10 @@ func HandleStreamError(ctx context.Context, app *App, err error) error {
 		case <-time.After(delay):
 		}
 
+		// M1: Signal a stream reset before beginning the retry attempt so any
+		// partial uncommitted response from the previous attempt is discarded.
+		app.sendEvent(StreamResetMsg{})
+
 		app.WorkflowStepTrace = nil
 		_, rerr := app.Send(ctx, streamRetryHint)
 		if rerr == nil {
@@ -150,8 +160,8 @@ func HandleStreamError(ctx context.Context, app *App, err error) error {
 	if lastErr != nil {
 		status = lastErr.Error()
 	}
-	if len(status) > 80 {
-		status = status[:80]
+	if r := []rune(status); len(r) > 80 {
+		status = string(r[:80])
 	}
 	if allStreamErrors && app.NearContextLimit() {
 		backendNote(app, fmt.Sprintf("⚠ gave up after %d attempts — last status: %s. Next step: /compact (near the context limit)", maxRetries, status))
@@ -198,7 +208,12 @@ func DriveTurnWithResilience(ctx context.Context, app *App, userText string) (Tu
 	}
 	// Runs after a clean send AND after a recovered retry (matches the legacy
 	// runSingleTaskHeadless, which applied HandleEmptyResponse on both paths).
-	HandleEmptyResponse(ctx, app)
+	if err := HandleEmptyResponse(ctx, app); err != nil {
+		if out.Kind == TurnFinal || out.Kind == TurnSuspended || out.Cause == StopCauseNone {
+			out = abortedTurnOutcome(ctx, err)
+		}
+		return out, err
+	}
 	// The last assistant message is authoritative after any retry or recovery:
 	// HandleStreamError's retry (app.Send(streamRetryHint)) and
 	// HandleEmptyResponse's recovery (app.Send(retryHint)) each append a fresh
@@ -286,12 +301,14 @@ func retryBackoff(n int, override func(int) time.Duration) time.Duration {
 }
 
 // backendNote logs a backend-resilience message to the appropriate sink.
-// In a workflow it uses the workflow progress channel; otherwise it writes to
-// app.Out so headless and free-chat sessions see the line.
+// In a workflow it uses the workflow progress channel; otherwise it uses
+// app.emitNotice so TUI/wiring sessions receive a system/session note rather
+// than streaming raw text into app.Out (M1), while headless and test sessions
+// retain their direct line output when no event sink is attached.
 func backendNote(app *App, text string) {
 	if app.Workflow != nil {
 		wfProgNote(app, text)
 		return
 	}
-	fmt.Fprintln(app.Out, text)
+	app.emitNotice(text)
 }

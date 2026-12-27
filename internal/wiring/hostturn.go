@@ -808,6 +808,15 @@ func newHostConfirmer(ctx context.Context, app *agent.App, in sessionhost.TurnIn
 		eligible := agent.GrantEligibleForCall(toolName, detail)
 		req := ApprovalRequest{ToolName: toolName, Headline: headline, Detail: detail, ReadAction: readAction, GrantEligible: eligible}
 
+		// G3.2: Pre-register the approval ID with the host BEFORE publishing KindApprovalRequested,
+		// eliminating the race window where a fast subscriber's response arrives before ParkApproval.
+		if asyncApproval && in.RegisterApproval != nil {
+			if err := in.RegisterApproval(approvalID); err != nil {
+				emitErr.set(err)
+				return false
+			}
+		}
+
 		if err := in.Emit.Emit(event.KindApprovalRequested, event.ApprovalRequested{
 			ApprovalID:    approvalID,
 			ToolName:      toolName,
@@ -816,6 +825,9 @@ func newHostConfirmer(ctx context.Context, app *agent.App, in sessionhost.TurnIn
 			ReadAction:    readAction,
 			GrantEligible: eligible,
 		}); err != nil {
+			if asyncApproval && in.UnregisterApproval != nil {
+				in.UnregisterApproval(approvalID)
+			}
 			emitErr.set(err)
 			return false // no Requested → no Resolved; fail closed
 		}

@@ -56,6 +56,7 @@ var payloadTypes = map[Kind]reflect.Type{
 	KindTurnSuspended:         reflect.TypeOf(TurnSuspended{}),
 	KindTurnResumed:           reflect.TypeOf(TurnResumed{}),
 	KindAsyncProgress:         reflect.TypeOf(AsyncProgress{}),
+	KindStreamReset:           reflect.TypeOf(StreamReset{}),
 }
 
 // payloadType returns the concrete Go type of p's payload, canonicalized to a
