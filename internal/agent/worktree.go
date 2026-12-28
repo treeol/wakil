@@ -599,7 +599,11 @@ func applyPatch(ctx context.Context, a *App, patch string) (applied bool, confli
 	applyOut, applyErr := a.Exec.RunShell(ctx, applyCmd)
 	if applyErr != nil {
 		// --check passed but --apply failed — unexpected. The parent may be
-		// partially modified. Report the error.
+		// partially modified. Invalidate LSP before reporting the error.
+		if a.LSP != nil {
+			a.LSP.MarkOpenFilesDirty()
+			a.LSP.BatchNotifyWatchedFiles(ctx)
+		}
 		return false, false, strings.TrimSpace(applyOut)
 	}
 	if a.LSP != nil {

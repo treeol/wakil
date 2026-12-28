@@ -293,11 +293,8 @@ func Accum(name string) func() {
 	t0 := nowFn()
 	return func() {
 		r.mu.Lock()
-		nowFn2 := r.now
-		r.mu.Unlock()
-		d := nowFn2().Sub(t0)
-		r.mu.Lock()
 		defer r.mu.Unlock()
+		d := r.now().Sub(t0)
 		tr := r.cur
 		if tr == nil {
 			return

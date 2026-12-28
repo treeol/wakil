@@ -435,11 +435,15 @@ func TestTransitionCrossingSpanDoesNotCorruptNextDepth(t *testing.T) {
 	c, p := start(t)
 	endLate := Begin("late")
 	Enter("/new")
+	// Start the new transition's spans BEFORE endLate() so a buggy
+	// endLate that decremented the current (new) depth would corrupt them.
+	endOuter := Begin("outer")
 	c.add(10 * time.Millisecond)
 	endLate() // finishes after Enter, must not decrement new transition depth
-	end := Begin("work")
+	endInner := Begin("inner")
 	c.add(5 * time.Millisecond)
-	end()
+	endInner()
+	endOuter()
 	if _, err := Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -450,16 +454,19 @@ func TestTransitionCrossingSpanDoesNotCorruptNextDepth(t *testing.T) {
 	if len(d.Transitions) != 2 {
 		t.Fatalf("transitions=%d", len(d.Transitions))
 	}
-	found := false
+	want := map[string]int{"outer": 0, "inner": 1}
+	found := map[string]bool{}
 	for _, sp := range d.Transitions[1].Spans {
-		if sp.Name == "work" {
-			found = true
-			if sp.Depth != 0 {
-				t.Errorf("work depth=%d want 0 span=%+v", sp.Depth, sp)
+		if wantDepth, ok := want[sp.Name]; ok {
+			found[sp.Name] = true
+			if sp.Depth != wantDepth {
+				t.Errorf("%s depth=%d want %d span=%+v", sp.Name, sp.Depth, wantDepth, sp)
 			}
 		}
 	}
-	if !found {
-		t.Fatalf("work span missing: %+v", d.Transitions[1].Spans)
+	for name := range want {
+		if !found[name] {
+			t.Fatalf("%s span missing: %+v", name, d.Transitions[1].Spans)
+		}
 	}
 }

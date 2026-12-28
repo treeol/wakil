@@ -33,15 +33,44 @@ type fileSyncState struct {
 
 // fileSyncManager tracks open documents and dirty flags for one server.
 type fileSyncManager struct {
-	mu    sync.Mutex
-	docs  map[string]*fileSyncState // keyed by container URI
-	dirty map[string]bool           // container URI → dirty flag (run_shell resync)
+	mu       sync.Mutex
+	docs     map[string]*fileSyncState // keyed by container URI
+	dirty    map[string]bool           // container URI → dirty flag (run_shell resync)
+	dirtyGen map[string]uint64         // container URI → dirty generation (run_shell resync)
+	uriLocks map[string]*sync.Mutex    // per-URI serialization
 }
 
 func newFileSyncManager() *fileSyncManager {
 	return &fileSyncManager{
-		docs:  make(map[string]*fileSyncState),
-		dirty: make(map[string]bool),
+		docs:     make(map[string]*fileSyncState),
+		dirty:    make(map[string]bool),
+		dirtyGen: make(map[string]uint64),
+		uriLocks: make(map[string]*sync.Mutex),
+	}
+}
+
+// lockURI serializes operations on a single URI. f.mu guards only the
+// uriLocks lookup and is released before the URI mutex is taken.
+func (f *fileSyncManager) lockURI(uri string) func() {
+	f.mu.Lock()
+	if f.uriLocks == nil {
+		f.uriLocks = make(map[string]*sync.Mutex)
+	}
+	m, ok := f.uriLocks[uri]
+	if !ok {
+		m = &sync.Mutex{}
+		f.uriLocks[uri] = m
+	}
+	f.mu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+// clearDirtyIfGen deletes the dirty flag only if no markDirty arrived
+// since gen was snapshot. Caller must hold f.mu.
+func (f *fileSyncManager) clearDirtyIfGen(uri string, gen uint64) {
+	if f.dirtyGen[uri] == gen {
+		delete(f.dirty, uri)
 	}
 }
 
@@ -52,7 +81,13 @@ func (f *fileSyncManager) ensureOpen(ctx context.Context, srv *Server, hostPath,
 	if err != nil {
 		return "", "", fmt.Errorf("URI translation: %w", err)
 	}
+	unlock := f.lockURI(uri)
+	defer unlock()
+	return f.ensureOpenLocked(ctx, srv, hostPath, languageID, uri)
+}
 
+// ensureOpenLocked is ensureOpen with the per-URI lock already held.
+func (f *fileSyncManager) ensureOpenLocked(ctx context.Context, srv *Server, hostPath, languageID, uri string) (string, string, error) {
 	f.mu.Lock()
 	if doc, ok := f.docs[uri]; ok {
 		content := doc.content
@@ -62,8 +97,7 @@ func (f *fileSyncManager) ensureOpen(ctx context.Context, srv *Server, hostPath,
 	f.mu.Unlock()
 
 	// Read file content via the executor (same filesystem gopls sees).
-	// Read outside f.mu — in docker mode this is a docker exec round-trip
-	// and must not serialize file sync (matching syncIfDirty's pattern).
+	// Read outside f.mu (but under the per-URI lock).
 	content, err := srv.mgr.exec.ReadFile(ctx, hostPath)
 	if err != nil {
 		return "", "", fmt.Errorf("reading file for didOpen: %w", err)
@@ -76,8 +110,13 @@ func (f *fileSyncManager) ensureOpen(ctx context.Context, srv *Server, hostPath,
 		languageID: languageID,
 	}
 
+	// Send didOpen before storing, so no concurrent caller (even one not
+	// holding the URI lock for a direct docs lookup) observes an un-opened doc.
+	if err := srv.didOpenVersioned(ctx, uri, languageID, content, version); err != nil {
+		return "", "", fmt.Errorf("didOpen: %w", err)
+	}
+
 	f.mu.Lock()
-	// Re-check: another goroutine may have opened the file while we read.
 	if existing, ok := f.docs[uri]; ok {
 		existingContent := existing.content
 		f.mu.Unlock()
@@ -85,16 +124,6 @@ func (f *fileSyncManager) ensureOpen(ctx context.Context, srv *Server, hostPath,
 	}
 	f.docs[uri] = doc
 	f.mu.Unlock()
-
-	// Send didOpen (flows during Indexing — not gated behind Ready).
-	if err := srv.didOpenVersioned(ctx, uri, languageID, content, version); err != nil {
-		f.mu.Lock()
-		if f.docs[uri] == doc {
-			delete(f.docs, uri)
-		}
-		f.mu.Unlock()
-		return "", "", fmt.Errorf("didOpen: %w", err)
-	}
 	return uri, content, nil
 }
 
@@ -105,13 +134,17 @@ func (f *fileSyncManager) notifyChange(ctx context.Context, srv *Server, hostPat
 	if err != nil {
 		return fmt.Errorf("URI translation: %w", err)
 	}
+	unlock := f.lockURI(uri)
+	defer unlock()
 
 	f.mu.Lock()
 	_, ok := f.docs[uri]
+	gen := f.dirtyGen[uri]
 	f.mu.Unlock()
 	if !ok {
 		// File wasn't open — open it first, then no didChange needed.
-		_, _, err := f.ensureOpen(ctx, srv, hostPath, "")
+		// Use the Locked helper: we already hold the per-URI lock.
+		_, _, err := f.ensureOpenLocked(ctx, srv, hostPath, "", uri)
 		return err
 	}
 
@@ -125,17 +158,27 @@ func (f *fileSyncManager) notifyChange(ctx context.Context, srv *Server, hostPat
 	doc, ok := f.docs[uri]
 	if !ok {
 		f.mu.Unlock()
-		_, _, err := f.ensureOpen(ctx, srv, hostPath, "")
+		_, _, err := f.ensureOpenLocked(ctx, srv, hostPath, "", uri)
 		return err
 	}
-	doc.version++
-	ver := doc.version
-	doc.content = content
-	// Clear dirty flag — we're syncing now.
-	delete(f.dirty, uri)
+	nextVer := doc.version + 1
 	f.mu.Unlock()
 
-	return srv.didChangeVersioned(ctx, uri, content, ver)
+	if err := srv.didChangeVersioned(ctx, uri, content, nextVer); err != nil {
+		f.mu.Lock()
+		f.dirty[uri] = true
+		f.mu.Unlock()
+		return err
+	}
+
+	f.mu.Lock()
+	if d, ok := f.docs[uri]; ok {
+		d.version = nextVer
+		d.content = content
+	}
+	f.clearDirtyIfGen(uri, gen)
+	f.mu.Unlock()
+	return nil
 }
 
 // markDirty marks all open files dirty (after a non-read-only run_shell).
@@ -145,6 +188,7 @@ func (f *fileSyncManager) markDirty() {
 	defer f.mu.Unlock()
 	for uri := range f.docs {
 		f.dirty[uri] = true
+		f.dirtyGen[uri]++
 	}
 }
 
@@ -152,6 +196,13 @@ func (f *fileSyncManager) markDirty() {
 // changed since the last sync. Called before issuing a query on that file.
 // Returns whether a resync happened and the current synchronized content.
 func (f *fileSyncManager) syncIfDirty(ctx context.Context, srv *Server, uri string) (bool, string, error) {
+	unlock := f.lockURI(uri)
+	defer unlock()
+	return f.syncIfDirtyLocked(ctx, srv, uri)
+}
+
+// syncIfDirtyLocked is syncIfDirty with the per-URI lock already held.
+func (f *fileSyncManager) syncIfDirtyLocked(ctx context.Context, srv *Server, uri string) (bool, string, error) {
 	f.mu.Lock()
 	doc, ok := f.docs[uri]
 	if !ok {
@@ -165,13 +216,16 @@ func (f *fileSyncManager) syncIfDirty(ctx context.Context, srv *Server, uri stri
 		f.mu.Unlock()
 		return false, content, nil
 	}
+	// Snapshot generation BEFORE ReadFile so a markDirty racing the read
+	// is never lost.
+	gen := f.dirtyGen[uri]
 
 	// Translate URI back to host path to read the file.
 	hostPath, err := srv.mgr.exec.URIToHostPath(uri)
 	if err != nil {
 		// Can't translate (e.g. GOROOT path) — clear dirty, skip.
 		content := doc.content
-		delete(f.dirty, uri)
+		f.clearDirtyIfGen(uri, gen)
 		f.mu.Unlock()
 		return false, content, nil
 	}
@@ -180,13 +234,12 @@ func (f *fileSyncManager) syncIfDirty(ctx context.Context, srv *Server, uri stri
 	version := doc.version
 	f.mu.Unlock()
 
-	// Read the file on disk (outside the mutex — I/O in Docker mode is a
-	// docker exec round-trip and must not serialize file sync).
+	// Read the file on disk (outside f.mu, under the per-URI lock).
 	content, err := srv.mgr.exec.ReadFile(ctx, hostPath)
 	if err != nil {
 		// File may have been deleted — clear dirty, skip.
 		f.mu.Lock()
-		delete(f.dirty, uri)
+		f.clearDirtyIfGen(uri, gen)
 		var prev string
 		if d, ok := f.docs[uri]; ok {
 			prev = d.content
@@ -195,12 +248,11 @@ func (f *fileSyncManager) syncIfDirty(ctx context.Context, srv *Server, uri stri
 		return false, prev, nil
 	}
 
-	// Re-check state under the lock: a concurrent notifyChange or another
-	// syncIfDirty may have already synced this file.
+	// Re-check state under f.mu.
 	f.mu.Lock()
 	doc, ok = f.docs[uri]
 	if !ok {
-		delete(f.dirty, uri)
+		f.clearDirtyIfGen(uri, gen)
 		f.mu.Unlock()
 		return false, "", nil
 	}
@@ -209,26 +261,41 @@ func (f *fileSyncManager) syncIfDirty(ctx context.Context, srv *Server, uri stri
 	// our read is stale — skip to avoid regressing content.
 	if doc.version != version {
 		latest := doc.content
-		delete(f.dirty, uri)
+		f.clearDirtyIfGen(uri, gen)
 		f.mu.Unlock()
 		return false, latest, nil
 	}
 
 	if content == doc.content {
 		// File unchanged since last sync — clear dirty, skip.
-		delete(f.dirty, uri)
+		f.clearDirtyIfGen(uri, gen)
 		f.mu.Unlock()
 		return false, content, nil
 	}
 
-	// File changed — update state, then send didChange outside f.mu.
-	doc.version++
-	ver := doc.version
-	doc.content = content
-	delete(f.dirty, uri)
+	// File changed — send didChange (outside f.mu) BEFORE committing
+	// doc.version/doc.content. On error leave content unchanged and
+	// keep dirty set so the next query retries.
+	nextVer := doc.version + 1
+	prevContent := doc.content
 	f.mu.Unlock()
 
-	return true, content, srv.didChangeVersioned(ctx, uri, content, ver)
+	if err := srv.didChangeVersioned(ctx, uri, content, nextVer); err != nil {
+		f.mu.Lock()
+		f.dirty[uri] = true
+		f.mu.Unlock()
+		return false, prevContent, err
+	}
+
+	f.mu.Lock()
+	if d, ok := f.docs[uri]; ok {
+		d.version = nextVer
+		d.content = content
+	}
+	f.clearDirtyIfGen(uri, gen)
+	f.mu.Unlock()
+
+	return true, content, nil
 }
 
 // syncSnapshot ensures hostPath is open and up to date in the server, returning
@@ -242,7 +309,12 @@ func (f *fileSyncManager) syncSnapshot(ctx context.Context, srv *Server, hostPat
 	if err != nil {
 		return "", "", err
 	}
-	if syncedContent != "" {
+	// If syncIfDirty succeeded, syncedContent is authoritative whenever
+	// uri is tracked — even when it is "" (file truncated to empty).
+	f.mu.Lock()
+	_, tracked := f.docs[uri]
+	f.mu.Unlock()
+	if tracked {
 		content = syncedContent
 	}
 	return uri, content, nil

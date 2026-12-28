@@ -163,12 +163,21 @@ func (c *Client) call(ctx context.Context, payload []byte) ([]byte, error) {
 }
 
 func (c *Client) sendAndReceive(ctx context.Context, deadline time.Time, payload []byte) (resp []byte, wrote bool, err error) {
-	if err := c.conn.SetDeadline(deadline); err != nil {
+	conn := c.conn
+	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, false, fmt.Errorf("set deadline: %w", err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.conn.SetDeadline(time.Now()) })
-	defer stop()
-	if err := writeFrame(c.conn, payload); err != nil {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
+	if err := writeFrame(conn, payload); err != nil {
 		// The frame was not successfully written.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, true, ctxErr
@@ -176,7 +185,7 @@ func (c *Client) sendAndReceive(ctx context.Context, deadline time.Time, payload
 		return nil, false, fmt.Errorf("write: %w", err)
 	}
 	wrote = true
-	resp, err = readFrame(c.conn)
+	resp, err = readFrame(conn)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, wrote, ctxErr

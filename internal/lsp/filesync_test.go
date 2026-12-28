@@ -428,6 +428,128 @@ func TestResolveToPositionEliminatesRedundantReadFile(t *testing.T) {
 	}
 }
 
+func TestSyncSnapshot_TruncatedToEmptyFile(t *testing.T) {
+	fe := newFakeLSPExec()
+	const path = "/work/main.go"
+	fe.setFile(path, "package main\n\nfunc hello() {}")
+	srv, mock := newTestServerWithMock(t, fe, nil)
+	fs := srv.fileSync()
+	ctx := context.Background()
+
+	if _, _, err := fs.ensureOpen(ctx, srv, path, "go"); err != nil {
+		t.Fatalf("ensureOpen: %v", err)
+	}
+	// Truncate to empty and mark dirty (as run_shell would).
+	fe.setFile(path, "")
+	srv.mgr.MarkOpenFilesDirty()
+
+	_, content, err := fs.syncSnapshot(ctx, srv, path, "go")
+	if err != nil {
+		t.Fatalf("syncSnapshot: %v", err)
+	}
+	if content != "" {
+		t.Errorf("syncSnapshot content = %q, want %q (truncated)", content, "")
+	}
+	changes := waitForReceived(t, mock, "textDocument/didChange", 1)
+	var params DidChangeTextDocumentParams
+	if err := json.Unmarshal(changes[0].Params, &params); err != nil {
+		t.Fatalf("unmarshal didChange params: %v (%s)", err, changes[0].Params)
+	}
+	if len(params.ContentChanges) != 1 || params.ContentChanges[0].Text != "" {
+		t.Errorf("didChange content = %+v, want empty string", params.ContentChanges)
+	}
+	fs.mu.Lock()
+	doc := fs.docs["file://"+path]
+	var docContent string
+	if doc != nil {
+		docContent = doc.content
+	}
+	fs.mu.Unlock()
+	if doc == nil || docContent != "" {
+		t.Errorf("doc.content = %q, want %q", docContent, "")
+	}
+}
+
+func TestSyncIfDirty_FailedDidChangeRetriesOnNextQuery(t *testing.T) {
+	fe := newFakeLSPExec()
+	const path = "/work/main.go"
+	const original = "package main\n\nfunc hello() {}"
+	const updated = "package main\n\nfunc hello() { println(1) }"
+	fe.setFile(path, original)
+	srv, mock := newTestServerWithMock(t, fe, nil)
+	fs := srv.fileSync()
+	ctx := context.Background()
+
+	uri, _, err := fs.ensureOpen(ctx, srv, path, "go")
+	if err != nil {
+		t.Fatalf("ensureOpen: %v", err)
+	}
+	fe.setFile(path, updated)
+	fs.markDirty()
+
+	// Inject failure: server not running, so didChangeVersioned errors.
+	srv.mu.Lock()
+	srv.state = StateDead
+	srv.mu.Unlock()
+
+	if _, _, err := fs.syncIfDirty(ctx, srv, uri); err == nil {
+		t.Fatal("syncIfDirty with dead server: expected error, got nil")
+	}
+	fs.mu.Lock()
+	dirty := fs.dirty[uri]
+	doc := fs.docs[uri]
+	var docContent string
+	if doc != nil {
+		docContent = doc.content
+	}
+	fs.mu.Unlock()
+	if !dirty {
+		t.Error("dirty flag should remain true after failed didChange")
+	}
+	if docContent != original {
+		t.Errorf("doc.content = %q, want unchanged %q after failed didChange", docContent, original)
+	}
+	if n := countReceived(mock, "textDocument/didChange"); n != 0 {
+		t.Errorf("didChange count = %d, want 0 while server dead", n)
+	}
+
+	// Restore transport and verify the next query retries successfully.
+	srv.mu.Lock()
+	srv.state = StateReady
+	srv.mu.Unlock()
+
+	synced, content, err := fs.syncIfDirty(ctx, srv, uri)
+	if err != nil {
+		t.Fatalf("retry syncIfDirty: %v", err)
+	}
+	if !synced {
+		t.Fatal("expected resync=true on retry")
+	}
+	if content != updated {
+		t.Errorf("retry content = %q, want %q", content, updated)
+	}
+	changes := waitForReceived(t, mock, "textDocument/didChange", 1)
+	var params DidChangeTextDocumentParams
+	if err := json.Unmarshal(changes[0].Params, &params); err != nil {
+		t.Fatalf("unmarshal didChange params: %v (%s)", err, changes[0].Params)
+	}
+	if len(params.ContentChanges) != 1 || params.ContentChanges[0].Text != updated {
+		t.Errorf("didChange content = %+v, want %q", params.ContentChanges, updated)
+	}
+	fs.mu.Lock()
+	dirty = fs.dirty[uri]
+	if d := fs.docs[uri]; d != nil {
+		docContent = d.content
+	}
+	fs.mu.Unlock()
+	if dirty {
+		t.Error("dirty flag should be cleared after successful retry")
+	}
+	if docContent != updated {
+		t.Errorf("doc.content after retry = %q, want %q", docContent, updated)
+	}
+}
+
 func TestDetectLanguage(t *testing.T) {
 	tests := []struct {
 		path string
