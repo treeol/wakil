@@ -259,7 +259,6 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 	turnToolCount := 0
 	turnErrorCount := 0
 	turnEditCount := 0
-	firstStream := true
 	// forcedFallbackOnce bounds B2's single no-tools fallback: after it fires,
 	// the forced turn ends unconditionally — never loops.
 	forcedFallbackOnce := false
@@ -586,16 +585,6 @@ func (a *App) streamTurn(ctx context.Context, userText string, rsink proxy.Sink,
 			msg.ToolCalls = nil
 			forceFinish = true
 			a.stopReason = "cost_budget_exhausted"
-		}
-		if firstStream {
-			// Retrieval telemetry for the user's query is set by this first call;
-			// log a learn candidate if retrieval ran but coverage was low.
-			attempted, maxScore, _ := a.Client.GroundingState()
-			if a.maybeLogLearnCandidate(userText, attempted, maxScore) {
-				// Store the normalised query so runTurn can decide whether to nudge.
-				a.learnNudgePending = strings.Join(strings.Fields(wtools.UserQueryText(userText)), " ")
-			}
-			firstStream = false
 		}
 		if DerefStr(msg.Content) != "" {
 			fmt.Fprintln(a.Out)

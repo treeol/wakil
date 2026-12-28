@@ -26,14 +26,6 @@ type turnState struct {
 	// crossing rather than every turn.
 	CtxPressureWarned bool
 
-	// learnNudgePending holds the whitespace-normalised query when the current
-	// turn fired the learn-candidate log; cleared by runTurn after the turn.
-	learnNudgePending string
-
-	// learnNudgedQueries is a per-session (process-lifetime) set of queries for
-	// which the end-of-turn nudge has already been shown — prevents repeats.
-	learnNudgedQueries map[string]bool
-
 	// readStagnationLimitOverride overrides parentReadStagnationLimit when > 0
 	// for deterministic unit tests; < 0 disables the read-only stagnation backstop.
 	readStagnationLimitOverride int

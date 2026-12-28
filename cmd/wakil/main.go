@@ -25,6 +25,18 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+// bootstrapDoneMsg carries the result of the async bootstrap (NewExecutor +
+// BootstrapTUI). It implements tui.BootstrapDone so the loading model can
+// distinguish it from mouse/key events and other messages.
+type bootstrapDoneMsg struct {
+	rt      *wiring.TUIRuntime
+	cleanup func()
+	exe     interface{ Close() error }
+	err     error
+}
+
+func (bootstrapDoneMsg) IsBootstrapDone() {}
+
 func main() {
 	// The phase timeline (WAKIL_TRACE=1) starts before anything else so config
 	// load is timed too; --trace joins it once the flags are parsed.
@@ -329,7 +341,7 @@ func runTUI(cfg config.Config, resumeID string, hooks tuiHooks) int {
 	counselMax := cfg.CounselMaxPerSession
 
 	// bootstrapDoneMsg carries the result of the async bootstrap.
-	// Defined at package level (see bootstrap_done.go) so it can implement
+	// Defined at package level so it can implement
 	// the tui.BootstrapDone interface.
 
 	// postRunCleanup holds the composed cleanup function (runtime + session
