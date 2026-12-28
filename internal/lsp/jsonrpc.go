@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+
+	"github.com/treeol/wakil/internal/safe"
 )
 
 // ─── JSON-RPC 2.0 framing ─────────────────────────────────────────────────────
@@ -140,6 +142,11 @@ func (c *rpcConn) call(ctx context.Context, method string, params any) (json.Raw
 
 	select {
 	case <-ctx.Done():
+		safe.Go("lsp-cancel-request", func() {
+			_ = c.notify("$/cancelRequest", struct {
+				ID int64 `json:"id"`
+			}{ID: id})
+		})
 		return nil, ctx.Err()
 	case resp := <-ch:
 		if resp == nil {

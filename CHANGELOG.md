@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.43] - 2026-12-28
+
+LSP document-sync unification and lifecycle hardening, concurrency and resource modernization across `timeline`, `staging`, `browser`, and `verify`, and legacy pruning/file consolidation.
+
+### Fixed
+- **LSP Document Sync Unification & Lifecycle Hardening (`internal/lsp/`, `internal/agent/worktree.go`).**
+  - Consolidated open-document tracking into `fileSyncManager` with per-URI serialization and `dirtyGen` tracking (removing the duplicate `Server.docs` registry).
+  - Eliminated redundant post-sync `exec.ReadFile` IPC round-trips and TOCTOU in `resolveToPosition` by reusing synchronized in-memory snapshots.
+  - Handled empty-file truncation (`""`) and failed `didChange` retries safely without committing unconfirmed state.
+  - Dispatched non-blocking `$/cancelRequest` notifications on JSON-RPC context cancellation.
+  - Invalidated parent LSP state (`MarkOpenFilesDirty` + `BatchNotifyWatchedFiles`) after worktree subagent patch application, including partial-apply failures.
+- **Subsystem Concurrency & Resource Modernization (`internal/timeline/`, `internal/staging/`, `internal/browser/`, `internal/verify/`).**
+  - Added a lock-free `atomic.Pointer` disabled fast path, synchronized clock reads, and transition-bound depth accounting in `timeline`.
+  - Bounded total UDS dial+I/O deadlines, synchronized `context.AfterFunc` cancellation wakeups (capturing local `conn` and joining callback completion), and guarded non-idempotent `DEL` retries in `staging.Client`.
+  - Capped retained browser screenshot temp files (FIFO 20-file ring) with explicit `Stop()`/`Close()` cleanup.
+  - Hardened `verify.RerunCommand` against unquoted `#` shell comments, `-test.run`/`--run`, and `-args`/`--` tokens (including quoted forms) while preserving Go `#NN` subtest failure parsing.
+
+### Changed
+- **Legacy Pruning & File Consolidation (`internal/agent/`, `internal/tui/`, `cmd/wakil/`, `docs/`).**
+  - Removed the unused `learn-candidates.log` logger (`internal/agent/learn.go`).
+  - Consolidated single-symbol orphan files (`bootstrap_done.go` into `cmd/wakil/main.go`, `session_view.go` into `internal/tui/tui_view.go`).
+  - Neutralized prompt-cache comments in `internal/agent/cache_stable.go` and documented experimental scope in `docs/continuous-mode.md`.
+
 ## [0.8.42] - 2026-12-27
 
 Direct-endpoint (`google`) model-routing synchronization across startup and session transitions, span- and verification-aware struggle detection, headless CLI signal and stream hardening, and vendor-neutral documentation hygiene.

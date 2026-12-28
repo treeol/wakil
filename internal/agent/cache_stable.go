@@ -3,7 +3,7 @@ package agent
 // cache_stable.go — Cache-stable prompt layout helpers.
 //
 // The system prompt (Conv[0]) is already day-stable via ensurePreamble, and
-// Anthropic cache_control breakpoints are already computed by the proxy
+// provider prompt-cache breakpoints are already computed by the proxy
 // client. This file provides deterministic tool ordering within a group:
 //
 // Tools are sorted by name within a single group (built-ins, search, MCP,

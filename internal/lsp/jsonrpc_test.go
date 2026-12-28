@@ -302,4 +302,184 @@ func TestRPCConn_ProgressNotification(t *testing.T) {
 	}
 }
 
+// blockingWriter blocks on first Write after gate is closed? Simpler: blocks until release.
+type blockingWriter struct {
+	release chan struct{}
+	entered chan struct{}
+	once    sync.Once
+	buf     bytes.Buffer
+	mu      sync.Mutex
+	closed  chan struct{}
+	cOnce   sync.Once
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.entered) })
+	select {
+	case <-b.release:
+	case <-b.closed:
+		return 0, io.ErrClosedPipe
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+func (b *blockingWriter) Close() error {
+	b.cOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestCallCancelSendsCancelRequestAndUnblocks(t *testing.T) {
+	t.Run("wireCancelAndPromptReturn", func(t *testing.T) {
+		stdinR, stdinW := io.Pipe()
+		stdoutR, stdoutW := io.Pipe()
+		var recMu sync.Mutex
+		var received []rpcRequest
+		serverDone := make(chan struct{})
+		go func() {
+			defer close(serverDone)
+			defer stdinR.Close()
+			defer stdoutW.Close()
+			r := bufio.NewReader(stdinR)
+			for {
+				msg, err := readMessage(r)
+				if err != nil {
+					return
+				}
+				var req rpcRequest
+				if err := json.Unmarshal(msg, &req); err != nil {
+					continue
+				}
+				recMu.Lock()
+				received = append(received, req)
+				recMu.Unlock()
+				// Never respond to test/slow: keep reading so $/cancelRequest arrives.
+			}
+		}()
+		conn := newRPCConn(stdinW, stdoutR, nil)
+		defer conn.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() { _, err := conn.call(ctx, "test/slow", map[string]string{"x": "y"}); errCh <- err }()
+
+		var reqID int64
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && reqID == 0 {
+			recMu.Lock()
+			for _, r := range received {
+				if r.Method == "test/slow" && r.ID != nil {
+					reqID = *r.ID
+				}
+			}
+			recMu.Unlock()
+			if reqID == 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		if reqID == 0 {
+			t.Fatal("server did not receive test/slow request")
+		}
+
+		start := time.Now()
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("call error = %v, want context.Canceled", err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("call did not return promptly: %v", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("call did not return promptly after cancel")
+		}
+
+		found := false
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !found {
+			recMu.Lock()
+			for _, r := range received {
+				if r.Method == "$/cancelRequest" {
+					var prm struct {
+						ID int64 `json:"id"`
+					}
+					if err := json.Unmarshal(r.Params, &prm); err == nil && prm.ID == reqID {
+						found = true
+					}
+				}
+			}
+			recMu.Unlock()
+			if !found {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		if !found {
+			t.Errorf("$/cancelRequest with id %d not received", reqID)
+		}
+		conn.Close()
+		<-serverDone
+	})
+
+	t.Run("blockedWriterDoesNotDeadlock", func(t *testing.T) {
+		bw := &blockingWriter{release: make(chan struct{}), entered: make(chan struct{}), closed: make(chan struct{})}
+		// Reader never yields a response; pipe that stays open until Close.
+		stdoutR, stdoutW := io.Pipe()
+		defer stdoutW.Close()
+		conn := newRPCConn(bw, stdoutR, nil)
+		// newRPCConn stores bw as c (WriteCloser) - Close will unblock writer via closed.
+		defer conn.Close()
+		// Also release at end to let any blocked cancel goroutine finish before race detector end? Close suffices.
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := conn.call(ctx, "test/blocked", nil)
+			errCh <- err
+		}()
+		// Wait until write is in progress (blocked in writer, possibly before select).
+		// If call blocks on write, cancel alone cannot unblock write; production
+		// spawns cancel notify in goroutine so call itself... but here call is still
+		// in c.write before select. To test select path, we need first write to complete.
+		// Strategy: release writer after entered, then cancel while waiting for response.
+		select {
+		case <-bw.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer not entered")
+		}
+		close(bw.release)
+		for {
+			conn.pendingMu.Lock()
+			n := len(conn.pending)
+			conn.pendingMu.Unlock()
+			if n > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// Now make writer block again for cancel? Instead simulate server stops reading:
+		// swap underlying writer to a fresh blocking one before cancel, so the
+		// async cancel notify blocks but call must still return.
+		bw2 := &blockingWriter{release: make(chan struct{}), entered: make(chan struct{}), closed: make(chan struct{})}
+		conn.mu.Lock()
+		conn.w = bw2
+		conn.mu.Unlock()
+		defer close(bw2.release)
+
+		start := time.Now()
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("call error = %v, want context.Canceled", err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("call did not return promptly with blocked writer: %v", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("call deadlocked when cancel writer blocked")
+		}
+	})
+}
+
 func int64Ptr(i int64) *int64 { return &i }

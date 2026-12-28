@@ -176,7 +176,7 @@ func RerunCommand(cmd Command, failures []Failure) (string, bool) {
 	if !isGoTestCommand(cmd.Cmd) || len(failures) == 0 {
 		return "", false
 	}
-	if hasRunFlag(cmd.Cmd) || hasArgsFlag(cmd.Cmd) {
+	if hasShellComment(cmd.Cmd) || hasRunFlag(cmd.Cmd) || hasArgsFlag(cmd.Cmd) {
 		return "", false
 	}
 
@@ -203,26 +203,58 @@ func RerunCommand(cmd Command, failures []Failure) (string, bool) {
 	return strings.TrimSpace(cmd.Cmd) + " -run " + runArg, true
 }
 
+// hasShellComment reports whether cmd contains an unquoted '#' starting a word
+// (which POSIX sh interprets as a comment, swallowing any appended -run flag).
+func hasShellComment(cmd string) bool {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		switch {
+		case ch == '\'' && !inDouble:
+			inSingle = !inSingle
+		case ch == '"' && !inSingle:
+			inDouble = !inDouble
+		case ch == '#' && !inSingle && !inDouble:
+			if i == 0 || cmd[i-1] == ' ' || cmd[i-1] == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripQuotes removes matching surrounding single or double quotes from a token.
+func stripQuotes(tok string) string {
+	if len(tok) >= 2 && ((tok[0] == '\'' && tok[len(tok)-1] == '\'') || (tok[0] == '"' && tok[len(tok)-1] == '"')) {
+		return tok[1 : len(tok)-1]
+	}
+	return tok
+}
+
 // hasRunFlag reports whether the plain `go test` command string already
-// carries a -run or -run=... argument. Tokenized rather than a raw substring
-// check so a package path or value merely containing the text "-run" is not
-// misread as a filter flag.
+// carries a -run, --run, -test.run, or --test.run argument (including quoted
+// forms). Tokenized rather than a raw substring check so a package path or
+// value merely containing the text "-run" is not misread as a filter flag.
 func hasRunFlag(cmd string) bool {
-	for _, tok := range strings.Fields(cmd) {
-		if tok == "-run" || strings.HasPrefix(tok, "-run=") {
+	for _, raw := range strings.Fields(cmd) {
+		tok := stripQuotes(raw)
+		if tok == "-run" || tok == "--run" || tok == "-test.run" || tok == "--test.run" ||
+			strings.HasPrefix(tok, "-run=") || strings.HasPrefix(tok, "--run=") ||
+			strings.HasPrefix(tok, "-test.run=") || strings.HasPrefix(tok, "--test.run=") {
 			return true
 		}
 	}
 	return false
 }
 
-// hasArgsFlag reports whether the command carries an `-args` argument, after
-// which go test stops interpreting flags and passes the rest to the test
+// hasArgsFlag reports whether the command carries an `-args` or `--` argument,
+// after which go test stops interpreting flags and passes the rest to the test
 // binary. Appending `-run` after `-args` would not filter tests, so such
 // commands are not safely rewritable.
 func hasArgsFlag(cmd string) bool {
-	for _, tok := range strings.Fields(cmd) {
-		if tok == "-args" {
+	for _, raw := range strings.Fields(cmd) {
+		tok := stripQuotes(raw)
+		if tok == "-args" || tok == "--args" || tok == "--" {
 			return true
 		}
 	}

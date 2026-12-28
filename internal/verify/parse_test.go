@@ -291,3 +291,51 @@ func TestRerunCommand_EscapesRegexMeta(t *testing.T) {
 		t.Errorf("name lost in rerun: %q", got)
 	}
 }
+
+func TestRejectsHashCommentsAndFlagVariants(t *testing.T) {
+	f := []Failure{{Test: "TestX"}}
+	// A word-starting '#' is a shell comment: an appended -run would be
+	// swallowed by it, so RerunCommand must refuse. ParseFailures is
+	// unaffected (the go test invocation itself still parses/runs).
+	if _, ok := RerunCommand(Command{Cmd: "go test ./... # comment"}, f); ok {
+		t.Errorf("RerunCommand(%q) should refuse", "go test ./... # comment")
+	}
+	// A mid-word '#' (e.g. ./...#comment) is NOT a shell comment in POSIX
+	// sh, so it is not rejected on that basis.
+	if out := ParseFailures("go test ./...#comment", goTestFailOutput); out == nil {
+		t.Errorf("ParseFailures(%q) should parse (mid-word # is not a comment)", "go test ./...#comment")
+	}
+	if _, ok := RerunCommand(Command{Cmd: "go test ./...#comment"}, f); !ok {
+		t.Errorf("RerunCommand(%q) should not refuse on mid-word #", "go test ./...#comment")
+	}
+	// Quoted '#' inside a -run value is not rejected by isGoTestCommand:
+	// ParseFailures still extracts failures.
+	if out := ParseFailures("go test -run 'TestFoo/sub#01' ./...", goTestFailOutput); out == nil || len(out) != 3 {
+		t.Errorf("ParseFailures(quoted #) = %v, want 3 failures", out)
+	}
+	// -test.run and quoted "-run=" forms are existing filters: appending
+	// another -run would clobber/conflict, so RerunCommand must refuse.
+	for _, cmd := range []string{
+		"go test -test.run TestFoo ./...",
+		`go test "-run=TestFoo" ./...`,
+	} {
+		if _, ok := RerunCommand(Command{Cmd: cmd}, f); ok {
+			t.Errorf("RerunCommand(%q) should refuse", cmd)
+		}
+	}
+	// Existing -run/-args/-- flags: parsing is unaffected, but appending
+	// another -run would not be a safe targeted rerun.
+	for _, cmd := range []string{
+		"go test --run TestFoo ./...",
+		"go test --run=TestFoo ./...",
+		"go test -run=TestFoo ./...",
+		"go test -run TestFoo ./...",
+		"go test ./... -args -custom",
+		"go test ./... --args -custom",
+		"go test ./... -- -custom",
+	} {
+		if _, ok := RerunCommand(Command{Cmd: cmd}, f); ok {
+			t.Errorf("RerunCommand(%q) should refuse", cmd)
+		}
+	}
+}

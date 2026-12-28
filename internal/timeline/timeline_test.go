@@ -388,3 +388,85 @@ func TestEnabledIsCheap(t *testing.T) {
 		t.Fatalf("a disabled Accum allocated %v times: it sits on the per-frame path", n)
 	}
 }
+
+func TestRaceSetClockConcurrentBeginAccum(t *testing.T) {
+	c, _ := start(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				Begin("x")()
+				Accum("y")()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 100; j++ {
+			SetClock(c.now)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestDisabledFastPath(t *testing.T) {
+	Reset()
+	if Enabled() {
+		t.Fatal("Enabled should be false")
+	}
+	Begin("x")()
+	BeginConcurrent("x")()
+	Accum("x")()
+	Event("y")
+	Enter("/new")
+	EnterOnce("/new")
+	SetDir(t.TempDir())
+	SetMeta("v", "r", "h")
+	SetClock(time.Now)
+	if p, err := Flush(); p != "" || err != nil {
+		t.Fatalf("Flush disabled = %q, %v", p, err)
+	}
+}
+
+func TestTransitionCrossingSpanDoesNotCorruptNextDepth(t *testing.T) {
+	c, p := start(t)
+	endLate := Begin("late")
+	Enter("/new")
+	// Start the new transition's spans BEFORE endLate() so a buggy
+	// endLate that decremented the current (new) depth would corrupt them.
+	endOuter := Begin("outer")
+	c.add(10 * time.Millisecond)
+	endLate() // finishes after Enter, must not decrement new transition depth
+	endInner := Begin("inner")
+	c.add(5 * time.Millisecond)
+	endInner()
+	endOuter()
+	if _, err := Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := loadDoc(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Transitions) != 2 {
+		t.Fatalf("transitions=%d", len(d.Transitions))
+	}
+	want := map[string]int{"outer": 0, "inner": 1}
+	found := map[string]bool{}
+	for _, sp := range d.Transitions[1].Spans {
+		if wantDepth, ok := want[sp.Name]; ok {
+			found[sp.Name] = true
+			if sp.Depth != wantDepth {
+				t.Errorf("%s depth=%d want %d span=%+v", sp.Name, sp.Depth, wantDepth, sp)
+			}
+		}
+	}
+	for name := range want {
+		if !found[name] {
+			t.Fatalf("%s span missing: %+v", name, d.Transitions[1].Spans)
+		}
+	}
+}

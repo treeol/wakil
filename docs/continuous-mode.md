@@ -1,11 +1,14 @@
 # Turn Outcome Contract
 
-> Historical — describes the state as of 0.3.0 (the turn-outcome contract for a future continuous coordinator). A bounded, experimental `wakil run --continue` exists since then, see [headless.md](headless.md); the later coordinator stages named below are not built.
+> Status: `wakil run --continue` is an **experimental** bounded autonomous
+> goal loop (see [headless.md](headless.md)); it is not a general continuous
+> coordinator. This document describes the state as of 0.3.0 (the turn-outcome
+> contract for a future continuous coordinator); the later coordinator stages
+> named below are not built.
 
 This documents the implemented turn-outcome contract that current
 TUI/headless/subagent callers rely on, and that a future continuous-mode
-coordinator will consume. (Continuous mode itself is not implemented — see
-[follow-ups.md](follow-ups.md).) Implementation:
+coordinator will consume. Implementation:
 `internal/agent/idle_wake.go` (types), `internal/agent/turn_phases.go` /
 `internal/agent/app.go` (construction), `internal/agent/turn_outcome_test.go`
 (contract tests).

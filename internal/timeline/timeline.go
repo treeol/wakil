@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -76,28 +77,25 @@ type accum struct {
 }
 
 type recorder struct {
-	mu      sync.Mutex
-	path    string
-	doc     Doc           // header only; Transitions is filled at Flush
-	all     []*Transition // stable pointers: a span closure outlives later Enter calls
-	acc     map[*Transition]map[string]*accum
-	cur     *Transition
-	curT0   time.Time
-	depth   int
-	now     func() time.Time
-	written bool
+	mu    sync.Mutex
+	path  string
+	doc   Doc           // header only; Transitions is filled at Flush
+	all   []*Transition // stable pointers: a span closure outlives later Enter calls
+	acc   map[*Transition]map[string]*accum
+	cur   *Transition
+	curT0 time.Time
+	depth int
+	now   func() time.Time
 }
 
 var (
 	gmu sync.Mutex
-	rec *recorder
+	rec atomic.Pointer[recorder]
 )
 
 // Enabled reports whether the timeline is recording.
 func Enabled() bool {
-	gmu.Lock()
-	defer gmu.Unlock()
-	return rec != nil
+	return rec.Load() != nil
 }
 
 // EnvEnabled reports whether the environment turns the timeline on:
@@ -116,24 +114,23 @@ func EnvEnabled() bool {
 func Start(path, firstTransition string, t0 time.Time) string {
 	gmu.Lock()
 	defer gmu.Unlock()
-	if rec != nil {
-		return rec.path
+	if cur := rec.Load(); cur != nil {
+		return cur.path
 	}
 	if path == "" {
 		path = DefaultPath("", t0)
 	}
-	rec = &recorder{path: path, now: time.Now}
-	rec.doc = Doc{Schema: Schema, Started: t0}
-	rec.beginLocked(firstTransition, t0)
+	r := &recorder{path: path, now: time.Now}
+	r.doc = Doc{Schema: Schema, Started: t0}
+	r.beginLocked(firstTransition, t0)
+	rec.Store(r)
 	return path
 }
 
 // SetDir moves the output file into dir, keeping its name. It is for a
 // --trace-dir that is only known after the config is loaded.
 func SetDir(dir string) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil || dir == "" {
 		return
 	}
@@ -144,9 +141,7 @@ func SetDir(dir string) {
 
 // SetMeta records the version, repository and host named in the file header.
 func SetMeta(version, repo, host string) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return
 	}
@@ -210,9 +205,7 @@ func round(f float64) float64 { return float64(int64(f*100+0.5)) / 100 }
 
 // Enter closes the current transition and opens a new one at now.
 func Enter(name string) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return
 	}
@@ -224,9 +217,7 @@ func Enter(name string) {
 // EnterOnce is Enter unless the current transition already has that name (the
 // several quit paths of the TUI all mark "exit"; only the first counts).
 func EnterOnce(name string) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return
 	}
@@ -253,9 +244,7 @@ func Detail(name, detail string) func() { return begin(name, detail, false) }
 var noop = func() {}
 
 func begin(name, detail string, concurrent bool) func() {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return noop
 	}
@@ -275,12 +264,13 @@ func begin(name, detail string, concurrent bool) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			t1 := r.now()
 			r.mu.Lock()
-			defer r.mu.Unlock()
-			if !concurrent && r.depth > 0 {
+			nowFn := r.now
+			t1 := nowFn()
+			if !concurrent && r.cur == tr && r.depth > 0 {
 				r.depth--
 			}
+			defer r.mu.Unlock()
 			// The span belongs to the transition it began in, even if a later
 			// Transition call has already opened another.
 			tr.Spans = append(tr.Spans, Span{Transition: tr.Name, Name: name, StartMS: off,
@@ -293,17 +283,18 @@ func begin(name, detail string, concurrent bool) func() {
 // hash): the calls are summed into ONE span per transition, reported with its
 // call count, instead of flooding the file with tiny spans.
 func Accum(name string) func() {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return noop
 	}
-	t0 := r.now()
+	r.mu.Lock()
+	nowFn := r.now
+	r.mu.Unlock()
+	t0 := nowFn()
 	return func() {
-		d := r.now().Sub(t0)
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		d := r.now().Sub(t0)
 		tr := r.cur
 		if tr == nil {
 			return
@@ -330,9 +321,7 @@ func Accum(name string) func() {
 // current transition. A start before the transition began gives a negative
 // offset, which is how time spent before the first phase is kept honest.
 func Record(name string, from, to time.Time) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil || to.Before(from) {
 		return
 	}
@@ -348,9 +337,7 @@ func Record(name string, from, to time.Time) {
 // Event records an instant in the current transition (for example "first
 // prompt ready").
 func Event(name string) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return
 	}
@@ -367,9 +354,7 @@ func Event(name string) {
 // safe to call more than once; each call rewrites the file with everything
 // recorded so far. It reports the path, or "" when the timeline is off.
 func Flush() (string, error) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r == nil {
 		return "", nil
 	}
@@ -406,22 +391,19 @@ func Flush() (string, error) {
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return r.path, err
 	}
-	r.written = true
 	return r.path, os.Rename(tmp, r.path)
 }
 
 // Reset turns the timeline off and forgets everything (tests).
 func Reset() {
 	gmu.Lock()
-	rec = nil
-	gmu.Unlock()
+	defer gmu.Unlock()
+	rec.Store(nil)
 }
 
 // SetClock replaces the recorder's clock (tests); a no-op when off.
 func SetClock(now func() time.Time) {
-	gmu.Lock()
-	r := rec
-	gmu.Unlock()
+	r := rec.Load()
 	if r != nil {
 		r.mu.Lock()
 		r.now = now
