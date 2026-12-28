@@ -2,10 +2,14 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/exec"
@@ -15,6 +19,9 @@ import (
 // It stores files in a map and supports ReadFile/StatFile/HostPathToURI/URIToHostPath.
 type fakeLSPExec struct {
 	files map[string]string
+
+	mu              sync.Mutex
+	readFileCounter atomic.Int64
 }
 
 func newFakeLSPExec() *fakeLSPExec {
@@ -22,7 +29,22 @@ func newFakeLSPExec() *fakeLSPExec {
 }
 
 func (f *fakeLSPExec) RunShell(_ context.Context, _ string) (string, error) { return "", nil }
+func (f *fakeLSPExec) setFile(p, content string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[p] = content
+}
+
+func (f *fakeLSPExec) deleteFile(p string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.files, p)
+}
+
 func (f *fakeLSPExec) ReadFile(_ context.Context, p string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readFileCounter.Add(1)
 	if v, ok := f.files[p]; ok {
 		return v, nil
 	}
@@ -58,6 +80,8 @@ func (f *fakeLSPExec) ReadFileBounded(_ context.Context, _ string, _ int64) (str
 	return "", false, nil
 }
 func (f *fakeLSPExec) StatFile(_ context.Context, p string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if v, ok := f.files[p]; ok {
 		return int64(len(v)), nil
 	}
@@ -83,8 +107,26 @@ var _ exec.Executor = (*fakeLSPExec)(nil)
 // newTestServer creates a Server wired to a mock JSON-RPC conn and fake executor.
 func newTestServer(t *testing.T, fe *fakeLSPExec) *Server {
 	t.Helper()
-	srv := newMockServer(t, nil)
-	conn := newRPCConn(srv.clientW, srv.clientR, nil)
+	srv, _ := newTestServerWithMock(t, fe, nil)
+	return srv
+}
+
+func newTestServerWithMock(t *testing.T, fe *fakeLSPExec, handlers map[string]func(json.RawMessage) (any, *rpcError)) (*Server, *mockServer) {
+	t.Helper()
+	if handlers == nil {
+		handlers = map[string]func(json.RawMessage) (any, *rpcError){
+			"textDocument/documentSymbol": func(json.RawMessage) (any, *rpcError) {
+				return []DocumentSymbol{{
+					Name:           "hello",
+					Kind:           SymFunction,
+					Range:          Range{Start: Position{Line: 2, Character: 0}, End: Position{Line: 2, Character: 13}},
+					SelectionRange: Range{Start: Position{Line: 2, Character: 5}, End: Position{Line: 2, Character: 10}},
+				}}, nil
+			},
+		}
+	}
+	mock := newMockServer(t, handlers)
+	conn := newRPCConn(mock.clientW, mock.clientR, nil)
 	t.Cleanup(func() { conn.Close() })
 
 	cfg := config.DefaultConfig()
@@ -92,6 +134,7 @@ func newTestServer(t *testing.T, fe *fakeLSPExec) *Server {
 		exec:    fe,
 		cfg:     cfg,
 		rootURI: "file:///work",
+		servers: make(map[string]*Server),
 	}
 	s := &Server{
 		mgr:            mgr,
@@ -99,39 +142,40 @@ func newTestServer(t *testing.T, fe *fakeLSPExec) *Server {
 		state:          StateReady,
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
-		docs:           make(map[string]int32),
+		caps:           ServerCapabilities{DocumentSymbolProvider: true},
 		progressTokens: make(map[any]bool),
 	}
+	mgr.servers["go"] = s
 	close(s.readyCh)
-	return s
+	return s, mock
 }
 
 func TestFileSync_SameSizeEditTriggersResync(t *testing.T) {
 	fe := newFakeLSPExec()
-	fe.files["/work/main.go"] = "package main\n\nfunc hello() {}"
+	fe.setFile("/work/main.go", "package main\n\nfunc hello() {}")
 	srv := newTestServer(t, fe)
 	fs := srv.fileSync()
 
 	ctx := context.Background()
 
 	// Open the file (sends didOpen).
-	uri, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
+	uri, _, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
 	if err != nil {
 		t.Fatalf("ensureOpen: %v", err)
 	}
 
 	// Simulate a same-size edit: flip one character without changing size.
-	fe.files["/work/main.go"] = "package main\n\nfunc hello() { }"
+	fe.setFile("/work/main.go", "package main\n\nfunc hello() { }")
 
 	// Mark dirty (as run_shell would).
 	fs.markDirty()
 
 	// syncIfDirty should detect the change and send didChange.
-	resynced, err := fs.syncIfDirty(ctx, srv, uri)
+	synced, _, err := fs.syncIfDirty(ctx, srv, uri)
 	if err != nil {
 		t.Fatalf("syncIfDirty: %v", err)
 	}
-	if !resynced {
+	if !synced {
 		t.Fatal("expected resync=true for same-size content change")
 	}
 
@@ -149,13 +193,13 @@ func TestFileSync_SameSizeEditTriggersResync(t *testing.T) {
 
 func TestFileSync_UnchangedDirtyClearsFlag(t *testing.T) {
 	fe := newFakeLSPExec()
-	fe.files["/work/main.go"] = "package main"
+	fe.setFile("/work/main.go", "package main")
 	srv := newTestServer(t, fe)
 	fs := srv.fileSync()
 
 	ctx := context.Background()
 
-	uri, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
+	uri, _, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
 	if err != nil {
 		t.Fatalf("ensureOpen: %v", err)
 	}
@@ -164,11 +208,11 @@ func TestFileSync_UnchangedDirtyClearsFlag(t *testing.T) {
 	fs.markDirty()
 
 	// syncIfDirty should NOT resync (content is the same).
-	resynced, err := fs.syncIfDirty(ctx, srv, uri)
+	synced, _, err := fs.syncIfDirty(ctx, srv, uri)
 	if err != nil {
 		t.Fatalf("syncIfDirty: %v", err)
 	}
-	if resynced {
+	if synced {
 		t.Fatal("expected resync=false for unchanged content")
 	}
 
@@ -183,55 +227,55 @@ func TestFileSync_UnchangedDirtyClearsFlag(t *testing.T) {
 
 func TestFileSync_DifferentSizeEditTriggersResync(t *testing.T) {
 	fe := newFakeLSPExec()
-	fe.files["/work/main.go"] = "package main"
+	fe.setFile("/work/main.go", "package main")
 	srv := newTestServer(t, fe)
 	fs := srv.fileSync()
 
 	ctx := context.Background()
 
-	uri, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
+	uri, _, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
 	if err != nil {
 		t.Fatalf("ensureOpen: %v", err)
 	}
 
 	// Change file size.
-	fe.files["/work/main.go"] = "package main\n\nfunc hello() {}"
+	fe.setFile("/work/main.go", "package main\n\nfunc hello() {}")
 
 	fs.markDirty()
 
-	resynced, err := fs.syncIfDirty(ctx, srv, uri)
+	synced, _, err := fs.syncIfDirty(ctx, srv, uri)
 	if err != nil {
 		t.Fatalf("syncIfDirty: %v", err)
 	}
-	if !resynced {
+	if !synced {
 		t.Fatal("expected resync=true for size-changing edit")
 	}
 }
 
 func TestFileSync_DeletedFileClearsDirty(t *testing.T) {
 	fe := newFakeLSPExec()
-	fe.files["/work/main.go"] = "package main"
+	fe.setFile("/work/main.go", "package main")
 	srv := newTestServer(t, fe)
 	fs := srv.fileSync()
 
 	ctx := context.Background()
 
-	uri, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
+	uri, _, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
 	if err != nil {
 		t.Fatalf("ensureOpen: %v", err)
 	}
 
 	// Delete the file.
-	delete(fe.files, "/work/main.go")
+	fe.deleteFile("/work/main.go")
 
 	fs.markDirty()
 
 	// syncIfDirty should clear dirty and not error (file was deleted).
-	resynced, err := fs.syncIfDirty(ctx, srv, uri)
+	synced, _, err := fs.syncIfDirty(ctx, srv, uri)
 	if err != nil {
 		t.Fatalf("syncIfDirty: %v", err)
 	}
-	if resynced {
+	if synced {
 		t.Fatal("expected resync=false for deleted file")
 	}
 
@@ -245,26 +289,142 @@ func TestFileSync_DeletedFileClearsDirty(t *testing.T) {
 
 func TestFileSync_NotDirtySkipsResync(t *testing.T) {
 	fe := newFakeLSPExec()
-	fe.files["/work/main.go"] = "package main"
+	fe.setFile("/work/main.go", "package main")
 	srv := newTestServer(t, fe)
 	fs := srv.fileSync()
 
 	ctx := context.Background()
 
-	uri, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
+	uri, _, err := fs.ensureOpen(ctx, srv, "/work/main.go", "go")
 	if err != nil {
 		t.Fatalf("ensureOpen: %v", err)
 	}
 
 	// Don't mark dirty — syncIfDirty should be a no-op.
-	fe.files["/work/main.go"] = "package main\nfunc changed() {}"
+	fe.setFile("/work/main.go", "package main\nfunc changed() {}")
 
-	resynced, err := fs.syncIfDirty(ctx, srv, uri)
+	synced, _, err := fs.syncIfDirty(ctx, srv, uri)
 	if err != nil {
 		t.Fatalf("syncIfDirty: %v", err)
 	}
-	if resynced {
+	if synced {
 		t.Fatal("expected resync=false when file is not dirty")
+	}
+}
+
+func countReceived(mock *mockServer, method string) int {
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	n := 0
+	for _, r := range mock.received {
+		if r.Method == method {
+			n++
+		}
+	}
+	return n
+}
+
+func waitForReceived(t *testing.T, mock *mockServer, method string, want int) []rpcRequest {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mock.mu.Lock()
+		var out []rpcRequest
+		for _, r := range mock.received {
+			if r.Method == method {
+				out = append(out, r)
+			}
+		}
+		mock.mu.Unlock()
+		if len(out) >= want {
+			return out
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d %q messages; got %d", want, method, countReceived(mock, method))
+	return nil
+}
+
+func TestDocumentSymbolAndResolveShareSingleDidOpen(t *testing.T) {
+	fe := newFakeLSPExec()
+	const path = "/work/main.go"
+	const updated = "package main\n\nfunc hello() { println(1) }"
+	fe.setFile(path, "package main\n\nfunc hello() {}")
+	srv, mock := newTestServerWithMock(t, fe, nil)
+	mgr := srv.mgr
+	ctx := context.Background()
+
+	if _, _, err := mgr.DocumentSymbol(ctx, "go", path); err != nil {
+		t.Fatalf("DocumentSymbol: %v", err)
+	}
+	if _, _, err := mgr.resolveToPosition(ctx, srv, path, 3, "hello"); err != nil {
+		t.Fatalf("resolveToPosition: %v", err)
+	}
+	if opens := waitForReceived(t, mock, "textDocument/didOpen", 1); len(opens) != 1 {
+		t.Fatalf("didOpen count = %d, want exactly 1", len(opens))
+	}
+
+	fe.setFile(path, updated)
+	mgr.MarkOpenFilesDirty()
+	if _, _, err := mgr.DocumentSymbol(ctx, "go", path); err != nil {
+		t.Fatalf("DocumentSymbol after dirty: %v", err)
+	}
+	changes := waitForReceived(t, mock, "textDocument/didChange", 1)
+	var params DidChangeTextDocumentParams
+	if err := json.Unmarshal(changes[0].Params, &params); err != nil {
+		t.Fatalf("unmarshal didChange params: %v (%s)", err, changes[0].Params)
+	}
+	if len(params.ContentChanges) != 1 || params.ContentChanges[0].Text != updated {
+		t.Errorf("didChange content = %+v, want updated content %q", params.ContentChanges, updated)
+	}
+	if n := countReceived(mock, "textDocument/didOpen"); n != 1 {
+		t.Errorf("didOpen count after dirty sync = %d, want exactly 1", n)
+	}
+}
+
+func TestResolveToPositionEliminatesRedundantReadFile(t *testing.T) {
+	fe := newFakeLSPExec()
+	const path = "/work/main.go"
+	fe.setFile(path, "package main\nfunc hello() {}")
+	srv, _ := newTestServerWithMock(t, fe, nil)
+	mgr := srv.mgr
+	ctx := context.Background()
+
+	fe.readFileCounter.Store(0)
+	pos, _, err := mgr.resolveToPosition(ctx, srv, path, 2, "hello")
+	if err != nil {
+		t.Fatalf("cold resolveToPosition: %v", err)
+	}
+	if got := fe.readFileCounter.Load(); got != 1 {
+		t.Fatalf("cold open reads = %d, want 1", got)
+	}
+
+	pos2, _, err := mgr.resolveToPosition(ctx, srv, path, 2, "hello")
+	if err != nil {
+		t.Fatalf("clean resolveToPosition: %v", err)
+	}
+	if got := fe.readFileCounter.Load(); got != 1 {
+		t.Fatalf("clean query reads = %d, want 1 (0 extra)", got)
+	}
+	if pos2 != pos {
+		t.Errorf("clean position = %+v, want %+v", pos2, pos)
+	}
+
+	fe.setFile(path, "package main\nfunc   hello() {}")
+	mgr.MarkOpenFilesDirty()
+	pos3, _, err := mgr.resolveToPosition(ctx, srv, path, 2, "hello")
+	if err != nil {
+		t.Fatalf("dirty resolveToPosition: %v", err)
+	}
+	if got := fe.readFileCounter.Load(); got != 2 {
+		t.Fatalf("after dirty reads = %d, want 2 (1 extra)", got)
+	}
+	// "hello" starts at byte 7 in updated line ("func   hello"); middle = 7+2 = 9.
+	if pos3.Character != 9 {
+		t.Errorf("dirty position character = %d, want 9 (from updated snapshot)", pos3.Character)
+	}
+	if pos3 == pos {
+		t.Errorf("dirty position should reflect updated content, still %+v", pos3)
 	}
 }
 

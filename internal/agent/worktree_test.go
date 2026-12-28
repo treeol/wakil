@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/treeol/wakil/internal/config"
 	wakilexec "github.com/treeol/wakil/internal/exec"
+	"github.com/treeol/wakil/internal/lsp"
 )
 
 // setupGitRepo creates a temp git repo with an initial commit and returns the
@@ -1442,5 +1444,24 @@ func TestApplyPatch_RefusesSandboxConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".wakil", "sandbox.json")); err == nil {
 		t.Error("the file must not have been created")
+	}
+}
+
+func TestApplyPatch_InvalidatesParentLSP(t *testing.T) {
+	dir := setupGitRepo(t)
+	app := newWorktreeTestApp(t, dir)
+	app.LSP = lsp.NewManager(app.Exec, config.DefaultConfig(), "file://"+dir)
+
+	patch := "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello world\n+hello patched\n"
+	applied, conflict, errMsg := applyPatch(context.Background(), app, patch)
+	if !applied || conflict || errMsg != "" {
+		t.Fatalf("applyPatch failed: applied=%v conflict=%v err=%q", applied, conflict, errMsg)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatalf("read hello.txt: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "hello patched" {
+		t.Errorf("hello.txt = %q, want %q", string(got), "hello patched")
 	}
 }

@@ -48,7 +48,6 @@ func TestServer_EncodingNegotiation(t *testing.T) {
 func TestServer_MarkDead_UnblocksWaiters(t *testing.T) {
 	s := &Server{
 		progressTokens: make(map[any]bool),
-		docs:           make(map[string]int32),
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
 		state:          StateIndexing,
@@ -79,7 +78,6 @@ func TestServer_MarkDead_UnblocksWaiters(t *testing.T) {
 func TestServer_MarkDead_UnblocksMultipleWaiters(t *testing.T) {
 	s := &Server{
 		progressTokens: make(map[any]bool),
-		docs:           make(map[string]int32),
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
 		state:          StateIndexing,
@@ -115,7 +113,6 @@ func TestServer_ProgressRefCount_Ready(t *testing.T) {
 	mgr := &Manager{cfg: cfg}
 	s := &Server{
 		progressTokens: make(map[any]bool),
-		docs:           make(map[string]int32),
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
 		state:          StateIndexing,
@@ -152,7 +149,6 @@ func TestServer_Timeout_DeclaresReady(t *testing.T) {
 
 	s := &Server{
 		progressTokens: make(map[any]bool),
-		docs:           make(map[string]int32),
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
 		state:          StateIndexing,

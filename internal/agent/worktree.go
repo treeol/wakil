@@ -602,6 +602,10 @@ func applyPatch(ctx context.Context, a *App, patch string) (applied bool, confli
 		// partially modified. Report the error.
 		return false, false, strings.TrimSpace(applyOut)
 	}
+	if a.LSP != nil {
+		a.LSP.MarkOpenFilesDirty()
+		a.LSP.BatchNotifyWatchedFiles(ctx)
+	}
 	return true, false, ""
 }
 

@@ -98,9 +98,8 @@ type Server struct {
 	progressTokens map[any]bool // token → active
 	progressTimer  *time.Timer  // no-progress watchdog
 
-	// Open documents (for didOpen/didChange tracking)
-	docs      map[string]int32 // URI → version counter
-	idleTimer *time.Timer      // idle shutdown
+	// Idle shutdown timer.
+	idleTimer *time.Timer
 
 	// File-sync manager (lazy-initialized)
 	fs *fileSyncManager
@@ -164,7 +163,6 @@ func (m *Manager) newServerLocked(lang string) *Server {
 		readyCh:        make(chan struct{}),
 		deadCh:         make(chan struct{}),
 		progressTokens: make(map[any]bool),
-		docs:           make(map[string]int32),
 	}
 	return s
 }
@@ -698,16 +696,13 @@ func (s *Server) drainStderr() {
 	}
 }
 
-// DidOpen notifies the server of a file's content. Flows during Indexing (not gated).
+// DidOpen notifies the server of a file's content at version 1. Flows during Indexing (not gated).
 func (s *Server) DidOpen(ctx context.Context, uri, languageID, content string) error {
+	return s.didOpenVersioned(ctx, uri, languageID, content, 1)
+}
+
+func (s *Server) didOpenVersioned(ctx context.Context, uri, languageID, content string, version int32) error {
 	s.mu.Lock()
-	version := s.docs[uri]
-	if version == 0 {
-		version = 1
-	} else {
-		version++
-	}
-	s.docs[uri] = version
 	conn := s.conn
 	state := s.state
 	s.mu.Unlock()
@@ -729,9 +724,11 @@ func (s *Server) DidOpen(ctx context.Context, uri, languageID, content string) e
 
 // DidChange notifies the server of a full-content change. Flows during Indexing.
 func (s *Server) DidChange(ctx context.Context, uri, content string) error {
+	return s.didChangeVersioned(ctx, uri, content, 2)
+}
+
+func (s *Server) didChangeVersioned(ctx context.Context, uri, content string, version int32) error {
 	s.mu.Lock()
-	version := s.docs[uri] + 1
-	s.docs[uri] = version
 	conn := s.conn
 	state := s.state
 	s.mu.Unlock()
@@ -831,26 +828,11 @@ func (m *Manager) DocumentSymbol(ctx context.Context, lang, hostPath string) ([]
 		return nil, nil, fmt.Errorf("server %q does not support documentSymbol", lang)
 	}
 
-	// Translate host path to container URI.
-	uri, err := m.exec.HostPathToURI(hostPath)
+	// Ensure the file is open and up to date via fileSyncManager (single source
+	// of truth for open documents, versions, and dirty invalidation).
+	uri, _, err := srv.fileSync().syncSnapshot(ctx, srv, hostPath, lang)
 	if err != nil {
-		return nil, nil, fmt.Errorf("URI translation for %q: %w", hostPath, err)
-	}
-
-	// Open the file only if not already tracked. gopls serves workspace files
-	// without didOpen, but some servers need it for reliable results.
-	srv.mu.Lock()
-	alreadyOpen := srv.docs[uri] > 0
-	srv.mu.Unlock()
-	if !alreadyOpen {
-		content, err := m.exec.ReadFile(ctx, hostPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("read file %q: %w", hostPath, err)
-		}
-		if err := srv.DidOpen(ctx, uri, lang, content); err != nil {
-			// Don't abort — gopls serves workspace files even without didOpen.
-			_ = err
-		}
+		return nil, nil, fmt.Errorf("sync file %q: %w", hostPath, err)
 	}
 
 	params := DocumentSymbolParams{
