@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.44] - 2026-12-28
+
+Deterministic test-harness barrier fix in `internal/wiring` and release publication for the `v0.8.43` LSP and subsystem modernization changeset.
+
+### Fixed
+- **Headless Parallel-Writer Test Synchronization (`internal/wiring/parallel_writer_behavior_test.go`).**
+  - Gated loser-writer failure behind `releaseLoser` in `TestParallelWriterHeadlessConcurrentFailure` (with `sync.Once` guards and `r.Context().Done()` cancellation selects) so early async delivery cannot deadlock the parked `wait_for_completion` step under CI scheduling.
+- **Release Publication.**
+  - Publishes release binaries, packages, container images, and attestations for the `v0.8.43` LSP document-sync unification, `timeline`/`staging`/`browser`/`verify` modernization, and legacy cleanup changeset.
+
 ## [0.8.43] - 2026-12-28
 
 LSP document-sync unification and lifecycle hardening, concurrency and resource modernization across `timeline`, `staging`, `browser`, and `verify`, and legacy pruning/file consolidation.

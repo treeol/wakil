@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,7 +132,10 @@ func TestParallelWriterHeadlessCapacityFailureAndRevision(t *testing.T) {
 func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
 	var mainCalls atomic.Int32
 	winnerWrote := make(chan struct{})
+	releaseLoser := make(chan struct{})
 	releaseWinner := make(chan struct{})
+	var releaseLoserOnce sync.Once
+	var releaseWinnerOnce sync.Once
 	dir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req capturedReq
@@ -159,6 +163,11 @@ func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
 				case <-r.Context().Done():
 					return
 				}
+				select {
+				case <-releaseLoser:
+				case <-r.Context().Done():
+					return
+				}
 				http.Error(w, "scripted concurrent writer failure", http.StatusBadRequest)
 				return
 			} else {
@@ -177,6 +186,7 @@ func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
 			case 2:
 				frames = toolCallFrames("m2", "write", `{"spec":"edit accepted.txt","files":["accepted.txt"],"background":true}`)
 			case 3:
+				releaseLoserOnce.Do(func() { close(releaseLoser) })
 				frames = toolCallFrames("wait1", "wait_for_completion", `{}`)
 			case 4:
 				// A parked wait retains the placeholder as its tool result and
@@ -193,7 +203,7 @@ func TestParallelWriterHeadlessConcurrentFailure(t *testing.T) {
 				if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 					t.Errorf("main tree changed before winner release: %v, %v", entries, err)
 				}
-				close(releaseWinner)
+				releaseWinnerOnce.Do(func() { close(releaseWinner) })
 				frames = toolCallFrames("wait2", "wait_for_completion", `{}`)
 			default:
 				frames = []string{contentChunk("done")}
