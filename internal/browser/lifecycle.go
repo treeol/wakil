@@ -257,6 +257,7 @@ func (m *Manager) Stop() error {
 	if m == nil {
 		return nil
 	}
+	defer m.CleanupScreenshots()
 	return m.stop(false)
 }
 

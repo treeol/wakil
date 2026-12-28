@@ -7,6 +7,7 @@ package browser
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -434,4 +435,43 @@ func TestStartScriptShape(t *testing.T) {
 			t.Errorf("start script must not contain %q:\n%s", bad, s)
 		}
 	}
+}
+
+func TestScreenshotRetentionFIFOEvictionAndCleanup(t *testing.T) {
+	m := &Manager{}
+	dir := t.TempDir()
+	var paths []string
+	total := maxRetainedScreenshots + 5
+	for i := 0; i < total; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("shot-%d.png", i))
+		if err := os.WriteFile(p, []byte("png"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+		m.recordScreenshot(p)
+	}
+	for i := 0; i < total-maxRetainedScreenshots; i++ {
+		if _, err := os.Stat(paths[i]); !os.IsNotExist(err) {
+			t.Errorf("evicted %s should be removed, err=%v", paths[i], err)
+		}
+	}
+	for i := total - maxRetainedScreenshots; i < total; i++ {
+		if _, err := os.Stat(paths[i]); err != nil {
+			t.Errorf("retained %s missing: %v", paths[i], err)
+		}
+	}
+	m.screenshotMu.Lock()
+	n := len(m.screenshots)
+	m.screenshotMu.Unlock()
+	if n != maxRetainedScreenshots {
+		t.Errorf("retained count=%d want %d", n, maxRetainedScreenshots)
+	}
+	m.CleanupScreenshots()
+	for i := total - maxRetainedScreenshots; i < total; i++ {
+		if _, err := os.Stat(paths[i]); !os.IsNotExist(err) {
+			t.Errorf("cleanup should remove %s err=%v", paths[i], err)
+		}
+	}
+	var nilMgr *Manager
+	nilMgr.CleanupScreenshots()
 }

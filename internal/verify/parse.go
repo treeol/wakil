@@ -137,7 +137,7 @@ func isGoTestCommand(cmd string) bool {
 	// Reject shell metacharacters and compound syntax. This is a conservative
 	// deny-list of the characters sh -c interprets structurally; anything
 	// containing them is not a plain command we can safely rewrite.
-	if strings.ContainsAny(trimmed, "|&;<>`$()\n\r\t") {
+	if strings.ContainsAny(trimmed, "|&;<>`$()\n\r\t#") {
 		return false
 	}
 	return true
@@ -209,7 +209,7 @@ func RerunCommand(cmd Command, failures []Failure) (string, bool) {
 // misread as a filter flag.
 func hasRunFlag(cmd string) bool {
 	for _, tok := range strings.Fields(cmd) {
-		if tok == "-run" || strings.HasPrefix(tok, "-run=") {
+		if tok == "-run" || tok == "--run" || strings.HasPrefix(tok, "-run=") || strings.HasPrefix(tok, "--run=") {
 			return true
 		}
 	}
@@ -222,7 +222,7 @@ func hasRunFlag(cmd string) bool {
 // commands are not safely rewritable.
 func hasArgsFlag(cmd string) bool {
 	for _, tok := range strings.Fields(cmd) {
-		if tok == "-args" {
+		if tok == "-args" || tok == "--args" || tok == "--" {
 			return true
 		}
 	}

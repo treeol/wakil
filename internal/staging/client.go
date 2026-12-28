@@ -109,7 +109,7 @@ func (c *Client) Close() error {
 
 // connect establishes a connection to the UDS socket if not already connected.
 // Caller must hold c.mu.
-func (c *Client) connect() error {
+func (c *Client) connect(ctx context.Context, deadline time.Time) error {
 	if c.conn != nil {
 		return nil
 	}
@@ -118,7 +118,9 @@ func (c *Client) connect() error {
 			return fmt.Errorf("staging socket refused: %w", err)
 		}
 	}
-	conn, err := net.DialTimeout("unix", c.socketPath, c.timeout)
+	dialCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "unix", c.socketPath)
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", c.socketPath, err)
 	}
@@ -130,55 +132,58 @@ func (c *Client) connect() error {
 // reconnect-once on broken pipe (EPIPE/ECONNRESET). Timeouts and context
 // cancellation do NOT trigger a retry. Caller must hold c.mu.
 func (c *Client) call(ctx context.Context, payload []byte) ([]byte, error) {
-	if err := c.connect(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	// Per-call deadline: the earlier of the context deadline and the
-	// client's default timeout. This ensures a hard 2s cap even when the
-	// context has no deadline or a longer one.
 	deadline := time.Now().Add(c.timeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
-
-	resp, err := c.sendAndReceive(deadline, payload)
-	if err != nil && isBrokenPipe(err) {
-		// Reconnect once and retry — but only for broken-pipe errors,
-		// not timeouts or context cancellation.
-		c.conn.Close()
-		c.conn = nil
-		if err := c.connect(); err != nil {
+	if err := c.connect(ctx, deadline); err != nil {
+		return nil, err
+	}
+	resp, wrote, err := c.sendAndReceive(ctx, deadline, payload)
+	if err != nil && isBrokenPipe(err) && ctx.Err() == nil && (!wrote || len(payload) == 0 || payload[0] != opDel) {
+		if c.conn != nil {
+			c.conn.Close()
+			c.conn = nil
+		}
+		if err := c.connect(ctx, deadline); err != nil {
 			return nil, fmt.Errorf("reconnect: %w", err)
 		}
-		// Reset deadline for the retry.
-		deadline = time.Now().Add(c.timeout)
-		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-			deadline = dl
-		}
-		resp, err = c.sendAndReceive(deadline, payload)
+		resp, _, err = c.sendAndReceive(ctx, deadline, payload)
 	}
-	// On ANY error (first attempt or retry), discard the connection to
-	// prevent stream desync on the next call.
 	if err != nil {
-		c.conn.Close()
-		c.conn = nil
+		if c.conn != nil {
+			c.conn.Close()
+			c.conn = nil
+		}
 	}
 	return resp, err
 }
 
-func (c *Client) sendAndReceive(deadline time.Time, payload []byte) ([]byte, error) {
+func (c *Client) sendAndReceive(ctx context.Context, deadline time.Time, payload []byte) (resp []byte, wrote bool, err error) {
 	if err := c.conn.SetDeadline(deadline); err != nil {
-		return nil, fmt.Errorf("set deadline: %w", err)
+		return nil, false, fmt.Errorf("set deadline: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = c.conn.SetDeadline(time.Now()) })
+	defer stop()
 	if err := writeFrame(c.conn, payload); err != nil {
-		return nil, fmt.Errorf("write: %w", err)
+		// The frame was not successfully written.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
+		return nil, false, fmt.Errorf("write: %w", err)
 	}
-	resp, err := readFrame(c.conn)
+	wrote = true
+	resp, err = readFrame(c.conn)
 	if err != nil {
-		return nil, fmt.Errorf("read: %w", err)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, wrote, ctxErr
+		}
+		return nil, wrote, fmt.Errorf("read: %w", err)
 	}
-	return resp, nil
+	return resp, wrote, nil
 }
 
 // isBrokenPipe reports whether the error indicates a broken connection
@@ -279,6 +284,9 @@ func validateScanLimit(limit int) (int, error) {
 
 // Ping sends a PING and expects RESP_OK. Returns nil if the server is alive.
 func (c *Client) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	resp, err := c.call(ctx, []byte{opPing})
@@ -294,6 +302,9 @@ func (c *Client) Ping(ctx context.Context) error {
 // Set stores a key-value pair. Returns ErrStoreFull if the store's entry
 // limit has been reached.
 func (c *Client) Set(ctx context.Context, key, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := validateKey(key); err != nil {
 		return err
 	}
@@ -312,6 +323,9 @@ func (c *Client) Set(ctx context.Context, key, value string) error {
 
 // SetEx stores a key-value pair with a TTL. ttl must be > 0.
 func (c *Client) SetEx(ctx context.Context, key, value string, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if ttl <= 0 {
 		return fmt.Errorf("ttl must be > 0")
 	}
@@ -338,6 +352,9 @@ func (c *Client) SetEx(ctx context.Context, key, value string, ttl time.Duration
 // Get retrieves a value by key. Returns the value, true, nil if found;
 // "", false, nil if not found; "", false, err on error.
 func (c *Client) Get(ctx context.Context, key string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	if err := validateKey(key); err != nil {
 		return "", false, err
 	}
@@ -380,6 +397,9 @@ func (c *Client) Get(ctx context.Context, key string) (string, bool, error) {
 // Del deletes a key. Returns true if the key existed and was deleted,
 // false if the key was not found.
 func (c *Client) Del(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := validateKey(key); err != nil {
 		return false, err
 	}
@@ -411,6 +431,9 @@ func (c *Client) Del(ctx context.Context, key string) (bool, error) {
 
 // Exists checks whether a key exists. Returns true if the key exists.
 func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := validateKey(key); err != nil {
 		return false, err
 	}
@@ -451,6 +474,9 @@ type ScanResult struct {
 // the cursor. Pass an empty cursor to start from the beginning. limit is
 // capped at 1024 by the server.
 func (c *Client) Scan(ctx context.Context, prefix string, limit int, cursor string) (result *ScanResult, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := validateKey(prefix); err != nil {
 		return nil, err
 	}
@@ -480,6 +506,9 @@ func (c *Client) Scan(ctx context.Context, prefix string, limit int, cursor stri
 // MGet retrieves multiple values by key. Returns a slice where each element
 // is the value (or nil if the key was not found). len(keys) must be <= 256.
 func (c *Client) MGet(ctx context.Context, keys []string) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(keys) > maxMgetKeys {
 		return nil, fmt.Errorf("MGET: too many keys (%d, max %d)", len(keys), maxMgetKeys)
 	}
@@ -506,6 +535,9 @@ func (c *Client) MGet(ctx context.Context, keys []string) ([][]byte, error) {
 
 // Save triggers a synchronous snapshot save. Returns nil on success.
 func (c *Client) Save(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	resp, err := c.call(ctx, []byte{opSave})

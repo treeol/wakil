@@ -291,3 +291,31 @@ func TestRerunCommand_EscapesRegexMeta(t *testing.T) {
 		t.Errorf("name lost in rerun: %q", got)
 	}
 }
+
+func TestRejectsHashCommentsAndFlagVariants(t *testing.T) {
+	f := []Failure{{Test: "TestX"}}
+	// '#' is a shell metacharacter: not a plain go test command at all.
+	for _, cmd := range []string{"go test ./... # comment", "go test ./...#comment"} {
+		if out := ParseFailures(cmd, goTestFailOutput); out != nil {
+			t.Errorf("ParseFailures(%q) should be nil, got %v", cmd, out)
+		}
+		if _, ok := RerunCommand(Command{Cmd: cmd}, f); ok {
+			t.Errorf("RerunCommand(%q) should refuse", cmd)
+		}
+	}
+	// Existing -run/-args/-- flags: parsing is unaffected, but appending
+	// another -run would not be a safe targeted rerun.
+	for _, cmd := range []string{
+		"go test --run TestFoo ./...",
+		"go test --run=TestFoo ./...",
+		"go test -run=TestFoo ./...",
+		"go test -run TestFoo ./...",
+		"go test ./... -args -custom",
+		"go test ./... --args -custom",
+		"go test ./... -- -custom",
+	} {
+		if _, ok := RerunCommand(Command{Cmd: cmd}, f); ok {
+			t.Errorf("RerunCommand(%q) should refuse", cmd)
+		}
+	}
+}

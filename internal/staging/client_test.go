@@ -3,11 +3,13 @@ package staging
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -641,5 +643,155 @@ func TestPathGuardRefusesEveryConnect(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("guard must run before every connect attempt, ran %d times", calls)
+	}
+}
+
+// fakeUDSServer is a minimal in-process UDS server for cancellation/timeout/retry tests.
+type fakeUDSServer struct {
+	ln      net.Listener
+	path    string
+	conns   atomic.Int32
+	delCnt  atomic.Int32
+	handler func(conn net.Conn, connNum int32)
+	done    chan struct{}
+}
+
+func startFakeUDS(t *testing.T, handler func(conn net.Conn, connNum int32)) *fakeUDSServer {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fake.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeUDSServer{ln: ln, path: path, handler: handler, done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := s.conns.Add(1)
+			go handler(conn, n)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return s
+}
+
+func (s *fakeUDSServer) countDel(payload []byte) {
+	if len(payload) > 0 && payload[0] == opDel {
+		s.delCnt.Add(1)
+	}
+}
+
+func TestCancelDuringStalledReadUnblocksAndReconnects(t *testing.T) {
+	srv := startFakeUDS(t, func(conn net.Conn, n int32) {
+		defer conn.Close()
+		if n == 1 {
+			// Read request then stall until client disconnects.
+			_, _ = readFrame(conn)
+			buf := make([]byte, 64)
+			for {
+				if _, err := conn.Read(buf); err != nil {
+					return
+				}
+			}
+		}
+		for {
+			payload, err := readFrame(conn)
+			if err != nil {
+				return
+			}
+			if len(payload) > 0 && payload[0] == opPing {
+				if err := writeFrame(conn, []byte{respOk}); err != nil {
+					return
+				}
+			}
+		}
+	})
+	_ = srv
+	c := NewClient(srv.path)
+	c.SetTimeout(10 * time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	start := time.Now()
+	go func() { errCh <- c.Ping(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("cancel took too long: %v (timeout 10s)", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Ping did not unblock on cancel")
+	}
+	// Second call on same client reconnects cleanly without frame desync.
+	if err := c.Ping(context.Background()); err != nil {
+		t.Fatalf("second Ping after cancel: %v", err)
+	}
+}
+
+func TestTotalTimeoutBoundsDialAndIO(t *testing.T) {
+	srv := startFakeUDS(t, func(conn net.Conn, n int32) {
+		defer conn.Close()
+		_, _ = readFrame(conn)
+		buf := make([]byte, 64)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	})
+	c := NewClient(srv.path)
+	c.SetTimeout(300 * time.Millisecond)
+	start := time.Now()
+	err := c.Ping(context.Background())
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected timeout error")
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Fatalf("unexpected canceled: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("timeout not bounded: %v err=%v", elapsed, err)
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Fatalf("returned too early %v err=%v", elapsed, err)
+	}
+}
+
+func TestDelDoesNotRetryWhenServerDropsAfterFrame(t *testing.T) {
+	var srv *fakeUDSServer
+	srv = startFakeUDS(t, func(conn net.Conn, n int32) {
+		defer conn.Close()
+		payload, err := readFrame(conn)
+		if err != nil {
+			return
+		}
+		if srv != nil {
+			srv.countDel(payload)
+		}
+		// Drop connection without responding.
+		return
+	})
+	c := NewClient(srv.path)
+	c.SetTimeout(2 * time.Second)
+	_, err := c.Del(context.Background(), "k")
+	if err == nil {
+		t.Fatal("expected error on dropped Del")
+	}
+	// Give any (incorrect) retry a chance to arrive.
+	time.Sleep(300 * time.Millisecond)
+	if n := srv.delCnt.Load(); n != 1 {
+		t.Fatalf("server received %d Del requests, want 1 (no retry)", n)
+	}
+	if n := srv.conns.Load(); n != 1 {
+		t.Fatalf("server saw %d connections, want 1", n)
 	}
 }

@@ -61,6 +61,8 @@ type sessionExecutor interface {
 // prevents indefinite hangs when the caller has no deadline).
 const defaultTimeout = 30 * time.Second
 
+const maxRetainedScreenshots = 20
+
 // DefaultIdleTimeout is how long the browser may sit unused before it is
 // stopped (browser_idle_timeout_seconds, default 600).
 const DefaultIdleTimeout = 10 * time.Minute
@@ -201,6 +203,31 @@ func deriveOpCtx(parent, ctx context.Context) (context.Context, context.CancelFu
 	}
 }
 
+func (m *Manager) recordScreenshot(path string) {
+	if m == nil {
+		return
+	}
+	m.screenshotMu.Lock()
+	defer m.screenshotMu.Unlock()
+	m.screenshots = append(m.screenshots, path)
+	for len(m.screenshots) > maxRetainedScreenshots {
+		_ = os.Remove(m.screenshots[0])
+		m.screenshots = m.screenshots[1:]
+	}
+}
+
+func (m *Manager) CleanupScreenshots() {
+	if m == nil {
+		return
+	}
+	m.screenshotMu.Lock()
+	defer m.screenshotMu.Unlock()
+	for _, p := range m.screenshots {
+		_ = os.Remove(p)
+	}
+	m.screenshots = nil
+}
+
 // Close stops the browser, removes its profile dir and any screenshot temp
 // files, and makes the manager refuse further operations. It is the Wakil-exit
 // and chat-end hook. Safe on a nil Manager and idempotent.
@@ -209,12 +236,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	err := m.stop(true)
-	m.screenshotMu.Lock()
-	for _, p := range m.screenshots {
-		_ = os.Remove(p)
-	}
-	m.screenshots = nil
-	m.screenshotMu.Unlock()
+	m.CleanupScreenshots()
 	return err
 }
 
@@ -283,10 +305,7 @@ func (m *Manager) Screenshot(ctx context.Context, fullPage bool) (string, error)
 		return "", fmt.Errorf("browser: write screenshot file: %w", err)
 	}
 	tmpFile.Close()
-	// Track for cleanup on Close.
-	m.screenshotMu.Lock()
-	m.screenshots = append(m.screenshots, tmpFile.Name())
-	m.screenshotMu.Unlock()
+	m.recordScreenshot(tmpFile.Name())
 	return tmpFile.Name(), nil
 }
 

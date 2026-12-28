@@ -388,3 +388,78 @@ func TestEnabledIsCheap(t *testing.T) {
 		t.Fatalf("a disabled Accum allocated %v times: it sits on the per-frame path", n)
 	}
 }
+
+func TestRaceSetClockConcurrentBeginAccum(t *testing.T) {
+	c, _ := start(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				Begin("x")()
+				Accum("y")()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 100; j++ {
+			SetClock(c.now)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestDisabledFastPath(t *testing.T) {
+	Reset()
+	if Enabled() {
+		t.Fatal("Enabled should be false")
+	}
+	Begin("x")()
+	BeginConcurrent("x")()
+	Accum("x")()
+	Event("y")
+	Enter("/new")
+	EnterOnce("/new")
+	SetDir(t.TempDir())
+	SetMeta("v", "r", "h")
+	SetClock(time.Now)
+	if p, err := Flush(); p != "" || err != nil {
+		t.Fatalf("Flush disabled = %q, %v", p, err)
+	}
+}
+
+func TestTransitionCrossingSpanDoesNotCorruptNextDepth(t *testing.T) {
+	c, p := start(t)
+	endLate := Begin("late")
+	Enter("/new")
+	c.add(10 * time.Millisecond)
+	endLate() // finishes after Enter, must not decrement new transition depth
+	end := Begin("work")
+	c.add(5 * time.Millisecond)
+	end()
+	if _, err := Flush(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := loadDoc(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Transitions) != 2 {
+		t.Fatalf("transitions=%d", len(d.Transitions))
+	}
+	found := false
+	for _, sp := range d.Transitions[1].Spans {
+		if sp.Name == "work" {
+			found = true
+			if sp.Depth != 0 {
+				t.Errorf("work depth=%d want 0 span=%+v", sp.Depth, sp)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("work span missing: %+v", d.Transitions[1].Spans)
+	}
+}
