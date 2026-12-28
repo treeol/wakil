@@ -778,7 +778,6 @@ func TestDelDoesNotRetryWhenServerDropsAfterFrame(t *testing.T) {
 			srv.countDel(payload)
 		}
 		// Drop connection without responding.
-		return
 	})
 	c := NewClient(srv.path)
 	c.SetTimeout(2 * time.Second)
