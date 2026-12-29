@@ -343,19 +343,19 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// the clipboard is NOT verified as changed. "queued", not "copied".
 			if lm.detail != "" {
 				if lm.label != "" {
-					m.flash = sprint("%s — queued %d chars via OSC 52 (%s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n, lm.detail)
+					m.flash = sprint("queued %s (%d chars via OSC 52, %s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n, lm.detail)
 				} else {
 					m.flash = sprint("queued %d chars via OSC 52 (%s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.n, lm.detail)
 				}
 			} else if lm.label != "" {
-				m.flash = sprint("%s — queued %d chars via OSC 52 — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n)
+				m.flash = sprint("queued %s (%d chars via OSC 52) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n)
 			} else {
 				m.flash = sprint("queued %d chars via OSC 52 — unverified; if paste is empty, enable terminal/tmux clipboard", lm.n)
 			}
 			m.setPendingEscape(lm.escape)
 		default: // copyOK
 			if lm.label != "" {
-				m.flash = sprint("%s (%d chars ✓ via %s)", lm.label, lm.n, lm.detail)
+				m.flash = sprint("copied %s (%d chars ✓ via %s)", lm.label, lm.n, lm.detail)
 			} else {
 				m.flash = sprint("copied %d chars ✓ via %s", lm.n, lm.detail)
 			}

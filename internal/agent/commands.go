@@ -2030,7 +2030,7 @@ or switch sessions mid-run with /resume inside the TUI
                      paste an image directly into the terminal to attach it
                      /image clipboard reads the system clipboard image
 
-scroll the conversation with the mouse wheel or PgUp/PgDn
+scroll the conversation with the mouse wheel or PgUp/PgDn (Up/Down scrolls focused subtab when input is empty)
 drag with the mouse to select text — it's copied to the clipboard on release
 tabs: Alt+1 (main), Alt+2..9 (subtabs), Alt+]/Alt+[ (cycle tabs), Alt+w (close finished subtab; double-press to stop running bg job)
 ctrl+y copies focused subtab output, active stream, or last assistant response; alt+t hands the mouse to the terminal's own selection (hold Shift while dragging on most terminals);

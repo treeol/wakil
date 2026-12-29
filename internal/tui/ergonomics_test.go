@@ -111,6 +111,32 @@ func TestSubTabGuardStopBgJob(t *testing.T) {
 	}
 }
 
+func TestSubTabGuardStopBgJob_FinishesWhileArmed(t *testing.T) {
+	m, _ := armKeyModel(t)
+	m.subTabs = []*subTab{ergBgTab(1, "bg1")}
+	m.subCur = 0
+
+	m2, _, _ := m.handleKey(ergAltW())
+	if m2.armKind != armStopBg || m2.armTarget != "bg1" {
+		t.Fatalf("arm bg1: armKind=%v armTarget=%q, want armStopBg/bg1", m2.armKind, m2.armTarget)
+	}
+	m2.subTabs[0].done = true
+	if notice := m2.armNotice(); notice != "" {
+		t.Errorf("armNotice() after bg1 finished = %q, want %q (never a stale stop banner)", notice, "")
+	}
+
+	m3, _, _ := m2.handleKey(ergAltW())
+	if len(m3.subTabs) != 1 {
+		t.Fatalf("alt+w after finish: len(subTabs)=%d, want 1 (tab must not be closed)", len(m3.subTabs))
+	}
+	if m3.armKind != armNone {
+		t.Errorf("alt+w after finish: armKind=%v, want armNone", m3.armKind)
+	}
+	if !strings.Contains(m3.flash, "bg1 already finished") {
+		t.Errorf("flash=%q, want it to contain %q", m3.flash, "bg1 already finished")
+	}
+}
+
 func TestQuitArmIncludesRunningBgCount(t *testing.T) {
 	m, _ := armKeyModel(t)
 	m.state = stateIdle
@@ -223,28 +249,43 @@ func TestCtrlYContextAwareCopy(t *testing.T) {
 	// Case 1: a focused subtab copies its (ANSI-stripped) output.
 	tab := ergBgTab(1, "bg1")
 	tab.hasLiveTail = true
-	tab.tailText = "\x1b[32mhello bg\x1b[0m\n"
+	tab.tailText = "\x1b[32mhello bg\x1b[0m\r\nline 2\r\n"
 	m.subTabs = []*subTab{tab}
 	m.subCur = 0
 
 	msg := ergRunCtrlY(t, m)
-	wantLabel := fmt.Sprintf("copied %s output", subTabDisplayLabel(tab))
-	if msg.label != wantLabel {
-		t.Errorf("subtab ctrl+y: label=%q, want %q", msg.label, wantLabel)
+	if msg.label != "bg1 output" {
+		t.Errorf("subtab ctrl+y: label=%q, want %q", msg.label, "bg1 output")
 	}
-	if wantLabel != "copied bg1 output" {
-		t.Fatalf("precondition: label %q, want %q", wantLabel, "copied bg1 output")
+	// Decode the OSC 52 payload (\x1b]52;c;<b64>\x07) and assert the exact
+	// copied text: ANSI stripped, \r\n normalized to \n, trailing CRLF trimmed.
+	escStr := string(msg.escape)
+	if !strings.HasPrefix(escStr, "\x1b]52;c;") || !strings.HasSuffix(escStr, "\x07") {
+		t.Fatalf("subtab ctrl+y: escape=%q, want OSC 52 \\x1b]52;c;<b64>\\x07", escStr)
 	}
-	wantB64 := base64.StdEncoding.EncodeToString([]byte("hello bg"))
-	if !strings.Contains(string(msg.escape), wantB64) {
-		t.Errorf("subtab ctrl+y: escape=%q, want it to contain base64 of %q (%s)", string(msg.escape), "hello bg", wantB64)
+	b64 := strings.TrimSuffix(strings.TrimPrefix(escStr, "\x1b]52;c;"), "\x07")
+	decoded, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("subtab ctrl+y: decode OSC 52 payload %q: %v", b64, err)
+	}
+	if got, want := string(decoded), "hello bg\nline 2"; got != want {
+		t.Errorf("subtab ctrl+y: copied text=%q, want %q", got, want)
 	}
 	if strings.Contains(string(msg.escape), "\x1b[32m") {
 		t.Errorf("subtab ctrl+y: escape contains raw ANSI color codes: %q", string(msg.escape))
 	}
 	m2 := step(m, msg)
-	if !strings.Contains(m2.flash, "copied bg1 output") {
-		t.Errorf("flash after copiedMsg=%q, want it to contain %q", m2.flash, "copied bg1 output")
+	if !strings.Contains(m2.flash, "queued bg1 output") {
+		t.Errorf("flash after OSC 52 copiedMsg=%q, want it to contain %q", m2.flash, "queued bg1 output")
+	}
+	if strings.Contains(m2.flash, "copied") {
+		t.Errorf("flash after OSC 52 copiedMsg=%q, must not claim %q (unverified)", m2.flash, "copied")
+	}
+
+	// A verified native copy with the same label does claim "copied".
+	m3 := step(m2, copiedMsg{n: 15, via: copyViaNative, outcome: copyOK, detail: "pbcopy", label: "bg1 output"})
+	if !strings.Contains(m3.flash, "copied bg1 output") {
+		t.Errorf("flash after copyOK copiedMsg=%q, want it to contain %q", m3.flash, "copied bg1 output")
 	}
 
 	// Case 2: streaming on main copies the in-flight stream.
@@ -256,15 +297,15 @@ func TestCtrlYContextAwareCopy(t *testing.T) {
 	m2.streaming.Reset()
 	m2.streaming.WriteString("streaming text")
 	msg = ergRunCtrlY(t, m2)
-	if msg.label != "copied streaming response" {
-		t.Errorf("streaming ctrl+y: label=%q, want %q", msg.label, "copied streaming response")
+	if msg.label != "streaming response" {
+		t.Errorf("streaming ctrl+y: label=%q, want %q", msg.label, "streaming response")
 	}
 
 	// Case 3: idle on main copies the last committed assistant response.
 	m2.state = stateIdle
 	m2.addItem(iAsst, "committed answer")
 	msg = ergRunCtrlY(t, m2)
-	if msg.label != "copied last response" {
-		t.Errorf("idle ctrl+y: label=%q, want %q", msg.label, "copied last response")
+	if msg.label != "last response" {
+		t.Errorf("idle ctrl+y: label=%q, want %q", msg.label, "last response")
 	}
 }

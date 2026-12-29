@@ -1662,6 +1662,13 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		if m.subCur >= 0 && m.subCur < len(m.subTabs) {
 			tab := m.subTabs[m.subCur]
 			if tab.done || tab.finished {
+				if m.armActive() && m.armKind == armStopBg && m.armTarget == tab.jobID {
+					m.clearArm()
+					before := m.effectiveStatusRows()
+					m.flash = sprint("%s already finished", tab.jobID)
+					m = m.reflowIfStatusHeightChanged(before)
+					return m, nil, true
+				}
 				if m.armKind == armStopBg {
 					m.clearArm()
 				}
@@ -2259,6 +2266,9 @@ func (m tuiModel) armNotice() string {
 		return ""
 	}
 	if m.armKind == armStopBg {
+		if !(m.subCur >= 0 && m.subCur < len(m.subTabs) && m.subTabs[m.subCur].jobID == m.armTarget && !m.subTabs[m.subCur].done && !m.subTabs[m.subCur].finished) {
+			return ""
+		}
 		return sprint("⚠ press %s again to stop bg job %s", m.armKey, m.armTarget)
 	}
 	if m.armKind == armCancel {
@@ -2648,7 +2658,9 @@ func (m tuiModel) updateViewport(msg tea.Msg) (tuiModel, tea.Cmd) {
 				if tab.scrollOffset > maxScroll {
 					tab.scrollOffset = maxScroll
 				}
-				tab.followBottom = false
+				if maxScroll > 0 {
+					tab.followBottom = false
+				}
 			case "down":
 				tab.scrollOffset--
 				if tab.scrollOffset <= 0 {

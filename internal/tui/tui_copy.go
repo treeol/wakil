@@ -70,24 +70,25 @@ func (m tuiModel) copyLastResponseCmd() (tuiModel, tea.Cmd) {
 	if m.subCur >= 0 && m.subCur < len(m.subTabs) {
 		tab := m.subTabs[m.subCur]
 		var raw string
-		if tab.hasLiveTail {
+		if tab.hasLiveTail && tab.tailText != "" {
 			raw = tab.tailText
 		} else if tab.buf != nil {
 			raw = tab.buf.String()
 		}
-		text := strings.Trim(ansi.Strip(raw), "\n")
+		raw = strings.ReplaceAll(ansi.Strip(raw), "\r\n", "\n")
+		text := strings.Trim(raw, "\r\n")
 		tabLabel := subTabDisplayLabel(tab)
 		if text == "" {
 			before := m.effectiveStatusRows()
 			m.flash = sprint("nothing to copy — %s has no output yet", tabLabel)
 			return m.reflowIfStatusHeightChanged(before), nil
 		}
-		return m, m.copyToClipboardWithLabel(text, sprint("copied %s output", tabLabel))
+		return m, m.copyToClipboardWithLabel(text, sprint("%s output", tabLabel))
 	}
 	if m.state != stateIdle && m.streaming != nil {
 		streamText := strings.Trim(m.streaming.String(), "\n")
 		if streamText != "" {
-			return m, m.copyToClipboardWithLabel(streamText, "copied streaming response")
+			return m, m.copyToClipboardWithLabel(streamText, "streaming response")
 		}
 	}
 	text := m.lastAssistantSource()
@@ -96,5 +97,5 @@ func (m tuiModel) copyLastResponseCmd() (tuiModel, tea.Cmd) {
 		m.flash = "nothing to copy — no assistant response yet"
 		return m.reflowIfStatusHeightChanged(before), nil
 	}
-	return m, m.copyToClipboardWithLabel(text, "copied last response")
+	return m, m.copyToClipboardWithLabel(text, "last response")
 }

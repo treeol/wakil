@@ -92,3 +92,62 @@ func TestCancelBackgroundJob_ConcurrentSafe(t *testing.T) {
 		t.Errorf("repeat CancelBackgroundJob(bg1) = %v, want nil", err)
 	}
 }
+
+func TestCancelBackgroundJob_CtxCancelledLeavesTracked(t *testing.T) {
+	app := &App{
+		Exec:    newFakeExecutor(),
+		Out:     io.Discard,
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Cfg:     config.DefaultConfig(),
+		bgRegistry: bgRegistry{
+			bgProcs: map[string]*bgEntry{
+				"bg1": {id: "bg1", pid: 4242, pgid: 4242, generation: 1},
+			},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := app.CancelBackgroundJob(ctx, "bg1")
+	if err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("CancelBackgroundJob with cancelled ctx = %v, want context.Canceled", err)
+	}
+	app.bgMu.RLock()
+	_, still := app.bgProcs["bg1"]
+	app.bgMu.RUnlock()
+	if !still {
+		t.Error("bg1 removed from bgProcs after cancelled ctx, want still tracked")
+	}
+}
+
+func TestCancelBackgroundJob_DetachedUnsupportedNoPanic(t *testing.T) {
+	entry := &bgEntry{
+		id:           "bg1",
+		generation:   1,
+		notifyOnExit: true,
+		detachedExec: &DetachedExecRecord{ID: "bg1", ExecID: "ex-1", Incarnation: "1"},
+	}
+	app := &App{
+		Exec:    newFakeExecutor(), // does not implement exec.DetachedExecer
+		Out:     io.Discard,
+		Confirm: func(_, _, _ string, _ bool) bool { return true },
+		Cfg:     config.DefaultConfig(),
+		bgRegistry: bgRegistry{
+			bgProcs: map[string]*bgEntry{"bg1": entry},
+		},
+	}
+	err := app.CancelBackgroundJob(context.Background(), "bg1")
+	if err == nil {
+		t.Fatal("CancelBackgroundJob(detached, unsupported executor) = nil, want error")
+	}
+	app.bgMu.RLock()
+	preserved := entry.notifyOnExit
+	_, still := app.bgProcs["bg1"]
+	app.bgMu.RUnlock()
+	if !preserved {
+		t.Error("notifyOnExit mutated before DetachedExecer check, want preserved")
+	}
+	if !still {
+		t.Error("bg1 removed from bgProcs, want still tracked")
+	}
+	_ = entry
+}
