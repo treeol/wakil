@@ -449,6 +449,43 @@ func TestListMeta(t *testing.T) {
 	}
 }
 
+func TestListMetaLimited_OrderAndCap(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for i, id := range []string{"oldest", "middle", "newest"} {
+		in := input(id, "/ws/a", []Turn{{Ordinal: 0, Role: "user", Text: id}})
+		in.Updated = base.Add(time.Duration(i) * time.Hour)
+		if err := s.Index(ctx, in); err != nil {
+			t.Fatalf("Index(%s): %v", id, err)
+		}
+	}
+
+	// Empty workspace is fail-closed.
+	if got, err := s.ListMetaLimited(ctx, "", 10); err != nil || got != nil {
+		t.Fatalf("empty workspace: got (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Limit 2 returns newest-first: newest, middle.
+	got, err := s.ListMetaLimited(ctx, "/ws/a", 2)
+	if err != nil {
+		t.Fatalf("ListMetaLimited: %v", err)
+	}
+	if len(got) != 2 || got[0].ChatID != "newest" || got[1].ChatID != "middle" {
+		t.Fatalf("ListMetaLimited(2) = %+v, want [newest, middle]", got)
+	}
+
+	// Default ListMeta returns all 3 in newest-first order.
+	all, err := s.ListMeta(ctx, "/ws/a")
+	if err != nil {
+		t.Fatalf("ListMeta: %v", err)
+	}
+	if len(all) != 3 || all[0].ChatID != "newest" || all[1].ChatID != "middle" || all[2].ChatID != "oldest" {
+		t.Fatalf("ListMeta() = %+v, want [newest, middle, oldest]", all)
+	}
+}
+
 func TestNonASCIIQuery(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

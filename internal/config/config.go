@@ -1673,8 +1673,15 @@ type MCPServerConfig struct {
 	Command   string            `json:"command,omitempty"` // stdio: executable
 	Args      []string          `json:"args,omitempty"`    // stdio: arguments
 	Env       map[string]string `json:"env,omitempty"`     // stdio: extra env vars
-	URL       string            `json:"url,omitempty"`     // http: endpoint URL
-	Headers   map[string]string `json:"headers,omitempty"` // http: extra request headers (e.g. "Authorization": "Bearer <token>")
+	// InheritEnv controls whether a stdio MCP server inherits the host process
+	// environment. Default nil (true) preserves full inheritance; false starts
+	// from a minimal safe base environment before applying Env.
+	InheritEnv *bool `json:"inherit_env,omitempty"`
+	// EnvDenylist strips matching inherited host env keys (exact names or
+	// filepath.Match globs) before applying explicit Env overrides.
+	EnvDenylist []string          `json:"env_denylist,omitempty"`
+	URL         string            `json:"url,omitempty"`     // http: endpoint URL
+	Headers     map[string]string `json:"headers,omitempty"` // http: extra request headers (e.g. "Authorization": "Bearer <token>")
 	// TimeoutSeconds is an optional per-call timeout in seconds; 0 = inherit caller/turn context.
 	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
@@ -4191,6 +4198,14 @@ func validateExternalCommands(cfg Config) error {
 			}
 		default:
 			return fmt.Errorf("mcp_servers[%s]: unknown transport %q (want stdio or http)", srvName, transport)
+		}
+		for _, pat := range srv.EnvDenylist {
+			if strings.TrimSpace(pat) == "" {
+				return fmt.Errorf("mcp_servers[%s].env_denylist: empty pattern is not allowed", srvName)
+			}
+			if _, err := filepath.Match(pat, ""); err != nil {
+				return fmt.Errorf("mcp_servers[%s].env_denylist: invalid glob pattern %q: %w", srvName, pat, err)
+			}
 		}
 		// headers: fail fast (config is user-owned, so this is a
 		// UX guard, not a security boundary). Duplicate
