@@ -304,34 +304,35 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 	promptMode := app.PromptMode()
 
 	info := sessionclient.InfoSnapshot{
-		ChatID:          app.Client.ChatID,
-		BaseURL:         app.Client.BaseURL,
-		LastBackend:     app.Client.LastUsedBackend(),
-		LastLatencyMs:   app.Client.LastLatencyMs(),
-		Cwd:             app.Exec.Cwd(),
-		ExecMode:        app.Exec.Describe(),
-		SelectedBackend: selectedBackend,
-		ConfigBackend:   app.Cfg.Backend,
-		EffectiveModel:  app.EffectiveModel(),
-		SubagentModel:   app.EffectiveSubagentModel(),
-		ReaderModel:     app.EffectiveReaderModel(),
-		WriterModel:     app.EffectiveWriterModel(),
-		ReaderEndpoint:  app.EffectiveReaderEndpoint(),
-		WriterEndpoint:  app.EffectiveWriterEndpoint(),
-		RunningWriters:  app.RunningWriterLabels(),
-		PromptNote:      app.AgentPromptNote(),
-		Image:           app.Cfg.Image,
-		SearXngURL:      app.Cfg.SearXngURL,
-		MentionBase:     app.Cfg.MentionBase,
-		ContextLimit:    toClientContextLimit(app.ContextLimit()),
-		ContextUsed:     used,
-		ContextExact:    exact,
-		ConvLen:         convLen,
-		TranscriptSize:  convSize,
-		Costs:           app.Costs,
-		RawTools:        rawTools,
-		ContextMode:     contextMode,
-		PromptMode:      promptMode,
+		ChatID:           app.Client.ChatID,
+		BaseURL:          app.Client.BaseURL,
+		LastBackend:      app.Client.LastUsedBackend(),
+		LastLatencyMs:    app.Client.LastLatencyMs(),
+		Cwd:              app.Exec.Cwd(),
+		ExecMode:         app.Exec.Describe(),
+		SelectedBackend:  selectedBackend,
+		ConfigBackend:    app.Cfg.Backend,
+		EffectiveModel:   app.EffectiveModel(),
+		SubagentModel:    app.EffectiveSubagentModel(),
+		ReaderModel:      app.EffectiveReaderModel(),
+		WriterModel:      app.EffectiveWriterModel(),
+		ReaderEndpoint:   app.EffectiveReaderEndpoint(),
+		WriterEndpoint:   app.EffectiveWriterEndpoint(),
+		SubagentEndpoint: app.EffectiveSubagentEndpoint(),
+		RunningWriters:   app.RunningWriterLabels(),
+		PromptNote:       app.AgentPromptNote(),
+		Image:            app.Cfg.Image,
+		SearXngURL:       app.Cfg.SearXngURL,
+		MentionBase:      app.Cfg.MentionBase,
+		ContextLimit:     toClientContextLimit(app.ContextLimit()),
+		ContextUsed:      used,
+		ContextExact:     exact,
+		ConvLen:          convLen,
+		TranscriptSize:   convSize,
+		Costs:            app.Costs,
+		RawTools:         rawTools,
+		ContextMode:      contextMode,
+		PromptMode:       promptMode,
 	}
 
 	if workflowLabel != "" {
@@ -651,6 +652,13 @@ func (f *wiringFacade) CancelSideQuestion(opID sessionclient.OpID) {
 	if ok && cancel != nil {
 		cancel()
 	}
+}
+
+func (f *wiringFacade) CancelBackgroundJob(ctx context.Context, id string) error {
+	if f.app == nil {
+		return fmt.Errorf("session not initialized")
+	}
+	return f.app.CancelBackgroundJob(ctx, id)
 }
 
 // ---- Session listing ----

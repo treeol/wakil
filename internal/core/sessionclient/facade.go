@@ -450,6 +450,7 @@ type Facade interface {
 	// via events (not yet wired — 7b2).
 	StartSideQuestion(ctx context.Context, question string) (OpID, context.CancelFunc)
 	CancelSideQuestion(id OpID)
+	CancelBackgroundJob(ctx context.Context, id string) error
 
 	// ---- Session listing (resume picker) ----
 	// ListSessions lists saved sessions for the resume picker from the resume

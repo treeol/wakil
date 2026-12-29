@@ -2,9 +2,21 @@ package tui
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+)
+
+const (
+	// maxHistoryLineBytes caps any single history entry read on startup so a
+	// corrupted or accidental binary file cannot OOM the TUI, while still
+	// allowing multi-megabyte pasted prompts (far above bufio.Scanner's 64 KiB).
+	maxHistoryLineBytes = 4 << 20 // 4 MiB
+	// maxHistoryFileBytes caps total bytes read from the history file on startup.
+	maxHistoryFileBytes = 32 << 20 // 32 MiB
 )
 
 // historyPath returns the path to the shared input history file:
@@ -37,11 +49,79 @@ func loadHistory() []string {
 	}
 	defer f.Close()
 
+	return loadHistoryFromFile(f, maxHistoryLineBytes, maxHistoryFileBytes)
+}
+
+// loadHistoryFromFile loads history from f. If the file exceeds
+// maxTotalBytes, it seeks to the tail (fi.Size()-maxTotalBytes) so the
+// newest maxTotalBytes are retained, discarding the first partial line.
+func loadHistoryFromFile(f *os.File, maxLineBytes, maxTotalBytes int) []string {
+	if maxTotalBytes > 0 {
+		if fi, err := f.Stat(); err == nil && fi.Size() > int64(maxTotalBytes) {
+			offset := fi.Size() - int64(maxTotalBytes)
+			if _, err := f.Seek(offset, io.SeekStart); err == nil {
+				// If the byte before offset is not '\n', the seek landed
+				// mid-line: discard up to and including the next '\n'.
+				aligned := false
+				if offset > 0 {
+					var prev [1]byte
+					if _, err := f.ReadAt(prev[:], offset-1); err == nil && prev[0] == '\n' {
+						aligned = true
+					}
+				}
+				br := bufio.NewReader(f)
+				if !aligned {
+					// Discard the first partial line. If there is no
+					// newline, this consumes the rest (returned as an
+					// incomplete fragment) and nothing remains to load.
+					_, _ = br.ReadBytes('\n')
+				}
+				return loadHistoryFromReader(br, maxLineBytes, maxTotalBytes)
+			}
+		}
+	}
+	return loadHistoryFromReader(f, maxLineBytes, maxTotalBytes)
+}
+
+func loadHistoryFromReader(r io.Reader, maxLineBytes, maxTotalBytes int) []string {
+	var src io.Reader = r
+	if maxTotalBytes > 0 {
+		src = io.LimitReader(r, int64(maxTotalBytes))
+	}
+	br := bufio.NewReader(src)
 	var lines []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" {
-			lines = append(lines, line)
+	var buf bytes.Buffer
+	for {
+		buf.Reset()
+		oversized := false
+		var readErr error
+		for {
+			frag, err := br.ReadSlice('\n')
+			if !oversized {
+				if maxLineBytes > 0 && buf.Len()+len(frag) > maxLineBytes {
+					oversized = true
+					buf.Reset()
+				} else {
+					buf.Write(frag)
+				}
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			readErr = err
+			break
+		}
+		// Only flush a non-newline-terminated final buffer when readErr
+		// is nil (line ended with \n) or EOF. On a non-EOF I/O error the
+		// trailing buffer may be partial — do not flush it.
+		if !oversized && buf.Len() > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
+			if line := strings.TrimSpace(buf.String()); line != "" {
+				lines = append(lines, line)
+			}
+		}
+		if readErr != nil {
+			// io.EOF or I/O error: stop reading, keeping all entries loaded so far.
+			break
 		}
 	}
 	// Reverse so [0] is most recent.

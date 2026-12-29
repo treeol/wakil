@@ -95,6 +95,7 @@ type ChatResult struct {
 type HTTPStatusError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -237,18 +238,22 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		return ChatResult{StatusCode: resp.StatusCode}, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+		return ChatResult{StatusCode: resp.StatusCode}, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw)), RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 
 	// A non-SSE JSON response (some proxies answer application/json to a
 	// stream:true request) is parsed as one chunk, exactly like the
 	// provider parsers did in counsel: the tolerant chunk decode extracts
 	// text from either shape.
+	maxBytes := c.effectiveMaxStreamBytes()
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 		if rerr != nil {
 			return ChatResult{StatusCode: http.StatusOK}, fmt.Errorf("read response: %w", rerr)
+		}
+		if len(raw) > maxBytes {
+			return ChatResult{StatusCode: http.StatusOK}, fmt.Errorf("%w: response body exceeded maximum size of %d bytes", ErrBackendFatal, maxBytes)
 		}
 		if observe != nil {
 			observe(string(raw))
@@ -365,6 +370,10 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	for scanner.Scan() {
 		s := strings.TrimRight(scanner.Text(), "\r")
 		bytesRead += len(s) + 1
+		if bytesRead > maxBytes {
+			usage.Exact = false
+			return ChatResult{StatusCode: http.StatusOK, Usage: usage}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+		}
 		if s == "" {
 			if err := mergeEvent(); err != nil {
 				return partialResult(http.StatusOK, content.String(), finishReason, usage, usageSeen, toolAcc, toolOrder), err
@@ -375,7 +384,8 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			continue
 		}
 		if strings.HasPrefix(s, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(s[len("data:"):]))
+			line := strings.TrimSpace(s[len("data:"):])
+			dataLines = append(dataLines, line)
 		}
 		// Other SSE fields (event:, id:, retry:) are ignored per spec.
 	}
@@ -403,7 +413,7 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 
 // partialResult assembles the collected fields into a ChatResult. Usage is
 // kept verbatim (Exact is set by the caller once the stream terminated).
-func partialResult(status int, content, finishReason string, usage UsageStat, _ bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
+func partialResult(status int, content, finishReason string, usage UsageStat, usageSeen bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
 	res := ChatResult{
 		Content:      content,
 		FinishReason: finishReason,

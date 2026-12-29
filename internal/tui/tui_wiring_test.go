@@ -8,6 +8,7 @@ package tui
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,10 @@ type fakeFacade struct {
 	responded  []core.ApprovalDecision
 	interrupts int
 	notes      []string
+
+	cancelBgMu    sync.Mutex
+	cancelBgCalls []string
+	cancelBgErr   error
 }
 
 func (f *fakeFacade) Snapshot() sessionclient.ClientSnapshot { return f.snap }
@@ -60,6 +65,12 @@ func (f *fakeFacade) SubmitInput(ctx context.Context, p core.Principal, req core
 func (f *fakeFacade) RespondToApproval(ctx context.Context, p core.Principal, d core.ApprovalDecision) error {
 	f.responded = append(f.responded, d)
 	return nil
+}
+func (f *fakeFacade) CancelBackgroundJob(ctx context.Context, id string) error {
+	f.cancelBgMu.Lock()
+	defer f.cancelBgMu.Unlock()
+	f.cancelBgCalls = append(f.cancelBgCalls, id)
+	return f.cancelBgErr
 }
 func (f *fakeFacade) Interrupt(ctx context.Context, p core.Principal, sid event.SessionID) error {
 	f.interrupts++

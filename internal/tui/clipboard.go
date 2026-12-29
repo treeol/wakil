@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -25,32 +26,70 @@ import (
 // returns a clipboardImageMsg, preventing pasteReadInFlight from wedging the
 // keyboard indefinitely.
 func readClipboardImageBytes() ([]byte, error) {
-	// Fast path: pick the right backend by environment — avoids trying
-	// backends that aren't relevant (and may hang) on the current display
-	// server.
-	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if data, err := (clipboardBackend{"wl-paste", []string{"-t", "image/png"}}).run(); err == nil && len(data) > 0 {
-			return data, nil
+	// Build ordered, deduplicated candidate list: environment-preferred
+	// backends first, then any remaining backends not already tried.
+	var candidates []clipboardBackend
+	seen := make(map[string]bool)
+	add := func(b clipboardBackend) {
+		if seen[b.cmd] {
+			return
 		}
+		seen[b.cmd] = true
+		candidates = append(candidates, b)
+	}
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		add(clipboardBackend{"wl-paste", []string{"-t", "image/png"}})
 	}
 	if os.Getenv("DISPLAY") != "" {
-		if data, err := (clipboardBackend{"xclip", []string{"-selection", "clipboard", "-t", "image/png", "-o"}}).run(); err == nil && len(data) > 0 {
-			return data, nil
-		}
+		add(clipboardBackend{"xclip", []string{"-selection", "clipboard", "-t", "image/png", "-o"}})
 	}
 	if runtime.GOOS == "darwin" {
-		if data, err := (clipboardBackend{"pbpaste", []string{"-Prefer", "png"}}).run(); err == nil && len(data) > 0 {
-			return data, nil
-		}
+		add(clipboardBackend{"pbpaste", []string{"-Prefer", "png"}})
 	}
-	// Fallback: try all backends serially (for environments without standard
-	// display variables, e.g. SSH-forwarded X11 or unusual setups).
 	for _, b := range clipboardBackends {
-		if data, err := b.run(); err == nil && len(data) > 0 {
+		add(b)
+	}
+
+	var timeoutErr error
+	sawInstalled := false
+	for _, b := range candidates {
+		data, err := runClipboardBackend(b)
+		if err == nil && len(data) > 0 {
 			return data, nil
 		}
+		if err != nil && errors.Is(err, exec.ErrNotFound) {
+			continue
+		}
+		// Backend binary is installed (including empty output with nil err).
+		sawInstalled = true
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || isClipboardTimeoutErr(err)) {
+			if timeoutErr == nil {
+				timeoutErr = err
+			}
+			continue
+		}
+		// Empty output or non-zero exit: clipboard has no image / is empty.
+		continue
+	}
+	if timeoutErr != nil {
+		return nil, timeoutErr
+	}
+	if sawInstalled {
+		return nil, errClipboardNoImage
 	}
 	return nil, errNoClipboardBackend
+}
+
+// runClipboardBackend runs a single clipboard backend. It is a variable
+// so tests can stub backend execution.
+var runClipboardBackend = func(b clipboardBackend) ([]byte, error) { return b.run() }
+
+func isClipboardTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timed out") || strings.Contains(msg, "timeout") || strings.Contains(msg, "canceled") || strings.Contains(msg, "cancelled")
 }
 
 // clipboardBackend is one clipboard provider command + its arguments.
@@ -84,18 +123,28 @@ func (b clipboardBackend) run() ([]byte, error) {
 	c.WaitDelay = clipboardReadWaitDelay
 	data, err := c.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		return nil, &clipboardError{b.cmd + " timed out after " + clipboardReadTimeout.String()}
+		return nil, &clipboardError{msg: b.cmd + " timed out after " + clipboardReadTimeout.String(), cause: context.DeadlineExceeded}
+	}
+	if ctx.Err() == context.Canceled {
+		return nil, &clipboardError{msg: b.cmd + " canceled", cause: context.Canceled}
 	}
 	return data, err
 }
 
 // errNoClipboardBackend is returned when none of the clipboard backends
 // (wl-paste, xclip, pbpaste) are available or produced output.
-var errNoClipboardBackend = &clipboardError{"no clipboard backend available (install wl-paste, xclip, or run on macOS)"}
+var errNoClipboardBackend = &clipboardError{msg: "no clipboard backend available (install wl-paste, xclip, or run on macOS)"}
 
-type clipboardError struct{ msg string }
+var errClipboardNoImage = &clipboardError{msg: "clipboard is empty or does not contain an image"}
+
+type clipboardError struct {
+	msg   string
+	cause error
+}
 
 func (e *clipboardError) Error() string { return e.msg }
+
+func (e *clipboardError) Unwrap() error { return e.cause }
 
 // readClipboardCmd constructs a tea.Cmd that reads the host clipboard and
 // returns a clipboardImageMsg. Runs off the event loop so the exec doesn't

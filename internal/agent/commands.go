@@ -130,21 +130,18 @@ func handleEndpointAndModelSwitch(app *App, name, targetModel string, note func(
 	}
 
 	app.stateMu.Lock()
-	app.Cfg.Endpoint = ep
-	app.Cfg.Endpoint.Model = effectiveModel
-	app.Cfg.EndpointName = name
-	app.Cfg.BaseURL = ep.BaseURL
-	app.Cfg.Model = effectiveModel
+	nextCfg := app.Cfg
+	nextCfg.Endpoint = ep
+	nextCfg.Endpoint.Model = effectiveModel
+	nextCfg.EndpointName = name
+	nextCfg.BaseURL = ep.BaseURL
+	nextCfg.Model = effectiveModel
+	if err := rebindClientForEndpoint(app.Client, nextCfg, name, ep, effectiveModel); err != nil {
+		app.stateMu.Unlock()
+		return true, false, note(fmt.Sprintf("endpoint %q: %v — not switching", name, err)), false
+	}
+	app.Cfg = nextCfg
 	app.endpointGen.Add(1)
-
-	app.Client.BaseURL = strings.TrimRight(ep.BaseURL, "/")
-	app.Client.Kind = ep.Kind
-	app.Client.Model = effectiveModel
-	app.Client.ConfiguredModel = effectiveModel
-	app.Client.AuthHeader = app.Cfg.AuthHeader()
-	app.Client.Temperature = ep.Temperature
-	app.Client.TopP = ep.TopP
-	app.Client.MaxTokens = ep.MaxTokens
 
 	if isDirectEndpointKind(ep.Kind) {
 		app.SelectedModel = ""
@@ -978,13 +975,13 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 						return true, false, note(fmt.Sprintf("reader endpoint %q: %v \u2014 not set", ep, err))
 					}
 					app.SetReaderEndpointOverride(ep, app.EffectiveReaderBackend())
+				} else {
+					app.SetReaderEndpointOverride("", "")
 				}
 				app.SetReaderModelOverride(model)
 				app.saveRepoState(func(s *RepoState) {
 					s.ReaderModel = model
-					if ep != "" {
-						s.ReaderEndpoint = ep
-					}
+					s.ReaderEndpoint = ep
 					s.ReaderDisabled = false
 				})
 				disp := model
@@ -1029,14 +1026,14 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 						return true, false, note(fmt.Sprintf("writer endpoint %q: %v \u2014 not set", ep, err))
 					}
 					app.SetWriterEndpointOverride(ep, app.EffectiveWriterBackend())
+				} else {
+					app.SetWriterEndpointOverride("", "")
 				}
 				app.SetWriterModelOverride(model)
 				app.resetWriterRun()
 				app.saveRepoState(func(s *RepoState) {
 					s.WriterModel = model
-					if ep != "" {
-						s.WriterEndpoint = ep
-					}
+					s.WriterEndpoint = ep
 					s.WriterDisabled = false
 				})
 				disp := model
@@ -1197,12 +1194,13 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		// Session-scoped, like /model.
 		if len(fields) >= 2 {
 			name := fields[1]
-			if name == "inherit" {
+			if name == "inherit" || strings.EqualFold(name, "off") {
 				app.SetSubagentModelOverride("")
+				app.SetSubagentEndpointOverride("")
 				// Clear the limits cache so the next dispatch re-probes with
 				// the endpoint's original model, not the stale override.
 				app.subagentLimitsCachePtr = nil
-				app.saveRepoState(func(s *RepoState) { s.SubagentModel = "" })
+				app.saveRepoState(func(s *RepoState) { s.SubagentModel = ""; s.SubagentEndpoint = "" })
 				return true, false, note("subagent model: inherit (endpoint model)")
 			}
 			ep, model := splitRoleEndpointModel(app.Cfg, name)
@@ -1214,14 +1212,14 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 					return true, false, note(fmt.Sprintf("subagent endpoint %q: %v — not set", ep, err))
 				}
 				app.SetSubagentEndpointOverride(ep)
+			} else {
+				app.SetSubagentEndpointOverride("")
 			}
 			app.SetSubagentModelOverride(model)
 			app.subagentLimitsCachePtr = nil
 			app.saveRepoState(func(s *RepoState) {
 				s.SubagentModel = model
-				if ep != "" {
-					s.SubagentEndpoint = ep
-				}
+				s.SubagentEndpoint = ep
 			})
 			return true, false, note("subagent model: set to " + name)
 		}
@@ -1331,7 +1329,7 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 			"medium": true, "low": true, "minimal": true, "none": true,
 		}
 		arg := fields[1]
-		if arg == "off" || arg == "none" {
+		if arg == "off" || arg == "none" || arg == "0" {
 			// Explicitly disable reasoning — "off"/"none" sets effort to "none"
 			// so applyReasoningToClientLocked sets Client.Reasoning = nil,
 			// overriding the built-in default.
@@ -2032,8 +2030,8 @@ or switch sessions mid-run with /resume inside the TUI
                      paste an image directly into the terminal to attach it
                      /image clipboard reads the system clipboard image
 
-scroll the conversation with the mouse wheel or PgUp/PgDn
+scroll the conversation with the mouse wheel or PgUp/PgDn (Up/Down scrolls focused subtab when input is empty)
 drag with the mouse to select text — it's copied to the clipboard on release
-tabs: Alt+1 (main), Alt+2..9 (subtabs), Alt+]/Alt+[ (cycle tabs), Alt+w (close finished subtab)
-ctrl+y copies the last assistant response; alt+t hands the mouse to the terminal's own selection (hold Shift while dragging on most terminals);
+tabs: Alt+1 (main), Alt+2..9 (subtabs), Alt+]/Alt+[ (cycle tabs), Alt+w (close finished subtab; double-press to stop running bg job)
+ctrl+y copies focused subtab output, active stream, or last assistant response; alt+t hands the mouse to the terminal's own selection (hold Shift while dragging on most terminals);
 ctrl+r searches history (ctrl+g/esc aborts); ctrl+e expands collapsed reasoning; ctrl+d/ctrl+c quit from idle (double press).`

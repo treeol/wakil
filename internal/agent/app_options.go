@@ -64,6 +64,14 @@ func WithVerifyEnabled(enabled bool) AppOption {
 	}
 }
 
+// WithNoMemory marks the App as a --no-memory run: memory_* tools are
+// stripped whenever tools are (re)built.
+func WithNoMemory(noMemory bool) AppOption {
+	return func(a *App) {
+		a.noMemory = noMemory
+	}
+}
+
 // WithHeadless marks the App as a headless (non-interactive) session.
 func WithHeadless(headless bool) AppOption {
 	return func(a *App) {

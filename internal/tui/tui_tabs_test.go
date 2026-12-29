@@ -1,6 +1,11 @@
 package tui
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/charmbracelet/x/ansi"
+)
 
 // pruneSubTabs must never drop the running or currently-viewed tab, and should
 // shed the oldest finished tabs first.
@@ -102,7 +107,9 @@ func TestTabIndexByN(t *testing.T) {
 // The tab bar windows to the terminal width, always keeping the newest tab
 // visible, and the slot-start helper stays consistent with the window offset.
 func TestVisibleSubTabsWindowing(t *testing.T) {
-	m := tuiModel{width: 200}
+	// Zero-value tuiModel has subCur == 0 (a focused first tab); the
+	// main-tab-focused case is subCur == -1.
+	m := tuiModel{width: 200, subCur: -1}
 	for i := 0; i < 5; i++ {
 		m.subTabs = append(m.subTabs, &subTab{n: i + 1})
 	}
@@ -125,4 +132,170 @@ func TestVisibleSubTabsWindowing(t *testing.T) {
 	if got := m.subTabSlotStart(0); got != tabMainW+tabGap+tabMoreW {
 		t.Fatalf("slot 0 start = %d, want %d", got, tabMainW+tabGap+tabMoreW)
 	}
+}
+
+func makeSubTabs(n int) []*subTab {
+	tabs := make([]*subTab, n)
+	for i := range tabs {
+		tabs[i] = &subTab{n: i + 1}
+	}
+	return tabs
+}
+
+func TestVisibleSubTabsFocusedWindowing(t *testing.T) {
+	strip := func(m tuiModel) string { return ansi.Strip(m.renderMainTabBar()) }
+
+	t.Run("LeftOverflowOnlyMainFocused", func(t *testing.T) {
+		m := tuiModel{width: 200, subCur: -1, subTabs: makeSubTabs(15)}
+		start, count := m.visibleSubTabs()
+		if start == 0 {
+			t.Errorf("start = 0, want > 0 (left overflow)")
+		}
+		if start+count != len(m.subTabs) {
+			t.Errorf("start+count = %d, want %d (newest visible)", start+count, len(m.subTabs))
+		}
+		bar := strip(m)
+		if !strings.Contains(bar, "‹") {
+			t.Errorf("bar %q does not contain left badge ‹", bar)
+		}
+		if strings.Contains(bar, "›") {
+			t.Errorf("bar %q unexpectedly contains right badge ›", bar)
+		}
+		if got := m.subTabSlotStart(0); got != tabMainW+tabGap+tabMoreW {
+			t.Errorf("subTabSlotStart(0) = %d, want %d", got, tabMainW+tabGap+tabMoreW)
+		}
+	})
+
+	t.Run("LeftOverflowOnlyNewestFocused", func(t *testing.T) {
+		m := tuiModel{width: 200, subCur: 14, subTabs: makeSubTabs(15)}
+		start, count := m.visibleSubTabs()
+		if start == 0 || start+count != 15 {
+			t.Errorf("start=%d count=%d, want start>0 and start+count=15", start, count)
+		}
+		if !(m.subCur >= start && m.subCur < start+count) {
+			t.Errorf("focused %d outside [%d,%d)", m.subCur, start, start+count)
+		}
+		bar := strip(m)
+		if !strings.Contains(bar, "‹") || strings.Contains(bar, "›") {
+			t.Errorf("bar %q, want ‹ only", bar)
+		}
+		if got := m.subTabSlotStart(0); got != tabMainW+tabGap+tabMoreW {
+			t.Errorf("subTabSlotStart(0) = %d, want %d", got, tabMainW+tabGap+tabMoreW)
+		}
+	})
+
+	t.Run("RightOverflowOnlyFirstFocused", func(t *testing.T) {
+		m := tuiModel{width: 200, subCur: 0, subTabs: makeSubTabs(15)}
+		start, count := m.visibleSubTabs()
+		if start != 0 {
+			t.Errorf("start = %d, want 0 (right overflow only)", start)
+		}
+		if start+count >= len(m.subTabs) {
+			t.Errorf("start+count = %d, want < %d", start+count, len(m.subTabs))
+		}
+		if !(m.subCur >= start && m.subCur < start+count) {
+			t.Errorf("focused %d outside [%d,%d)", m.subCur, start, start+count)
+		}
+		bar := strip(m)
+		if !strings.Contains(bar, "›") {
+			t.Errorf("bar %q does not contain right badge ›", bar)
+		}
+		if strings.Contains(bar, "‹") {
+			t.Errorf("bar %q unexpectedly contains left badge ‹", bar)
+		}
+		if got := m.subTabSlotStart(0); got != tabMainW+tabGap {
+			t.Errorf("subTabSlotStart(0) = %d, want %d", got, tabMainW+tabGap)
+		}
+		// Slot alignment: slot for the focused tab (index 0) is slot 0.
+		if got := m.subTabSlotStart(m.subCur - start); got != tabMainW+tabGap {
+			t.Errorf("focused slot start = %d, want %d", got, tabMainW+tabGap)
+		}
+	})
+
+	t.Run("BothOverflowMiddleFocused", func(t *testing.T) {
+		// Width 200: singleBadgeCap=9, bothBadgeCap=8. With 30 tabs, a
+		// middle subCur is in neither edge window, so both badges show.
+		const n = 30
+		for _, cur := range []int{15, 16} {
+			m := tuiModel{width: 200, subCur: cur, subTabs: makeSubTabs(n)}
+			start, count := m.visibleSubTabs()
+			if start == 0 {
+				t.Errorf("subCur=%d: start = 0, want > 0 (left overflow)", cur)
+			}
+			if start+count >= n {
+				t.Errorf("subCur=%d: start+count = %d, want < %d (right overflow)", cur, start+count, n)
+			}
+			if !(cur >= start && cur < start+count) {
+				t.Errorf("subCur=%d outside [%d,%d)", cur, start, start+count)
+			}
+			bar := strip(m)
+			if !strings.Contains(bar, "‹") {
+				t.Errorf("subCur=%d: bar %q does not contain ‹", cur, bar)
+			}
+			if !strings.Contains(bar, "›") {
+				t.Errorf("subCur=%d: bar %q does not contain ›", cur, bar)
+			}
+			if got := m.subTabSlotStart(0); got != tabMainW+tabGap+tabMoreW {
+				t.Errorf("subCur=%d: subTabSlotStart(0) = %d, want %d", cur, got, tabMainW+tabGap+tabMoreW)
+			}
+			// Focused tab's slot starts after main+gap+left badge.
+			want := tabMainW + tabGap + tabMoreW + (cur-start)*(tabSubW+tabGap)
+			if got := m.subTabSlotStart(cur - start); got != want {
+				t.Errorf("subCur=%d: focused slot start = %d, want %d", cur, got, want)
+			}
+		}
+	})
+
+	t.Run("NarrowTerminalFocused", func(t *testing.T) {
+		for _, tc := range []struct {
+			subCur int
+			want   int
+		}{
+			{subCur: 2, want: 2},
+			{subCur: 0, want: 0},
+			{subCur: 4, want: 4},
+			{subCur: -1, want: 4}, // main focused: newest
+		} {
+			m := tuiModel{width: 20, subCur: tc.subCur, subTabs: makeSubTabs(5)}
+			if gotCap := m.tabCapacity(); gotCap > 0 {
+				t.Fatalf("width=20 capacity=%d, want <=0 for this case", gotCap)
+			}
+			start, count := m.visibleSubTabs()
+			if start != tc.want || count != 1 {
+				t.Errorf("subCur=%d: start=%d count=%d, want %d,1", tc.subCur, start, count, tc.want)
+			}
+		}
+	})
+
+	t.Run("SingleLineAcrossWidths", func(t *testing.T) {
+		const n = 30
+		for _, width := range []int{20, 30, 40, 60, 100, 200} {
+			for _, cur := range []int{-1, 0, 15, n - 1} {
+				m := tuiModel{width: width, subCur: cur, subTabs: makeSubTabs(n)}
+				bar := m.renderMainTabBar()
+				if got := strings.Count(bar, "\n"); got != 0 {
+					t.Errorf("width=%d subCur=%d: renderMainTabBar() has %d newlines, want 0 (single line): %q", width, cur, got, ansi.Strip(bar))
+				}
+			}
+		}
+	})
+
+	t.Run("FocusedAlwaysInWindow", func(t *testing.T) {
+		const n = 30
+		for _, width := range []int{60, 100, 200} {
+			for cur := 0; cur < n; cur++ {
+				m := tuiModel{width: width, subCur: cur, subTabs: makeSubTabs(n)}
+				start, count := m.visibleSubTabs()
+				if count <= 0 {
+					t.Fatalf("width=%d subCur=%d: count=%d, want >0", width, cur, count)
+				}
+				if !(cur >= start && cur < start+count) {
+					t.Errorf("width=%d subCur=%d outside [%d,%d)", width, cur, start, start+count)
+				}
+				if start < 0 || start+count > n {
+					t.Errorf("width=%d subCur=%d: window [%d,%d) out of range [0,%d)", width, cur, start, start+count, n)
+				}
+			}
+		}
+	})
 }

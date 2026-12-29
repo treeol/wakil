@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.45] - 2026-12-29
+
+Startup restore and `RepoState` truthfulness, proxy/OAuth/MCP transport and lifecycle hardening, and TUI background-job stop, subtab navigation, and context-aware copy ergonomics.
+
+### Added
+- **TUI Background-Job Stop, Subtab Navigation & Context-Aware Copy (`internal/tui/`, `internal/wiring/facade.go`, `internal/core/sessionclient/`, `internal/agent/bg_registry.go`, `internal/agent/commands.go`).**
+  - Added guarded double-`Alt+W` background-job cancellation (`CancelBackgroundJob`) on active running `bgN` tabs (safely handling jobs that finish while armed without closing the tab) and running-bg count notices on idle `Ctrl+C`/`Ctrl+D` quit-arming.
+  - Routed `Up`/`Down` to scroll focused subtabs when prompt input is empty while preserving history/editor navigation on `main` or non-empty input.
+  - Made `Ctrl+Y` copy context-aware (focused subtab output -> active streaming response -> last committed assistant response), preserving verified `"copied ..."` vs. OSC 52 `"queued ... — unverified"` status messaging.
+  - Added optional per-server MCP `timeout_seconds` configuration (`internal/config/`, `docs/configuration.md`).
+
+### Fixed
+- **`RepoState` & Startup Restore Truthfulness (`internal/agent/repostate.go`, `internal/agent/backends.go`, `internal/agent/commands.go`, `internal/wiring/bootstrap.go`).**
+  - Added canonical `rebindClientForEndpoint` / `NewHTTPClientForEndpoint` client rehydration across API-key ↔ OAuth transitions and effective-model HTTP timeouts.
+  - Guarded startup `runProbes` via `SnapshotProbeConfig` and `EndpointGen` against stale pre-restore overwrites.
+  - Reconciled `Tools`, `Modules`, and MCP registrations atomically on `MashuraLevelOverride` restore and live `/mashura` switches.
+  - Enforced atomic `(Endpoint, Model)` pairs for `reader`, `writer`, and `subagent`, displayed active `reader` roles in compact `(+N roles)` and expanded status segments even when matching `main` (and threaded `SubagentEndpoint`), preserved explicit `/thinking 0` disables across restarts, and completed `DescribeRepoState` override reporting.
+- **Proxy, OAuth & MCP Hardening (`internal/proxy/`, `internal/auth/source.go`, `internal/agent/mcp_manager.go`, `internal/memory/store.go`).**
+  - Replaced shared mutable `Client.retryAfter` with per-error `RetryAfter` propagation across OpenAI and Google transports.
+  - Enforced a 64 MiB aggregate stream/response payload ceiling (`DefaultMaxStreamBytes`), preserving partial usage with honest `!Usage.Exact`.
+  - Added singleflight 15s-bounded OAuth token refresh so cancelled waiters return `ctx.Err()` without poisoning concurrent waiters.
+  - Added 4 MiB UTF-8-safe `ExtractMCPResult` capping, structured non-text MCP content summaries, and loop-guarded `ListTools` pagination, and decoupled MCP `Reconnect` from wedged `CallTool` calls via per-session cancellable `mcpSessionHandle` ownership.
+  - Checked `rows.Err()` in `memory.Store.Stats`.
+- **TUI Tab Bar, Prompt History & Clipboard Polish (`internal/tui/`).**
+  - Kept focused subtabs inside `visibleSubTabs()` with single-line `‹N` / `N›` overflow badges.
+  - Replaced `bufio.Scanner` (64 KiB cap) in prompt history loading with a 4 MiB/line tail-retaining `bufio.Reader`.
+  - Distinguished missing clipboard helpers from timeouts and non-image clipboards.
+
 ## [0.8.44] - 2026-12-28
 
 Deterministic test-harness barrier fix in `internal/wiring` and release publication for the `v0.8.43` LSP and subsystem modernization changeset.

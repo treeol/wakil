@@ -210,7 +210,10 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 		// Capture the endpoint generation BEFORE probing; publish only if it is
 		// unchanged, so a probe in flight during a /backend or /model switch
 		// cannot overwrite the newer endpoint's resolved info with stale data.
-		gen := appRef.EndpointGen()
+		probeCfg, probeHTTP, gen := appRef.SnapshotProbeConfig()
+		if probeHTTP == nil {
+			probeHTTP = client.HTTP
+		}
 		probeCtx, probeCancel := context.WithTimeout(ctx, 6*time.Second)
 		defer probeCancel()
 		var (
@@ -228,17 +231,17 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 			// running (diag): nothing may write to stdout/stderr outside
 			// the render loop. Headless/run mode keeps printing it
 			// (headless calls runProbes synchronously before any TUI).
-			ctxLimit = agent.ResolveContextLimit(probeCtx, client.HTTP, cfg, diagWriter{})
+			ctxLimit = agent.ResolveContextLimit(probeCtx, probeHTTP, probeCfg, diagWriter{})
 		}()
 		go func() {
 			defer wg.Done()
 			defer timeline.BeginConcurrent("provider probe: backend list")()
-			backendList = agent.FetchBackendListWithFallback(probeCtx, client.HTTP, cfg, diagWriter{})
+			backendList = agent.FetchBackendListWithFallback(probeCtx, probeHTTP, probeCfg, diagWriter{})
 		}()
 		go func() {
 			defer wg.Done()
 			defer timeline.BeginConcurrent("provider probe: model list")()
-			modelList = agent.FetchModelListForEndpoint(probeCtx, client.HTTP, cfg)
+			modelList = agent.FetchModelListForEndpoint(probeCtx, probeHTTP, probeCfg)
 		}()
 		wg.Wait()
 		endProbes()
@@ -310,6 +313,7 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	// Once all cross-package construction goes through options/setters, these
 	// fields can be unexported into costState/turnState without breaking callers.
 	app.ApplyOptions(
+		agent.WithNoMemory(opts.NoMemory),
 		agent.WithHeadless(opts.IsHeadless),
 		agent.WithAutoCounsel(opts.AutoCounsel, opts.MaxCounsel),
 		agent.WithCosts(proxy.NewCostTracker()),
@@ -552,51 +556,9 @@ func CloseResources(app *agent.App, res *AppResources) {
 	}
 }
 
-// isReasoningModelOrEndpoint reports whether a request to ep under cfg is
-// likely to pause before its first response header: a Google endpoint, a
-// reasoning budget/effort/think setting, or a model whose name marks it as a
-// reasoning model. cfg.ReasoningEffort in this package's terms is the
-// --think flag's ThinkEffort/ThinkExplicit pair on config.Config.
-func isReasoningModelOrEndpoint(ep config.EndpointConfig, cfg config.Config) bool {
-	if ep.Kind == config.EndpointKindGoogle {
-		return true
-	}
-	if cfg.ReasoningBudgetTokens > 0 {
-		return true
-	}
-	effort := strings.ToLower(strings.TrimSpace(cfg.ThinkEffort))
-	if effort != "" && effort != "off" && effort != "none" {
-		return true
-	}
-	// ThinkExplicit is the config spelling of a bare "think" setting; it
-	// counts unless the effort explicitly turns reasoning off (--think off).
-	if cfg.ThinkExplicit && effort != "off" && effort != "none" {
-		return true
-	}
-	model := strings.ToLower(ep.Model)
-	for _, marker := range []string{
-		"r1", "o1", "o3", "o4", "qwq", "reasoner", "thinking", "claude-3-7-sonnet",
-	} {
-		if strings.Contains(model, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// newHTTPClientForEndpoint returns an HTTP client suitable for SSE streaming.
-// It sets only ResponseHeaderTimeout so stalls before the first response byte
-// are caught, while allowing live streams to run as long as needed. Reasoning
-// endpoints (see isReasoningModelOrEndpoint) can pause longer before sending
-// response headers, so they get 90s while others stay at 30s for fast failover.
+// newHTTPClientForEndpoint delegates to agent.NewHTTPClientForEndpoint.
 func newHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if isReasoningModelOrEndpoint(ep, cfg) {
-		tr.ResponseHeaderTimeout = 90 * time.Second
-	} else {
-		tr.ResponseHeaderTimeout = 30 * time.Second
-	}
-	return &http.Client{Transport: tr}
+	return agent.NewHTTPClientForEndpoint(ep, cfg)
 }
 
 // newHTTPClientForKind delegates to newHTTPClientForEndpoint with an otherwise

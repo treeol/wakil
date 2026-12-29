@@ -120,9 +120,6 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	resp, err := httpc.Do(req)
 	if err != nil {
-		c.retryAfterMu.Lock()
-		c.retryAfter = 0
-		c.retryAfterMu.Unlock()
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return Message{}, ctx.Err()
 		}
@@ -133,12 +130,9 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		c.retryAfterMu.Lock()
-		c.retryAfter = ParseRetryAfter(resp.Header.Get("Retry-After"))
-		c.retryAfterMu.Unlock()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		msg := ParseGoogleErrorBody(body)
-		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body)}
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body), RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"))}
 		if isFatalStatus(resp.StatusCode) {
 			return Message{}, fmt.Errorf("%w: %w: %w: %s", ErrPreStreamStatus, ErrBackendFatal, statusErr, msg)
 		}
@@ -174,6 +168,14 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	bodyReader := newIdleReader(resp.Body, idleTimeout)
 	defer bodyReader.Close()
+	maxBytes := c.effectiveMaxStreamBytes()
+	exceededErr := func() error {
+		if usageSeen {
+			usage.Exact = false
+			c.setUsageForRequest(usage, false)
+		}
+		return fmt.Errorf("%w: Google stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+	}
 
 	processEvent := func(payload string) error {
 		payload = strings.TrimSpace(payload)
@@ -293,6 +295,9 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
 		bytesRead += len(line) + 1
+		if bytesRead > maxBytes {
+			return Message{}, exceededErr()
+		}
 		if line == "" {
 			if err := flushEvent(); err != nil {
 				return Message{}, err

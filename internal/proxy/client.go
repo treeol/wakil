@@ -22,6 +22,10 @@ import (
 	"github.com/treeol/wakil/internal/diag"
 )
 
+// DefaultMaxStreamBytes is the default aggregate ceiling, in bytes, for a
+// single streamed or non-streamed backend response.
+const DefaultMaxStreamBytes = 64 << 20
+
 // ErrBackendStream marks a retryable transport failure: connection reset,
 // truncated SSE body, timeout, or a 5xx response. Callers match with
 // errors.Is to render a tidy ⚠ and to enter the retry loop in unattended runs.
@@ -85,16 +89,30 @@ func wrapStreamErr(cause error) error {
 	return fmt.Errorf("%w: %w", ErrBackendStream, cause)
 }
 
-// RetryAfter returns the Retry-After duration seen on the most recent
-// non-200 response. 0 = no header (or unparseable). Safe to call from the
-// retry-annotation path while a request is in flight.
-func (c *Client) RetryAfter() time.Duration {
-	if c == nil {
+// RetryAfterError carries a Retry-After duration from a failed request
+// without shared mutable client state.
+type RetryAfterError struct {
+	Duration time.Duration
+	Err      error
+}
+
+func (e *RetryAfterError) Error() string { return e.Err.Error() }
+func (e *RetryAfterError) Unwrap() error { return e.Err }
+
+// RetryAfterFromError extracts a Retry-After duration from err, if any.
+func RetryAfterFromError(err error) time.Duration {
+	if err == nil {
 		return 0
 	}
-	c.retryAfterMu.Lock()
-	defer c.retryAfterMu.Unlock()
-	return c.retryAfter
+	var raErr *RetryAfterError
+	if errors.As(err, &raErr) && raErr.Duration > 0 {
+		return raErr.Duration
+	}
+	var hsErr *HTTPStatusError
+	if errors.As(err, &hsErr) && hsErr.RetryAfter > 0 {
+		return hsErr.RetryAfter
+	}
+	return 0
 }
 
 // ParseRetryAfter parses a Retry-After header value (whole seconds only);
@@ -789,12 +807,7 @@ type Client struct {
 	// belongs to.
 	usageReqStamp uint64
 
-	// retryAfter holds the Retry-After duration seen on the most recent
-	// non-200 response. 0 = no header seen (or unparseable). Guarded by
-	// retryAfterMu (separate from usageMu so retry-annotating reads never
-	// contend with usage writes).
-	retryAfterMu sync.Mutex
-	retryAfter   time.Duration
+	maxStreamBytes int
 
 	// requestsSent counts HTTP requests actually dispatched by Stream over
 	// this client's lifetime. B5 uses the cumulative count to tell whether a
@@ -878,6 +891,13 @@ type Client struct {
 	noZDRModels   map[string]bool
 	noticedNoZDR  map[string]bool
 	onNoZDRNotice func(model string)
+}
+
+func (c *Client) effectiveMaxStreamBytes() int {
+	if c != nil && c.maxStreamBytes > 0 {
+		return c.maxStreamBytes
+	}
+	return DefaultMaxStreamBytes
 }
 
 // SetNoZDRNoticeHook registers the callback fired once per model per session
@@ -1015,6 +1035,7 @@ func (c *Client) CloneForBaseURL(baseURL string) *Client {
 		AuxModel:          c.AuxModel,
 		MaxRequestBytes:   c.MaxRequestBytes,
 		StreamIdleTimeout: c.StreamIdleTimeout,
+		maxStreamBytes:    c.maxStreamBytes,
 	}
 	zdr, region, trusted := c.DataPolicy()
 	n.SetDataPolicy(zdr, region, trusted)
@@ -1085,6 +1106,7 @@ func (c *Client) CloneForAux() *Client {
 		AuxModel:          c.AuxModel,
 		MaxRequestBytes:   c.MaxRequestBytes,
 		StreamIdleTimeout: c.StreamIdleTimeout,
+		maxStreamBytes:    c.maxStreamBytes,
 		ZDR:               zdr,
 		Region:            region,
 		TrustedLocalHosts: trusted,
@@ -1670,11 +1692,6 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 		resp, err = c.HTTP.Do(req2)
 	}
 	if err != nil {
-		// A transport error carries no Retry-After: clear any value a
-		// previous response stored so later retries do not wait stale.
-		c.retryAfterMu.Lock()
-		c.retryAfter = 0
-		c.retryAfterMu.Unlock()
 		// A cancelled context surfaces from Do as a wrapped ctx.Err() — the
 		// user aborted before any response arrived. Never wrap it retryable:
 		// the retry loop would re-issue a turn the user deliberately killed.
@@ -1687,24 +1704,24 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		c.retryAfterMu.Lock()
-		c.retryAfter = ParseRetryAfter(resp.Header.Get("Retry-After"))
-		c.retryAfterMu.Unlock()
+		ra := ParseRetryAfter(resp.Header.Get("Retry-After"))
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		msg := strings.TrimSpace(string(body))
+		var err error
 		if isFatalStatus(resp.StatusCode) {
-			// Non-retryable request error — retrying will fail identically.
 			if IsPrivacyPolicyError(resp.StatusCode, msg) {
-				// One line plus the settings URL instead of the raw JSON; the
-				// raw body goes to the session log only.
 				diag.Printf("proxy: %s: %s\n", resp.Status, msg)
-				return Message{}, fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendFatal, resp.Status, PrivacyPolicyMessage)
+				err = fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendFatal, resp.Status, PrivacyPolicyMessage)
+			} else {
+				err = fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendFatal, resp.Status, msg)
 			}
-			return Message{}, fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendFatal, resp.Status, msg)
+		} else {
+			err = fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendStream, resp.Status, msg)
 		}
-		// Transient failure (5xx, 429 rate limit, 408 timeout, 529 overloaded,
-		// other non-success): retryable.
-		return Message{}, fmt.Errorf("%w: %w: %s: %s", ErrPreStreamStatus, ErrBackendStream, resp.Status, msg)
+		if ra > 0 {
+			return Message{}, &RetryAfterError{Duration: ra, Err: err}
+		}
+		return Message{}, err
 	}
 
 	// Retrieval telemetry. X-Ilm-Retrieval=="attempted" is the sentinel that the
@@ -1755,9 +1772,17 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	scanner := bufio.NewScanner(bodyReader)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var bytesRead int // approximate SSE bytes consumed, for error offsets
+	maxBytes := c.effectiveMaxStreamBytes()
 	for scanner.Scan() {
 		s := strings.TrimRight(scanner.Text(), "\r")
 		bytesRead += len(s) + 1 // +1 for the consumed newline
+		if bytesRead > maxBytes {
+			if usageSeen {
+				usage.Exact = false
+				c.setUsageForRequest(usage, false)
+			}
+			return Message{}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+		}
 		if !strings.HasPrefix(s, "data:") {
 			continue
 		}
