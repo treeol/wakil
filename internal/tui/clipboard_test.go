@@ -687,7 +687,7 @@ func TestReadClipboardImageBytes_NoBackendInstalled(t *testing.T) {
 }
 
 func TestReadClipboardImageBytes_Timeout(t *testing.T) {
-	timeoutErr := &clipboardError{"wl-paste timed out after 3s"}
+	timeoutErr := &clipboardError{msg: "wl-paste timed out after 3s"}
 	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
 		return nil, timeoutErr
 	})

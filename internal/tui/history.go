@@ -49,7 +49,38 @@ func loadHistory() []string {
 	}
 	defer f.Close()
 
-	return loadHistoryFromReader(f, maxHistoryLineBytes, maxHistoryFileBytes)
+	return loadHistoryFromFile(f, maxHistoryLineBytes, maxHistoryFileBytes)
+}
+
+// loadHistoryFromFile loads history from f. If the file exceeds
+// maxTotalBytes, it seeks to the tail (fi.Size()-maxTotalBytes) so the
+// newest maxTotalBytes are retained, discarding the first partial line.
+func loadHistoryFromFile(f *os.File, maxLineBytes, maxTotalBytes int) []string {
+	if maxTotalBytes > 0 {
+		if fi, err := f.Stat(); err == nil && fi.Size() > int64(maxTotalBytes) {
+			offset := fi.Size() - int64(maxTotalBytes)
+			if _, err := f.Seek(offset, io.SeekStart); err == nil {
+				// If the byte before offset is not '\n', the seek landed
+				// mid-line: discard up to and including the next '\n'.
+				aligned := false
+				if offset > 0 {
+					var prev [1]byte
+					if _, err := f.ReadAt(prev[:], offset-1); err == nil && prev[0] == '\n' {
+						aligned = true
+					}
+				}
+				br := bufio.NewReader(f)
+				if !aligned {
+					// Discard the first partial line. If there is no
+					// newline, this consumes the rest (returned as an
+					// incomplete fragment) and nothing remains to load.
+					_, _ = br.ReadBytes('\n')
+				}
+				return loadHistoryFromReader(br, maxLineBytes, maxTotalBytes)
+			}
+		}
+	}
+	return loadHistoryFromReader(f, maxLineBytes, maxTotalBytes)
 }
 
 func loadHistoryFromReader(r io.Reader, maxLineBytes, maxTotalBytes int) []string {
@@ -80,7 +111,10 @@ func loadHistoryFromReader(r io.Reader, maxLineBytes, maxTotalBytes int) []strin
 			readErr = err
 			break
 		}
-		if !oversized && buf.Len() > 0 {
+		// Only flush a non-newline-terminated final buffer when readErr
+		// is nil (line ended with \n) or EOF. On a non-EOF I/O error the
+		// trailing buffer may be partial — do not flush it.
+		if !oversized && buf.Len() > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
 			if line := strings.TrimSpace(buf.String()); line != "" {
 				lines = append(lines, line)
 			}

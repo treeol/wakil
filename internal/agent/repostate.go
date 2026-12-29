@@ -139,7 +139,12 @@ const repoStateSchemaVersion = 1
 // endpoints can pause longer before sending response headers, so they get 90s
 // while others stay at 30s for fast failover.
 func NewHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
 	if isReasoningModelOrEndpoint(ep, cfg) {
 		tr.ResponseHeaderTimeout = 90 * time.Second
 	} else {
@@ -200,7 +205,11 @@ func rebindClientForEndpoint(client *proxy.Client, cfg config.Config, epName str
 	client.CacheControl = ep.CacheControl
 	client.AppTitle = ep.AppTitle
 	client.ProviderOnly = ep.ProviderOnly
-	client.HTTP = NewHTTPClientForEndpoint(ep, cfg)
+	epForTimeout := ep
+	if effectiveModel != "" {
+		epForTimeout.Model = effectiveModel
+	}
+	client.HTTP = NewHTTPClientForEndpoint(epForTimeout, cfg)
 	if isOAuth {
 		client.AuthSource = src.Header
 		client.AuthHeader = ""
@@ -424,12 +433,14 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 	}
 	var applied []string
 	var result RestoreRepoStateResult
+	var reconciledMashura bool
+	var mcpToRegister *MCPManager
 
 	app.stateMu.Lock()
 	defer func() {
 		app.stateMu.Unlock()
-		if st.MashuraLevel != "" && app.Modules != nil && app.MCP != nil {
-			app.RegisterMCPModules(app.MCP)
+		if reconciledMashura && mcpToRegister != nil {
+			app.RegisterMCPModules(mcpToRegister)
 		}
 	}()
 
@@ -502,6 +513,10 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 	}
 
 	applied = append(applied, app.restoreEndpointIndependentLocked(st)...)
+	if st.MashuraLevel != "" && config.IsMashuraLevel(st.MashuraLevel) {
+		reconciledMashura = app.Modules != nil && app.MCP != nil
+		mcpToRegister = app.MCP
+	}
 
 	if len(applied) > 0 {
 		result.Note = "repo-state: restored " + strings.Join(applied, ", ") +
@@ -520,11 +535,14 @@ func RestoreRepoStateResumeApply(app *App, st *RepoState) RestoreRepoStateResult
 		// (it does on /new; /resume must honour it too).
 		return app.applyThinkFlagOnly()
 	}
+	var reconciledMashura bool
+	var mcpToRegister *MCPManager
+
 	app.stateMu.Lock()
 	defer func() {
 		app.stateMu.Unlock()
-		if st.MashuraLevel != "" && app.Modules != nil && app.MCP != nil {
-			app.RegisterMCPModules(app.MCP)
+		if reconciledMashura && mcpToRegister != nil {
+			app.RegisterMCPModules(mcpToRegister)
 		}
 	}()
 
@@ -532,6 +550,10 @@ func RestoreRepoStateResumeApply(app *App, st *RepoState) RestoreRepoStateResult
 	var result RestoreRepoStateResult
 
 	applied = append(applied, app.restoreEndpointIndependentLocked(st)...)
+	if st.MashuraLevel != "" && config.IsMashuraLevel(st.MashuraLevel) {
+		reconciledMashura = app.Modules != nil && app.MCP != nil
+		mcpToRegister = app.MCP
+	}
 
 	if len(applied) > 0 {
 		result.Note = "repo-state (resume): restored " + strings.Join(applied, ", ") +

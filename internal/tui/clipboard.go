@@ -25,8 +25,6 @@ import (
 // selection owner is unresponsive. The timeout ensures readClipboardCmd always
 // returns a clipboardImageMsg, preventing pasteReadInFlight from wedging the
 // keyboard indefinitely.
-var runClipboardBackend = func(b clipboardBackend) ([]byte, error) { return b.run() }
-
 func readClipboardImageBytes() ([]byte, error) {
 	// Build ordered, deduplicated candidate list: environment-preferred
 	// backends first, then any remaining backends not already tried.
@@ -82,6 +80,10 @@ func readClipboardImageBytes() ([]byte, error) {
 	return nil, errNoClipboardBackend
 }
 
+// runClipboardBackend runs a single clipboard backend. It is a variable
+// so tests can stub backend execution.
+var runClipboardBackend = func(b clipboardBackend) ([]byte, error) { return b.run() }
+
 func isClipboardTimeoutErr(err error) bool {
 	if err == nil {
 		return false
@@ -121,23 +123,28 @@ func (b clipboardBackend) run() ([]byte, error) {
 	c.WaitDelay = clipboardReadWaitDelay
 	data, err := c.Output()
 	if ctx.Err() == context.DeadlineExceeded {
-		return nil, &clipboardError{b.cmd + " timed out after " + clipboardReadTimeout.String()}
+		return nil, &clipboardError{msg: b.cmd + " timed out after " + clipboardReadTimeout.String(), cause: context.DeadlineExceeded}
 	}
 	if ctx.Err() == context.Canceled {
-		return nil, &clipboardError{b.cmd + " canceled"}
+		return nil, &clipboardError{msg: b.cmd + " canceled", cause: context.Canceled}
 	}
 	return data, err
 }
 
 // errNoClipboardBackend is returned when none of the clipboard backends
 // (wl-paste, xclip, pbpaste) are available or produced output.
-var errNoClipboardBackend = &clipboardError{"no clipboard backend available (install wl-paste, xclip, or run on macOS)"}
+var errNoClipboardBackend = &clipboardError{msg: "no clipboard backend available (install wl-paste, xclip, or run on macOS)"}
 
-var errClipboardNoImage = &clipboardError{"clipboard is empty or does not contain an image"}
+var errClipboardNoImage = &clipboardError{msg: "clipboard is empty or does not contain an image"}
 
-type clipboardError struct{ msg string }
+type clipboardError struct {
+	msg   string
+	cause error
+}
 
 func (e *clipboardError) Error() string { return e.msg }
+
+func (e *clipboardError) Unwrap() error { return e.cause }
 
 // readClipboardCmd constructs a tea.Cmd that reads the host clipboard and
 // returns a clipboardImageMsg. Runs off the event loop so the exec doesn't

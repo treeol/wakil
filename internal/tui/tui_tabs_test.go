@@ -267,6 +267,19 @@ func TestVisibleSubTabsFocusedWindowing(t *testing.T) {
 		}
 	})
 
+	t.Run("SingleLineAcrossWidths", func(t *testing.T) {
+		const n = 30
+		for _, width := range []int{20, 30, 40, 60, 100, 200} {
+			for _, cur := range []int{-1, 0, 15, n - 1} {
+				m := tuiModel{width: width, subCur: cur, subTabs: makeSubTabs(n)}
+				bar := m.renderMainTabBar()
+				if got := strings.Count(bar, "\n"); got != 0 {
+					t.Errorf("width=%d subCur=%d: renderMainTabBar() has %d newlines, want 0 (single line): %q", width, cur, got, ansi.Strip(bar))
+				}
+			}
+		}
+	})
+
 	t.Run("FocusedAlwaysInWindow", func(t *testing.T) {
 		const n = 30
 		for _, width := range []int{60, 100, 200} {

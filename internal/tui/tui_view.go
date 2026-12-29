@@ -1853,10 +1853,12 @@ func (m tuiModel) renderMainTabBar() string {
 		bar += cell + strings.Repeat(" ", tabGap)
 	}
 	if rightHidden := len(m.subTabs) - (start + count); rightHidden > 0 {
-		more := ansi.Truncate(sprint("%d›", rightHidden), tabMoreW-1, "")
+		num := ansi.Truncate(sprint("%d", rightHidden), tabMoreW-2, "")
+		more := num + "›"
 		more += strings.Repeat(" ", tabMoreW-lipgloss.Width(more))
 		bar += lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(more)
 	}
+	bar = ansi.Truncate(bar, m.width, "")
 	return lipgloss.NewStyle().Width(m.width).Render(bar)
 }
 

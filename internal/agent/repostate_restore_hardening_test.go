@@ -170,6 +170,42 @@ func TestN1_RestoreEndpointRehydratesClientBothAuthDirections(t *testing.T) {
 	}
 }
 
+func TestN1_EffectiveModelDrivesTimeout(t *testing.T) {
+	ws := t.TempDir()
+	t.Setenv("WAKIL_REPO_STATE_DIR", t.TempDir())
+
+	ep := config.EndpointConfig{
+		Kind:    config.EndpointKindOpenAI,
+		BaseURL: "https://api.example.com/v1",
+		Model:   "gpt-4o",
+	}
+	cfg := config.Config{
+		ExecMode:     "direct",
+		WorkDir:      ws,
+		EndpointName: "ep-other",
+		Endpoint:     config.EndpointConfig{Kind: config.EndpointKindOpenAI, BaseURL: "https://old.example.com/v1", Model: "old-model"},
+		Endpoints: map[string]config.EndpointConfig{
+			"ep-other": {Kind: config.EndpointKindOpenAI, BaseURL: "https://old.example.com/v1", Model: "old-model"},
+			"ep":       ep,
+		},
+	}
+	app := &App{
+		Cfg: cfg,
+		Client: &proxy.Client{
+			HTTP: &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}},
+		},
+	}
+
+	RestoreRepoStateApply(app, &RepoState{SchemaVersion: 1, EndpointName: "ep", Model: "o3"})
+
+	if got := hardeningTransport(t, app.Client).ResponseHeaderTimeout; got != 90*time.Second {
+		t.Errorf("ResponseHeaderTimeout = %v, want 90s for restored reasoning model o3 (endpoint default gpt-4o)", got)
+	}
+	if app.Client.Model != "o3" {
+		t.Errorf("Client.Model = %q, want o3", app.Client.Model)
+	}
+}
+
 func hardeningHasTool(tools []proxy.Tool, name string) bool {
 	for _, tool := range tools {
 		if tool.Function.Name == name {
