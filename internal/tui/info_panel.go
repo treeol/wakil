@@ -297,11 +297,11 @@ func (m tuiModel) infoMainSegments() []string {
 		}
 	}
 	segs = append(segs, kvg(kv{"cwd", info.Cwd}), kvg(kv{"chat", formatShortID(info.ChatID)}))
-	if info.CtxMaxChars > 0 {
-		segs = append(segs, kvg(kv{"maxctx", formatCompactChars(info.CtxMaxChars)}))
-	}
 	if info.WorkflowLabel != "" {
 		segs = append(segs, kvg(kv{"wf", info.WorkflowLabel}))
+	}
+	if info.CtxMaxChars > 0 {
+		segs = append(segs, kvg(kv{"maxctx", formatCompactChars(info.CtxMaxChars)}))
 	}
 	if info.OracleOn {
 		segs = append(segs, kvg(kv{"mashūra", info.OracleLabel}))

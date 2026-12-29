@@ -4200,11 +4200,8 @@ func validateExternalCommands(cfg Config) error {
 			return fmt.Errorf("mcp_servers[%s]: unknown transport %q (want stdio or http)", srvName, transport)
 		}
 		for _, pat := range srv.EnvDenylist {
-			if strings.TrimSpace(pat) == "" {
-				return fmt.Errorf("mcp_servers[%s].env_denylist: empty pattern is not allowed", srvName)
-			}
-			if _, err := filepath.Match(pat, ""); err != nil {
-				return fmt.Errorf("mcp_servers[%s].env_denylist: invalid glob pattern %q: %w", srvName, pat, err)
+			if err := validateEnvGlobPattern(pat); err != nil {
+				return fmt.Errorf("mcp_servers[%s].env_denylist: %w", srvName, err)
 			}
 		}
 		// headers: fail fast (config is user-owned, so this is a
@@ -4237,6 +4234,53 @@ func validateExternalCommands(cfg Config) error {
 		}
 	}
 
+	return nil
+}
+
+// validateEnvGlobPattern validates one env_denylist entry. filepath.Match(pat, "")
+// stops scanning as soon as a literal prefix fails to match "", so we also scan
+// bracket/escape syntax across the full pattern to catch malformed suffixes
+// such as "FOO_[unclosed".
+func validateEnvGlobPattern(pat string) error {
+	if strings.TrimSpace(pat) == "" {
+		return fmt.Errorf("empty pattern is not allowed")
+	}
+	if pat != strings.TrimSpace(pat) {
+		return fmt.Errorf("pattern %q must not have leading or trailing whitespace", pat)
+	}
+	if strings.ContainsRune(pat, '=') {
+		return fmt.Errorf("pattern %q must match env var names only (must not contain '=')", pat)
+	}
+	inClass := false
+	for i := 0; i < len(pat); i++ {
+		switch pat[i] {
+		case '\\':
+			if i+1 >= len(pat) {
+				return fmt.Errorf("invalid glob pattern %q: trailing escape", pat)
+			}
+			i++
+		case '[':
+			if !inClass {
+				inClass = true
+				if i+1 < len(pat) && (pat[i+1] == '^' || pat[i+1] == '!') {
+					i++
+				}
+				if i+1 < len(pat) && pat[i+1] == ']' {
+					i++
+				}
+			}
+		case ']':
+			if inClass {
+				inClass = false
+			}
+		}
+	}
+	if inClass {
+		return fmt.Errorf("invalid glob pattern %q: unclosed character class", pat)
+	}
+	if _, err := filepath.Match(pat, ""); err != nil {
+		return fmt.Errorf("invalid glob pattern %q: %w", pat, err)
+	}
 	return nil
 }
 

@@ -888,6 +888,26 @@ func TestValidateExternalCommands_MCPEnvDenylist(t *testing.T) {
 			deny:    []string{"[unclosed"},
 			wantErr: "invalid glob pattern",
 		},
+		{
+			name:    "invalid_glob_after_prefix",
+			deny:    []string{"FOO_[unclosed"},
+			wantErr: "invalid glob pattern",
+		},
+		{
+			name:    "surrounding_whitespace",
+			deny:    []string{" OPENAI_API_KEY"},
+			wantErr: "leading or trailing whitespace",
+		},
+		{
+			name:    "contains_equals",
+			deny:    []string{"FOO=BAR"},
+			wantErr: "must not contain '='",
+		},
+		{
+			name:    "trailing_escape",
+			deny:    []string{`FOO\`},
+			wantErr: "trailing escape",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

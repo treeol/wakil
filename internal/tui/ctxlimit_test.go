@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	agent "github.com/treeol/wakil/internal/agent"
 	"github.com/treeol/wakil/internal/core/sessionclient"
 
@@ -528,6 +529,18 @@ func TestMaxCtxDisplayReadout(t *testing.T) {
 		}
 		if seg := ctxSegmentSimple(info); !strings.Contains(seg, "25%") || strings.Contains(seg, "maxctx") {
 			t.Errorf("ctxSegmentSimple = %q, want 25%% without maxctx", seg)
+		}
+	})
+
+	t.Run("narrow_terminals_clamped", func(t *testing.T) {
+		info := baseInfo
+		info.CtxMaxChars = 150000
+		for _, w := range []int{40, 60, 80, 120} {
+			for i, line := range m.infoDrawerLines(info, w) {
+				if gotW := lipgloss.Width(line); gotW > w {
+					t.Errorf("width=%d row %d exceeded width: got %d > %d (%q)", w, i, gotW, w, line)
+				}
+			}
 		}
 	})
 }
