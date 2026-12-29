@@ -180,6 +180,7 @@ const (
 	armNone   armKind = iota // no arm active
 	armQuit                  // a quit (idle ctrl+c / ctrl+d) is awaiting a 2nd press
 	armCancel                // a turn-cancel (esc / ctrl+c) is awaiting a 2nd press
+	armStopBg                // a background-job stop (alt+w) is awaiting a 2nd press
 )
 
 // itemKind tags each committed conversation entry for visual rendering.
@@ -464,10 +465,11 @@ type tuiModel struct {
 	// esc or ctrl+c confirms). armSeq is a generation counter so a stale
 	// armTickMsg from a superseded arm can't clear a newer one. armUntil zero
 	// means no arm is active.
-	armKind  armKind
-	armKey   string
-	armUntil time.Time
-	armSeq   int
+	armKind   armKind
+	armKey    string
+	armTarget string
+	armUntil  time.Time
+	armSeq    int
 
 	// imageChips tracks the placeholder strings (e.g. "[image: clipboard:png
 	// · 1.8 MB]") inserted into the text input for clipboard-attached images.
@@ -1656,10 +1658,13 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		return m, nil, true
 
 	case "alt+w":
-		// Close active completed subtab.
+		// Close active completed subtab, or arm/confirms stopping a running bg job.
 		if m.subCur >= 0 && m.subCur < len(m.subTabs) {
 			tab := m.subTabs[m.subCur]
 			if tab.done || tab.finished {
+				if m.armKind == armStopBg {
+					m.clearArm()
+				}
 				k := m.subCur
 				m.subTabs = append(m.subTabs[:k], m.subTabs[k+1:]...)
 				if m.subCur >= len(m.subTabs) {
@@ -1670,6 +1675,27 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 					m = m.reflow()
 				}
 				return m, nil, true
+			} else if tab.jobID != "" {
+				if m.armConfirms("alt+w") && m.armKind == armStopBg && m.armTarget == tab.jobID {
+					m.clearArm()
+					before := m.effectiveStatusRows()
+					m.flash = sprint("stopping %s…", tab.jobID)
+					m = m.reflowIfStatusHeightChanged(before)
+					jobID := tab.jobID
+					facade := m.facade
+					return m, []tea.Cmd{func() tea.Msg {
+						if facade == nil {
+							return bgJobStoppedMsg{jobID: jobID, err: fmt.Errorf("session not initialized")}
+						}
+						ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						return bgJobStoppedMsg{jobID: jobID, err: facade.CancelBackgroundJob(ctx, jobID)}
+					}}, true
+				}
+				before := m.effectiveStatusRows()
+				tick := m.setArmTarget(armStopBg, "alt+w", tab.jobID)
+				m = m.reflowIfStatusHeightChanged(before)
+				return m, []tea.Cmd{tick}, true
 			}
 		}
 		return m, nil, true
@@ -1681,6 +1707,10 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		}
 
 	case "up":
+		if m.subCur >= 0 && m.subCur < len(m.subTabs) && m.ta.Value() == "" && !m.searchActive && !m.comp.active && !m.resumePicker.active && !m.infoPanel.active {
+			m, _ = m.updateViewport(msg)
+			return m, nil, true
+		}
 		if m.searchActive {
 			// Exit search keeping the match, then navigate history normally.
 			// Seed histSaved with the pre-search draft so DOWN-to-bottom
@@ -1703,6 +1733,10 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		}
 
 	case "down":
+		if m.subCur >= 0 && m.subCur < len(m.subTabs) && m.ta.Value() == "" && !m.searchActive && !m.comp.active && !m.resumePicker.active && !m.infoPanel.active {
+			m, _ = m.updateViewport(msg)
+			return m, nil, true
+		}
 		if m.searchActive {
 			m.histSaved = m.searchSaved
 			m.histIdx = m.searchIdx
@@ -2184,6 +2218,7 @@ func (m tuiModel) armConfirms(key string) bool {
 // that clears it after armWindow. The caller appends the command and wraps the
 // state change in reflowIfStatusHeightChanged so the banner row reflows cleanly.
 func (m *tuiModel) setArm(kind armKind, key string) tea.Cmd {
+	m.armTarget = ""
 	m.armKind = kind
 	m.armKey = key
 	m.armUntil = time.Now().Add(armWindow)
@@ -2192,10 +2227,27 @@ func (m *tuiModel) setArm(kind armKind, key string) tea.Cmd {
 	return tea.Tick(armWindow, func(time.Time) tea.Msg { return armTickMsg{seq: seq} })
 }
 
+func (m *tuiModel) setArmTarget(kind armKind, key, target string) tea.Cmd {
+	cmd := m.setArm(kind, key)
+	m.armTarget = target
+	return cmd
+}
+
+func (m tuiModel) runningBgCount() int {
+	n := 0
+	for _, t := range m.subTabs {
+		if t.jobID != "" && !t.done && !t.finished {
+			n++
+		}
+	}
+	return n
+}
+
 // clearArm deactivates any live arm (no command; the pending tick becomes stale).
 func (m *tuiModel) clearArm() {
 	m.armKind = armNone
 	m.armKey = ""
+	m.armTarget = ""
 	m.armUntil = time.Time{}
 }
 
@@ -2206,11 +2258,19 @@ func (m tuiModel) armNotice() string {
 	if !m.armActive() {
 		return ""
 	}
-	action := "quit"
-	if m.armKind == armCancel {
-		action = "cancel this turn"
+	if m.armKind == armStopBg {
+		return sprint("⚠ press %s again to stop bg job %s", m.armKey, m.armTarget)
 	}
-	return sprint("⚠ press %s again to %s", m.armKey, action)
+	if m.armKind == armCancel {
+		return sprint("⚠ press %s again to cancel this turn", m.armKey)
+	}
+	if m.armKind == armQuit {
+		if n := m.runningBgCount(); n > 0 {
+			return sprint("⚠ press %s again to quit (%d bg running — will be stopped)", m.armKey, n)
+		}
+		return sprint("⚠ press %s again to quit", m.armKey)
+	}
+	return sprint("⚠ press %s again to quit", m.armKey)
 }
 
 // flushQueuedPrompt sends a queued prompt as a new user turn. It mirrors the
@@ -2583,6 +2643,18 @@ func (m tuiModel) updateViewport(msg tea.Msg) (tuiModel, tea.Cmd) {
 			case "end":
 				tab.scrollOffset = 0
 				tab.followBottom = true
+			case "up":
+				tab.scrollOffset++
+				if tab.scrollOffset > maxScroll {
+					tab.scrollOffset = maxScroll
+				}
+				tab.followBottom = false
+			case "down":
+				tab.scrollOffset--
+				if tab.scrollOffset <= 0 {
+					tab.scrollOffset = 0
+					tab.followBottom = true
+				}
 			}
 		}
 		return m, nil

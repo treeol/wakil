@@ -342,17 +342,36 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			// Bytes queued for the renderer — NOT verified as delivered, and
 			// the clipboard is NOT verified as changed. "queued", not "copied".
 			if lm.detail != "" {
-				m.flash = sprint("queued %d chars via OSC 52 (%s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.n, lm.detail)
+				if lm.label != "" {
+					m.flash = sprint("%s — queued %d chars via OSC 52 (%s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n, lm.detail)
+				} else {
+					m.flash = sprint("queued %d chars via OSC 52 (%s) — unverified; if paste is empty, enable terminal/tmux clipboard", lm.n, lm.detail)
+				}
+			} else if lm.label != "" {
+				m.flash = sprint("%s — queued %d chars via OSC 52 — unverified; if paste is empty, enable terminal/tmux clipboard", lm.label, lm.n)
 			} else {
 				m.flash = sprint("queued %d chars via OSC 52 — unverified; if paste is empty, enable terminal/tmux clipboard", lm.n)
 			}
 			m.setPendingEscape(lm.escape)
 		default: // copyOK
-			m.flash = sprint("copied %d chars ✓ via %s", lm.n, lm.detail)
+			if lm.label != "" {
+				m.flash = sprint("%s (%d chars ✓ via %s)", lm.label, lm.n, lm.detail)
+			} else {
+				m.flash = sprint("copied %d chars ✓ via %s", lm.n, lm.detail)
+			}
 			// A native success supersedes any previously queued OSC 52
 			// payload — clear it so a later redraw can't retransmit the old
 			// clipboard contents (stale-retransmission guard).
 			m.clearPendingEscape()
+		}
+		m = m.reflowIfStatusHeightChanged(before)
+		return m, cmds, true
+	case bgJobStoppedMsg:
+		before := m.effectiveStatusRows()
+		if lm.err != nil {
+			m.flash = sprint("failed to stop %s: %v", lm.jobID, lm.err)
+		} else {
+			m.flash = sprint("stopped %s", lm.jobID)
 		}
 		m = m.reflowIfStatusHeightChanged(before)
 		return m, cmds, true

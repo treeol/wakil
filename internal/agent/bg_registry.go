@@ -8,6 +8,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/treeol/wakil/internal/exec"
 )
 
 // bgRegistry is the B3 background-process registry, extracted from the App god
@@ -416,4 +418,181 @@ func (a *App) bgLogPath(n int) string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("/tmp/wakil-bg-%d-%s-%d.log", os.Getpid(), hex.EncodeToString(b), n)
+}
+
+// CancelBackgroundJob stops a single background process (bgN) by ID. It does
+// not prompt via Confirm: the caller (the TUI double-press arm) is the user's
+// confirmation. It mirrors the teardown logic of the kill_process tool
+// handler in tool_handlers.go (TERM, 5s wait, then KILL), for both detached
+// entries and process-group entries. It is idempotent for jobs that have
+// already exited (retained in bgFinished).
+func (a *App) CancelBackgroundJob(ctx context.Context, id string) error {
+	a.bgMu.RLock()
+	entry, ok := a.bgProcs[id]
+	a.bgMu.RUnlock()
+	if !ok {
+		if a.finishedBg(id) != nil {
+			return nil
+		}
+		return fmt.Errorf("background job %s not found", id)
+	}
+	if entry.generation != a.Exec.Generation() {
+		a.bgMu.Lock()
+		delete(a.bgProcs, id) // logs died with the old executor: nothing to retain
+		asyncOp := entry.asyncOp
+		tabStarted := entry.tabStarted
+		a.bgMu.Unlock()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, id, "process lost (container restarted)")
+		}
+		if tabStarted {
+			a.announceShellDone(id, entry, "process lost (container restarted)", "process lost (container restarted)")
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		a.bgMu.Lock()
+		asyncOp := entry.asyncOp
+		tabStarted := entry.tabStarted
+		a.bgMu.Unlock()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, id, "cancelled: "+ctx.Err().Error())
+		}
+		if tabStarted {
+			a.announceShellDone(id, entry, "cancelled: "+ctx.Err().Error(), "cancelled: "+ctx.Err().Error())
+		}
+		return ctx.Err()
+	}
+	if entry.detachedExec != nil {
+		// Detached kill: exec-signal TERM, 5s poll of exec-status, then
+		// exec-signal KILL — the same escalation as SIGTERM→SIGKILL.
+		a.bgMu.Lock()
+		entry.notifyOnExit = false
+		entry.detachedSignalled = true
+		asyncOp := entry.asyncOp
+		tabStarted := entry.tabStarted
+		rec := entry.detachedExec
+		a.bgMu.Unlock()
+		de, _ := a.Exec.(exec.DetachedExecer)
+		_ = de.DetachedSignal(ctx, rec.ExecID, rec.Incarnation, "TERM")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				if asyncOp != nil {
+					a.cancelBgAsyncOp(asyncOp, id, "cancelled: "+ctx.Err().Error())
+				}
+				if tabStarted {
+					a.announceShellDone(id, entry, "cancelled: "+ctx.Err().Error(), "cancelled: "+ctx.Err().Error())
+				}
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+			running, _, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+			if err == nil && !running {
+				a.bgMu.Lock()
+				a.retireBgLocked(id)
+				a.bgMu.Unlock()
+				a.trimBgFinished()
+				if asyncOp != nil {
+					a.cancelBgAsyncOp(asyncOp, id, "killed (SIGTERM)")
+				}
+				if tabStarted {
+					a.announceShellDone(id, entry, "terminated (SIGTERM)", "terminated (SIGTERM)")
+				}
+				return nil
+			}
+		}
+		_ = de.DetachedSignal(ctx, rec.ExecID, rec.Incarnation, "KILL")
+		killDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(killDeadline) {
+			running, _, err := de.DetachedStatus(ctx, rec.ExecID, rec.Incarnation)
+			if err == nil && !running {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		a.bgMu.Lock()
+		a.retireBgLocked(id)
+		a.bgMu.Unlock()
+		a.trimBgFinished()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, id, "killed (SIGKILL after 5s timeout)")
+		}
+		if tabStarted {
+			a.announceShellDone(id, entry, "killed (SIGKILL after 5s timeout)", "killed (SIGKILL after 5s timeout)")
+		}
+		return nil
+	}
+	if !a.probeProcessGroupAlive(ctx, entry.pgid) {
+		a.bgMu.Lock()
+		a.retireBgLocked(id)
+		asyncOp := entry.asyncOp
+		entry.notifyOnExit = false
+		tabStarted := entry.tabStarted
+		a.bgMu.Unlock()
+		a.trimBgFinished()
+		if asyncOp != nil {
+			a.cancelBgAsyncOp(asyncOp, id, "already exited")
+		}
+		if tabStarted {
+			a.announceShellDone(id, entry, "already exited", "")
+		}
+		return nil
+	}
+	// An intentional kill must not produce a completion notice — disarm
+	// before signalling so the reaper (which races this path) stays silent.
+	a.bgMu.Lock()
+	entry.notifyOnExit = false
+	asyncOp := entry.asyncOp
+	tabStarted := entry.tabStarted
+	pgid := entry.pgid
+	a.bgMu.Unlock()
+	_ = a.Exec.KillPgid(ctx, pgid, 15) // SIGTERM
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			if asyncOp != nil {
+				a.cancelBgAsyncOp(asyncOp, id, "cancelled: "+ctx.Err().Error())
+			}
+			if tabStarted {
+				a.announceShellDone(id, entry, "cancelled: "+ctx.Err().Error(), "cancelled: "+ctx.Err().Error())
+			}
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+		if !a.probeProcessGroupAlive(ctx, pgid) {
+			a.bgMu.Lock()
+			a.retireBgLocked(id)
+			a.bgMu.Unlock()
+			a.trimBgFinished()
+			if asyncOp != nil {
+				a.cancelBgAsyncOp(asyncOp, id, "killed (SIGTERM)")
+			}
+			if tabStarted {
+				a.announceShellDone(id, entry, "terminated (SIGTERM)", "terminated (SIGTERM)")
+			}
+			return nil
+		}
+	}
+	_ = a.Exec.KillPgid(ctx, pgid, 9) // SIGKILL
+	killDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(killDeadline) {
+		if !a.probeProcessGroupAlive(ctx, pgid) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	a.bgMu.Lock()
+	a.retireBgLocked(id)
+	a.bgMu.Unlock()
+	a.trimBgFinished()
+	if asyncOp != nil {
+		a.cancelBgAsyncOp(asyncOp, id, "killed (SIGKILL after 5s timeout)")
+	}
+	if tabStarted {
+		a.announceShellDone(id, entry, "killed (SIGKILL after 5s timeout)", "killed (SIGKILL after 5s timeout)")
+	}
+	return nil
 }

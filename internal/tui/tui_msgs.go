@@ -76,6 +76,12 @@ type copiedMsg struct {
 	detail  string      // native backend name, or failure context in via=osc52 fallback
 	id      uint64
 	escape  []byte
+	label   string
+}
+
+type bgJobStoppedMsg struct {
+	jobID string
+	err   error
 }
 
 // copyOutcome classifies a copiedMsg so the handler doesn't string-match free

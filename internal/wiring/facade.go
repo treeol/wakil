@@ -654,6 +654,13 @@ func (f *wiringFacade) CancelSideQuestion(opID sessionclient.OpID) {
 	}
 }
 
+func (f *wiringFacade) CancelBackgroundJob(ctx context.Context, id string) error {
+	if f.app == nil {
+		return fmt.Errorf("session not initialized")
+	}
+	return f.app.CancelBackgroundJob(ctx, id)
+}
+
 // ---- Session listing ----
 
 // legacyWorkspace is the pre-0.5.0 shared workspace path for this facade's

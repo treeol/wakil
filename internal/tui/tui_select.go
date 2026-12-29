@@ -841,6 +841,10 @@ func tryNativeClipboard(text string) (nativeCopyResult, bool) {
 // garble the display. Delivery is best-effort: the terminal may silently
 // ignore the sequence, and the status hint says "sent, unverified".
 func (m tuiModel) copyToClipboard(text string) tea.Cmd {
+	return m.copyToClipboardWithLabel(text, "")
+}
+
+func (m tuiModel) copyToClipboardWithLabel(text, label string) tea.Cmd {
 	mode := m.clipboardMode
 	if mode == "" {
 		mode = config.ClipboardModeAuto
@@ -859,7 +863,7 @@ func (m tuiModel) copyToClipboard(text string) tea.Cmd {
 		if mode != config.ClipboardModeOSC52 {
 			res, ok := tryNativeClipboard(text)
 			if ok {
-				return copiedMsg{n: len([]rune(text)), via: copyViaNative, outcome: copyOK, detail: res.backend, id: id}
+				return copiedMsg{n: len([]rune(text)), via: copyViaNative, outcome: copyOK, detail: res.backend, id: id, label: label}
 			}
 			if len(res.errs) > 0 {
 				detail = strings.Join(res.errs, "; ")
@@ -869,14 +873,14 @@ func (m tuiModel) copyToClipboard(text string) tea.Cmd {
 			if detail == "" {
 				detail = "no native clipboard tool available"
 			}
-			return copiedMsg{n: 0, via: copyViaNative, outcome: copyFailed, detail: detail, id: id}
+			return copiedMsg{n: 0, via: copyViaNative, outcome: copyFailed, detail: detail, id: id, label: label}
 		}
 		esc := []byte(ansi.SetSystemClipboard(text))
 		if mode == config.ClipboardModeAuto && detail != "" {
 			// Auto mode fell through after real native failures — surface why.
-			return copiedMsg{n: len([]rune(text)), via: copyViaOSC52, outcome: copySentUnverified, detail: "native failed (" + detail + ")", id: id, escape: esc}
+			return copiedMsg{n: len([]rune(text)), via: copyViaOSC52, outcome: copySentUnverified, detail: "native failed (" + detail + ")", id: id, escape: esc, label: label}
 		}
-		return copiedMsg{n: len([]rune(text)), via: copyViaOSC52, outcome: copySentUnverified, detail: "", id: id, escape: esc}
+		return copiedMsg{n: len([]rune(text)), via: copyViaOSC52, outcome: copySentUnverified, detail: "", id: id, escape: esc, label: label}
 	}
 }
 
