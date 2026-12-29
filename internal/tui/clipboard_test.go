@@ -733,7 +733,7 @@ func TestReadClipboardImageBytes_EmptyOrNonImage(t *testing.T) {
 	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
 		return nil, errors.New("exit status 1")
 	})
-	if _, err := readClipboardImageBytes(); err != errClipboardNoImage {
+	if _, err := readClipboardImageBytes(); !errors.Is(err, errClipboardNoImage) {
 		t.Errorf("exit status 1 err = %v, want errClipboardNoImage", err)
 	}
 }
