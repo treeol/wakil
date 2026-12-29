@@ -122,7 +122,7 @@ func Open(dbPath string) (*Store, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: open db: %w", err)
 	}
@@ -143,6 +143,10 @@ func Open(dbPath string) (*Store, error) {
 	if err := createSchema(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := sqlstore.TightenSQLitePerms(dbPath); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sessionhistory: tighten perms: %w", err)
 	}
 
 	return &Store{db: db, path: dbPath}, nil

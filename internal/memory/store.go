@@ -160,7 +160,7 @@ func Open(dbPath, workspaceRoot string) (*Store, error) {
 		return nil, fmt.Errorf("memory: create db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("memory: open db: %w", err)
 	}
@@ -197,6 +197,10 @@ func Open(dbPath, workspaceRoot string) (*Store, error) {
 	if err := migrateSchema(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := sqlstore.TightenSQLitePerms(dbPath); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("memory: tighten perms: %w", err)
 	}
 
 	return &Store{
