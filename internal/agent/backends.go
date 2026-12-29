@@ -254,6 +254,63 @@ func ResolveSubagentBackend(parentBackend, cfgSetting string) string {
 	}
 }
 
+// NewHTTPClientForEndpoint returns an HTTP client suitable for SSE streaming.
+// It sets only ResponseHeaderTimeout so stalls before the first response byte
+// are caught, while allowing live streams to run as long as needed. Reasoning
+// endpoints can pause longer before sending response headers, so they get 90s
+// while others stay at 30s for fast failover.
+func NewHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if isReasoningModelOrEndpoint(ep, cfg) {
+		tr.ResponseHeaderTimeout = 90 * time.Second
+	} else {
+		tr.ResponseHeaderTimeout = 30 * time.Second
+	}
+	return &http.Client{Transport: tr}
+}
+
+func isReasoningModelOrEndpoint(ep config.EndpointConfig, cfg config.Config) bool {
+	if ep.Kind == config.EndpointKindGoogle {
+		return true
+	}
+	if cfg.ReasoningBudgetTokens > 0 {
+		return true
+	}
+	effort := strings.ToLower(strings.TrimSpace(cfg.ThinkEffort))
+	if effort != "" && effort != "off" && effort != "none" {
+		return true
+	}
+	if cfg.ThinkExplicit && effort != "off" && effort != "none" {
+		return true
+	}
+	model := strings.ToLower(ep.Model)
+	for _, marker := range []string{
+		"r1", "o1", "o3", "o4", "qwq", "reasoner", "thinking", "claude-3-7-sonnet",
+	} {
+		if strings.Contains(model, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// SnapshotProbeConfig captures current cfg, HTTP client and endpoint gen.
+func (a *App) SnapshotProbeConfig() (config.Config, *http.Client, uint64) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	cfg := a.Cfg
+	var hc *http.Client
+	if a.Client != nil {
+		hc = a.Client.HTTP
+	}
+	return cfg, hc, a.endpointGen.Load()
+}
+
 // IsExternalBackend reports whether name is known to be an external backend.
 // It checks the proxy-fetched list first, then cfg.ExternalBackends. When both
 // are empty (no backend-list endpoint and no config list) it returns false —

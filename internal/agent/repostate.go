@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,51 +132,6 @@ type RepoState struct {
 
 const repoStateSchemaVersion = 1
 
-// NewHTTPClientForEndpoint returns an HTTP client suitable for SSE streaming.
-// It sets only ResponseHeaderTimeout so stalls before the first response byte
-// are caught, while allowing live streams to run as long as needed. Reasoning
-// endpoints can pause longer before sending response headers, so they get 90s
-// while others stay at 30s for fast failover.
-func NewHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
-	var tr *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr = dt.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	if isReasoningModelOrEndpoint(ep, cfg) {
-		tr.ResponseHeaderTimeout = 90 * time.Second
-	} else {
-		tr.ResponseHeaderTimeout = 30 * time.Second
-	}
-	return &http.Client{Transport: tr}
-}
-
-func isReasoningModelOrEndpoint(ep config.EndpointConfig, cfg config.Config) bool {
-	if ep.Kind == config.EndpointKindGoogle {
-		return true
-	}
-	if cfg.ReasoningBudgetTokens > 0 {
-		return true
-	}
-	effort := strings.ToLower(strings.TrimSpace(cfg.ThinkEffort))
-	if effort != "" && effort != "off" && effort != "none" {
-		return true
-	}
-	if cfg.ThinkExplicit && effort != "off" && effort != "none" {
-		return true
-	}
-	model := strings.ToLower(ep.Model)
-	for _, marker := range []string{
-		"r1", "o1", "o3", "o4", "qwq", "reasoner", "thinking", "claude-3-7-sonnet",
-	} {
-		if strings.Contains(model, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // rebindClientForEndpoint updates every endpoint-derived field on client.
 // OAuth is validated BEFORE any mutation so a failure leaves client intact.
 func rebindClientForEndpoint(client *proxy.Client, cfg config.Config, epName string, ep config.EndpointConfig, effectiveModel string) error {
@@ -218,18 +172,6 @@ func rebindClientForEndpoint(client *proxy.Client, cfg config.Config, epName str
 		client.AuthHeader = cfg.AuthHeader()
 	}
 	return nil
-}
-
-// SnapshotProbeConfig captures current cfg, HTTP client and endpoint gen.
-func (a *App) SnapshotProbeConfig() (config.Config, *http.Client, uint64) {
-	a.stateMu.RLock()
-	defer a.stateMu.RUnlock()
-	cfg := a.Cfg
-	var hc *http.Client
-	if a.Client != nil {
-		hc = a.Client.HTTP
-	}
-	return cfg, hc, a.endpointGen.Load()
 }
 
 func filterNoMemoryTools(tools []proxy.Tool, noMemory bool) []proxy.Tool {
