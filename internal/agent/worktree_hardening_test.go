@@ -58,6 +58,47 @@ func TestRemoveWorktreeFallbackCleansOrphanedMetadata(t *testing.T) {
 	}
 }
 
+func TestRemoveWorktreeRejectsTamperedGitDirOutsideRepo(t *testing.T) {
+	dir := setupGitRepo(t)
+	app := newWorktreeTestApp(t, dir)
+
+	wtDir, err := createWorktree(context.Background(), app)
+	if err != nil {
+		t.Fatalf("createWorktree: %v", err)
+	}
+
+	victimDir := "/tmp/other-repo/.git/worktrees/wakil-wt-victim"
+	if _, err := os.Stat("/tmp/other-repo"); err == nil {
+		t.Skip("/tmp/other-repo already exists; skipping tampered-gitdir test")
+	}
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll("/tmp/other-repo") })
+	if err := os.WriteFile(filepath.Join(victimDir, "keep.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Tamper: point .git at a real dir outside this repo's worktrees dir.
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+victimDir+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	de, ok := app.Exec.(*wakilexec.DirectExecutor)
+	if !ok {
+		t.Fatalf("expected DirectExecutor, got %T", app.Exec)
+	}
+	app.Exec = &failWorktreeRemoveExecutor{DirectExecutor: de}
+
+	removeWorktree(context.Background(), app, wtDir)
+
+	if _, err := os.Stat(victimDir); err != nil {
+		t.Errorf("victimDir was deleted (tampered .git must not redirect deletion): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(victimDir, "keep.txt")); err != nil {
+		t.Errorf("victimDir/keep.txt was deleted: %v", err)
+	}
+}
+
 // sandboxFakeExecutor simulates a WorktreeSandboxTmp host.
 type sandboxFakeExecutor struct {
 	*fakeExecutor

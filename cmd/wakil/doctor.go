@@ -87,7 +87,7 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	case activeCfg.Sandbox.Backend == config.SandboxBackendHisn:
 		effectiveBackend = config.SandboxBackendHisn
 		ctxH, cancelH := context.WithTimeout(ctx, 30*time.Second)
-		hv, hwhy := hisn.Probe(ctxH, "", config.MinHisnDefaultVersion)
+		hv, hwhy := hisn.Probe(ctxH, "", config.MinHisnVersion)
 		cancelH()
 		hisnUsable = hwhy == ""
 		if hisnUsable {

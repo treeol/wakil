@@ -14,6 +14,15 @@ func TestScrubOpenAIKeyWithEarlyUnderscore(t *testing.T) {
 	}
 }
 
+func TestScrubOpenAIKeyAfterJSONEscape(t *testing.T) {
+	s := New(LevelStandard)
+	in := `\nsk-proj-abc_def123456789012345`
+	want := `\n[REDACTED:openai_key]`
+	if got := s.Scrub(in); got != want {
+		t.Fatalf("Scrub(%q) = %q, want %q", in, got, want)
+	}
+}
+
 func TestScrubOpenAIKeyDoesNotMatchWordsEndingInSk(t *testing.T) {
 	s := New(LevelStandard)
 	for _, in := range []string{
@@ -58,5 +67,18 @@ func TestScrubConnStringPreservesValidJSON(t *testing.T) {
 	}
 	if out["email"] != "user:pass@example.com" {
 		t.Errorf("email = %q, want %q", out["email"], "user:pass@example.com")
+	}
+
+	// Raw JSON (not marshalled map, whose key order is sorted): url before
+	// email must not cause the email to be misread as a URL password.
+	raw := `{"url":"http://example.com","email":"user:pass@example.com"}`
+	if gotRaw := s.Scrub(raw); gotRaw != raw {
+		t.Errorf("Scrub(%q) = %q, want unchanged %q", raw, gotRaw, raw)
+	}
+
+	// A port plus an @ in the path is not a password.
+	notScrubbed := "https://example.com:8443/users/alice@corp.com"
+	if got := s.Scrub(notScrubbed); got != notScrubbed {
+		t.Errorf("Scrub(%q) = %q, want unchanged %q", notScrubbed, got, notScrubbed)
 	}
 }

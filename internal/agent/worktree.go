@@ -243,7 +243,9 @@ func createWorktree(ctx context.Context, a *App) (string, error) {
 	out, err := a.Exec.RunShell(addCtx, cmd)
 	if err != nil {
 		if isDockerExecutor(a.Exec) {
-			_, _ = a.Exec.RunShell(addCtx, "rm -rf "+shellQuote(dir))
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), worktreeTempCleanupTimeout)
+			defer cleanCancel()
+			_, _ = a.Exec.RunShell(cleanCtx, "rm -rf "+shellQuote(dir))
 		} else {
 			_ = os.RemoveAll(dir)
 		}
@@ -925,7 +927,7 @@ func gitCommonDir(ctx context.Context, a *App, repoRoot string) string {
 	fallback := filepath.Join(repoRoot, ".git")
 	ctx2, cancel := context.WithTimeout(ctx, worktreeMetaTimeout)
 	defer cancel()
-	out, err := a.Exec.RunShell(ctx2, fmt.Sprintf("git -C %s rev-parse --git-common-dir 2>/dev/null", shellQuote(repoRoot)))
+	out, err := a.Exec.RunShell(ctx2, fmt.Sprintf("%sgit -C %s %s rev-parse --git-common-dir 2>/dev/null", gitBaseEnv(), shellQuote(repoRoot), gitBaseArgs()))
 	if err != nil {
 		return fallback
 	}
@@ -963,9 +965,12 @@ func removeWorktree(ctx context.Context, a *App, wtDir string) {
 		shellQuote(repoRoot),
 		shellQuote(wtDir))
 	_, removeErr := a.Exec.RunShell(ctx, cmd)
+	// Fallback cleanup uses a fresh context so it still runs if ctx expired.
+	cleanCtx, cleanCancel := context.WithTimeout(context.Background(), worktreeTempCleanupTimeout)
+	defer cleanCancel()
 	// Then, belt-and-suspenders: remove the directory if it still exists.
 	if isDockerExecutor(a.Exec) {
-		_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(wtDir))
+		_, _ = a.Exec.RunShell(cleanCtx, "rm -rf "+shellQuote(wtDir))
 	} else {
 		if _, err := os.Stat(wtDir); err == nil {
 			_ = os.RemoveAll(wtDir)
@@ -973,12 +978,13 @@ func removeWorktree(ctx context.Context, a *App, wtDir string) {
 	}
 	if removeErr != nil {
 		if wtMetaDir == "" {
-			commonDir := gitCommonDir(ctx, a, repoRoot)
+			commonDir := gitCommonDir(cleanCtx, a, repoRoot)
 			wtMetaDir = filepath.Join(commonDir, "worktrees", filepath.Base(wtDir))
 		}
-		if wtMetaDir != "" && filepath.Base(filepath.Dir(wtMetaDir)) == "worktrees" && strings.HasPrefix(filepath.Base(wtMetaDir), worktreePrefix) {
+		expectedWorktreesDir := filepath.Clean(filepath.Join(gitCommonDir(cleanCtx, a, repoRoot), "worktrees"))
+		if wtMetaDir != "" && filepath.Clean(filepath.Dir(wtMetaDir)) == expectedWorktreesDir && strings.HasPrefix(filepath.Base(wtMetaDir), worktreePrefix) {
 			if isDockerExecutor(a.Exec) {
-				_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(wtMetaDir))
+				_, _ = a.Exec.RunShell(cleanCtx, "rm -rf "+shellQuote(wtMetaDir))
 			} else {
 				_ = os.RemoveAll(wtMetaDir)
 			}
