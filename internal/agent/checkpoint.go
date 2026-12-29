@@ -197,21 +197,36 @@ func (a *App) captureForCheckpoint(ctx context.Context, canonical string) {
 	a.cpMu.Unlock()
 
 	// Check file size first to avoid reading large files into memory.
-	if a.Exec != nil {
-		if size, err := a.Exec.StatFile(ctx, canonical); err == nil && size > checkpointMaxFileSize {
-			a.cpMu.Lock()
-			// Verify the checkpoint is still the active (last) one — a slow
-			// StatFile may have spanned a turn boundary or compaction.
-			if cp2 := a.activeCheckpointByGenLocked(cpGen); cp2 != nil {
-				if _, ok := cp2.Files[canonical]; !ok {
-					cp2.Files[canonical] = FileSnapshot{TooLarge: true}
+	if a.Exec == nil {
+		return // no executor — can't capture
+	}
+	size, statErr := a.Exec.StatFile(ctx, canonical)
+	if statErr != nil {
+		isNotFound := isFileNotFoundError(statErr)
+		a.cpMu.Lock()
+		if cp2 := a.activeCheckpointByGenLocked(cpGen); cp2 != nil {
+			if _, ok := cp2.Files[canonical]; !ok {
+				if isNotFound {
+					cp2.Files[canonical] = FileSnapshot{Exists: false}
+				} else {
+					cp2.Files[canonical] = FileSnapshot{Unknown: true}
 				}
 			}
-			a.cpMu.Unlock()
-			return
 		}
-	} else {
-		return // no executor — can't capture
+		a.cpMu.Unlock()
+		return
+	}
+	if size > checkpointMaxFileSize {
+		a.cpMu.Lock()
+		// Verify the checkpoint is still the active (last) one — a slow
+		// StatFile may have spanned a turn boundary or compaction.
+		if cp2 := a.activeCheckpointByGenLocked(cpGen); cp2 != nil {
+			if _, ok := cp2.Files[canonical]; !ok {
+				cp2.Files[canonical] = FileSnapshot{TooLarge: true}
+			}
+		}
+		a.cpMu.Unlock()
+		return
 	}
 
 	// Read the current (pre-edit) content. ReadFile returns a Go string which
@@ -265,11 +280,23 @@ func (a *App) captureForCheckpoint(ctx context.Context, canonical string) {
 		a.cpMu.Unlock()
 		return
 	}
-	cp2.Files[canonical] = FileSnapshot{Exists: true, Content: bytes}
-	a.cpTotalBytes += len(bytes)
-	// Evict if total bytes exceeded.
-	for a.cpTotalBytes > checkpointMaxTotalBytes && len(a.checkpoints) > 1 {
+	// Evict older checkpoints first if adding this snapshot would exceed the cap.
+	// Never evict the active in-progress turn's checkpoint (len(a.checkpoints) > 1).
+	for a.cpTotalBytes+len(bytes) > checkpointMaxTotalBytes && len(a.checkpoints) > 1 {
 		a.evictOldestLocked()
+	}
+	cp2 = a.activeCheckpointByGenLocked(cpGen)
+	if cp2 == nil {
+		a.cpMu.Unlock()
+		return
+	}
+	if a.cpTotalBytes+len(bytes) > checkpointMaxTotalBytes {
+		// No older checkpoints remain to evict; cap single-turn memory by
+		// marking this snapshot TooLarge instead of storing unbounded bytes.
+		cp2.Files[canonical] = FileSnapshot{TooLarge: true}
+	} else {
+		cp2.Files[canonical] = FileSnapshot{Exists: true, Content: bytes}
+		a.cpTotalBytes += len(bytes)
 	}
 	a.cpMu.Unlock()
 }

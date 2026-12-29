@@ -114,6 +114,15 @@ const worktreeVerifyTimeout = 120 * time.Second
 // enough for git to remove the worktree directory.
 const worktreeCleanupTimeout = 10 * time.Second
 
+// worktreeSnapshotTimeout bounds snapshot capture and worktree add.
+const worktreeSnapshotTimeout = 60 * time.Second
+
+// worktreeMetaTimeout bounds lightweight git metadata queries.
+const worktreeMetaTimeout = 15 * time.Second
+
+// worktreeTempCleanupTimeout bounds fresh-context temp index cleanup.
+const worktreeTempCleanupTimeout = 5 * time.Second
+
 // isDockerExecutor returns true if the executor keeps its worktree temp dirs in
 // a sandbox-private /tmp (docker, hisn): they have no host representation, so
 // every operation on them must go through the executor. The name is historical.
@@ -151,6 +160,8 @@ func isGitRepo(ctx context.Context, a *App) bool {
 	if !ok || wh.IsWorktreeChild() {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, worktreeMetaTimeout)
+	defer cancel()
 	out, err := a.Exec.RunShell(ctx, gitBaseEnv()+"git "+gitBaseArgs()+" rev-parse --is-inside-work-tree 2>/dev/null")
 	if err != nil {
 		return false
@@ -194,20 +205,25 @@ func createWorktree(ctx context.Context, a *App) (string, error) {
 	// Capture a coherent snapshot of the parent's working tree under
 	// patchApplyMu so a sibling can't apply a patch mid-snapshot.
 	patchApplyMu.Lock()
-	snapshotOID, snapErr := captureWorktreeSnapshot(ctx, a)
+	snapCtx, snapCancel := context.WithTimeout(ctx, worktreeSnapshotTimeout)
+	snapshotOID, snapErr := captureWorktreeSnapshot(snapCtx, a)
+	snapCancel()
 	patchApplyMu.Unlock()
 	if snapErr != nil {
 		return "", fmt.Errorf("worktree snapshot: %w", snapErr)
 	}
 
+	addCtx, addCancel := context.WithTimeout(ctx, worktreeSnapshotTimeout)
+	defer addCancel()
+
 	var dir string
 	if isDockerExecutor(a.Exec) {
-		out, err := a.Exec.RunShell(ctx, "mktemp -d -p "+sandboxTmp(a.Exec)+" "+worktreePrefix+"XXXXXX 2>&1")
+		out, err := a.Exec.RunShell(addCtx, "mktemp -d -p "+sandboxTmp(a.Exec)+" "+worktreePrefix+"XXXXXX 2>&1")
 		if err != nil {
 			return "", fmt.Errorf("worktree: could not create temp dir: %s", strings.TrimSpace(out))
 		}
 		dir = strings.TrimSpace(out)
-		_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(dir))
+		_, _ = a.Exec.RunShell(addCtx, "rm -rf "+shellQuote(dir))
 	} else {
 		tmp, err := os.MkdirTemp("", worktreePrefix)
 		if err != nil {
@@ -224,10 +240,10 @@ func createWorktree(ctx context.Context, a *App) (string, error) {
 		gitBaseArgs(),
 		shellQuote(dir),
 		shellQuote(snapshotOID))
-	out, err := a.Exec.RunShell(ctx, cmd)
+	out, err := a.Exec.RunShell(addCtx, cmd)
 	if err != nil {
 		if isDockerExecutor(a.Exec) {
-			_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(dir))
+			_, _ = a.Exec.RunShell(addCtx, "rm -rf "+shellQuote(dir))
 		} else {
 			_ = os.RemoveAll(dir)
 		}
@@ -277,7 +293,9 @@ func captureWorktreeSnapshot(ctx context.Context, a *App) (string, error) {
 	// Clean up the temp index on all exit paths.
 	cleanupTempIndex := func() {
 		if isDockerExecutor(a.Exec) {
-			_, _ = a.Exec.RunShell(ctx, "rm -f "+shellQuote(tempIndexPath))
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), worktreeTempCleanupTimeout)
+			defer cleanCancel()
+			_, _ = a.Exec.RunShell(cleanCtx, "rm -f "+shellQuote(tempIndexPath))
 		} else {
 			_ = os.Remove(tempIndexPath)
 		}
@@ -362,7 +380,8 @@ func writeWorktreeOwnerMarker(a *App, wtDir string) {
 	// .git/worktrees/<name>/. Read it to find the gitdir path.
 	var gitDir string
 	if isDockerExecutor(a.Exec) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeMetaTimeout)
+		defer cancel()
 		out, err := a.Exec.RunShell(ctx, "cat "+shellQuote(wtDir+"/.git")+" 2>/dev/null")
 		if err != nil {
 			return
@@ -380,7 +399,8 @@ func writeWorktreeOwnerMarker(a *App, wtDir string) {
 	}
 	markerPath := filepath.Join(gitDir, worktreeOwnerFile)
 	if isDockerExecutor(a.Exec) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeMetaTimeout)
+		defer cancel()
 		_, _ = a.Exec.RunShell(ctx,
 			fmt.Sprintf("echo %d > %s", pid, shellQuote(markerPath)))
 	} else {
@@ -395,7 +415,8 @@ func isWorktreeOwnerAlive(a *App, wtDir string) bool {
 	// Read the worktree's .git file to find the gitdir path.
 	var gitDir string
 	if isDockerExecutor(a.Exec) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeMetaTimeout)
+		defer cancel()
 		out, err := a.Exec.RunShell(ctx, "cat "+shellQuote(wtDir+"/.git")+" 2>/dev/null")
 		if err != nil {
 			return true // can't read — keep it
@@ -414,7 +435,8 @@ func isWorktreeOwnerAlive(a *App, wtDir string) bool {
 	markerPath := filepath.Join(gitDir, worktreeOwnerFile)
 	var pidStr string
 	if isDockerExecutor(a.Exec) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeMetaTimeout)
+		defer cancel()
 		out, err := a.Exec.RunShell(ctx,
 			"cat "+shellQuote(markerPath)+" 2>/dev/null")
 		if err != nil {
@@ -874,6 +896,49 @@ func unquoteGitPath(path string) (string, error) {
 	return strconv.Unquote(path)
 }
 
+// readWorktreeGitDir reads wtDir/.git and returns trimmed path after "gitdir: ".
+func readWorktreeGitDir(ctx context.Context, a *App, wtDir string) string {
+	if isDockerExecutor(a.Exec) {
+		out, err := a.Exec.RunShell(ctx, "cat "+shellQuote(wtDir+"/.git")+" 2>/dev/null")
+		if err != nil {
+			return ""
+		}
+		line := strings.TrimSpace(out)
+		if !strings.HasPrefix(line, "gitdir: ") {
+			return ""
+		}
+		return strings.TrimSpace(strings.TrimPrefix(line, "gitdir: "))
+	}
+	data, err := os.ReadFile(filepath.Join(wtDir, ".git"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir: ") {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(line, "gitdir: "))
+}
+
+// gitCommonDir returns common git dir, falling back to <repoRoot>/.git.
+func gitCommonDir(ctx context.Context, a *App, repoRoot string) string {
+	fallback := filepath.Join(repoRoot, ".git")
+	ctx2, cancel := context.WithTimeout(ctx, worktreeMetaTimeout)
+	defer cancel()
+	out, err := a.Exec.RunShell(ctx2, fmt.Sprintf("git -C %s rev-parse --git-common-dir 2>/dev/null", shellQuote(repoRoot)))
+	if err != nil {
+		return fallback
+	}
+	dir := strings.TrimSpace(out)
+	if dir == "" {
+		return fallback
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(repoRoot, dir)
+	}
+	return dir
+}
+
 // removeWorktree removes a git worktree and its directory. Best-effort —
 // errors are not returned because cleanup must continue even on failure.
 // Safe to call multiple times.
@@ -890,21 +955,33 @@ func removeWorktree(ctx context.Context, a *App, wtDir string) {
 	if !isWorktreePath(wtDir, a.Exec) {
 		return
 	}
+	wtMetaDir := readWorktreeGitDir(ctx, a, wtDir)
 	// First, try the git way (removes from worktree list + deletes dir).
 	repoRoot := a.Exec.WorkspaceRoot()
 	cmd := fmt.Sprintf("%sgit -C %s worktree remove --force %s 2>&1",
 		gitBaseEnv(),
 		shellQuote(repoRoot),
 		shellQuote(wtDir))
-	_, _ = a.Exec.RunShell(ctx, cmd)
+	_, removeErr := a.Exec.RunShell(ctx, cmd)
 	// Then, belt-and-suspenders: remove the directory if it still exists.
 	if isDockerExecutor(a.Exec) {
-		// Docker mode: check and remove via executor (container /tmp).
 		_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(wtDir))
 	} else {
-		// Direct mode: check and remove via host os.
 		if _, err := os.Stat(wtDir); err == nil {
 			_ = os.RemoveAll(wtDir)
+		}
+	}
+	if removeErr != nil {
+		if wtMetaDir == "" {
+			commonDir := gitCommonDir(ctx, a, repoRoot)
+			wtMetaDir = filepath.Join(commonDir, "worktrees", filepath.Base(wtDir))
+		}
+		if wtMetaDir != "" && filepath.Base(filepath.Dir(wtMetaDir)) == "worktrees" && strings.HasPrefix(filepath.Base(wtMetaDir), worktreePrefix) {
+			if isDockerExecutor(a.Exec) {
+				_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(wtMetaDir))
+			} else {
+				_ = os.RemoveAll(wtMetaDir)
+			}
 		}
 	}
 }
@@ -1092,11 +1169,10 @@ func isWorktreeDirSafeToRemove(dir string) bool {
 // uses test -e (the target is a file, not a directory).
 func pruneStaleDockerWorktreeMetadata(ctx context.Context, a *App) {
 	repoRoot := a.Exec.WorkspaceRoot()
-	// List .git/worktrees/ entries that have our prefix. Use newline
-	// splitting (not strings.Fields) to handle paths with spaces.
+	commonDir := gitCommonDir(ctx, a, repoRoot)
 	listCmd := fmt.Sprintf(
-		`ls -d %s/.git/worktrees/%s* 2>/dev/null`,
-		shellQuote(repoRoot), worktreePrefix)
+		`ls -d %s/worktrees/%s* 2>/dev/null`,
+		shellQuote(commonDir), worktreePrefix)
 	out, err := a.Exec.RunShell(ctx, listCmd)
 	if err != nil {
 		return // no entries or error — nothing to prune
@@ -1127,7 +1203,7 @@ func pruneStaleDockerWorktreeMetadata(ctx context.Context, a *App) {
 		// Only consider entries whose gitdir points under /tmp/wakil-wt-.
 		// Use HasPrefix on the path after trimming, not Contains, to avoid
 		// matching paths like /home/user/tmp/wakil-wt-x/.git.
-		if !strings.HasPrefix(gitdirPath, "/tmp/"+worktreePrefix) {
+		if !strings.HasPrefix(gitdirPath, strings.TrimRight(sandboxTmp(a.Exec), "/")+"/"+worktreePrefix) {
 			continue // not one of ours — leave it
 		}
 		// Check if the gitdir target still exists inside the container.
@@ -1135,6 +1211,12 @@ func pruneStaleDockerWorktreeMetadata(ctx context.Context, a *App) {
 		existsOut, _ := a.Exec.RunShell(ctx, "test -e "+shellQuote(gitdirPath)+" 2>/dev/null && echo yes || echo no")
 		if strings.TrimSpace(existsOut) == "yes" {
 			continue // worktree still exists — leave it
+		}
+		// Owner-PID guard: preserve live concurrent session's metadata.
+		if pidOut, pidErr := a.Exec.RunShell(ctx, "cat "+shellQuote(wtMetaDir+"/"+worktreeOwnerFile)+" 2>/dev/null"); pidErr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(pidOut)); perr == nil && pid > 0 && processAlive(pid) {
+				continue
+			}
 		}
 		// gitdir target is gone — stale metadata. Remove the .git/worktrees/<name> entry.
 		_, _ = a.Exec.RunShell(ctx, "rm -rf "+shellQuote(wtMetaDir))
@@ -1225,7 +1307,8 @@ func (a *App) resolveVerifyCommand() string {
 
 	// Docker mode: go.mod check needs to go through the executor.
 	if isDockerExecutor(a.Exec) {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), worktreeMetaTimeout)
+		defer cancel()
 		out, err := a.Exec.RunShell(ctx, "test -f "+shellQuote(filepath.Join(repoRoot, "go.mod"))+" 2>/dev/null && echo yes || echo no")
 		if err == nil && strings.TrimSpace(out) == "yes" {
 			return "go build ./..."
