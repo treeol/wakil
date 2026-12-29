@@ -95,6 +95,7 @@ type ChatResult struct {
 type HTTPStatusError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -237,18 +238,22 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		return ChatResult{StatusCode: resp.StatusCode}, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw))}
+		return ChatResult{StatusCode: resp.StatusCode}, &HTTPStatusError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(raw)), RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
 
 	// A non-SSE JSON response (some proxies answer application/json to a
 	// stream:true request) is parsed as one chunk, exactly like the
 	// provider parsers did in counsel: the tolerant chunk decode extracts
 	// text from either shape.
+	maxBytes := c.effectiveMaxStreamBytes()
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "application/json") {
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, int64(maxBytes)+1))
 		if rerr != nil {
 			return ChatResult{StatusCode: http.StatusOK}, fmt.Errorf("read response: %w", rerr)
+		}
+		if len(raw) > maxBytes {
+			return ChatResult{StatusCode: http.StatusOK}, fmt.Errorf("%w: response body exceeded maximum size of %d bytes", ErrBackendFatal, maxBytes)
 		}
 		if observe != nil {
 			observe(string(raw))
@@ -270,6 +275,7 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	toolAcc := map[int]*ToolCall{}
 	var toolOrder []int
 	var bytesRead int
+	var accumulatedBytes int
 
 	// applyChunk folds one decoded chunk into the accumulators. A mid-stream
 	// error chunk becomes a retryable stream error; the finish reason is
@@ -320,8 +326,16 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason
 			}
+			accumulatedBytes += len(choice.Delta.Content)
+			if accumulatedBytes > maxBytes {
+				return fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+			}
 			content.WriteString(choice.Delta.Content)
 			for _, tc := range choice.Delta.ToolCalls {
+				accumulatedBytes += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID)
+				if accumulatedBytes > maxBytes {
+					return fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+				}
 				e, ok := toolAcc[tc.Index]
 				if !ok {
 					e = &ToolCall{Type: "function"}
@@ -375,7 +389,15 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			continue
 		}
 		if strings.HasPrefix(s, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(s[len("data:"):]))
+			line := strings.TrimSpace(s[len("data:"):])
+			accumulatedBytes += len(line)
+			if accumulatedBytes > maxBytes {
+				if usageSeen {
+					usage.Exact = true
+				}
+				return ChatResult{StatusCode: http.StatusOK, Usage: usage}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+			}
+			dataLines = append(dataLines, line)
 		}
 		// Other SSE fields (event:, id:, retry:) are ignored per spec.
 	}
@@ -403,7 +425,10 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 
 // partialResult assembles the collected fields into a ChatResult. Usage is
 // kept verbatim (Exact is set by the caller once the stream terminated).
-func partialResult(status int, content, finishReason string, usage UsageStat, _ bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
+func partialResult(status int, content, finishReason string, usage UsageStat, usageSeen bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
+	if usageSeen {
+		usage.Exact = true
+	}
 	res := ChatResult{
 		Content:      content,
 		FinishReason: finishReason,

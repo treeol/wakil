@@ -120,9 +120,6 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	resp, err := httpc.Do(req)
 	if err != nil {
-		c.retryAfterMu.Lock()
-		c.retryAfter = 0
-		c.retryAfterMu.Unlock()
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return Message{}, ctx.Err()
 		}
@@ -133,12 +130,9 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		c.retryAfterMu.Lock()
-		c.retryAfter = ParseRetryAfter(resp.Header.Get("Retry-After"))
-		c.retryAfterMu.Unlock()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		msg := ParseGoogleErrorBody(body)
-		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body)}
+		statusErr := &HTTPStatusError{StatusCode: resp.StatusCode, Body: string(body), RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After"))}
 		if isFatalStatus(resp.StatusCode) {
 			return Message{}, fmt.Errorf("%w: %w: %w: %s", ErrPreStreamStatus, ErrBackendFatal, statusErr, msg)
 		}
@@ -150,21 +144,22 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	c.SetLastUsedBackend("")
 
 	var (
-		content        strings.Builder
-		toolCalls      []ToolCall
-		textThoughtSig string
-		usageSeen      bool
-		usage          UsageStat
-		reasoningChars int
-		finishReason   string
-		finishMessage  string
-		blockReason    string
-		sawFinish      bool
-		bytesRead      int
-		chunks         int
-		dataLines      []string
-		lastGrounding  *GoogleGroundingMetadata
-		lastURLContext *GoogleURLContextMetadata
+		content          strings.Builder
+		toolCalls        []ToolCall
+		textThoughtSig   string
+		usageSeen        bool
+		usage            UsageStat
+		reasoningChars   int
+		finishReason     string
+		finishMessage    string
+		blockReason      string
+		sawFinish        bool
+		bytesRead        int
+		chunks           int
+		dataLines        []string
+		accumulatedBytes int
+		lastGrounding    *GoogleGroundingMetadata
+		lastURLContext   *GoogleURLContextMetadata
 	)
 
 	const maxSSELineSize = 10 * 1024 * 1024
@@ -174,11 +169,23 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 	}
 	bodyReader := newIdleReader(resp.Body, idleTimeout)
 	defer bodyReader.Close()
+	maxBytes := c.effectiveMaxStreamBytes()
+	exceededErr := func() error {
+		if usageSeen {
+			usage.Exact = true
+			c.setUsageForRequest(usage, false)
+		}
+		return fmt.Errorf("%w: Google stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+	}
 
 	processEvent := func(payload string) error {
 		payload = strings.TrimSpace(payload)
 		if payload == "" || payload == "[DONE]" {
 			return nil
+		}
+		accumulatedBytes += len(payload)
+		if accumulatedBytes > maxBytes {
+			return exceededErr()
 		}
 		var chunk GoogleStreamChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
@@ -237,6 +244,10 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 		}
 		for _, part := range cand.Content.Parts {
 			if part.Thought {
+				accumulatedBytes += len(part.Text)
+				if accumulatedBytes > maxBytes {
+					return exceededErr()
+				}
 				reasoningChars += len(part.Text)
 				if reasoningSink != nil && part.Text != "" {
 					reasoningSink(part.Text)
@@ -247,6 +258,10 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 				continue
 			}
 			if part.FunctionCall != nil {
+				accumulatedBytes += len(part.FunctionCall.Name) + len(part.FunctionCall.Args)
+				if accumulatedBytes > maxBytes {
+					return exceededErr()
+				}
 				argsJSON := "{}"
 				if trimmed := bytes.TrimSpace(part.FunctionCall.Args); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 					argsJSON = string(trimmed)
@@ -267,6 +282,10 @@ func (c *Client) streamGoogle(ctx context.Context, messages []Message, tools []T
 				continue
 			}
 			if part.Text != "" {
+				accumulatedBytes += len(part.Text)
+				if accumulatedBytes > maxBytes {
+					return exceededErr()
+				}
 				content.WriteString(part.Text)
 				if sink != nil {
 					sink(part.Text)

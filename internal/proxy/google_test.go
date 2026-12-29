@@ -250,8 +250,8 @@ func TestStreamGoogle_ErrorAndTruncationCases(t *testing.T) {
 		c := &Client{BaseURL: srv.URL, Kind: KindGoogle, ConfiguredModel: "gemini-2.5-pro", HTTP: srv.Client()}
 		_, err := c.Stream(context.Background(), []Message{{Role: "user", Content: strPtr("hi")}}, nil, nil, nil)
 		var hs *HTTPStatusError
-		if !errors.Is(err, ErrBackendStream) || !errors.Is(err, ErrPreStreamStatus) || !errors.As(err, &hs) || hs.StatusCode != 429 || c.RetryAfter().Seconds() != 7 {
-			t.Fatalf("err=%v hs=%+v retryAfter=%v", err, hs, c.RetryAfter())
+		if !errors.Is(err, ErrBackendStream) || !errors.Is(err, ErrPreStreamStatus) || !errors.As(err, &hs) || hs.StatusCode != 429 || RetryAfterFromError(err).Seconds() != 7 {
+			t.Fatalf("err=%v hs=%+v retryAfter=%v", err, hs, RetryAfterFromError(err))
 		}
 	})
 

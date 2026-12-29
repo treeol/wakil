@@ -241,7 +241,7 @@ const RateLimitDefaultWait = 15 * time.Second
 // RetryDelay override (tests) still shortens the wait — noDelay(n) 0s
 // beats the 429 minimum so test-time retries never block on a real second.
 func retryWait(n int, lastErr error, app *App) time.Duration {
-	if d := app.Client.RetryAfter(); d > 0 {
+	if d := proxy.RetryAfterFromError(lastErr); d > 0 {
 		if d > RetryAfterCap {
 			return RetryAfterCap
 		}
