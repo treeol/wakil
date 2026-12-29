@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"context"
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -661,6 +664,92 @@ func TestClipboardImageMsg_Error(t *testing.T) {
 		t.Fatalf("expected 0 pending images on error, got %d", len(m2.facade.Snapshot().PendingImages))
 	}
 	_ = f
+}
+
+func stubClipboardBackend(t *testing.T, fn func(b clipboardBackend) ([]byte, error)) {
+	t.Helper()
+	orig := runClipboardBackend
+	runClipboardBackend = fn
+	t.Cleanup(func() { runClipboardBackend = orig })
+}
+
+func TestReadClipboardImageBytes_NoBackendInstalled(t *testing.T) {
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, exec.ErrNotFound
+	})
+	data, err := readClipboardImageBytes()
+	if data != nil {
+		t.Errorf("data = %v, want nil", data)
+	}
+	if err != errNoClipboardBackend {
+		t.Errorf("err = %v, want errNoClipboardBackend", err)
+	}
+}
+
+func TestReadClipboardImageBytes_Timeout(t *testing.T) {
+	timeoutErr := &clipboardError{"wl-paste timed out after 3s"}
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, timeoutErr
+	})
+	data, err := readClipboardImageBytes()
+	if data != nil {
+		t.Errorf("data = %v, want nil", data)
+	}
+	if err == nil || err == errNoClipboardBackend || err == errClipboardNoImage {
+		t.Errorf("err = %v, want timeout error", err)
+	}
+	if err != timeoutErr && !errors.Is(err, timeoutErr) && !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("err = %v, want timeout error %v", err, timeoutErr)
+	}
+	// Also context deadline variant should be classified as timeout.
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if _, err := readClipboardImageBytes(); err == nil || err == errNoClipboardBackend || err == errClipboardNoImage {
+		t.Errorf("context deadline err = %v, want timeout", err)
+	}
+}
+
+func TestReadClipboardImageBytes_EmptyOrNonImage(t *testing.T) {
+	// Non-zero exit.
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, &exec.ExitError{}
+	})
+	data, err := readClipboardImageBytes()
+	if data != nil {
+		t.Errorf("data = %v, want nil", data)
+	}
+	if err != errClipboardNoImage {
+		t.Errorf("err = %v, want errClipboardNoImage", err)
+	}
+	// Empty bytes with nil error.
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, nil
+	})
+	if _, err := readClipboardImageBytes(); err != errClipboardNoImage {
+		t.Errorf("empty bytes err = %v, want errClipboardNoImage", err)
+	}
+	// exit status 1 style error.
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return nil, errors.New("exit status 1")
+	})
+	if _, err := readClipboardImageBytes(); err != errClipboardNoImage {
+		t.Errorf("exit status 1 err = %v, want errClipboardNoImage", err)
+	}
+}
+
+func TestReadClipboardImageBytes_Success(t *testing.T) {
+	want := makeTestPNG()
+	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
+		return want, nil
+	})
+	data, err := readClipboardImageBytes()
+	if err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	if string(data) != string(want) {
+		t.Errorf("data mismatch: got %d bytes, want %d", len(data), len(want))
+	}
 }
 
 // makeTestPNG returns a minimal valid 1×1 red PNG file.

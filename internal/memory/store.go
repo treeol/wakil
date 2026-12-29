@@ -1260,6 +1260,9 @@ func (s *Store) Stats(ctx context.Context, recentN int) (*Stats, error) {
 			}
 			stats.RecentKeys = append(stats.RecentKeys, key)
 		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Prefix inventory: count active entries (any tier) per top-level key

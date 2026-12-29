@@ -2190,6 +2190,17 @@ func (a *App) EffectiveWriterEndpoint() string {
 	return a.Cfg.EffectiveWriterEndpoint()
 }
 
+// EffectiveSubagentEndpoint returns the subagent endpoint: the session
+// override if set, else the config value, else "" (inherit).
+func (a *App) EffectiveSubagentEndpoint() string {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.SubagentEndpointOverride != "" {
+		return a.SubagentEndpointOverride
+	}
+	return a.Cfg.SubagentEndpoint
+}
+
 // EffectiveWriterBackend returns the writer's backend: the session override
 // if set, else roles.writer.backend from config, else "".
 func (a *App) EffectiveWriterBackend() string {

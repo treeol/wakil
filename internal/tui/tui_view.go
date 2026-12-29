@@ -1019,10 +1019,10 @@ func statusSegments(in statusLineInput) []string {
 	}
 	if in.compactRoles {
 		roleCount := 0
-		if in.submodel != "" && in.submodel != in.model {
+		if in.submodel != "" && (in.submodel != in.model || in.subagentendpoint != "") {
 			roleCount++
 		}
-		if in.readermodel != "" && in.readermodel != in.model {
+		if in.readermodel != "" {
 			roleCount++
 		}
 		if in.writermodel != "" {
@@ -1036,10 +1036,14 @@ func statusSegments(in statusLineInput) []string {
 			segs = append(segs, dim2(sprint("(+%d %s)", roleCount, label)))
 		}
 	} else {
-		if in.submodel != "" && in.submodel != in.model {
-			segs = append(segs, dim2("sub:"+in.submodel))
+		if in.submodel != "" && (in.submodel != in.model || in.subagentendpoint != "") {
+			seg := "sub:" + in.submodel
+			if in.subagentendpoint != "" {
+				seg = "sub:" + in.subagentendpoint + ":" + in.submodel
+			}
+			segs = append(segs, dim2(seg))
 		}
-		if in.readermodel != "" && in.readermodel != in.model {
+		if in.readermodel != "" {
 			seg := "reader:" + in.readermodel
 			if in.readerendpoint != "" {
 				seg = "reader:" + in.readerendpoint + ":" + in.readermodel
@@ -1247,6 +1251,7 @@ func (m tuiModel) buildStatusInput(info sessionclient.InfoSnapshot, consent sess
 		writermodel:             info.WriterModel,
 		readerendpoint:          info.ReaderEndpoint,
 		writerendpoint:          info.WriterEndpoint,
+		subagentendpoint:        info.SubagentEndpoint,
 		runningWriters:          info.RunningWriters,
 		modelPending:            m.deferredPending,
 		arm:                     m.armNotice(),
@@ -1466,6 +1471,9 @@ type statusLineInput struct {
 	// names ("" = main endpoint); segments render "<role>:<endpoint>:<model>".
 	readerendpoint string
 	writerendpoint string
+	// subagentendpoint is the effective subagent endpoint name ("" = main
+	// endpoint); renders "sub:<endpoint>:<model>" when set.
+	subagentendpoint string
 	// writermodel is the effective writer-role model. Empty = writer off.
 	writermodel    string
 	runningWriters []string
@@ -1647,30 +1655,71 @@ func (m tuiModel) tabCapacity() int {
 }
 
 // visibleSubTabs windows the sub tabs to those that fit the terminal width,
-// always keeping the newest (rightmost) visible. It returns the index of the
-// first visible tab and the count shown. Render and hit-testing both call this
-// so they always agree on which screen slot maps to which tab.
+// keeping the focused subtab (m.subCur) inside the window when one is focused.
+// When the main tab is focused (m.subCur out of range) it pins to the newest
+// (rightmost) tabs. It returns the index of the first visible tab and the
+// count shown. Render and hit-testing both call this so they always agree on
+// which screen slot maps to which tab.
 func (m tuiModel) visibleSubTabs() (start, count int) {
 	n := len(m.subTabs)
+	if n == 0 {
+		return 0, 0
+	}
 	capacity := m.tabCapacity()
 	if capacity <= 0 {
-		if n == 0 {
-			return 0, 0
+		if m.subCur >= 0 && m.subCur < n {
+			return m.subCur, 1
 		}
 		return n - 1, 1 // no room for a full slot — show the newest, clipped by Width()
 	}
 	if n <= capacity {
 		return 0, n
 	}
-	// Reserve room for the leading "‹N" hidden-count indicator.
-	c := (m.width - (tabMainW + tabGap) - tabMoreW) / (tabSubW + tabGap)
-	if c < 1 {
-		c = 1
+	avail := m.width - (tabMainW + tabGap)
+	// Reserve room for one overflow badge ("‹N" or "N›").
+	singleBadgeCap := (avail - tabMoreW) / (tabSubW + tabGap)
+	if singleBadgeCap < 1 {
+		singleBadgeCap = 1
 	}
-	if c > n {
-		c = n
+	if singleBadgeCap > n {
+		singleBadgeCap = n
 	}
-	return n - c, c
+	if m.subCur < 0 || m.subCur >= n {
+		// Main tab focused: pin to the rightmost newest tabs (left overflow only).
+		return n - singleBadgeCap, singleBadgeCap
+	}
+	if m.subCur >= n-singleBadgeCap {
+		// Focused tab is in the rightmost window (left overflow only).
+		return n - singleBadgeCap, singleBadgeCap
+	}
+	if m.subCur < singleBadgeCap {
+		// Focused tab is in the leftmost window (right overflow only).
+		return 0, singleBadgeCap
+	}
+	// Both overflow badges are needed.
+	bothBadgeCap := (avail - 2*tabMoreW) / (tabSubW + tabGap)
+	if bothBadgeCap < 1 {
+		bothBadgeCap = 1
+	}
+	if bothBadgeCap > n {
+		bothBadgeCap = n
+	}
+	start = m.subCur - bothBadgeCap/2
+	// Keep at least one hidden tab on each side (so both badges show) while
+	// keeping the focused tab inside the window.
+	if start < 1 {
+		start = 1
+	}
+	if start+bothBadgeCap > n-1 {
+		start = n - 1 - bothBadgeCap
+	}
+	if start < 1 {
+		start = 1
+	}
+	if start > m.subCur {
+		start = m.subCur
+	}
+	return start, bothBadgeCap
 }
 
 // subTabSlotStart returns the visual x-start of the slot-th visible sub tab
@@ -1802,6 +1851,11 @@ func (m tuiModel) renderMainTabBar() string {
 			cell = ansi.Truncate(cell, tabSubW, "")
 		}
 		bar += cell + strings.Repeat(" ", tabGap)
+	}
+	if rightHidden := len(m.subTabs) - (start + count); rightHidden > 0 {
+		more := ansi.Truncate(sprint("%d›", rightHidden), tabMoreW-1, "")
+		more += strings.Repeat(" ", tabMoreW-lipgloss.Width(more))
+		bar += lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(more)
 	}
 	return lipgloss.NewStyle().Width(m.width).Render(bar)
 }

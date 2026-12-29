@@ -799,6 +799,46 @@ func TestStats(t *testing.T) {
 	}
 }
 
+func TestStatsContextCanceledReturnsError(t *testing.T) {
+	s, _ := newTestStore(t)
+	c := ctx(t)
+
+	if _, err := s.PutActive(c, "durable/1", "v1", "note", TierDurable, "main", "s1", TaintUnknown, nil, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutActive(c, "durable/2", "v2", "note", TierDurable, "main", "s1", TaintUnknown, nil, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Stats(canceledCtx, 5); err == nil {
+		t.Fatal("Stats with canceled context: expected non-nil error, got nil")
+	} else if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stats with canceled context: expected wrapped context.Canceled, got %v", err)
+	}
+
+	stats, err := s.Stats(c, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats.RecentKeys) != 2 {
+		t.Fatalf("expected 2 recent keys, got %d: %v", len(stats.RecentKeys), stats.RecentKeys)
+	}
+	for _, want := range []string{"durable/1", "durable/2"} {
+		found := false
+		for _, k := range stats.RecentKeys {
+			if k == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("RecentKeys %v missing %q", stats.RecentKeys, want)
+		}
+	}
+}
+
 // TestListPrefixIsLiteral verifies the List prefix filter is an exact,
 // case-sensitive literal prefix: '%' and '_' are not wildcards.
 func TestListPrefixIsLiteral(t *testing.T) {

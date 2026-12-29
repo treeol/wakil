@@ -2,9 +2,21 @@ package tui
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+)
+
+const (
+	// maxHistoryLineBytes caps any single history entry read on startup so a
+	// corrupted or accidental binary file cannot OOM the TUI, while still
+	// allowing multi-megabyte pasted prompts (far above bufio.Scanner's 64 KiB).
+	maxHistoryLineBytes = 4 << 20 // 4 MiB
+	// maxHistoryFileBytes caps total bytes read from the history file on startup.
+	maxHistoryFileBytes = 32 << 20 // 32 MiB
 )
 
 // historyPath returns the path to the shared input history file:
@@ -37,11 +49,45 @@ func loadHistory() []string {
 	}
 	defer f.Close()
 
+	return loadHistoryFromReader(f, maxHistoryLineBytes, maxHistoryFileBytes)
+}
+
+func loadHistoryFromReader(r io.Reader, maxLineBytes, maxTotalBytes int) []string {
+	var src io.Reader = r
+	if maxTotalBytes > 0 {
+		src = io.LimitReader(r, int64(maxTotalBytes))
+	}
+	br := bufio.NewReader(src)
 	var lines []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" {
-			lines = append(lines, line)
+	var buf bytes.Buffer
+	for {
+		buf.Reset()
+		oversized := false
+		var readErr error
+		for {
+			frag, err := br.ReadSlice('\n')
+			if !oversized {
+				if maxLineBytes > 0 && buf.Len()+len(frag) > maxLineBytes {
+					oversized = true
+					buf.Reset()
+				} else {
+					buf.Write(frag)
+				}
+			}
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			readErr = err
+			break
+		}
+		if !oversized && buf.Len() > 0 {
+			if line := strings.TrimSpace(buf.String()); line != "" {
+				lines = append(lines, line)
+			}
+		}
+		if readErr != nil {
+			// io.EOF or I/O error: stop reading, keeping all entries loaded so far.
+			break
 		}
 	}
 	// Reverse so [0] is most recent.

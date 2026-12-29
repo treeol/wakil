@@ -30,16 +30,54 @@ func TestStatusSegmentsReaderHiddenWhenOff(t *testing.T) {
 	}
 }
 
-func TestStatusSegmentsReaderHiddenWhenSameAsMain(t *testing.T) {
-	segs := statusSegTexts(statusLineInput{
+func TestStatusSegmentsRolesSameAsMain(t *testing.T) {
+	base := statusLineInput{
 		state:       stateIdle,
 		hadTurn:     true,
-		model:       "same-model",
-		readermodel: "same-model",
-	})
-	joined := strings.Join(segs, " | ")
-	if strings.Contains(joined, "reader:") {
-		t.Errorf("reader segment must be hidden when it equals the main model (mirrors sub:); got: %s", joined)
+		model:       "x",
+		readermodel: "x",
+		writermodel: "x",
+		submodel:    "x",
+	}
+	compact := base
+	compact.compactRoles = true
+	joined := strings.Join(statusSegTexts(compact), " | ")
+	if !strings.Contains(joined, "(+2 roles)") {
+		t.Errorf("compact: want (+2 roles) (reader+writer, not subagent); got: %s", joined)
+	}
+	expanded := base
+	expanded.compactRoles = false
+	joined = strings.Join(statusSegTexts(expanded), " | ")
+	if !strings.Contains(joined, "reader:x") {
+		t.Errorf("expanded: want reader:x; got: %s", joined)
+	}
+	if !strings.Contains(joined, "writer:x") {
+		t.Errorf("expanded: want writer:x; got: %s", joined)
+	}
+	if strings.Contains(joined, "sub:x") {
+		t.Errorf("expanded: must NOT show sub:x; got: %s", joined)
+	}
+}
+
+func TestStatusSegmentsSubagentEndpointAlt(t *testing.T) {
+	base := statusLineInput{
+		state:            stateIdle,
+		hadTurn:          true,
+		model:            "x",
+		submodel:         "x",
+		subagentendpoint: "alt",
+	}
+	compact := base
+	compact.compactRoles = true
+	joined := strings.Join(statusSegTexts(compact), " | ")
+	if !strings.Contains(joined, "(+1 role)") {
+		t.Errorf("compact: want (+1 role); got: %s", joined)
+	}
+	expanded := base
+	expanded.compactRoles = false
+	joined = strings.Join(statusSegTexts(expanded), " | ")
+	if !strings.Contains(joined, "sub:alt:x") {
+		t.Errorf("expanded: want sub:alt:x; got: %s", joined)
 	}
 }
 
