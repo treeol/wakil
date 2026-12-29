@@ -4,14 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/treeol/wakil/internal/auth"
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/exec"
+	"github.com/treeol/wakil/internal/proxy"
+	wtools "github.com/treeol/wakil/internal/tools"
 )
 
 // RepoState is the persisted record of the last terminal settings used in a
@@ -128,6 +132,142 @@ type RepoState struct {
 }
 
 const repoStateSchemaVersion = 1
+
+// NewHTTPClientForEndpoint returns an HTTP client suitable for SSE streaming.
+// It sets only ResponseHeaderTimeout so stalls before the first response byte
+// are caught, while allowing live streams to run as long as needed. Reasoning
+// endpoints can pause longer before sending response headers, so they get 90s
+// while others stay at 30s for fast failover.
+func NewHTTPClientForEndpoint(ep config.EndpointConfig, cfg config.Config) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if isReasoningModelOrEndpoint(ep, cfg) {
+		tr.ResponseHeaderTimeout = 90 * time.Second
+	} else {
+		tr.ResponseHeaderTimeout = 30 * time.Second
+	}
+	return &http.Client{Transport: tr}
+}
+
+func isReasoningModelOrEndpoint(ep config.EndpointConfig, cfg config.Config) bool {
+	if ep.Kind == config.EndpointKindGoogle {
+		return true
+	}
+	if cfg.ReasoningBudgetTokens > 0 {
+		return true
+	}
+	effort := strings.ToLower(strings.TrimSpace(cfg.ThinkEffort))
+	if effort != "" && effort != "off" && effort != "none" {
+		return true
+	}
+	if cfg.ThinkExplicit && effort != "off" && effort != "none" {
+		return true
+	}
+	model := strings.ToLower(ep.Model)
+	for _, marker := range []string{
+		"r1", "o1", "o3", "o4", "qwq", "reasoner", "thinking", "claude-3-7-sonnet",
+	} {
+		if strings.Contains(model, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// rebindClientForEndpoint updates every endpoint-derived field on client.
+// OAuth is validated BEFORE any mutation so a failure leaves client intact.
+func rebindClientForEndpoint(client *proxy.Client, cfg config.Config, epName string, ep config.EndpointConfig, effectiveModel string) error {
+	var src *auth.PersistingTokenSource
+	isOAuth := config.EffectiveAuthMode(ep) == config.AuthModeOAuth
+	if isOAuth {
+		var err error
+		src, err = auth.NewTokenSourceForEndpoint(cfg, epName, ep)
+		if err != nil {
+			return err
+		}
+	}
+	if client == nil {
+		return nil
+	}
+	client.BaseURL = strings.TrimRight(ep.BaseURL, "/")
+	client.Kind = ep.Kind
+	client.Model = effectiveModel
+	client.ConfiguredModel = effectiveModel
+	client.Temperature = ep.Temperature
+	client.TopP = ep.TopP
+	client.MaxTokens = ep.MaxTokens
+	client.CachePrompt = ep.CachePrompt
+	client.ToolChoice = ep.ToolChoice
+	client.CacheControl = ep.CacheControl
+	client.AppTitle = ep.AppTitle
+	client.ProviderOnly = ep.ProviderOnly
+	client.HTTP = NewHTTPClientForEndpoint(ep, cfg)
+	if isOAuth {
+		client.AuthSource = src.Header
+		client.AuthHeader = ""
+	} else {
+		client.AuthSource = nil
+		client.AuthHeader = cfg.AuthHeader()
+	}
+	return nil
+}
+
+// SnapshotProbeConfig captures current cfg, HTTP client and endpoint gen.
+func (a *App) SnapshotProbeConfig() (config.Config, *http.Client, uint64) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	cfg := a.Cfg
+	var hc *http.Client
+	if a.Client != nil {
+		hc = a.Client.HTTP
+	}
+	return cfg, hc, a.endpointGen.Load()
+}
+
+func filterNoMemoryTools(tools []proxy.Tool, noMemory bool) []proxy.Tool {
+	if !noMemory {
+		return tools
+	}
+	memNames := make(map[string]bool)
+	for _, t := range wtools.MemoryTools() {
+		memNames[t.Function.Name] = true
+	}
+	filtered := make([]proxy.Tool, 0, len(tools))
+	for _, t := range tools {
+		if !memNames[t.Function.Name] {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered
+}
+
+// reconcileToolsAndModulesLocked rebuilds Tools/Modules under stateMu.
+func (a *App) reconcileToolsAndModulesLocked() {
+	cwd := ""
+	if a.Exec != nil {
+		cwd = a.Exec.Cwd()
+	}
+	if ContextModulesEnabled(a.Cfg) {
+		tools, reg := BuildToolsWithModules(a.Cfg, cwd, a.MCP, a.MashuraLevelOverride)
+		a.Tools = filterNoMemoryTools(tools, a.noMemory)
+		a.Modules = reg
+	} else {
+		tools := BuildTools(a.Cfg, cwd, a.MCP, a.MashuraLevelOverride)
+		a.Tools = filterNoMemoryTools(tools, a.noMemory)
+		a.Modules = nil
+	}
+}
+
+// ReconcileToolsAndModules rebuilds tools/modules and re-registers MCP modules.
+func (a *App) ReconcileToolsAndModules() {
+	a.stateMu.Lock()
+	a.reconcileToolsAndModulesLocked()
+	mcp := a.MCP
+	hasModules := a.Modules != nil
+	a.stateMu.Unlock()
+	if hasModules && mcp != nil {
+		a.RegisterMCPModules(mcp)
+	}
+}
 
 // repoStateDir is where per-workspace terminal settings live:
 // $WAKIL_REPO_STATE_DIR, else $XDG_DATA_HOME/wakil/repo-state, else
@@ -286,7 +426,12 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 	var result RestoreRepoStateResult
 
 	app.stateMu.Lock()
-	defer app.stateMu.Unlock()
+	defer func() {
+		app.stateMu.Unlock()
+		if st.MashuraLevel != "" && app.Modules != nil && app.MCP != nil {
+			app.RegisterMCPModules(app.MCP)
+		}
+	}()
 
 	// A model/backend string recorded under one endpoint is meaningless sent
 	// to another (different auth, different model namespace) — skip both
@@ -307,42 +452,37 @@ func RestoreRepoStateApply(app *App, st *RepoState) RestoreRepoStateResult {
 				ep.BaseURL = config.DefaultGoogleBaseURL
 			}
 			if ep.BaseURL != "" && (ep.Kind == config.EndpointKindIlmProxy || effectiveModel != "") {
-				app.Cfg.Endpoint = ep
-				app.Cfg.Endpoint.Model = effectiveModel
-				app.Cfg.EndpointName = st.EndpointName
-				app.Cfg.BaseURL = ep.BaseURL
-				app.Cfg.Model = effectiveModel
-				app.endpointGen.Add(1)
-
-				if app.Client != nil {
-					app.Client.BaseURL = strings.TrimRight(ep.BaseURL, "/")
-					app.Client.Kind = ep.Kind
-					app.Client.Model = effectiveModel
-					app.Client.ConfiguredModel = effectiveModel
-					app.Client.AuthHeader = app.Cfg.AuthHeader()
-					app.Client.Temperature = ep.Temperature
-					app.Client.TopP = ep.TopP
-					app.Client.MaxTokens = ep.MaxTokens
-				}
-
-				if isDirectEndpointKind(ep.Kind) {
-					app.SelectedModel = ""
-					app.defaultModel = effectiveModel
+				nextCfg := app.Cfg
+				nextCfg.Endpoint = ep
+				nextCfg.Endpoint.Model = effectiveModel
+				nextCfg.EndpointName = st.EndpointName
+				nextCfg.BaseURL = ep.BaseURL
+				nextCfg.Model = effectiveModel
+				if err := rebindClientForEndpoint(app.Client, nextCfg, st.EndpointName, ep, effectiveModel); err != nil && app.Client != nil {
+					applied = append(applied, fmt.Sprintf("endpoint=%s skipped (%v)", st.EndpointName, err))
 				} else {
-					app.SelectedModel = effectiveModel
-					app.defaultModel = effectiveModel
-				}
-				app.SelectedBackend = ""
-				if app.Session != nil {
-					app.Session.Model = effectiveModel
-				}
-				endpointMatches = true
-				result.Endpoint = st.EndpointName
-				applied = append(applied, "endpoint="+st.EndpointName)
+					app.Cfg = nextCfg
+					app.endpointGen.Add(1)
 
-				if effectiveModel != "" {
-					result.Model = effectiveModel
-					applied = append(applied, "model="+effectiveModel)
+					if isDirectEndpointKind(ep.Kind) {
+						app.SelectedModel = ""
+						app.defaultModel = effectiveModel
+					} else {
+						app.SelectedModel = effectiveModel
+						app.defaultModel = effectiveModel
+					}
+					app.SelectedBackend = ""
+					if app.Session != nil {
+						app.Session.Model = effectiveModel
+					}
+					endpointMatches = true
+					result.Endpoint = st.EndpointName
+					applied = append(applied, "endpoint="+st.EndpointName)
+
+					if effectiveModel != "" {
+						result.Model = effectiveModel
+						applied = append(applied, "model="+effectiveModel)
+					}
 				}
 			}
 		}
@@ -381,7 +521,12 @@ func RestoreRepoStateResumeApply(app *App, st *RepoState) RestoreRepoStateResult
 		return app.applyThinkFlagOnly()
 	}
 	app.stateMu.Lock()
-	defer app.stateMu.Unlock()
+	defer func() {
+		app.stateMu.Unlock()
+		if st.MashuraLevel != "" && app.Modules != nil && app.MCP != nil {
+			app.RegisterMCPModules(app.MCP)
+		}
+	}()
 
 	var applied []string
 	var result RestoreRepoStateResult
@@ -441,45 +586,57 @@ func RestoreRepoState(app *App) RestoreRepoStateResult {
 func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	var applied []string
 
+	// Atomic (endpoint, model) pairs: an invalid endpoint discards its model too.
 	if st.SubagentEndpoint != "" {
 		if _, err := a.Cfg.NormalizeEndpoint(st.SubagentEndpoint); err == nil {
 			a.SubagentEndpointOverride = st.SubagentEndpoint
 			applied = append(applied, "subagent="+st.SubagentEndpoint)
+			if st.SubagentModel != "" {
+				a.SubagentModelOverride = st.SubagentModel
+				applied = append(applied, "submodel="+st.SubagentModel)
+			}
+		} else {
+			applied = append(applied, fmt.Sprintf("subagent=%s skipped (unknown endpoint)", st.SubagentEndpoint))
 		}
-		// Stale/missing endpoint (no longer in config): silently skipped,
-		// never hard-fails startup.
-	}
-	if st.SubagentModel != "" {
+	} else if st.SubagentModel != "" {
 		a.SubagentModelOverride = st.SubagentModel
 		applied = append(applied, "submodel="+st.SubagentModel)
-	}
-	if st.ReaderModel != "" {
-		a.ReaderModelOverride = st.ReaderModel
-		applied = append(applied, "reader-model="+st.ReaderModel)
 	}
 	if st.ReaderDisabled {
 		a.ReaderDisabled = true
 		applied = append(applied, "reader=off")
-	}
-	if st.WriterModel != "" {
-		a.WriterModelOverride = st.WriterModel
-		applied = append(applied, "writer-model="+st.WriterModel)
+	} else if st.ReaderEndpoint != "" {
+		if _, err := a.Cfg.NormalizeEndpoint(st.ReaderEndpoint); err == nil {
+			a.ReaderEndpointOverride = st.ReaderEndpoint
+			applied = append(applied, "reader-endpoint="+st.ReaderEndpoint)
+			if st.ReaderModel != "" {
+				a.ReaderModelOverride = st.ReaderModel
+				applied = append(applied, "reader-model="+st.ReaderModel)
+			}
+		} else {
+			applied = append(applied, fmt.Sprintf("reader=%s skipped (unknown endpoint)", st.ReaderEndpoint))
+		}
+	} else if st.ReaderModel != "" {
+		a.ReaderModelOverride = st.ReaderModel
+		applied = append(applied, "reader-model="+st.ReaderModel)
 	}
 	if st.WriterDisabled {
 		a.WriterDisabled = true
 		applied = append(applied, "writer=off")
-	}
-	if st.ReaderEndpoint != "" {
-		if _, err := a.Cfg.NormalizeEndpoint(st.ReaderEndpoint); err == nil {
-			a.ReaderEndpointOverride = st.ReaderEndpoint
-			applied = append(applied, "reader-endpoint="+st.ReaderEndpoint)
-		}
-	}
-	if st.WriterEndpoint != "" {
+	} else if st.WriterEndpoint != "" {
 		if _, err := a.Cfg.NormalizeEndpoint(st.WriterEndpoint); err == nil {
 			a.WriterEndpointOverride = st.WriterEndpoint
 			applied = append(applied, "writer-endpoint="+st.WriterEndpoint)
+			if st.WriterModel != "" {
+				a.WriterModelOverride = st.WriterModel
+				applied = append(applied, "writer-model="+st.WriterModel)
+			}
+		} else {
+			applied = append(applied, fmt.Sprintf("writer=%s skipped (unknown endpoint)", st.WriterEndpoint))
 		}
+	} else if st.WriterModel != "" {
+		a.WriterModelOverride = st.WriterModel
+		applied = append(applied, "writer-model="+st.WriterModel)
 	}
 
 	// MaxParallelSubagents: 0 = not persisted → keep the config default.
@@ -600,7 +757,18 @@ func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	if st.ReasoningEffort != "" || st.ReasoningMaxTokens > 0 {
 		a.ReasoningEffort = st.ReasoningEffort
 		a.ReasoningMaxTokens = st.ReasoningMaxTokens
-		applied = append(applied, "thinking="+st.ReasoningEffort)
+		if a.Client != nil {
+			a.applyReasoningToClientLocked()
+		}
+		if st.ReasoningEffort != "" {
+			note := "thinking=" + st.ReasoningEffort
+			if st.ReasoningMaxTokens > 0 {
+				note += fmt.Sprintf("(%d)", st.ReasoningMaxTokens)
+			}
+			applied = append(applied, note)
+		} else {
+			applied = append(applied, fmt.Sprintf("thinking=max_tokens:%d", st.ReasoningMaxTokens))
+		}
 	}
 
 	// --think CLI flag overrides the restored repo-state value when explicitly
@@ -633,6 +801,7 @@ func (a *App) restoreEndpointIndependentLocked(st *RepoState) []string {
 	if st.MashuraLevel != "" {
 		if config.IsMashuraLevel(st.MashuraLevel) {
 			a.MashuraLevelOverride = st.MashuraLevel
+			a.reconcileToolsAndModulesLocked()
 			applied = append(applied, "mashura-level="+st.MashuraLevel)
 		}
 	}
@@ -839,6 +1008,60 @@ func DescribeRepoState(app *App) string {
 	}
 	if st.InfoPanelOpen {
 		b.WriteString("  info panel: open\n")
+	}
+	if st.ReaderDisabled {
+		b.WriteString("  reader: off\n")
+	} else {
+		if st.ReaderEndpoint != "" {
+			b.WriteString("  reader endpoint: " + st.ReaderEndpoint + "\n")
+		}
+		if st.ReaderModel != "" {
+			b.WriteString("  reader model: " + st.ReaderModel + "\n")
+		}
+	}
+	if st.WriterDisabled {
+		b.WriteString("  writer: off\n")
+	} else {
+		if st.WriterEndpoint != "" {
+			b.WriteString("  writer endpoint: " + st.WriterEndpoint + "\n")
+		}
+		if st.WriterModel != "" {
+			b.WriteString("  writer model: " + st.WriterModel + "\n")
+		}
+	}
+	if st.EffectiveCtxMaxChars != nil {
+		if *st.EffectiveCtxMaxChars == 0 {
+			b.WriteString("  maxctx: 0 (disabled)\n")
+		} else {
+			b.WriteString(fmt.Sprintf("  maxctx: %d\n", *st.EffectiveCtxMaxChars))
+		}
+	}
+	if st.MashuraLevel != "" {
+		b.WriteString("  mashura level: " + st.MashuraLevel + "\n")
+	}
+	if len(st.MashuraPanels) > 0 {
+		b.WriteString(fmt.Sprintf("  mashura panels: %d\n", len(st.MashuraPanels)))
+	}
+	if len(st.MashuraToolPanels) > 0 {
+		b.WriteString(fmt.Sprintf("  mashura tool panels: %d\n", len(st.MashuraToolPanels)))
+	}
+	if st.MashuraDefaultModel != "" {
+		b.WriteString("  mashura model: " + st.MashuraDefaultModel + "\n")
+	}
+	if st.MashuraMaxTokens > 0 {
+		b.WriteString(fmt.Sprintf("  mashura max tokens: %d\n", st.MashuraMaxTokens))
+	}
+	if st.MashuraTimeoutSeconds > 0 {
+		b.WriteString(fmt.Sprintf("  mashura timeout: %ds\n", st.MashuraTimeoutSeconds))
+	}
+	if st.CounselMode != "" {
+		b.WriteString("  counsel: " + st.CounselMode + "\n")
+	}
+	if st.MaxCounsel > 0 || st.MaxCounselCapSet {
+		b.WriteString(fmt.Sprintf("  counsel cap: %d\n", st.MaxCounsel))
+	}
+	if st.Network != "" {
+		b.WriteString("  network: " + st.Network + "\n")
 	}
 	b.WriteString("(/repostate clear to delete this file)")
 	return b.String()

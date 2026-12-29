@@ -286,23 +286,24 @@ func TestModelWriter_EndpointModelParsing(t *testing.T) {
 	if got := app.EffectiveWriterModel(); got != "writer-x" {
 		t.Errorf("EffectiveWriterModel = %q, want writer-x", got)
 	}
-	// Plain model keeps the role endpoint.
+	// Plain model clears any stale role endpoint.
 	_, res = runModelCmd(t, "/model writer writer-y", app)
 	if !strings.Contains(res, "writer-y") {
 		t.Errorf("res=%q", res)
 	}
-	if got := app.EffectiveWriterEndpoint(); got != "cloud" {
-		t.Errorf("plain <model> must keep endpoint, got %q", got)
+	if got := app.EffectiveWriterEndpoint(); got != "" {
+		t.Errorf("plain <model> must clear endpoint, got %q", got)
 	}
 	// Colon model ids are not split when prefix is not an endpoint.
 	_, _ = runModelCmd(t, "/model writer qwen2.5-coder:32b", app)
 	if got := app.EffectiveWriterModel(); got != "qwen2.5-coder:32b" {
 		t.Errorf("colon model must stay whole, got %q", got)
 	}
-	if got := app.EffectiveWriterEndpoint(); got != "cloud" {
-		t.Errorf("endpoint changed on colon model: %q", got)
+	if got := app.EffectiveWriterEndpoint(); got != "" {
+		t.Errorf("plain colon model must clear endpoint, got %q", got)
 	}
-	// Listing names endpoint and model.
+	// Explicit endpoint + colon model id keeps both and appears in /model listing.
+	_, _ = runModelCmd(t, "/model writer cloud:qwen2.5-coder:32b", app)
 	_, res = runModelCmd(t, "/model", app)
 	if !strings.Contains(res, "writer: cloud:qwen2.5-coder:32b") {
 		t.Errorf("listing missing writer endpoint:model: %q", res)

@@ -56,6 +56,9 @@ func handleMashuraCommand(fields []string, app *App) (handled, quit bool, cmd Cm
 	case "reset":
 		prev := app.MashuraLevelOverride
 		app.MashuraLevelOverride = ""
+		if app.MashuraLevelOverride != prev {
+			app.ReconcileToolsAndModules()
+		}
 		// Reset also clears the counsel choice (session + per-repo) so the
 		// level decides again, and clears the stale legacy RepoState mashura
 		// fields so a pre-block repo file cannot resurrect them later.
@@ -142,6 +145,9 @@ func setMashuraLevel(level string, app *App, note func(string) Cmd) (handled, qu
 	}
 	prev := app.MashuraLevelOverride
 	app.MashuraLevelOverride = level
+	if app.MashuraLevelOverride != prev {
+		app.ReconcileToolsAndModules()
+	}
 	app.saveRepoState(func(s *RepoState) { s.MashuraLevel = level })
 	return true, false, note(mashuraLevelSetNote(app, prev, level))
 }

@@ -179,6 +179,11 @@ type App struct {
 	// workflow phase. Set by RunHeadless before the first Send call.
 	IsHeadless bool
 
+	// noMemory strips memory_* tools from the tool list (set via
+	// WithNoMemory for --no-memory runs). ReconcileToolsAndModules honors
+	// it so a tool rebuild never resurrects memory tools.
+	noMemory bool
+
 	// IsSubagent marks dispatch_subagent child Apps. Distinct from ToolCache,
 	// which exists for deduplication and is not a reliable presence signal.
 	IsSubagent bool
