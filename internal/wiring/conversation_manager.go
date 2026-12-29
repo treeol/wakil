@@ -183,8 +183,10 @@ func (cm *conversationManager) restoreRepoState(ctx context.Context, app *agent.
 }
 
 // carryApprovals transfers the user's standing approvals from the previous
-// App into a freshly built one on rotation (/new, /resume): session grants
-// and the reads allowance. The /auto destructive grant never carries over.
+// App into a freshly built one on rotation (/new, /resume, /handoff): session
+// grants and the reads allowance. The /auto destructive grant never carries
+// over via carryApprovals (only /handoff proceed may transfer it afterward via
+// transferDestructive).
 //
 // /auto itself already survives rotation through RepoState: the /auto
 // handler persists it (saveRepoState) and restoreRepoState re-applies it on
@@ -540,6 +542,12 @@ func (cm *conversationManager) HandoffConversation(ctx context.Context, principa
 	// resume=false (model/backend restored from RepoState).
 	restoreNote := cm.restoreRepoState(ctx, f.app, false)
 	appendStartupNote(f.app, restoreNote)
+
+	// Carry standing non-destructive session approvals (AllowReads + eligible
+	// tool grants) across handoff, matching /new and /resume. This resets
+	// AllowDestructive to false; for proceed mode, transferDestructive below
+	// may re-enable it when AutoApprove is active.
+	carryApprovals(wf.app, f.app)
 
 	// Transfer the AllowDestructive grant from the old session for proceed
 	// ONLY (in-memory, never persisted to disk). Stop mode drops it — the

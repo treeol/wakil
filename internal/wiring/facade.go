@@ -296,6 +296,10 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 	if wf != nil {
 		workflowLabel = wf.SidebarLabel()
 	}
+	ctxMaxChars := app.Cfg.EffectiveCtxMaxChars
+	if app.EffectiveCtxMaxCharsOverride >= 0 {
+		ctxMaxChars = app.EffectiveCtxMaxCharsOverride
+	}
 	app.StateRUnlock()
 	// ContextMode/PromptMode take stateMu.RLock themselves; calling them
 	// while already holding RLock would be a recursive read lock, which can
@@ -327,6 +331,7 @@ func (f *wiringFacade) Info() sessionclient.InfoSnapshot {
 		ContextLimit:     toClientContextLimit(app.ContextLimit()),
 		ContextUsed:      used,
 		ContextExact:     exact,
+		CtxMaxChars:      ctxMaxChars,
 		ConvLen:          convLen,
 		TranscriptSize:   convSize,
 		Costs:            app.Costs,

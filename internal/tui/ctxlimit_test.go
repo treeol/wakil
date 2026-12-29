@@ -475,3 +475,59 @@ func TestHandleStreamErrorNoRetryInteractive(t *testing.T) {
 		t.Errorf("interactive retry should recover from the reset and return nil, got: %v", got)
 	}
 }
+
+func TestMaxCtxDisplayReadout(t *testing.T) {
+	baseInfo := sessionclient.InfoSnapshot{
+		EffectiveModel: "test-model",
+		ContextLimit: sessionclient.ContextLimit{
+			NCtx:   200000,
+			Source: "backend",
+		},
+		ContextUsed:    50000,
+		ContextExact:   true,
+		ConvLen:        10,
+		TranscriptSize: 40000,
+	}
+
+	var m tuiModel
+
+	t.Run("default_no_maxctx", func(t *testing.T) {
+		info := baseInfo
+		info.CtxMaxChars = 0
+
+		drawer := strings.Join(m.infoDrawerLines(info, 120), "\n")
+		if strings.Contains(drawer, "maxctx") {
+			t.Errorf("infoDrawerLines with CtxMaxChars=0 should not show maxctx, got:\n%s", drawer)
+		}
+		if !strings.Contains(drawer, "25%") {
+			t.Errorf("infoDrawerLines should show token pct 25%%, got:\n%s", drawer)
+		}
+		if seg := ctxSegmentFromInfo(info, 120); !strings.Contains(seg, "25%") || strings.Contains(seg, "maxctx") {
+			t.Errorf("ctxSegmentFromInfo = %q, want 25%% without maxctx", seg)
+		}
+		if seg := ctxSegmentSimple(info); !strings.Contains(seg, "25%") || strings.Contains(seg, "maxctx") {
+			t.Errorf("ctxSegmentSimple = %q, want 25%% without maxctx", seg)
+		}
+	})
+
+	t.Run("active_maxctx_override", func(t *testing.T) {
+		info := baseInfo
+		info.CtxMaxChars = 150000
+
+		drawer := strings.Join(m.infoDrawerLines(info, 120), "\n")
+		if !strings.Contains(drawer, "maxctx") || !strings.Contains(drawer, "150k chars") {
+			t.Errorf("infoDrawerLines with CtxMaxChars=150000 should show maxctx 150k chars, got:\n%s", drawer)
+		}
+		// Token percentage must still be computed strictly against NCtx (50k/200k = 25%).
+		if !strings.Contains(drawer, "25%") {
+			t.Errorf("infoDrawerLines token pct corrupted by CtxMaxChars, got:\n%s", drawer)
+		}
+		// Collapsed status bar segments stay uncluttered and token-only.
+		if seg := ctxSegmentFromInfo(info, 120); !strings.Contains(seg, "25%") || strings.Contains(seg, "maxctx") {
+			t.Errorf("ctxSegmentFromInfo = %q, want 25%% without maxctx", seg)
+		}
+		if seg := ctxSegmentSimple(info); !strings.Contains(seg, "25%") || strings.Contains(seg, "maxctx") {
+			t.Errorf("ctxSegmentSimple = %q, want 25%% without maxctx", seg)
+		}
+	})
+}
