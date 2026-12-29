@@ -1675,6 +1675,8 @@ type MCPServerConfig struct {
 	Env       map[string]string `json:"env,omitempty"`     // stdio: extra env vars
 	URL       string            `json:"url,omitempty"`     // http: endpoint URL
 	Headers   map[string]string `json:"headers,omitempty"` // http: extra request headers (e.g. "Authorization": "Bearer <token>")
+	// TimeoutSeconds is an optional per-call timeout in seconds; 0 = inherit caller/turn context.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // LSPServer declares one language server for the native LSP tools.
@@ -4170,6 +4172,9 @@ func validateExternalCommands(cfg Config) error {
 		srvName := srv.Name
 		if srvName == "" {
 			srvName = "(unnamed)"
+		}
+		if srv.TimeoutSeconds < 0 {
+			return fmt.Errorf("mcp_servers[%s]: timeout_seconds must be >= 0 (got %d)", srvName, srv.TimeoutSeconds)
 		}
 		transport := srv.Transport
 		if transport == "" {

@@ -210,8 +210,8 @@ func TestExtractMCPResult(t *testing.T) {
 	}{
 		{"single text", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{text("hello")}}, "hello"},
 		{"multi text joined", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{text("a"), text("b")}}, "a\nb"},
-		{"non-text only → (no output)", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{image()}}, "(no output)"},
-		{"text + non-text keeps text", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{image(), text("kept")}}, "kept"},
+		{"non-text only summarizes image", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{image()}}, "[image: image/png, 1 bytes]"},
+		{"text + non-text keeps both", &gosdkmcp.CallToolResult{Content: []gosdkmcp.Content{image(), text("kept")}}, "[image: image/png, 1 bytes]\nkept"},
 		{"empty content → (no output)", &gosdkmcp.CallToolResult{}, "(no output)"},
 		{"error with message", &gosdkmcp.CallToolResult{IsError: true, Content: []gosdkmcp.Content{text("boom")}}, "ERROR: boom"},
 		{"error without message", &gosdkmcp.CallToolResult{IsError: true}, "ERROR: (no message)"},
@@ -495,6 +495,10 @@ func TestMCPReconnect_ClosesOldSessionAndInstallsNew(t *testing.T) {
 	}
 	if err := m.Reconnect(context.Background(), "srv"); err != nil {
 		t.Fatalf("reconnect: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for old.closeCount() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if old.closeCount() != 1 {
 		t.Fatalf("old session must be closed exactly once, got %d", old.closeCount())
@@ -805,28 +809,33 @@ func TestMCPReconnect_DrainsInFlightCallBeforeClosingOldSession(t *testing.T) {
 	<-old.callEntered
 
 	// Start Reconnect in a goroutine — it should block trying to close old
-	// (because CallTool holds sessionMu.RLock).
 	reconnectDone := make(chan error, 1)
 	go func() {
 		reconnectDone <- m.Reconnect(context.Background(), "srv")
 	}()
 
-	// Give Reconnect a moment to reach the sessionMu.Lock() call.
-	// The old session must NOT be closed while CallTool is in-flight.
-	time.Sleep(50 * time.Millisecond)
-	if got := old.closeCount.Load(); got != 0 {
-		t.Fatalf("old session closed while CallTool in-flight (closeCount=%d) — drain not working", got)
+	// New design: Reconnect detaches and closes old asynchronously without
+	// waiting for the in-flight call; it publishes the fresh session promptly.
+	select {
+	case err := <-reconnectDone:
+		if err != nil {
+			t.Fatalf("Reconnect: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reconnect wedged on in-flight CallTool")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for old.closeCount.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := old.closeCount.Load(); got != 1 {
+		t.Fatalf("old session closeCount=%d, want 1 (async close)", got)
 	}
 
 	// Release CallTool — it should complete with the old session's result.
 	close(old.release)
 	if got := <-callDone; got != "old-result" {
 		t.Fatalf("CallTool result = %q, want old-result", got)
-	}
-
-	// Now Reconnect can proceed: close old, connect fresh, publish.
-	if err := <-reconnectDone; err != nil {
-		t.Fatalf("Reconnect: %v", err)
 	}
 
 	// Old session must be closed exactly once after drain.
