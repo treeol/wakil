@@ -64,6 +64,7 @@ type InfoSnapshot struct {
 	ContextLimit ContextLimit
 	ContextUsed  int  // tokens used by the assembled prompt
 	ContextExact bool // whether Used is exact (vs an estimate)
+	CtxMaxChars  int  // active /maxctx or effective_ctx_max_chars character cap (0 = none)
 
 	// Transcript stats.
 	ConvLen        int // number of messages in the conversation

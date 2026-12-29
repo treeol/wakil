@@ -122,7 +122,7 @@ func Open(dbPath string) (*Store, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: open db: %w", err)
 	}
@@ -143,6 +143,10 @@ func Open(dbPath string) (*Store, error) {
 	if err := createSchema(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := sqlstore.TightenSQLitePerms(dbPath); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sessionhistory: tighten perms: %w", err)
 	}
 
 	return &Store{db: db, path: dbPath}, nil
@@ -474,16 +478,40 @@ func (s *Store) UpdateSummary(ctx context.Context, chatID, expectedHash, summary
 	return n > 0, err
 }
 
-// ListMeta returns reconciliation metadata for all indexed sessions in the
-// workspace, so the backfill path can compute what changed without re-parsing
-// every transcript. Empty workspace returns no rows (fail-closed).
+const (
+	// defaultMaxListMeta caps ListMeta to prevent unbounded row materialization
+	// in workspaces with very large history databases. Results are ordered
+	// newest-first so active/recent sessions are always returned.
+	defaultMaxListMeta = 2000
+
+	// defaultMaxGetTurns bounds GetTurns against pathological or corrupted
+	// sessions while comfortably covering legitimate multi-hundred-turn chats.
+	defaultMaxGetTurns = 10000
+)
+
+// ListMeta returns reconciliation metadata for up to defaultMaxListMeta
+// indexed sessions in the workspace, ordered newest-first (updated DESC).
+// Empty workspace returns no rows (fail-closed).
 func (s *Store) ListMeta(ctx context.Context, workspace string) ([]IndexedMeta, error) {
+	return s.ListMetaLimited(ctx, workspace, defaultMaxListMeta)
+}
+
+// ListMetaLimited returns reconciliation metadata for up to limit indexed
+// sessions in the workspace, ordered newest-first (updated DESC, chat_id ASC).
+// When limit <= 0, defaultMaxListMeta is used. Empty workspace returns no rows
+// (fail-closed).
+func (s *Store) ListMetaLimited(ctx context.Context, workspace string, limit int) ([]IndexedMeta, error) {
 	if workspace == "" {
 		return nil, nil
 	}
+	if limit <= 0 {
+		limit = defaultMaxListMeta
+	}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT chat_id, updated, source_hash, size_bytes, summary_generated
-		 FROM sessions WHERE workspace = ?`, workspace)
+		 FROM sessions WHERE workspace = ?
+		 ORDER BY updated DESC, chat_id ASC
+		 LIMIT ?`, workspace, limit)
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: list meta: %w", err)
 	}
@@ -531,10 +559,11 @@ func (s *Store) GetTurns(ctx context.Context, chatID, workspace string, fromOrdi
 	          WHERE t.chat_id = ? AND sess.workspace = ?
 	            AND (? < 0 OR t.ordinal >= ?)
 	            AND (? < 0 OR t.ordinal <= ?)
-	          ORDER BY t.id`
+	          ORDER BY t.id
+	          LIMIT ?`
 
 	rows, err := s.db.QueryContext(ctx, query, chatID, workspace,
-		fromOrdinal, fromOrdinal, toOrdinal, toOrdinal)
+		fromOrdinal, fromOrdinal, toOrdinal, toOrdinal, defaultMaxGetTurns)
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: get turns: %w", err)
 	}
@@ -544,11 +573,14 @@ func (s *Store) GetTurns(ctx context.Context, chatID, workspace string, fromOrdi
 	for rows.Next() {
 		var t Turn
 		if err := rows.Scan(&t.Ordinal, &t.Role, &t.Text); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("sessionhistory: scan turn: %w", err)
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sessionhistory: get turns rows: %w", err)
+	}
+	return out, nil
 }
 
 // ErrInvalidRange is returned by GetTurns when a requested turn range is

@@ -157,6 +157,9 @@ func (m tuiModel) infoDrawerLines(info sessionclient.InfoSnapshot, w int) []stri
 		valStyle.Render(ctxText),
 		dim2(fmt.Sprintf("hist %d (%dk)", info.ConvLen, info.TranscriptSize/1000)),
 	}
+	if info.CtxMaxChars > 0 {
+		ctxParts = append(ctxParts, dim2("maxctx ")+valStyle.Render(formatCompactChars(info.CtxMaxChars)))
+	}
 	if len(costRows) > 0 {
 		if cacheLine := formatCacheStats(costRows); cacheLine != "" {
 			ctxParts = append(ctxParts, dim2("cache ")+valStyle.Render(cacheLine))
@@ -241,6 +244,17 @@ func formatCompactTokens(n int, exact bool) string {
 	return s
 }
 
+func formatCompactChars(n int) string {
+	switch {
+	case n >= 1000000:
+		return fmt.Sprintf("%.1fM chars", float64(n)/1e6)
+	case n >= 1000:
+		return fmt.Sprintf("%dk chars", n/1000)
+	default:
+		return fmt.Sprintf("%d chars", n)
+	}
+}
+
 // kv is one label:value pair; kvg renders it as a dim-key/bright-value segment.
 type kv struct{ k, v string }
 
@@ -285,6 +299,9 @@ func (m tuiModel) infoMainSegments() []string {
 	segs = append(segs, kvg(kv{"cwd", info.Cwd}), kvg(kv{"chat", formatShortID(info.ChatID)}))
 	if info.WorkflowLabel != "" {
 		segs = append(segs, kvg(kv{"wf", info.WorkflowLabel}))
+	}
+	if info.CtxMaxChars > 0 {
+		segs = append(segs, kvg(kv{"maxctx", formatCompactChars(info.CtxMaxChars)}))
 	}
 	if info.OracleOn {
 		segs = append(segs, kvg(kv{"mashūra", info.OracleLabel}))

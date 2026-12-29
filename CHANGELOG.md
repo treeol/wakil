@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.46] - 2026-12-29
+
+Infrastructure, security, and reliability hardening across `wakil doctor`, direct shell execution, stdio MCP env isolation, SQLite permissions/timeouts, secret scrubbing, consent policies, git worktrees, checkpoints, `/handoff`, `/maxctx`, and session history.
+
+### Added
+- **Opt-In Stdio MCP Environment Isolation (`internal/config/`, `internal/agent/mcp_manager.go`, `docs/configuration.md`).**
+  - Added per-server `inherit_env` and validated case-sensitive `env_denylist` globs for stdio MCP servers.
+- **TUI `/maxctx` Info Drawer Indicator (`internal/tui/info_panel.go`).**
+  - Surfaced active `/maxctx` character caps in the expanded TUI info drawer.
+
+### Fixed
+- **Sandbox, SQLite, Scrubber, Policy & `wakil doctor` Hardening (`cmd/wakil/doctor.go`, `internal/exec/exec.go`, `internal/scrub/scrub.go`, `internal/policy/policy.go`, `internal/core/sessionhost/sqlstore/`, `internal/memory/`, `internal/sessionhistory/`).**
+  - Validated `wakil doctor` prerequisites and exit status strictly against the effective sandbox backend (`hisn`, `docker`, or `direct`, distinguishing `MinHisnVersion` vs. `MinHisnDefaultVersion`).
+  - Stripped host `WAKIL_*` and `ILM_*` environment variables from `DirectExecutor.RunShell` child shells while preserving `PATH`, `HOME`, `SSH_AUTH_SOCK`, and toolchain variables.
+  - Switched all three SQLite stores (`sqlstore`, `memory`, `sessionhistory`) to `?_pragma=busy_timeout(5000)` so `modernc.org/sqlite` applies the 5s busy timeout, and enforced `0600` permissions on DB/`-wal`/`-shm` files via `TightenSQLitePerms`.
+  - Hardened `PatternScrubber` for underscored `sk-proj-...` keys (including after JSON escapes `\n`/`\uXXXX`) and URL/JSON-safe `connstring_pwd` redaction.
+  - Made `policy.Evaluate` fail closed (`Deny`) on runtime regex compile errors alongside load-time validation.
+- **Worktree, Checkpoint, `/handoff` & Session History Reliability (`internal/agent/worktree.go`, `internal/agent/checkpoint.go`, `internal/wiring/conversation_manager.go`, `internal/sessionhistory/store.go`).**
+  - Cleaned containment-verified orphaned `.git/worktrees/<name>` metadata on fallback worktree removal, checked owner-PID liveness and `sandboxTmp` during Docker metadata pruning, bounded git subprocess timeouts under `patchApplyMu`, and ran `cleanupTempIndex` and fallback cleanups on fresh background contexts.
+  - Enforced the 50 MiB checkpoint memory ceiling on single-turn multi-file captures (`FileSnapshot{TooLarge: true}`) and guarded non-not-found `StatFile` errors as `Unknown` without calling `ReadFile`.
+  - Carried non-destructive session approvals across `/handoff` (`carryApprovals`).
+  - Bounded `sessionhistory` `ListMeta` and `GetTurns` queries.
+
 ## [0.8.45] - 2026-12-29
 
 Startup restore and `RepoState` truthfulness, proxy/OAuth/MCP transport and lifecycle hardening, and TUI background-job stop, subtab navigation, and context-aware copy ergonomics.

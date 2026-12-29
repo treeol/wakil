@@ -315,3 +315,85 @@ func TestMCP_ConcurrentCallReconnectCloseStress(t *testing.T) {
 	_ = m.CallTool(context.Background(), "srv__search", `{}`, nil, true)
 	m.Close()
 }
+
+func envToMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func TestBuildStdioEnv(t *testing.T) {
+	hostEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/home/test",
+		"USER=testuser",
+		"LANG=en_US.UTF-8",
+		"WAKIL_SECRET_KEY=top-secret",
+		"OPENAI_API_KEY=sk-1234",
+		"FOO_TOKEN=host-token=with=equals",
+		"CUSTOM_VAR=keep-me",
+	}
+	boolPtr := func(b bool) *bool { return &b }
+
+	t.Run("default_inherit_nil", func(t *testing.T) {
+		got := envToMap(buildStdioEnv(config.MCPServerConfig{
+			Name:      "srv",
+			Transport: "stdio",
+			Command:   "echo",
+			Env:       map[string]string{"EXTRA": "1"},
+		}, hostEnv))
+		for _, want := range []string{"PATH", "HOME", "WAKIL_SECRET_KEY", "OPENAI_API_KEY", "CUSTOM_VAR", "EXTRA"} {
+			if _, ok := got[want]; !ok {
+				t.Errorf("default inherit missing %q; got %v", want, got)
+			}
+		}
+		if got["FOO_TOKEN"] != "host-token=with=equals" {
+			t.Errorf("FOO_TOKEN = %q, want %q", got["FOO_TOKEN"], "host-token=with=equals")
+		}
+	})
+
+	t.Run("inherit_false_minimal_base_plus_explicit_env", func(t *testing.T) {
+		got := envToMap(buildStdioEnv(config.MCPServerConfig{
+			Name:       "srv",
+			Transport:  "stdio",
+			Command:    "echo",
+			InheritEnv: boolPtr(false),
+			Env:        map[string]string{"SRV_TOKEN": "explicit"},
+		}, hostEnv))
+		for _, want := range []string{"PATH", "HOME", "USER", "LANG", "SRV_TOKEN"} {
+			if _, ok := got[want]; !ok {
+				t.Errorf("inherit_env=false missing %q; got %v", want, got)
+			}
+		}
+		for _, forbid := range []string{"WAKIL_SECRET_KEY", "OPENAI_API_KEY", "FOO_TOKEN", "CUSTOM_VAR"} {
+			if _, ok := got[forbid]; ok {
+				t.Errorf("inherit_env=false leaked %q; got %v", forbid, got)
+			}
+		}
+	})
+
+	t.Run("env_denylist_glob_and_exact_explicit_env_wins", func(t *testing.T) {
+		got := envToMap(buildStdioEnv(config.MCPServerConfig{
+			Name:        "srv",
+			Transport:   "stdio",
+			Command:     "echo",
+			EnvDenylist: []string{"*_API_KEY", "*_TOKEN", "WAKIL_*", "CUSTOM_VAR"},
+			Env:         map[string]string{"FOO_TOKEN": "server-scoped-token"},
+		}, hostEnv))
+		for _, forbid := range []string{"WAKIL_SECRET_KEY", "OPENAI_API_KEY", "CUSTOM_VAR"} {
+			if _, ok := got[forbid]; ok {
+				t.Errorf("env_denylist failed to strip %q; got %v", forbid, got)
+			}
+		}
+		if got["FOO_TOKEN"] != "server-scoped-token" {
+			t.Errorf("explicit Env must override env_denylist: FOO_TOKEN = %q, want %q", got["FOO_TOKEN"], "server-scoped-token")
+		}
+		if got["PATH"] != "/usr/bin:/bin" {
+			t.Errorf("PATH should remain inherited, got %q", got["PATH"])
+		}
+	})
+}

@@ -40,51 +40,21 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
 
-	// 0. The default sandbox: hisn when it is usable and nothing in the config
-	// chose a backend, else docker. Reported first; a docker runtime is only
-	// REQUIRED when docker is the backend that would run.
-	ctxH, cancelH := context.WithTimeout(ctx, 30*time.Second)
-	hv, hwhy := hisn.Probe(ctxH, "", config.MinHisnDefaultVersion)
-	cancelH()
-	hisnUsable := hwhy == ""
-	if hisnUsable {
-		fmt.Fprintf(w, "[ ok ] hisn %s: `hisn check` passes — the default sandbox backend (set sandbox.backend: docker to opt out)\n", hv)
-	} else {
-		fmt.Fprintf(w, "[info] hisn is not the default sandbox backend: %s\n", hwhy)
-	}
-	hisnWillRun := hisnUsable && backendIsDefaulted(*cfgPath)
-
-	// 1. Container runtime: docker or podman, binary + reachable daemon.
-	runtime := ""
-	for _, bin := range []string{"docker", "podman"} {
-		path, err := exec.LookPath(bin)
-		if err != nil {
-			continue
-		}
-		if _, err := run(ctx, bin, "info", "--format", "{{.ID}}"); err != nil {
-			fmt.Fprintf(w, "[warn] %s found at %s but daemon not reachable: %v\n", bin, path, err)
-			continue
-		}
-		fmt.Fprintf(w, "[ ok ] container runtime: %s (%s), daemon reachable\n", bin, path)
-		runtime = bin
-		break
-	}
-	if runtime == "" {
-		if hisnWillRun {
-			fmt.Fprintln(w, "[warn] no usable container runtime — not needed while hisn is the sandbox (docker is only used with sandbox.backend: docker)")
-		} else {
-			fmt.Fprintln(w, "[FAIL] no usable container runtime (install docker or podman and start its daemon, or run wakil with --sandbox hisn|direct)")
-		}
-	}
-
-	// 2. Config file: path and whether it loaded. Missing is fine (defaults).
+	// 0. Config file: load once up front to determine the effective sandbox backend.
 	image := config.DefaultSandboxImage()
 	var activeCfg config.Config
 	hasCfg := false
 	if _, err := os.Stat(*cfgPath); err != nil {
 		fmt.Fprintf(w, "[info] config: %s not found (built-in defaults; created on first run)\n", *cfgPath)
+		if cfg, lerr := config.LoadConfig([]string{"--config", *cfgPath}); lerr == nil {
+			activeCfg = cfg
+			image = cfg.Image
+		} else {
+			activeCfg.Sandbox.BackendDefaulted = true
+		}
 	} else if cfg, err := config.LoadConfig([]string{"--config", *cfgPath}); err != nil {
 		fmt.Fprintf(w, "[warn] config: %s failed to load: %v\n", *cfgPath, err)
+		activeCfg.Sandbox.BackendDefaulted = true
 	} else {
 		fmt.Fprintf(w, "[ ok ] config: %s loaded\n", *cfgPath)
 		image = cfg.Image
@@ -92,8 +62,75 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 		hasCfg = true
 	}
 
+	// 1. Effective sandbox backend and runtime prerequisites.
+	// - Defaulted: hisn when usable, else docker.
+	// - Explicit hisn: requires usable hisn (Docker not required; Docker cannot mask broken hisn).
+	// - Explicit docker: requires usable container runtime (docker/podman).
+	// - Explicit direct: neither hisn nor container runtime required.
+	var effectiveBackend string
+	hisnUsable := false
+	backendOK := true
+
+	switch {
+	case activeCfg.Sandbox.BackendDefaulted:
+		ctxH, cancelH := context.WithTimeout(ctx, 30*time.Second)
+		hv, hwhy := hisn.Probe(ctxH, "", config.MinHisnDefaultVersion)
+		cancelH()
+		hisnUsable = hwhy == ""
+		if hisnUsable {
+			fmt.Fprintf(w, "[ ok ] hisn %s: `hisn check` passes — the default sandbox backend (set sandbox.backend: docker to opt out)\n", hv)
+			effectiveBackend = config.SandboxBackendHisn
+		} else {
+			fmt.Fprintf(w, "[info] hisn is not the default sandbox backend: %s\n", hwhy)
+			effectiveBackend = config.SandboxBackendDocker
+		}
+	case activeCfg.Sandbox.Backend == config.SandboxBackendHisn:
+		effectiveBackend = config.SandboxBackendHisn
+		ctxH, cancelH := context.WithTimeout(ctx, 30*time.Second)
+		hv, hwhy := hisn.Probe(ctxH, "", config.MinHisnVersion)
+		cancelH()
+		hisnUsable = hwhy == ""
+		if hisnUsable {
+			fmt.Fprintf(w, "[ ok ] hisn %s: `hisn check` passes (configured sandbox.backend: hisn)\n", hv)
+		} else {
+			fmt.Fprintf(w, "[FAIL] hisn configured as sandbox.backend, but not usable: %s\n", hwhy)
+			backendOK = false
+		}
+	case activeCfg.Sandbox.Backend == config.SandboxBackendDirect:
+		effectiveBackend = config.SandboxBackendDirect
+		fmt.Fprintln(w, "[info] sandbox backend: direct (no sandbox runtime required; hisn and container runtime probes skipped)")
+	default:
+		effectiveBackend = config.SandboxBackendDocker
+	}
+
+	// 2. Container runtime: docker or podman, binary + reachable daemon.
+	runtime := ""
+	if effectiveBackend != config.SandboxBackendDirect {
+		for _, bin := range []string{"docker", "podman"} {
+			path, err := exec.LookPath(bin)
+			if err != nil {
+				continue
+			}
+			if _, err := run(ctx, bin, "info", "--format", "{{.ID}}"); err != nil {
+				fmt.Fprintf(w, "[warn] %s found at %s but daemon not reachable: %v\n", bin, path, err)
+				continue
+			}
+			fmt.Fprintf(w, "[ ok ] container runtime: %s (%s), daemon reachable\n", bin, path)
+			runtime = bin
+			break
+		}
+		if runtime == "" {
+			if effectiveBackend == config.SandboxBackendHisn {
+				fmt.Fprintln(w, "[warn] no usable container runtime — not needed while hisn is the sandbox (docker is only used with sandbox.backend: docker)")
+			} else {
+				fmt.Fprintln(w, "[FAIL] no usable container runtime (install docker or podman and start its daemon, or run wakil with --sandbox hisn|direct)")
+				backendOK = false
+			}
+		}
+	}
+
 	gitSignOK := true
-	if hisnWillRun || (hisnUsable && activeCfg.Sandbox.Backend == config.SandboxBackendHisn) {
+	if effectiveBackend == config.SandboxBackendHisn && hisnUsable {
 		gitSignOK = checkDoctorHisnGitSign(w, activeCfg.Sandbox.Hisn, os.Getenv)
 	}
 	if hasCfg {
@@ -114,7 +151,7 @@ func runDoctor(w io.Writer, argv []string, run cmdRunner) int {
 			fmt.Fprintf(w, "[ ok ] sandbox image present: %s\n", image)
 		}
 	}
-	if (runtime == "" && !hisnWillRun) || !oauthOK || !gitSignOK {
+	if !backendOK || !oauthOK || !gitSignOK {
 		return 1
 	}
 	return 0
@@ -292,11 +329,4 @@ func checkDoctorOAuth(w io.Writer, cfg config.Config, authPath string) bool {
 	}
 	fmt.Fprintf(w, "[ ok ] auth: profile %q valid (expires %s)\n", profile, expiryStr)
 	return true
-}
-
-// backendIsDefaulted reports whether the config at path (plus env and defaults)
-// leaves the backend to the default resolution.
-func backendIsDefaulted(path string) bool {
-	cfg, err := config.LoadConfig([]string{"--config", path})
-	return err == nil && cfg.Sandbox.BackendDefaulted
 }

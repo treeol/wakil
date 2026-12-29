@@ -187,5 +187,67 @@ func TestFacadeInfoSnapshot(t *testing.T) {
 	}
 }
 
+// TestHandoffCarriesSessionApprovals verifies that /handoff carries standing
+// non-destructive session approvals (AllowReads and eligible tool grants) into
+// the new session identically to /new, while keeping AllowDestructive reset on
+// stop-mode handoff.
+func TestHandoffCarriesSessionApprovals(t *testing.T) {
+	for _, proceed := range []bool{false, true} {
+		name := "stop"
+		if proceed {
+			name = "proceed"
+		}
+		t.Run(name, func(t *testing.T) {
+			mgr := newTestManager(t)
+			old := newTestFacade(t)
+			old.app.Conv = []proxy.Message{
+				{Role: "system", Content: agent.StrPtr("preamble")},
+				{Role: "user", Content: agent.StrPtr("do the work")},
+				{Role: "assistant", Content: agent.StrPtr("working on it")},
+			}
+			old.app.Session = &agent.Session{ChatID: old.app.Client.ChatID}
+			old.app.SetAllowReads(true)
+			old.app.AddGrant("edit_file")
+			old.app.AddGrant("run_shell")
+			old.app.SetAutoApprove(true)
+			old.app.SetAllowDestructive(true)
+
+			t.Setenv("WAKIL_SESSIONS_DIR", t.TempDir())
+			principal := core.Principal{
+				TenantID: event.EmbeddedTenantID,
+				UserID:   event.EmbeddedUserID,
+				Role:     core.RoleOwner,
+			}
+
+			newF, err := mgr.HandoffConversation(context.Background(), principal, old, proceed)
+			if err != nil {
+				t.Fatalf("HandoffConversation(proceed=%v): %v", proceed, err)
+			}
+			defer newF.Close()
+			nf := newF.(*wiringFacade)
+
+			gotConsent := nf.app.Consent()
+			if !gotConsent.AllowReads {
+				t.Errorf("AllowReads = false, want true")
+			}
+			if gotConsent.AllowDestructive {
+				// AutoApprove was not persisted in RepoState, so new app has
+				// AutoApprove=false and AllowDestructive must be false in both modes.
+				t.Errorf("AllowDestructive = true with AutoApprove=false, want false")
+			}
+			grants := nf.app.Grants()
+			gotGrants := make(map[string]bool, len(grants))
+			for _, g := range grants {
+				gotGrants[g.Tool] = true
+			}
+			for _, want := range []string{"edit_file", "run_shell"} {
+				if !gotGrants[want] {
+					t.Errorf("missing carried grant %q; got %v", want, grants)
+				}
+			}
+		})
+	}
+}
+
 // Compile-time interface check (mirrors facade_test's, scoped to this file).
 var _ sessionclient.ConversationManager = (*conversationManager)(nil)

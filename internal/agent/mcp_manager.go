@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -393,6 +395,67 @@ func listAllTools(ctx context.Context, listFn func(context.Context, *gosdkmcp.Li
 	return all, nil
 }
 
+// stdioMinimalEnvKeys is the minimal safe base environment inherited by stdio
+// MCP servers when InheritEnv is explicitly false.
+var stdioMinimalEnvKeys = map[string]bool{
+	"PATH":           true,
+	"HOME":           true,
+	"USER":           true,
+	"LOGNAME":        true,
+	"TMPDIR":         true,
+	"LANG":           true,
+	"LC_ALL":         true,
+	"LC_CTYPE":       true,
+	"TERM":           true,
+	"XDG_CACHE_HOME": true,
+}
+
+// buildStdioEnv constructs the child environment for a stdio MCP server.
+// InheritEnv defaults to true when nil. When false, only stdioMinimalEnvKeys
+// are carried from hostEnv. EnvDenylist strips matching inherited keys (exact
+// names or filepath.Match globs) before explicit cfg.Env overrides are applied
+// so explicit server-configured env vars always win.
+func buildStdioEnv(cfg config.MCPServerConfig, hostEnv []string) []string {
+	inherit := cfg.InheritEnv == nil || *cfg.InheritEnv
+	out := make([]string, 0, len(hostEnv)+len(cfg.Env))
+	for _, entry := range hostEnv {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if !inherit && !stdioMinimalEnvKeys[k] {
+			continue
+		}
+		if matchesEnvDenylist(k, cfg.EnvDenylist) {
+			continue
+		}
+		if _, overridden := cfg.Env[k]; overridden {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if len(cfg.Env) > 0 {
+		keys := make([]string, 0, len(cfg.Env))
+		for k := range cfg.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			out = append(out, k+"="+cfg.Env[k])
+		}
+	}
+	return out
+}
+
+func matchesEnvDenylist(key string, patterns []string) bool {
+	for _, pat := range patterns {
+		if matched, err := filepath.Match(pat, key); err == nil && matched {
+			return true
+		}
+	}
+	return false
+}
+
 func buildTransport(cfg config.MCPServerConfig) (gosdkmcp.Transport, error) {
 	switch cfg.Transport {
 	case "stdio":
@@ -400,11 +463,7 @@ func buildTransport(cfg config.MCPServerConfig) (gosdkmcp.Transport, error) {
 			return nil, fmt.Errorf("stdio transport requires command")
 		}
 		cmd := exec.Command(cfg.Command, cfg.Args...)
-		base := os.Environ()
-		for k, v := range cfg.Env {
-			base = append(base, k+"="+v)
-		}
-		cmd.Env = base
+		cmd.Env = buildStdioEnv(cfg, os.Environ())
 		return &gosdkmcp.CommandTransport{Command: cmd}, nil
 	case "http", "https":
 		httpClient := &http.Client{Timeout: 60 * time.Second}

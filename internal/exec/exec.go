@@ -1610,8 +1610,23 @@ func NewDirectExecutor(workdir string) (*DirectExecutor, error) {
 	return &DirectExecutor{root: root, generation: 1}, nil
 }
 
+// filterDirectShellEnv strips WAKIL_* and ILM_* host environment variables so
+// host-side credentials and config knobs do not leak into DirectExecutor.RunShell
+// child processes while preserving PATH, HOME, SSH_AUTH_SOCK, and toolchain vars.
+func filterDirectShellEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "WAKIL_") || strings.HasPrefix(kv, "ILM_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func (e *DirectExecutor) RunShell(ctx context.Context, command string) (string, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", runFromRoot(e.root, command))
+	cmd.Env = filterDirectShellEnv(os.Environ())
 	// The agent's command must not inherit Wakil's terminal. runShellCapped
 	// sets Stdout/Stderr to the capture buffer (not os.Stdout), and Stdin is
 	// left nil: with a nil Stdin, os/exec connects the child's stdin to

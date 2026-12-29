@@ -56,7 +56,7 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("sqlstore: open db: %w", err)
 	}
@@ -89,8 +89,24 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("sqlstore: apply migrations: %w", err)
 	}
+	if err := TightenSQLitePerms(dbPath); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlstore: tighten perms: %w", err)
+	}
 
 	return &SQLiteStore{db: db}, nil
+}
+
+// TightenSQLitePerms enforces 0o600 permissions on dbPath and any existing
+// -wal/-shm sidecar files, ignoring os.ErrNotExist. It never chmods parent
+// directories.
+func TightenSQLitePerms(dbPath string) error {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("chmod %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 // ExecPragmaWithBusyRetry runs a PRAGMA, retrying on SQLITE_BUSY with a

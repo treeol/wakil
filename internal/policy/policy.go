@@ -13,6 +13,8 @@
 // headless mode; TUI /profile is a follow-up.
 package policy
 
+import "fmt"
+
 // Decision is the outcome of a policy evaluation.
 type Decision string
 
@@ -76,10 +78,20 @@ type Policy struct {
 
 // Evaluate checks the policy against the input and returns the result.
 // Rules are evaluated in order; the first matching rule wins.
+// If a rule has an invalid CommandRegex (e.g. an unvalidated struct literal),
+// Evaluate fails closed with Deny rather than silently skipping the rule.
 // If no rule matches, the Default decision is returned.
 func (p *Policy) Evaluate(input EvalInput) Result {
 	for _, rule := range p.Rules {
-		if ruleMatches(rule, input) {
+		matched, err := evalRule(rule, input)
+		if err != nil {
+			return Result{
+				Decision: Deny,
+				Reason:   fmt.Sprintf("invalid command_regex in rule %q: %v", rule.Name, err),
+				RuleName: rule.Name,
+			}
+		}
+		if matched {
 			return Result{
 				Decision: Decision(rule.Decision),
 				Reason:   rule.Reason,
@@ -98,26 +110,34 @@ func (p *Policy) Evaluate(input EvalInput) Result {
 // input. A field is "non-zero" if it is non-empty (strings) or non-nil (bools).
 // All specified fields must match (AND semantics).
 func ruleMatches(rule Rule, input EvalInput) bool {
+	matched, err := evalRule(rule, input)
+	return err == nil && matched
+}
+
+func evalRule(rule Rule, input EvalInput) (bool, error) {
 	if rule.Tool != "" && rule.Tool != input.ToolName {
-		return false
+		return false, nil
 	}
 	if rule.ReadAction != nil && *rule.ReadAction != input.ReadAction {
-		return false
+		return false, nil
 	}
 	if rule.Destructive != nil && *rule.Destructive != input.Destructive {
-		return false
+		return false, nil
 	}
 	if rule.ExternalBackend != nil && *rule.ExternalBackend != input.ExternalBackend {
-		return false
+		return false, nil
 	}
 	if rule.CommandRegex != "" {
 		if input.Command == "" {
-			return false // regex specified but no command to match
+			return false, nil // regex specified but no command to match
 		}
 		matched, err := regexCache.match(rule.CommandRegex, input.Command)
-		if err != nil || !matched {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if !matched {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

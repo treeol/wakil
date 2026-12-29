@@ -868,6 +868,70 @@ func TestValidateExternalCommands_LSPWithCommand(t *testing.T) {
 	}
 }
 
+func TestValidateExternalCommands_MCPEnvDenylist(t *testing.T) {
+	cases := []struct {
+		name    string
+		deny    []string
+		wantErr string
+	}{
+		{
+			name: "valid_globs_and_exact",
+			deny: []string{"*_API_KEY", "*_TOKEN", "WAKIL_*", "EXACT_VAR"},
+		},
+		{
+			name:    "empty_pattern",
+			deny:    []string{"  "},
+			wantErr: "empty pattern",
+		},
+		{
+			name:    "invalid_glob",
+			deny:    []string{"[unclosed"},
+			wantErr: "invalid glob pattern",
+		},
+		{
+			name:    "invalid_glob_after_prefix",
+			deny:    []string{"FOO_[unclosed"},
+			wantErr: "invalid glob pattern",
+		},
+		{
+			name:    "surrounding_whitespace",
+			deny:    []string{" OPENAI_API_KEY"},
+			wantErr: "leading or trailing whitespace",
+		},
+		{
+			name:    "contains_equals",
+			deny:    []string{"FOO=BAR"},
+			wantErr: "must not contain '='",
+		},
+		{
+			name:    "trailing_escape",
+			deny:    []string{`FOO\`},
+			wantErr: "trailing escape",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.MCPServers = []MCPServerConfig{{
+				Name:        "srv",
+				Transport:   "stdio",
+				Command:     "echo",
+				EnvDenylist: tc.deny,
+			}}
+			err := validateExternalCommands(cfg)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // ---------------- first run: no config, nothing written ----------------
 
 func clearEndpointEnv(t *testing.T) {
