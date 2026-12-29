@@ -1772,11 +1772,17 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	scanner := bufio.NewScanner(bodyReader)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var bytesRead int // approximate SSE bytes consumed, for error offsets
-	var accumulatedBytes int
 	maxBytes := c.effectiveMaxStreamBytes()
 	for scanner.Scan() {
 		s := strings.TrimRight(scanner.Text(), "\r")
 		bytesRead += len(s) + 1 // +1 for the consumed newline
+		if bytesRead > maxBytes {
+			if usageSeen {
+				usage.Exact = false
+				c.setUsageForRequest(usage, false)
+			}
+			return Message{}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+		}
 		if !strings.HasPrefix(s, "data:") {
 			continue
 		}
@@ -1861,14 +1867,6 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 				if rc == "" {
 					rc = d.Reasoning
 				}
-				accumulatedBytes += len(rc)
-				if accumulatedBytes > maxBytes {
-					if usageSeen {
-						usage.Exact = true
-						c.setUsageForRequest(usage, false)
-					}
-					return Message{}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-				}
 				reasoningChars += len(rc)
 				if reasoningSink != nil {
 					reasoningSink(rc)
@@ -1877,28 +1875,12 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 				}
 			}
 			if d.Content != "" {
-				accumulatedBytes += len(d.Content)
-				if accumulatedBytes > maxBytes {
-					if usageSeen {
-						usage.Exact = true
-						c.setUsageForRequest(usage, false)
-					}
-					return Message{}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-				}
 				content.WriteString(d.Content)
 				if sink != nil {
 					sink(d.Content)
 				}
 			}
 			for _, tc := range d.ToolCalls {
-				accumulatedBytes += len(tc.ID) + len(tc.Function.Name) + len(tc.Function.Arguments)
-				if accumulatedBytes > maxBytes {
-					if usageSeen {
-						usage.Exact = true
-						c.setUsageForRequest(usage, false)
-					}
-					return Message{}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-				}
 				e, ok := acc[tc.Index]
 				if !ok {
 					e = &ToolCall{Type: "function"}

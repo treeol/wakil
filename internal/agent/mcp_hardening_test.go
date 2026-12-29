@@ -29,12 +29,14 @@ func (s *ctxBlockingSession) CallTool(ctx context.Context, _ *gosdkmcp.CallToolP
 func (s *ctxBlockingSession) Close() error { return nil }
 
 func hardeningServer(name string, sess mcpSession, timeout int) *MCPServer {
-	return &MCPServer{
+	srv := &MCPServer{
 		Cfg:     config.MCPServerConfig{Name: name, Transport: "stdio", Command: "fake", TimeoutSeconds: timeout},
 		Session: sess,
 		Tools:   []*gosdkmcp.Tool{{Name: "search", Description: "s", InputSchema: map[string]any{"type": "object"}}},
 		Status:  "connected",
 	}
+	srv.handle = newMCPSessionHandle(sess)
+	return srv
 }
 
 func TestMCP_TimeoutSeconds(t *testing.T) {
@@ -247,7 +249,7 @@ func TestListAllTools_PaginationAndLoopGuard(t *testing.T) {
 		calls := 0
 		fn := func(_ context.Context, _ *gosdkmcp.ListToolsParams) (*gosdkmcp.ListToolsResult, error) {
 			calls++
-			return &gosdkmcp.ListToolsResult{Tools: []*gosdkmcp.Tool{mkTool("x")}, NextCursor: fmt.Sprintf("cursor-%d", calls)}, nil
+			return &gosdkmcp.ListToolsResult{Tools: []*gosdkmcp.Tool{mkTool(fmt.Sprintf("x-%d", calls))}, NextCursor: fmt.Sprintf("cursor-%d", calls)}, nil
 		}
 		tools, err := listAllTools(context.Background(), fn)
 		if err != nil {
@@ -257,4 +259,59 @@ func TestListAllTools_PaginationAndLoopGuard(t *testing.T) {
 			t.Fatalf("infinite cursors: calls=%d tools=%d want %d", calls, len(tools), maxListToolsPages)
 		}
 	})
+
+	t.Run("duplicate tool names", func(t *testing.T) {
+		fn := func(_ context.Context, p *gosdkmcp.ListToolsParams) (*gosdkmcp.ListToolsResult, error) {
+			switch p.Cursor {
+			case "":
+				return &gosdkmcp.ListToolsResult{Tools: []*gosdkmcp.Tool{mkTool("a"), mkTool("b"), mkTool("a")}, NextCursor: "c1"}, nil
+			case "c1":
+				return &gosdkmcp.ListToolsResult{Tools: []*gosdkmcp.Tool{mkTool("b"), mkTool("c")}}, nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", p.Cursor)
+			}
+		}
+		tools, err := listAllTools(context.Background(), fn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tools) != 3 || tools[0].Name != "a" || tools[1].Name != "b" || tools[2].Name != "c" {
+			t.Fatalf("duplicate tool names not deduplicated: %v", tools)
+		}
+	})
+}
+
+func TestMCP_ConcurrentCallReconnectCloseStress(t *testing.T) {
+	m := newFakeMCPManager(hardeningServer("srv", &fakeMCPSession{}, 0))
+	m.connectFn = func(_ context.Context, srv *MCPServer) error {
+		srv.Session = &fakeMCPSession{}
+		srv.handle = newMCPSessionHandle(srv.Session)
+		srv.Tools = []*gosdkmcp.Tool{{Name: "search", Description: "s", InputSchema: map[string]any{"type": "object"}}}
+		srv.Status = "connected"
+		return nil
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_ = m.CallTool(context.Background(), "srv__search", `{}`, nil, true)
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_ = m.Reconnect(context.Background(), "srv")
+			}
+		}()
+	}
+	wg.Wait()
+	m.Close()
+	// After Close, calls error promptly and a second Close is safe.
+	_ = m.CallTool(context.Background(), "srv__search", `{}`, nil, true)
+	m.Close()
 }

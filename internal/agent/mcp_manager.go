@@ -93,27 +93,46 @@ type MCPServer struct {
 // allowing Reconnect/Close to close asynchronously without racing CallTool.
 type mcpSessionHandle struct {
 	session   mcpSession
+	ctx       context.Context
+	cancel    context.CancelFunc
 	closeOnce sync.Once
 }
 
+func newMCPSessionHandle(s mcpSession) *mcpSessionHandle {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &mcpSessionHandle{session: s, ctx: ctx, cancel: cancel}
+}
+
 func (h *mcpSessionHandle) closeSession() {
-	if h == nil || h.session == nil {
+	if h == nil {
 		return
 	}
 	h.closeOnce.Do(func() {
-		_ = h.session.Close()
+		if h.cancel != nil {
+			h.cancel()
+		}
+		if h.session != nil {
+			_ = h.session.Close()
+		}
 	})
 }
 
-// activeHandleLocked must be called under m.mu.RLock() or m.mu.Lock().
+// activeHandleLocked must be called under m.mu.RLock() or m.mu.Lock(). It
+// never allocates a handle: handles are cached by ensureHandleLocked under
+// m.mu.Lock() (Reconnect/Close and publish paths), so a handle handed to
+// CallTool is the same instance Close will cancel.
 func (s *MCPServer) activeHandleLocked() *mcpSessionHandle {
-	if s.handle != nil {
-		return s.handle
+	return s.handle
+}
+
+// ensureHandleLocked must be called under m.mu.Lock(). It caches a handle
+// for a Session that was installed without one (e.g. hand-constructed test
+// servers) so subsequent close/cancel wiring applies to the same handle.
+func (s *MCPServer) ensureHandleLocked() *mcpSessionHandle {
+	if s.handle == nil && s.Session != nil {
+		s.handle = newMCPSessionHandle(s.Session)
 	}
-	if s.Session != nil {
-		return &mcpSessionHandle{session: s.Session}
-	}
-	return nil
+	return s.handle
 }
 
 // closeDrainTimeout bounds how long Close waits for wedged session closes.
@@ -125,8 +144,9 @@ const closeDrainTimeout = 5 * time.Second
 // wiringFacade.Close releases it on close/rotation. Skipping Close orphans the
 // child process.
 type MCPManager struct {
-	mu      sync.RWMutex
-	servers []*MCPServer
+	mu        sync.RWMutex
+	servers   []*MCPServer
+	closingWg sync.WaitGroup
 	// connectFn performs the actual connect+ListTools for a server. Defaults
 	// to m.connect; tests override it to inject fake sessions. Reconnect and
 	// NewMCPManager both route through it. Nil-safe: falls back to m.connect
@@ -287,7 +307,7 @@ func NewMCPManager(ctx context.Context, cfgs []config.MCPServerConfig) *MCPManag
 			}
 			srv.Session = tmp.Session
 			if tmp.Session != nil {
-				srv.handle = &mcpSessionHandle{session: tmp.Session}
+				srv.handle = newMCPSessionHandle(tmp.Session)
 			}
 			srv.Tools = tmp.Tools
 			srv.Status = tmp.Status
@@ -328,7 +348,7 @@ func (m *MCPManager) connect(ctx context.Context, srv *MCPServer) error {
 	}
 
 	srv.Session = session
-	srv.handle = &mcpSessionHandle{session: session}
+	srv.handle = newMCPSessionHandle(session)
 	srv.Tools = tools
 	srv.Status = "connected"
 	return nil
@@ -338,6 +358,7 @@ const maxListToolsPages = 32
 
 func listAllTools(ctx context.Context, listFn func(context.Context, *gosdkmcp.ListToolsParams) (*gosdkmcp.ListToolsResult, error)) ([]*gosdkmcp.Tool, error) {
 	var all []*gosdkmcp.Tool
+	seenTools := map[string]bool{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < maxListToolsPages; page++ {
@@ -348,7 +369,13 @@ func listAllTools(ctx context.Context, listFn func(context.Context, *gosdkmcp.Li
 		if res == nil {
 			break
 		}
-		all = append(all, res.Tools...)
+		for _, tool := range res.Tools {
+			if tool == nil || seenTools[tool.Name] {
+				continue
+			}
+			seenTools[tool.Name] = true
+			all = append(all, tool)
+		}
 		next := res.NextCursor
 		if next == "" {
 			break
@@ -682,20 +709,30 @@ func (m *MCPManager) CallTool(ctx context.Context, name string, argsJSON string,
 		srvErrStr = srv.Err.Error()
 	}
 	h := srv.activeHandleLocked()
-	if status != "connected" || h == nil || h.session == nil {
+	sess := srv.Session
+	if h != nil {
+		sess = h.session
+	}
+	if status != "connected" || sess == nil {
 		m.mu.RUnlock()
 		return fmt.Sprintf("ERROR: MCP server %q is %s: %s", serverName, status, srvErrStr)
 	}
 	timeoutSeconds := srv.Cfg.TimeoutSeconds
 	m.mu.RUnlock()
 
-	callCtx := ctx
+	var callCtx context.Context
+	var callCancel context.CancelFunc
 	if timeoutSeconds > 0 {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
-		defer cancel()
+		callCtx, callCancel = context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+	} else {
+		callCtx, callCancel = context.WithCancel(ctx)
 	}
-	res, err := h.session.CallTool(callCtx, &gosdkmcp.CallToolParams{
+	defer callCancel()
+	if h != nil && h.ctx != nil {
+		stop := context.AfterFunc(h.ctx, callCancel)
+		defer stop()
+	}
+	res, err := sess.CallTool(callCtx, &gosdkmcp.CallToolParams{
 		Name:      toolName,
 		Arguments: arguments,
 	})
@@ -737,7 +774,10 @@ func (m *MCPManager) Reconnect(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("MCP server %q is closed", name)
 	}
-	oldHandle := srv.activeHandleLocked()
+	oldHandle := srv.ensureHandleLocked()
+	if oldHandle != nil {
+		m.closingWg.Add(1)
+	}
 	// Install the fresh readiness channel BEFORE making "connecting" visible,
 	// so a CallTool that observes "connecting" always finds a channel to wait
 	// on (no window where status is connecting but readyCh is nil).
@@ -753,7 +793,7 @@ func (m *MCPManager) Reconnect(ctx context.Context, name string) error {
 	// Phase 3: close old session asynchronously so a wedged in-flight call
 	// (blocked in the old session) is unblocked by Close without blocking Reconnect.
 	if oldHandle != nil {
-		safe.Go("mcp-reconnect-close", func() { oldHandle.closeSession() })
+		safe.Go("mcp-reconnect-close", func() { defer m.closingWg.Done(); oldHandle.closeSession() })
 	}
 
 	// Phase 4: build the new session into a temp MCPServer — outside m.mu.
@@ -785,7 +825,7 @@ func (m *MCPManager) Reconnect(ctx context.Context, name string) error {
 	}
 	srv.Session = tmp.Session
 	if tmp.Session != nil {
-		srv.handle = &mcpSessionHandle{session: tmp.Session}
+		srv.handle = newMCPSessionHandle(tmp.Session)
 	} else if tmp.handle != nil {
 		srv.handle = tmp.handle
 		srv.Session = tmp.handle.session
@@ -814,7 +854,7 @@ func (m *MCPManager) Close() {
 		srv.Status = "closed"
 		closedNames = append(closedNames, srv.Cfg.Name)
 		srv.signalReady()
-		if h := srv.activeHandleLocked(); h != nil {
+		if h := srv.ensureHandleLocked(); h != nil {
 			handles = append(handles, h)
 		}
 		srv.Session = nil
@@ -837,6 +877,7 @@ func (m *MCPManager) Close() {
 	done := make(chan struct{})
 	safe.Go("mcp-close-wait", func() {
 		wg.Wait()
+		m.closingWg.Wait()
 		close(done)
 	})
 	select {
@@ -930,22 +971,61 @@ func extractMCPResultWithCap(res *gosdkmcp.CallToolResult, maxBytes int) string 
 			parts = append(parts, fmt.Sprintf("[unsupported content: %T]", c))
 		}
 	}
-	text := strings.Join(parts, "\n")
-	if res.IsError {
-		if text == "" {
-			text = "(no message)"
+	// Build incrementally, stopping writes at maxBytes while still
+	// counting omitted bytes across remaining parts.
+	joinedLen := 0
+	for i, part := range parts {
+		if i > 0 {
+			joinedLen++
 		}
-		text = "ERROR: " + text
-	} else if text == "" {
+		joinedLen += len(part)
+	}
+	prefix := ""
+	effectiveLen := joinedLen
+	if res.IsError {
+		if joinedLen == 0 {
+			prefix = "ERROR: (no message)"
+			effectiveLen = len(prefix)
+		} else {
+			prefix = "ERROR: "
+			effectiveLen += len(prefix)
+		}
+	} else if joinedLen == 0 {
 		return "(no output)"
 	}
-	if maxBytes > 0 && len(text) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
+	limit := maxBytes
+	var b strings.Builder
+	if limit > 0 && limit < effectiveLen {
+		b.Grow(limit)
+	} else {
+		b.Grow(effectiveLen)
+	}
+	write := func(s string) {
+		if limit <= 0 || b.Len() >= limit {
+			return
+		}
+		remaining := limit - b.Len()
+		if len(s) > remaining {
+			s = s[:remaining]
+		}
+		b.WriteString(s)
+	}
+	write(prefix)
+	if !(res.IsError && joinedLen == 0) {
+		for i, part := range parts {
+			if i > 0 {
+				write("\n")
+			}
+			write(part)
+		}
+	}
+	text := b.String()
+	if limit > 0 && effectiveLen > limit {
+		cut := len(text)
+		for cut > 0 && !utf8.ValidString(text[:cut]) {
 			cut--
 		}
-		// Also ensure prefix is valid; backing off to RuneStart achieves this for valid input.
-		omitted := len(text) - cut
+		omitted := effectiveLen - cut
 		text = text[:cut] + fmt.Sprintf("\n[... truncated %d bytes ...]", omitted)
 	}
 	return text

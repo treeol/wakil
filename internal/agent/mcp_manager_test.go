@@ -79,11 +79,15 @@ func (f *fakeMCPSession) closeCount() int {
 // connected (Tools set manually — connect() normally fills them via ListTools).
 // connectFn is replaced with a fast fake; it never spawns subprocesses.
 func newFakeMCPManager(servers ...*MCPServer) *MCPManager {
+	for _, srv := range servers {
+		srv.ensureHandleLocked()
+	}
 	m := &MCPManager{servers: servers}
 	m.connectFn = func(_ context.Context, srv *MCPServer) error {
 		if srv.Session == nil {
 			srv.Session = &fakeMCPSession{}
 		}
+		srv.handle = newMCPSessionHandle(srv.Session)
 		srv.Status = "connected"
 		return nil
 	}
@@ -752,8 +756,8 @@ func TestMCPServer_TypedNilSessionIsNonNil(t *testing.T) {
 // ── Concurrency: CallTool vs Reconnect drain ────────────────────────────────
 
 // blockingSession is a fake mcpSession whose CallTool blocks until a release
-// channel is closed. Used to prove that Reconnect drains in-flight calls
-// (waits for CallTool to finish) before closing the old session.
+// channel is closed. Used to prove that Reconnect detaches and closes the old
+// session asynchronously without waiting for in-flight calls.
 type blockingSession struct {
 	callEntered chan struct{}
 	release     chan struct{}
@@ -780,11 +784,11 @@ func (s *blockingSession) Close() error {
 	return nil
 }
 
-// TestMCPReconnect_DrainsInFlightCallBeforeClosingOldSession proves the fix
+// TestMCPReconnect_DetachesAndClosesOldSessionAsync proves the fix
 // for the CallTool/Reconnect use-after-close race: when CallTool is in-flight
-// on the old session, Reconnect must NOT close that session until CallTool
-// finishes. The old session's Close() is deferred until the RLock is released.
-func TestMCPReconnect_DrainsInFlightCallBeforeClosingOldSession(t *testing.T) {
+// on the old session, Reconnect detaches it and closes the old session
+// asynchronously (handle ctx cancelled first) without waiting for CallTool.
+func TestMCPReconnect_DetachesAndClosesOldSessionAsync(t *testing.T) {
 	old := newBlockingSession()
 	fresh := &fakeMCPSession{}
 	m := newFakeMCPManager(&MCPServer{

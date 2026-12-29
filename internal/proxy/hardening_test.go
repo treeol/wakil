@@ -89,6 +89,9 @@ func TestClient_StreamAggregateCap_OpenAI(t *testing.T) {
 	if got := c.LastUsage(); got.InputTok != 42 {
 		t.Fatalf("LastUsage=%+v want InputTok 42 preserved", got)
 	}
+	if got := c.LastUsage(); got.Exact {
+		t.Fatalf("LastUsage=%+v want Exact=false on mid-stream cap abort", got)
+	}
 }
 
 func TestClient_StreamAggregateCap_Google(t *testing.T) {
@@ -108,6 +111,9 @@ func TestClient_StreamAggregateCap_Google(t *testing.T) {
 	}
 	if got := c.LastUsage(); got.InputTok != 33 {
 		t.Fatalf("LastUsage=%+v want InputTok 33 preserved", got)
+	}
+	if got := c.LastUsage(); got.Exact {
+		t.Fatalf("LastUsage=%+v want Exact=false on mid-stream cap abort", got)
 	}
 }
 
@@ -142,6 +148,12 @@ func TestClient_ExecAggregateCap_JSONAndSSE(t *testing.T) {
 		}
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("StatusCode=%d want 200", res.StatusCode)
+		}
+		if res.Usage.InputTok != 11 {
+			t.Fatalf("res.Usage.InputTok=%d want 11", res.Usage.InputTok)
+		}
+		if res.Usage.Exact {
+			t.Fatalf("res.Usage=%+v want Exact=false on mid-stream cap abort", res.Usage)
 		}
 	})
 }

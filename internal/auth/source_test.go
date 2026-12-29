@@ -86,5 +86,7 @@ func TestPersistingTokenSource_WaiterCancelDoesNotPoisonLiveWaiter(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("caller2 did not receive refreshed token")
 	}
-	_ = stub
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("refresh calls = %d, want 1", got)
+	}
 }

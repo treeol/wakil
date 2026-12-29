@@ -275,7 +275,6 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	toolAcc := map[int]*ToolCall{}
 	var toolOrder []int
 	var bytesRead int
-	var accumulatedBytes int
 
 	// applyChunk folds one decoded chunk into the accumulators. A mid-stream
 	// error chunk becomes a retryable stream error; the finish reason is
@@ -326,16 +325,8 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			if choice.FinishReason != "" {
 				finishReason = choice.FinishReason
 			}
-			accumulatedBytes += len(choice.Delta.Content)
-			if accumulatedBytes > maxBytes {
-				return fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-			}
 			content.WriteString(choice.Delta.Content)
 			for _, tc := range choice.Delta.ToolCalls {
-				accumulatedBytes += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID)
-				if accumulatedBytes > maxBytes {
-					return fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-				}
 				e, ok := toolAcc[tc.Index]
 				if !ok {
 					e = &ToolCall{Type: "function"}
@@ -379,6 +370,10 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	for scanner.Scan() {
 		s := strings.TrimRight(scanner.Text(), "\r")
 		bytesRead += len(s) + 1
+		if bytesRead > maxBytes {
+			usage.Exact = false
+			return ChatResult{StatusCode: http.StatusOK, Usage: usage}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
+		}
 		if s == "" {
 			if err := mergeEvent(); err != nil {
 				return partialResult(http.StatusOK, content.String(), finishReason, usage, usageSeen, toolAcc, toolOrder), err
@@ -390,13 +385,6 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 		}
 		if strings.HasPrefix(s, "data:") {
 			line := strings.TrimSpace(s[len("data:"):])
-			accumulatedBytes += len(line)
-			if accumulatedBytes > maxBytes {
-				if usageSeen {
-					usage.Exact = true
-				}
-				return ChatResult{StatusCode: http.StatusOK, Usage: usage}, fmt.Errorf("%w: stream response exceeded maximum aggregate size of %d bytes", ErrBackendFatal, maxBytes)
-			}
 			dataLines = append(dataLines, line)
 		}
 		// Other SSE fields (event:, id:, retry:) are ignored per spec.
@@ -426,9 +414,6 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 // partialResult assembles the collected fields into a ChatResult. Usage is
 // kept verbatim (Exact is set by the caller once the stream terminated).
 func partialResult(status int, content, finishReason string, usage UsageStat, usageSeen bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
-	if usageSeen {
-		usage.Exact = true
-	}
 	res := ChatResult{
 		Content:      content,
 		FinishReason: finishReason,
