@@ -56,10 +56,10 @@ func TestClient_ConcurrentRetryAfterIsolation(t *testing.T) {
 				return
 			}
 			if got := RetryAfterFromError(err); got != want {
-				errs <- fmt.Errorf("RetryAfterFromError=%v want %v err=%v", got, want, err)
+				errs <- fmt.Errorf("RetryAfterFromError=%v want %v err=%w", got, want, err)
 			}
 			if !errors.Is(err, ErrBackendStream) {
-				errs <- fmt.Errorf("want ErrBackendStream, got %v", err)
+				errs <- fmt.Errorf("want ErrBackendStream, got %w", err)
 			}
 		}(wantStr, want)
 	}

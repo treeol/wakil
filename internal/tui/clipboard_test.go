@@ -681,7 +681,7 @@ func TestReadClipboardImageBytes_NoBackendInstalled(t *testing.T) {
 	if data != nil {
 		t.Errorf("data = %v, want nil", data)
 	}
-	if err != errNoClipboardBackend {
+	if !errors.Is(err, errNoClipboardBackend) {
 		t.Errorf("err = %v, want errNoClipboardBackend", err)
 	}
 }
@@ -695,17 +695,17 @@ func TestReadClipboardImageBytes_Timeout(t *testing.T) {
 	if data != nil {
 		t.Errorf("data = %v, want nil", data)
 	}
-	if err == nil || err == errNoClipboardBackend || err == errClipboardNoImage {
+	if err == nil || errors.Is(err, errNoClipboardBackend) || errors.Is(err, errClipboardNoImage) {
 		t.Errorf("err = %v, want timeout error", err)
 	}
-	if err != timeoutErr && !errors.Is(err, timeoutErr) && !strings.Contains(err.Error(), "timed out") {
+	if !errors.Is(err, timeoutErr) && !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("err = %v, want timeout error %v", err, timeoutErr)
 	}
 	// Also context deadline variant should be classified as timeout.
 	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
 		return nil, context.DeadlineExceeded
 	})
-	if _, err := readClipboardImageBytes(); err == nil || err == errNoClipboardBackend || err == errClipboardNoImage {
+	if _, err := readClipboardImageBytes(); err == nil || errors.Is(err, errNoClipboardBackend) || errors.Is(err, errClipboardNoImage) {
 		t.Errorf("context deadline err = %v, want timeout", err)
 	}
 }
@@ -719,14 +719,14 @@ func TestReadClipboardImageBytes_EmptyOrNonImage(t *testing.T) {
 	if data != nil {
 		t.Errorf("data = %v, want nil", data)
 	}
-	if err != errClipboardNoImage {
+	if !errors.Is(err, errClipboardNoImage) {
 		t.Errorf("err = %v, want errClipboardNoImage", err)
 	}
 	// Empty bytes with nil error.
 	stubClipboardBackend(t, func(b clipboardBackend) ([]byte, error) {
 		return nil, nil
 	})
-	if _, err := readClipboardImageBytes(); err != errClipboardNoImage {
+	if _, err := readClipboardImageBytes(); !errors.Is(err, errClipboardNoImage) {
 		t.Errorf("empty bytes err = %v, want errClipboardNoImage", err)
 	}
 	// exit status 1 style error.
