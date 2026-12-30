@@ -26,6 +26,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/treeol/wakil/internal/exec"
 	"github.com/treeol/wakil/internal/safe"
 )
 
@@ -175,14 +176,24 @@ func (a *App) checkBgShellLiveness(ctx context.Context, op *asyncOp) (string, bo
 	// Find the bgEntry for this op by pointer match. Hold bgMu only briefly.
 	a.bgMu.RLock()
 	var entry *bgEntry
+	var hasDetached bool
+	var logPath string
 	for _, e := range a.bgProcs {
 		if e.asyncOp == op {
 			entry = e
+			hasDetached = e.detachedExec != nil
+			logPath = e.logPath
 			break
 		}
 	}
 	a.bgMu.RUnlock()
-	if entry == nil || entry.logPath == "" {
+	if entry == nil {
+		return "no log", false
+	}
+	if hasDetached {
+		return a.checkDetachedShellLiveness(ctx, op, entry)
+	}
+	if logPath == "" {
 		return "no log", false
 	}
 
@@ -261,4 +272,99 @@ func (a *App) checkBgShellLiveness(ctx context.Context, op *asyncOp) (string, bo
 	}
 
 	return fmt.Sprintf("log idle %s", idle.Truncate(time.Second)), false
+}
+
+// checkDetachedShellLiveness reports live output growth, idle duration, and
+// stall status for hisn detached exec entries (which stream output via
+// DetachedExecer rather than a logPath file on disk).
+func (a *App) checkDetachedShellLiveness(ctx context.Context, op *asyncOp, entry *bgEntry) (string, bool) {
+	de, ok := a.Exec.(exec.DetachedExecer)
+	if !ok {
+		return "no log", false
+	}
+
+	a.bgMu.RLock()
+	rec := entry.detachedExec
+	prevSize := entry.lastLogSize
+	prevGrowth := entry.lastLogGrowth
+	a.bgMu.RUnlock()
+	if rec == nil {
+		return "no log", false
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	_, _, _, total, _, err := de.DetachedOutputWindow(probeCtx, rec.ExecID, rec.Incarnation, -1, 1)
+	cancel()
+	if err != nil {
+		return "log unreadable", false
+	}
+
+	// First observation — record baseline and report current byte count.
+	if prevSize == 0 && prevGrowth.IsZero() {
+		a.bgMu.Lock()
+		if entry.lastLogSize == 0 && entry.lastLogGrowth.IsZero() {
+			entry.lastLogSize = total
+			entry.lastLogGrowth = time.Now()
+		}
+		a.bgMu.Unlock()
+		return formatHeartbeatBytes(total), false
+	}
+
+	if total > prevSize {
+		// Output grew — update last-growth time with a monotonic CAS.
+		a.bgMu.Lock()
+		if total > entry.lastLogSize {
+			entry.lastLogSize = total
+			entry.lastLogGrowth = time.Now()
+		}
+		a.bgMu.Unlock()
+		return fmt.Sprintf("%s, growing", formatHeartbeatBytes(total)), false
+	}
+
+	// Output didn't grow. Check how long it's been idle.
+	a.bgMu.RLock()
+	currentGrowth := entry.lastLogGrowth
+	a.bgMu.RUnlock()
+	idle := time.Since(currentGrowth)
+	if idle >= bgShellStallThreshold {
+		op.mu.Lock()
+		terminal := op.terminal
+		op.mu.Unlock()
+		if terminal {
+			return "completed", false
+		}
+		statusCtx, statusCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		running, _, serr := de.DetachedStatus(statusCtx, rec.ExecID, rec.Incarnation)
+		statusCancel()
+
+		op.mu.Lock()
+		terminal = op.terminal
+		op.mu.Unlock()
+		if terminal {
+			return "completed", false
+		}
+		if serr == nil && running {
+			return fmt.Sprintf("%s, idle %s, process alive", formatHeartbeatBytes(total), idle.Truncate(time.Second)), true
+		}
+		if serr == nil && !running {
+			return fmt.Sprintf("process gone, op stuck %s", idle.Truncate(time.Second)), true
+		}
+		if ctx.Err() != nil {
+			return fmt.Sprintf("%s, idle %s", formatHeartbeatBytes(total), idle.Truncate(time.Second)), false
+		}
+		return fmt.Sprintf("%s, idle %s", formatHeartbeatBytes(total), idle.Truncate(time.Second)), true
+	}
+
+	return fmt.Sprintf("%s, idle %s", formatHeartbeatBytes(total), idle.Truncate(time.Second)), false
+}
+
+func formatHeartbeatBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
 }

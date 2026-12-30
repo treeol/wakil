@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.48] - 2026-12-30
+
+Restore live-streaming `bgN` subtabs and accurate heartbeat liveness reporting for `hisn` auto-backgrounded `run_shell` jobs.
+
+### Fixed
+- **Live `bgN` Subtabs & Heartbeat Liveness for `hisn` Detached Shells (`internal/agent/detached_start.go`, `internal/agent/bg_tail_supervision.go`, `internal/agent/async_heartbeat.go`).**
+  - Fixed `runDetachedShellWithDeadline` to emit `announceShellStart` and seed pre-deadline output via `emitLiveJobTailSnapshot` when `run_shell` auto-backgrounds at deadline (gating live-tail polling on `entry.tabStarted` so early output is never dropped before the `bgN` tab exists, and stamping `entry.sessionGen` across session rotations).
+  - Taught `checkBgShellLiveness` to probe `DetachedExecer` (`DetachedOutputWindow`) so the status bar reports real byte progress, growth/idle state, and process liveness instead of `"no log"`.
+
 ## [0.8.47] - 2026-12-30
 
 End-to-end throughput, allocation, and dead-weight polish across TUI streaming/viewport/line-wrapping, context pruning, secret scrubbing, proxy tool-call streaming, SQLite stores, and startup tool-cache sweeping.

@@ -108,6 +108,7 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 	entry.detachedState = "running"
 	entry.detachedCursor = cursor
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 
@@ -144,27 +145,70 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 		// (the reaper publishes exactly once, same as the legacy path).
 		regOp, _ := a.registerAsyncOp("run_shell", Truncate(rawCommand, 60))
 		notifySelf := false
+		var notifyEntry *bgEntry
+		var detachEntry *bgEntry
 		a.bgMu.Lock()
 		e := a.bgProcs[bgID]
+		if e == nil {
+			e = a.finishedBgLocked(bgID)
+		}
 		if e != nil {
 			e.detached = true
+			e.notifyOnExit = true
 			if regOp != nil {
 				e.asyncOp = regOp
-				e.notifyOnExit = true
-			} else {
-				notifySelf = !e.notified
-				e.notified = true
+			}
+			detachEntry = e
+			select {
+			case <-done:
+				if !e.notified {
+					e.notified = true
+					notifySelf = true
+					notifyEntry = e
+				}
+			default:
 			}
 		}
 		a.bgMu.Unlock()
-		if regOp != nil {
+		if detachEntry == nil && regOp != nil {
+			a.cancelBgAsyncOp(regOp, bgID, "entry gone before detach")
+		}
+		if regOp != nil && !notifySelf && detachEntry != nil {
 			a.armShellWatchdog(regOp, a.bgShellTimeout())
 		}
 		if notifySelf {
-			// The reaper already published without an op: it left, so
-			// notify here ourselves.
-			a.notifyDetachedShellExitDetached(bgID, entry)
+			// The reaper already exited before we armed notifyOnExit:
+			// announce Start, publish completion, and announce Done here so
+			// no tab is left running forever.
+			a.announceShellStart(bgID, notifyEntry)
+			a.bgMu.RLock()
+			detachedErr := notifyEntry.detachedErr
+			exitCode := notifyEntry.detachedExitCode
+			exitKnown := notifyEntry.detachedExitKnown
+			a.bgMu.RUnlock()
+			var statusLine, tail string
+			if detachedErr != nil {
+				statusLine = "detached exec lost (" + detachedErr.Error() + ")"
+			} else {
+				statusLine = exec.ExitStatusLine(exitCode, exitKnown)
+				_, tail = a.readDetachedTailPreview(notifyEntry)
+			}
+			if regOp != nil {
+				a.publishBgCompletion(regOp, bgID, notifyEntry, statusLine, tail)
+				a.announceShellDone(bgID, notifyEntry, statusLine+"\n"+tail, "")
+			} else {
+				a.notifyDetachedShellExitDetached(bgID, notifyEntry)
+				a.announceShellDone(bgID, notifyEntry, statusLine+"\n"+tail, "")
+			}
+			return fmt.Sprintf("command %s (\"%s\") %s — last output:\n%s\ncompletion notice queued", bgID, notifyEntry.cmdDigest, statusLine, tail)
 		}
+		if detachEntry == nil {
+			return fmt.Sprintf("entry %s no longer tracked — process status and output availability are unknown", bgID)
+		}
+		a.announceShellStart(bgID, detachEntry)
+		// Seed the newly created bgN tab with any output emitted during
+		// the pre-deadline synchronous window.
+		a.emitLiveJobTailSnapshot(bgID, detachEntry)
 		return fmt.Sprintf("id: %s\nlabel: auto-bg\nstarted: detached exec (exec_id: %s)\nThe command is still running. You will be notified when it finishes; use read_process_log(%s) to poll.",
 			bgID, execID, bgID)
 	}
@@ -255,6 +299,7 @@ func (a *App) startDetachedBackground(ctx context.Context, de exec.DetachedExece
 		}
 	}
 	a.bgMu.Lock()
+	entry.sessionGen = a.bgSessionGen
 	a.bgProcs[bgID] = entry
 	a.bgMu.Unlock()
 	a.announceShellStart(bgID, entry)
