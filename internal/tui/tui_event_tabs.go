@@ -152,6 +152,7 @@ func (m tuiModel) completeJobTab(p event.AsyncJobCompleted, cmds []tea.Cmd) (tui
 			t.exitCode = p.ExitCode
 			t.exitKnown = p.ExitKnown
 			t.contentRev++
+			t.contentDirty = false
 			becameDone = true
 			if p.Err != "" {
 				t.finErr = p.Err

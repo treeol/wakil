@@ -155,6 +155,7 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		if m.refreshDirty {
 			m.refreshViewport()
 		}
+		m.flushDirtySubTabs()
 		return m, cmds, true
 	case armTickMsg:
 		// Clear the arm only if this tick belongs to the current arm and the
@@ -372,6 +373,12 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 			m.flash = sprint("failed to stop %s: %v", lm.jobID, lm.err)
 		} else {
 			m.flash = sprint("stopped %s", lm.jobID)
+		}
+		for _, t := range m.subTabs {
+			if t.kind == subTabAsyncJob && t.jobID == lm.jobID {
+				flushSubTab(t)
+				break
+			}
 		}
 		m = m.reflowIfStatusHeightChanged(before)
 		return m, cmds, true
@@ -806,17 +813,24 @@ func (m tuiModel) handleEventMsg(msg tea.Msg, cmds []tea.Cmd) (tuiModel, []tea.C
 		for _, t := range m.subTabs {
 			if t.kind == subTabAsyncJob && t.opID == string(p.OpID) {
 				if !t.done {
+					updated := false
 					if p.IsTailSnapshot {
 						if p.Revision >= t.lastTailRev {
 							t.lastTailRev = p.Revision
 							t.tailText = p.TailText
 							t.tailTruncated = p.Truncated
 							t.hasLiveTail = true
-							t.contentRev++
+							updated = true
 						}
 					} else {
 						appendAsyncJobStatus(t, p.Text)
-						t.contentRev++
+						updated = true
+					}
+					if updated {
+						t.contentDirty = true
+						if tick := m.armRefreshTick(); tick != nil {
+							cmds = append(cmds, tick)
+						}
 					}
 				}
 				break
@@ -1044,6 +1058,7 @@ func (m tuiModel) clearWiringTurnState() tuiModel {
 	m.refreshArmed = false
 	m.refreshDirty = false
 	m.refreshSeq++
+	m.flushDirtySubTabs()
 	m.pacer.reset()
 	// Cancel any running side question at turn end (same policy as the old
 	// path); its Done event renders the output and cleans up.

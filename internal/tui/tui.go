@@ -706,7 +706,8 @@ type subTab struct {
 	startedAt     time.Time
 	exitCode      int
 	exitKnown     bool
-	contentRev    uint64 // incremented on every tail replacement, status append, or completion
+	contentRev    uint64 // incremented when buffered tail/status updates are flushed or on completion
+	contentDirty  bool   // buffered AsyncJobProgress waiting for next frame-pacer tick
 	lastTailRev   uint64 // highest Revision seen from event.AsyncJobProgress
 	hasLiveTail   bool
 	tailText      string
@@ -1630,6 +1631,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		idx := int(msg.String()[4] - '2')
 		if idx < len(m.subTabs) {
 			m.subCur = idx
+			flushSubTab(m.subTabs[idx])
 		}
 		return m, nil, true
 
@@ -1638,6 +1640,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		if total := len(m.subTabs); total > 0 {
 			if m.subCur < total-1 {
 				m.subCur++
+				flushSubTab(m.subTabs[m.subCur])
 			} else {
 				m.subCur = -1
 			}
@@ -1649,10 +1652,12 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		if total := len(m.subTabs); total > 0 {
 			if m.subCur > 0 {
 				m.subCur--
+				flushSubTab(m.subTabs[m.subCur])
 			} else if m.subCur == 0 {
 				m.subCur = -1
 			} else {
 				m.subCur = total - 1
+				flushSubTab(m.subTabs[m.subCur])
 			}
 		}
 		return m, nil, true
@@ -2735,14 +2740,37 @@ type refreshTickMsg struct{ seq int }
 // direct refresh finds refreshDirty=false and becomes a no-op.
 func (m *tuiModel) refreshViewportThrottled() tea.Cmd {
 	m.refreshDirty = true
+	return m.armRefreshTick()
+}
+
+// armRefreshTick schedules a deferred refreshTickMsg if one is not already
+// pending, without marking the main viewport dirty.
+func (m *tuiModel) armRefreshTick() tea.Cmd {
 	if m.refreshArmed {
-		return nil // tick already pending — it will pick up the dirty flag
+		return nil // tick already pending — it will pick up any dirty flags
 	}
 	m.refreshArmed = true
 	seq := m.refreshSeq
 	return tea.Tick(refreshTickInterval, func(time.Time) tea.Msg {
 		return refreshTickMsg{seq: seq}
 	})
+}
+
+// flushSubTab immediately advances contentRev on a subtab with buffered
+// AsyncJobProgress updates so renders/copies never see stale cached lines.
+func flushSubTab(t *subTab) {
+	if t != nil && t.contentDirty {
+		t.contentRev++
+		t.contentDirty = false
+	}
+}
+
+// flushDirtySubTabs advances contentRev on all subtabs with buffered
+// AsyncJobProgress updates.
+func (m *tuiModel) flushDirtySubTabs() {
+	for _, t := range m.subTabs {
+		flushSubTab(t)
+	}
 }
 
 // refreshViewport re-renders the viewport. It separates committed items from the

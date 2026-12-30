@@ -514,12 +514,13 @@ func (m tuiModel) renderSubTabContent(tab *subTab, vpW, vpH int) string {
 		return header
 	}
 
-	// Rebuild wrapped lines only when contentRev, buf.Len() or vpW changes.
+	// Rebuild wrapped lines only when contentRev, vpW, or (for non-async-job tabs) buf.Len() changes.
 	bufLen := 0
 	if tab.buf != nil {
 		bufLen = tab.buf.Len()
 	}
-	if tab.cachedLines == nil || tab.cacheContentRev != tab.contentRev || tab.cacheBufLen != bufLen || tab.cacheVpW != vpW {
+	bufChanged := tab.kind != subTabAsyncJob && tab.cacheBufLen != bufLen
+	if tab.cachedLines == nil || tab.cacheContentRev != tab.contentRev || bufChanged || tab.cacheVpW != vpW {
 		var raw string
 		if tab.hasLiveTail {
 			raw = tab.tailText

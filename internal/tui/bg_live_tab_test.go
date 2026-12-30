@@ -64,6 +64,7 @@ func TestSubTabLiveTailCacheInvalidationOnSameByteLength(t *testing.T) {
 	}
 
 	m = step(m, progress(1, tail1))
+	m = step(m, refreshTickMsg{seq: m.refreshSeq})
 	tab := findJobTab(m, "op_bg1")
 	if tab == nil {
 		t.Fatal("bg tab not created")
@@ -86,7 +87,9 @@ func TestSubTabLiveTailCacheInvalidationOnSameByteLength(t *testing.T) {
 	}
 
 	// Second snapshot: identical length, incremented Revision, new content.
+	// Flush via frame-pacer tick so the coalesced contentRev bump takes effect.
 	m = step(m, progress(2, tail2))
+	m = step(m, refreshTickMsg{seq: m.refreshSeq})
 	tab = findJobTab(m, "op_bg1")
 	if tab == nil {
 		t.Fatal("bg tab missing after second snapshot")
@@ -371,5 +374,120 @@ func TestSubTabKeyboardNavigationAndFocusedAutoCloseDeferral(t *testing.T) {
 	m = step(m, subTabCloseMsg{ChatID: chatIDs[1]})
 	if findSubTab(m, chatIDs[1]) != nil {
 		t.Errorf("unfocused completed tab survived subTabCloseMsg: %d tabs remain", len(m.subTabs))
+	}
+}
+
+// TestSubTabProgressCoalescesAndFlushesOnCompletion verifies that rapid
+// AsyncJobProgress chunks within one frame-pacer window do not bust the
+// renderSubTabContent cache on every chunk, while a pacer tick, tab switch,
+// stop message, or completion flushes immediately so output is never stale.
+func TestSubTabProgressCoalescesAndFlushesOnCompletion(t *testing.T) {
+	m, _ := newJobModel()
+	m.width, m.height = 120, 40
+	m = step(m, evt(event.KindAsyncJobStarted, event.AsyncJobStarted{
+		OpID: event.OpID("op_bg_coal"), Label: "noisy", JobID: "bg1",
+	}, tabSID))
+	m.subCur = 0
+	vpW, vpH, _ := m.sizes()
+
+	progress := func(rev uint64, text string) event.Event {
+		return evt(event.KindAsyncJobProgress, event.AsyncJobProgress{
+			OpID:           event.OpID("op_bg_coal"),
+			Revision:       rev,
+			TailText:       text,
+			IsTailSnapshot: true,
+		}, tabSID)
+	}
+
+	// Prime the cache with initial content + tick.
+	m = step(m, progress(1, "line-1\n"))
+	m = step(m, refreshTickMsg{seq: m.refreshSeq})
+	tab := findJobTab(m, "op_bg_coal")
+	out1 := plain(m.renderSubTabContent(tab, vpW, vpH))
+	if !strings.Contains(out1, "line-1") {
+		t.Fatalf("initial render missing line-1:\n%s", out1)
+	}
+	revBefore := tab.contentRev
+
+	// Burst 10 rapid progress events without a tick: contentRev stays constant,
+	// cache is reused, and refreshArmed is set.
+	for i := uint64(2); i <= 11; i++ {
+		m = step(m, progress(i, fmt.Sprintf("line-%d\n", i)))
+		if tab.contentRev != revBefore {
+			t.Fatalf("chunk %d bumped contentRev early: %d -> %d", i, revBefore, tab.contentRev)
+		}
+		if !tab.contentDirty {
+			t.Fatalf("chunk %d did not mark contentDirty", i)
+		}
+		_ = m.renderSubTabContent(tab, vpW, vpH)
+	}
+	if !m.refreshArmed {
+		t.Fatal("expected refreshArmed=true after burst")
+	}
+
+	// Single pacer tick flushes all 10 chunks with one contentRev bump.
+	m = step(m, refreshTickMsg{seq: m.refreshSeq})
+	if tab.contentRev != revBefore+1 {
+		t.Fatalf("after tick: contentRev=%d, want %d", tab.contentRev, revBefore+1)
+	}
+	if tab.contentDirty {
+		t.Fatal("contentDirty still true after tick")
+	}
+	out2 := plain(m.renderSubTabContent(tab, vpW, vpH))
+	if !strings.Contains(out2, "line-11") {
+		t.Fatalf("post-tick render missing line-11:\n%s", out2)
+	}
+
+	// Send another chunk and immediately complete the job WITHOUT a tick:
+	// completion must flush immediately so final bytes are visible.
+	m = step(m, progress(12, "final-line-12\n"))
+	m = step(m, evt(event.KindAsyncJobCompleted, event.AsyncJobCompleted{
+		OpID: event.OpID("op_bg_coal"), ExitCode: 0, ExitKnown: true,
+	}, tabSID))
+	if tab.contentDirty {
+		t.Fatal("contentDirty still true after completion")
+	}
+	out3 := plain(m.renderSubTabContent(tab, vpW, vpH))
+	if !strings.Contains(out3, "final-line-12") {
+		t.Fatalf("post-completion render missing final-line-12:\n%s", out3)
+	}
+}
+
+// BenchmarkSubTabNoisyProgress simulates 200 rapid AsyncJobProgress tail
+// snapshots arriving within one frame-pacer window while viewing the bg tab,
+// followed by a single frame-pacer flush.
+func BenchmarkSubTabNoisyProgress(b *testing.B) {
+	m, _ := newJobModel()
+	m.width, m.height = 120, 40
+	m = step(m, evt(event.KindAsyncJobStarted, event.AsyncJobStarted{
+		OpID: event.OpID("op_bg_bench"), Label: "noisy job", JobID: "bg1",
+	}, tabSID))
+	m.subCur = 0
+	vpW, vpH, _ := m.sizes()
+
+	const burst = 200
+	tails := make([]string, burst)
+	for i := range tails {
+		tails[i] = bgLiveTail(fmt.Sprintf("CHUNK%04d", i))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var rev uint64
+	for i := 0; i < b.N; i++ {
+		for j := 0; j < burst; j++ {
+			rev++
+			m = step(m, evt(event.KindAsyncJobProgress, event.AsyncJobProgress{
+				OpID:           event.OpID("op_bg_bench"),
+				Revision:       rev,
+				TailText:       tails[j],
+				Truncated:      true,
+				IsTailSnapshot: true,
+			}, tabSID))
+			tab := m.subTabs[0]
+			_ = m.renderSubTabContent(tab, vpW, vpH)
+		}
+		m = step(m, refreshTickMsg{seq: m.refreshSeq})
+		_ = m.renderSubTabContent(m.subTabs[0], vpW, vpH)
 	}
 }
