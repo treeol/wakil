@@ -1735,7 +1735,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	c.SetLastUsedBackend(strings.TrimSpace(resp.Header.Get("X-Ilm-Backend-Used")))
 
 	var content strings.Builder
-	acc := map[int]*ToolCall{}
+	acc := map[int]*toolCallAcc{}
 	var order []int
 
 	// Usage accumulation. usageSeen flips when the proxy emits a usage chunk;
@@ -1883,20 +1883,20 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 			for _, tc := range d.ToolCalls {
 				e, ok := acc[tc.Index]
 				if !ok {
-					e = &ToolCall{Type: "function"}
+					e = &toolCallAcc{call: ToolCall{Type: "function"}}
 					acc[tc.Index] = e
 					order = append(order, tc.Index)
 				}
 				if tc.ID != "" {
-					e.ID = tc.ID
+					e.call.ID = tc.ID
 				}
 				if tc.Type != "" {
-					e.Type = tc.Type
+					e.call.Type = tc.Type
 				}
 				if tc.Function.Name != "" {
-					e.Function.Name = tc.Function.Name
+					e.call.Function.Name = tc.Function.Name
 				}
-				e.Function.Arguments += tc.Function.Arguments
+				e.args.WriteString(tc.Function.Arguments)
 			}
 		}
 	}
@@ -1996,7 +1996,10 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, s
 	// Content stays nil (→ "content":null) when the turn is tool-calls only,
 	// matching the null llama-server emitted and preserving the KV-cache prefix.
 	for _, i := range order {
-		msg.ToolCalls = append(msg.ToolCalls, *acc[i])
+		a := acc[i]
+		call := a.call
+		call.Function.Arguments = a.args.String()
+		msg.ToolCalls = append(msg.ToolCalls, call)
 	}
 
 	// Token-budget exhaustion while tool calls were streaming: keep the
