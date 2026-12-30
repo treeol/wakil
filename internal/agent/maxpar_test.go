@@ -91,7 +91,7 @@ func TestRestoreRepoStateMaxParallelSubagents(t *testing.T) {
 		Cfg: cfg,
 	}
 
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.Cfg.MaxParallelSubagents != 6 {
 		t.Errorf("after restore: maxpar = %d, want 6", app.Cfg.MaxParallelSubagents)
 	}
@@ -114,7 +114,7 @@ func TestRestoreRepoStateMaxParallelZeroKeepsDefault(t *testing.T) {
 	cfg.WorkDir = ws
 	app := &App{Cfg: cfg}
 
-	_ = RestoreRepoState(app)
+	_ = restoreRepoStateForTest(app)
 	if app.Cfg.MaxParallelSubagents != 2 {
 		t.Errorf("maxpar should stay at config default 2, got %d", app.Cfg.MaxParallelSubagents)
 	}

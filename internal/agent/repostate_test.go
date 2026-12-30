@@ -17,6 +17,14 @@ func repoStateTestClient(model string) *proxy.Client {
 	return &proxy.Client{Model: model, ConfiguredModel: model, ChatID: "test", HTTP: http.DefaultClient}
 }
 
+func restoreRepoStateForTest(app *App) RestoreRepoStateResult {
+	st, err := RestoreRepoStateRead(app)
+	if err != nil || st == nil {
+		return app.applyThinkFlagOnly()
+	}
+	return RestoreRepoStateApply(app, st)
+}
+
 // withRepoStateDir points repoStateDir() at a fresh temp dir for the duration
 // of the test, so tests never touch the real ~/.local/share/wakil/repo-state.
 func withRepoStateDir(t *testing.T) string {
@@ -113,7 +121,7 @@ func TestRepoStateNeverSerializesAllowDestructive(t *testing.T) {
 	}
 
 	app := &App{Cfg: config.Config{ExecMode: "direct", WorkDir: ws}}
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.Consent().AllowDestructive {
 		t.Error("AllowDestructive must never be set by RestoreRepoState")
 	}
@@ -218,7 +226,7 @@ func TestRestoreRepoStateSkipsModelWhenExplicit(t *testing.T) {
 		Cfg:    config.Config{ExecMode: "direct", WorkDir: ws, ModelExplicit: true},
 		Client: repoStateTestClient("cmdline-model"),
 	}
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.SelectedModel == "restored-model" {
 		t.Error("model restore should have been suppressed by ModelExplicit")
 	}
@@ -234,7 +242,7 @@ func TestRestoreRepoStateSkipsAutoWhenExplicit(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &App{Cfg: config.Config{ExecMode: "direct", WorkDir: ws, AutoExplicit: true}}
-	RestoreRepoState(app)
+	restoreRepoStateForTest(app)
 	if app.Consent().AutoApprove {
 		t.Error("auto restore should have been suppressed by AutoExplicit")
 	}
@@ -247,7 +255,7 @@ func TestRestoreRepoStateStaleSubagentEndpointSkipped(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &App{Cfg: config.Config{ExecMode: "direct", WorkDir: ws}} // no "gone" endpoint configured
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.SubagentEndpointOverride != "" {
 		t.Errorf("stale endpoint should not have been applied, got %q", app.SubagentEndpointOverride)
 	}
@@ -275,7 +283,7 @@ func TestRestoreRepoStateEndpointMismatchSkipsModelAndBackend(t *testing.T) {
 		},
 		Client: repoStateTestClient(""),
 	}
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.SelectedModel != "" || result.Model != "" {
 		t.Error("model should be skipped on endpoint mismatch when endpoint not in Endpoints")
 	}
@@ -311,7 +319,7 @@ func TestRestoreRepoStateCrossEndpointRestoresWhenConfigured(t *testing.T) {
 		},
 		Client: repoStateTestClient("local-llama"),
 	}
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.Cfg.EndpointName != "or-ep" || result.Endpoint != "or-ep" {
 		t.Errorf("expected endpoint switched to or-ep, got %q (result: %q)", app.Cfg.EndpointName, result.Endpoint)
 	}
@@ -334,7 +342,7 @@ func TestRestoreRepoStateCrossEndpointRestoresWhenConfigured(t *testing.T) {
 		},
 		Client: repoStateTestClient("flag-model"),
 	}
-	resultExp := RestoreRepoState(appExplicit)
+	resultExp := restoreRepoStateForTest(appExplicit)
 	if appExplicit.Cfg.EndpointName != "default-local" || resultExp.Endpoint != "" {
 		t.Errorf("explicit model flag should prevent endpoint switch, got endpoint=%q", appExplicit.Cfg.EndpointName)
 	}
@@ -355,7 +363,7 @@ func TestRestoreRepoStateNetworkValidated(t *testing.T) {
 			Cfg:    config.Config{ExecMode: "direct", WorkDir: ws},
 			Client: repoStateTestClient("m"),
 		}
-		RestoreRepoState(app)
+		restoreRepoStateForTest(app)
 		if app.NetworkOverride != tc.want {
 			t.Errorf("saved %q: NetworkOverride = %q, want %q", tc.saved, app.NetworkOverride, tc.want)
 		}
@@ -376,7 +384,7 @@ func TestRestoreRepoStateBackendOnlyForIlmProxyKind(t *testing.T) {
 		},
 		Client: repoStateTestClient("m"),
 	}
-	result := RestoreRepoState(app)
+	result := restoreRepoStateForTest(app)
 	if app.SelectedBackend != "" || result.Backend != "" {
 		t.Error("backend restore must not apply to an openai-kind active endpoint")
 	}
@@ -422,7 +430,7 @@ func TestRestoreRepoStateOpenAIRoundTrip(t *testing.T) {
 		},
 		Client: repoStateTestClient("initial"),
 	}
-	result := RestoreRepoState(app2)
+	result := restoreRepoStateForTest(app2)
 	if result.Model != model {
 		t.Errorf("result.Model = %q, want %q", result.Model, model)
 	}

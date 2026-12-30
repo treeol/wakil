@@ -19,10 +19,8 @@ RunPlanLoop — test seam wrapping runPlanSession; production path is RunHeadles
 
 # Group 2 keep-list (kept despite zero production callers; per-function reasons
 # in docs/work-0.8.4-progress.md "Kept with reason" section).
-RestoreRepoState — backward-compatible wrapper named in the no-probe doc; tests would need Read+Apply.
 okResult — test-construction bridge into unexported toolResult (agent tests).
 StringToToolResult — test-construction bridge into unexported toolResult (cmd/wakil tests).
-ReadHostCacheFile — unbounded counterpart of the live ReadHostCacheFileBounded; named in package boundary comments.
 
 # Group 1 kept symbols (rules or features that must stay live).
 UnmarshalJSON — union decoder for the advertised DocumentChanges capability; decode-tested.

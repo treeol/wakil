@@ -43,11 +43,6 @@ type BootstrapTUIOpts struct {
 	// AttachImages are pre-loaded images (--attach-image) queued into the
 	// first conversation's pending images.
 	AttachImages []proxy.ImagePart
-	// RestoreRepoState is now a no-op on the wiring path — the manager's
-	// NewConversation/ResumeConversation/HandoffConversation handle the
-	// restore. Kept for backward compatibility with callers that still
-	// pass it (cmd/wakil/main.go). The flag has no effect.
-	RestoreRepoState bool
 	// CounselMode/CounselMax configure the counsel engine (TUI defaults).
 	CounselMode string
 	CounselMax  int
@@ -111,11 +106,6 @@ func BootstrapTUI(cfg config.Config, exe exec.Executor, resumeID string, deliver
 		if len(opts.AttachImages) > 0 {
 			app.PendingImages = append(app.PendingImages, opts.AttachImages...)
 		}
-		// Fresh conversation only: per-repo terminal settings restore is
-		// now handled by the manager's NewConversation — no duplicate
-		// restore here. The RestoreRepoState field is kept for backward
-		// compatibility but is a no-op on the wiring path.
-		_ = opts.RestoreRepoState
 		// Counsel mode (TUI defaults). CounselMode stays "" when not set —
 		// only an explicit choice is written; the level decides otherwise.
 		// The cap stays 0 when the user set none — the default applies at

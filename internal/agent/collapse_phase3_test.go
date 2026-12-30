@@ -249,5 +249,6 @@ func readArchiveForTest(t *testing.T, app *App, path string) (string, error) {
 // readHostCacheForTest reads a toolcache spill file via the same confined
 // reader the model's read_file uses.
 func readHostCacheForTest(path string) (string, error) {
-	return wtools.ReadHostCacheFile(path)
+	s, _, err := wtools.ReadHostCacheFileBounded(path, 1<<20)
+	return s, err
 }
