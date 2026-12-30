@@ -1635,6 +1635,8 @@ func (a *App) pruneCheck() {
 					len(ratings), drop, stub, keep, elapsed.Seconds(), model)))
 				// The pass changed ratings in the store; refresh candidates.
 				candidates := pruneCandidates(rounds, order, collapsedTurns, keepTurns, turnOfRound, a.Cfg.ContextPruneProtect, pinnedRounds)
+				proj = a.contextProjection()
+				tracker = newPruneSizeTracker(proj, a.sentSize(proj), rounds)
 				a.pruneCandidatesLoop(candidates, rounds, convSnap, target, tracker)
 				// Re-run superseded/emergency after the pass candidates so
 				// any newly rated rounds are honored and unrated-skipped

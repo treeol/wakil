@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,6 +13,50 @@ import (
 	"github.com/treeol/wakil/internal/core"
 	"github.com/treeol/wakil/internal/core/event"
 )
+
+func TestDSNPathEscaping(t *testing.T) {
+	cases := []struct {
+		name string
+		rel  string
+	}{
+		{name: "spaces", rel: filepath.Join("my dir", "my db.sqlite")},
+		{name: "hash", rel: "hash#1.db"},
+		{name: "query", rel: "query?2026.db"},
+		{name: "pct", rel: "pct%20.db"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), tc.rel)
+			s, err := NewSQLiteStore(context.Background(), dbPath)
+			if err != nil {
+				t.Fatalf("NewSQLiteStore(%q): %v", dbPath, err)
+			}
+			defer s.Close()
+			if _, err := os.Stat(dbPath); err != nil {
+				t.Fatalf("os.Stat(%q): %v", dbPath, err)
+			}
+			var busyTimeout, foreignKeys, synchronous int
+			if err := s.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+				t.Fatalf("PRAGMA busy_timeout: %v", err)
+			}
+			if busyTimeout != 5000 {
+				t.Errorf("busy_timeout = %d, want 5000", busyTimeout)
+			}
+			if err := s.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+				t.Fatalf("PRAGMA foreign_keys: %v", err)
+			}
+			if foreignKeys != 1 {
+				t.Errorf("foreign_keys = %d, want 1", foreignKeys)
+			}
+			if err := s.db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+				t.Fatalf("PRAGMA synchronous: %v", err)
+			}
+			if synchronous != 1 { // NORMAL
+				t.Errorf("synchronous = %d, want 1 (NORMAL)", synchronous)
+			}
+		})
+	}
+}
 
 // newTestStore returns a SQLiteStore backed by a temp file and a cleanup func.
 func newTestStore(t *testing.T) (*SQLiteStore, func()) {

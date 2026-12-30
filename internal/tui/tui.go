@@ -3697,6 +3697,9 @@ func wrapAnsi(s string, width int) string {
 }
 
 func wrapAnsiLine(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
 	// Fast path: pure printable ASCII + CSI SGR (\x1b[...m) sequences.
 	// Handles the common case in a single O(n) pass with zero lipgloss.Width
 	// calls and zero per-rune allocations.
@@ -3735,6 +3738,9 @@ func wrapAnsiLine(s string, width int) string {
 // byte or escape sequence is present so the caller falls back to the full
 // Unicode/ANSI path.
 func wrapAnsiLineASCII(s string, width int) (string, bool) {
+	if width <= 0 {
+		return s, true
+	}
 	// Quick scan: verify s is pure printable ASCII + SGR and compute its
 	// exact visible width. If it fits within width, return s unchanged.
 	vis := 0

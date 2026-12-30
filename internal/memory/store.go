@@ -160,7 +160,7 @@ func Open(dbPath, workspaceRoot string) (*Store, error) {
 		return nil, fmt.Errorf("memory: create db directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(0)&_pragma=synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", sqlstore.DSN(dbPath, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(0)&_pragma=synchronous(NORMAL)"))
 	if err != nil {
 		return nil, fmt.Errorf("memory: open db: %w", err)
 	}

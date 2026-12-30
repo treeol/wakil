@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,29 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+// DSN builds a SQLite DSN for dbPath with the given raw query (e.g.
+// _pragma entries), escaping path characters that would otherwise be
+// interpreted as URI syntax (?, #, %, spaces).
+func DSN(dbPath, rawQuery string) string {
+	if dbPath == ":memory:" {
+		if rawQuery == "" {
+			return ":memory:"
+		}
+		return "file::memory:?" + rawQuery
+	}
+	if strings.HasPrefix(dbPath, "file:") {
+		if rawQuery == "" {
+			return dbPath
+		}
+		sep := "&"
+		if !strings.Contains(dbPath, "?") {
+			sep = "?"
+		}
+		return dbPath + sep + rawQuery
+	}
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath), RawQuery: rawQuery}).String()
+}
 
 // SQLiteStore implements sessionhost.Store backed by SQLite.
 type SQLiteStore struct {
@@ -56,7 +80,7 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", DSN(dbPath, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"))
 	if err != nil {
 		return nil, fmt.Errorf("sqlstore: open db: %w", err)
 	}

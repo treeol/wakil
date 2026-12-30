@@ -98,6 +98,27 @@ var wrapParityCorpus = []wrapParityCase{
 	{name: "mixed ANSI CJK ASCII emoji", input: "\x1b[1;32m日本語のテキスト and plain ASCII words plus 🚀✨ emoji mixed in \x1b[38;5;214m色付きテキストも続く\x1b[0m tail"},
 }
 
+func TestWrapAnsiLineNonPositiveWidth(t *testing.T) {
+	inputs := []struct {
+		name  string
+		input string
+	}{
+		{name: "plain ASCII", input: "hello world this is a long plain ASCII line"},
+		{name: "ANSI-styled ASCII", input: "\x1b[1;32mhello world this is a long styled ASCII line\x1b[0m"},
+		{name: "Unicode", input: "日本語のテスト文字列を折り返す🚀✨ テスト"},
+	}
+	for _, tc := range inputs {
+		for _, w := range []int{0, -1} {
+			if got := wrapAnsiLine(tc.input, w); got != tc.input {
+				t.Errorf("%s width %d: wrapAnsiLine(%q, %d) = %q, want input unchanged", tc.name, w, tc.input, w, got)
+			}
+			if got, ok := wrapAnsiLineASCII(tc.input, w); got != tc.input || !ok {
+				t.Errorf("%s width %d: wrapAnsiLineASCII(%q, %d) = (%q, %v), want (%q, true)", tc.name, w, tc.input, w, got, ok, tc.input)
+			}
+		}
+	}
+}
+
 func TestWrapAnsiLineParity(t *testing.T) {
 	widths := []int{1, 5, 20, 80, 160}
 	for _, tc := range wrapParityCorpus {
