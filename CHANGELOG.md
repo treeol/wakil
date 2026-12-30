@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.47] - 2026-12-30
+
+End-to-end throughput, allocation, and dead-weight polish across TUI streaming/viewport/line-wrapping, context pruning, secret scrubbing, proxy tool-call streaming, SQLite stores, and startup tool-cache sweeping.
+
+### Changed
+- **TUI Streaming, Subtab Pacing & Line-Wrapping Performance (`internal/tui/`).**
+  - Added slice-backed `lineViewport` (`SetContentLines`) and cached pre-split `prefixLines` to eliminate full-transcript string concatenation and re-splitting on 33ms streaming ticks (~38% lower memory allocation and ~32% faster frame updates on 2,000-line streams).
+  - Coalesced noisy `AsyncJobProgress` subtab cache invalidations onto the frame pacer with immediate flushes on completion, cancellation, tab switch, and `Ctrl+Y` copy (~65× faster under heavy background output).
+  - Added a single-pass ASCII/CSI-SGR fast path in `wrapAnsiLine` with `width <= 0` safety guards and fuzz-verified Unicode parity.
+- **Context Pruning, Scrubber, Proxy Stream & SQLite Throughput (`internal/agent/prune.go`, `internal/scrub/scrub.go`, `internal/proxy/`, `internal/core/sessionhost/sqlstore/`, `internal/memory/`, `internal/sessionhistory/`, `internal/wiring/`).**
+  - Replaced repeated O(C·N·B) `contextProjection` recomputations during context pruning with a pass-local `pruneSizeTracker` (~6.5× faster, -96% allocations on long sessions while preserving byte-for-byte parity).
+  - Added fuzz-verified necessary-condition pre-checks to `PatternScrubber` (~55–58× faster and zero allocations on clean 64–512 KiB payloads).
+  - Replaced O(A²) streaming tool-argument string concatenation with `*strings.Builder` accumulators (-98% allocation churn on large fragmented tool calls).
+  - Propagated per-connection SQLite `busy_timeout(5000)`, `synchronous(NORMAL)`, and `foreign_keys` pragmas via `url.URL`-escaped `file:` DSNs across all three stores (`sqlstore`, `memory`, `sessionhistory`).
+  - Added composite index `idx_sessions_workspace_updated_chat` eliminating temp B-tree sorting on `sessionhistory` listing, and wrapped async startup tool-cache sweeping in `safe.Go`.
+- **Dead-Weight Pruning (`internal/agent/`, `internal/tools/`, `internal/wiring/`, `cmd/wakil/`, `scripts/deadcode_allow.txt`).**
+  - Removed unused compat wrappers and dead struct fields (`RestoreRepoState`, unbounded `ReadHostCacheFile`, `FailureCountFor`, `BootstrapTUIOpts.RestoreRepoState`, and `OpenResumePickerMsg.Sessions`) and shrank `scripts/deadcode_allow.txt`.
+
 ## [0.8.46] - 2026-12-29
 
 Infrastructure, security, and reliability hardening across `wakil doctor`, direct shell execution, stdio MCP env isolation, SQLite permissions/timeouts, secret scrubbing, consent policies, git worktrees, checkpoints, `/handoff`, `/maxctx`, and session history.
