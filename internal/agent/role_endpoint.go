@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/treeol/wakil/internal/config"
+	"github.com/treeol/wakil/internal/proxy"
 )
 
 // resolveRoleEndpointView resolves a role's named endpoint into a view.
@@ -29,8 +30,27 @@ func (a *App) resolveRoleEndpointView(name string) (subagentEndpointView, bool) 
 	}
 	if !a.isMainRoleEndpoint(name, ep) {
 		view.authHeader = config.EndpointCredentialHeader(ep)
+		view.authSource = nil
 	}
 	return view, true
+}
+
+// mainRoleAuth atomically checks whether the named endpoint is the live
+// main target and, if so, returns its OAuth AuthSource under the same
+// stateMu read lock, so the identity check and the credential snapshot
+// cannot diverge under a concurrent endpoint switch.
+func (a *App) mainRoleAuth(name string, ep config.EndpointConfig) (bool, proxy.AuthSource) {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	if a.Client == nil {
+		return false, nil
+	}
+	if name == a.Cfg.EndpointName &&
+		strings.TrimRight(ep.BaseURL, "/") == strings.TrimRight(a.Client.BaseURL, "/") &&
+		ep.Kind == a.Client.Kind {
+		return true, a.Client.AuthSource
+	}
+	return false, nil
 }
 
 // isMainRoleEndpoint reports whether the named endpoint is the live main

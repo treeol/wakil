@@ -14,7 +14,6 @@ import (
 	"github.com/treeol/wakil/internal/proxy"
 )
 
-const derivedOAuthToken = "oauth-token"
 const derivedOAuthWant = "Bearer oauth-token"
 
 func derivedOAuthSource() proxy.AuthSource {
@@ -46,12 +45,6 @@ func (c *derivedAuthCapture) get() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.auth
-}
-
-func (c *derivedAuthCapture) reset() {
-	c.mu.Lock()
-	c.auth = ""
-	c.mu.Unlock()
 }
 
 func derivedOAuthApp(t *testing.T, srv *httptest.Server) *App {
@@ -227,5 +220,80 @@ func TestDerivedOAuthDistinctWriterEndpointNoLeak(t *testing.T) {
 	derivedStream(t, child.Client)
 	if got := altCap.get(); got != "Bearer alt-key" {
 		t.Errorf("distinct writer Authorization = %q, want Bearer alt-key", got)
+	}
+}
+
+// setupNamedMainOAuthApp configures the "main" named endpoint to match the
+// live client exactly (URL and kind), so it is the live main target under
+// a named-endpoint lookup.
+func setupNamedMainOAuthApp(t *testing.T, srv *httptest.Server) *App {
+	t.Helper()
+	app := derivedOAuthApp(t, srv)
+	app.Cfg.EndpointName = "main"
+	if app.Cfg.Endpoints == nil {
+		app.Cfg.Endpoints = map[string]config.EndpointConfig{}
+	}
+	app.Cfg.Endpoints["main"] = config.EndpointConfig{
+		Kind:    config.EndpointKindOpenAI,
+		BaseURL: app.Client.BaseURL,
+		Model:   app.Client.Model,
+	}
+	return app
+}
+
+func TestDerivedOAuthNamedMainSubagentEndpoint(t *testing.T) {
+	cap := &derivedAuthCapture{}
+	srv := httptest.NewServer(http.HandlerFunc(cap.handler))
+	defer srv.Close()
+	app := setupNamedMainOAuthApp(t, srv)
+	app.Cfg.SubagentEndpoint = "main"
+
+	view, inherited := app.resolveSubagentEndpointView("main")
+	if inherited {
+		t.Fatal("named-main endpoint view reported inherited=true")
+	}
+	if view.authSource == nil {
+		t.Fatal("named-main endpoint view authSource = nil, want inherited OAuth source")
+	}
+	app.dispatchSubagent(context.Background(), "check", io.Discard, "", "", "", "", nil)
+	if got := cap.get(); got != derivedOAuthWant {
+		t.Errorf("named-main subagent Authorization = %q, want %q", got, derivedOAuthWant)
+	}
+}
+
+func TestDerivedOAuthNamedMainRaterClient(t *testing.T) {
+	cap := &derivedAuthCapture{}
+	srv := httptest.NewServer(http.HandlerFunc(cap.handler))
+	defer srv.Close()
+	app := setupNamedMainOAuthApp(t, srv)
+	app.Cfg.ContextPruneRater = "main"
+
+	client := app.raterClient()
+	if client == nil {
+		t.Fatal("raterClient for named-main returned nil")
+	}
+	if client.AuthSource == nil {
+		t.Fatal("named-main rater client AuthSource = nil, want inherited OAuth source")
+	}
+	derivedStream(t, client)
+	if got := cap.get(); got != derivedOAuthWant {
+		t.Errorf("named-main rater Authorization = %q, want %q", got, derivedOAuthWant)
+	}
+}
+
+func TestDerivedOAuthDistinctRaterEndpointNoLeak(t *testing.T) {
+	app, altCap, _ := derivedDistinctSetup(t)
+	app.Cfg.ContextPruneRater = "alt"
+
+	client := app.raterClient()
+	if client == nil {
+		t.Fatal("raterClient for distinct endpoint returned nil")
+	}
+	if client.AuthSource != nil {
+		t.Fatal("distinct rater client AuthSource non-nil: main OAuth token would leak")
+	}
+	derivedStream(t, client)
+	if got := altCap.get(); got != "Bearer alt-key" {
+		t.Errorf("distinct rater Authorization = %q, want Bearer alt-key", got)
 	}
 }

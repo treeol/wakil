@@ -577,7 +577,7 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 		StartedAt:    startedAt,
 	})
 	a.bgMu.Lock()
-	if !e.tabDoneSent && !e.retired {
+	if !e.tabDoneSent && !e.retired && e.sessionGen == a.bgSessionGen {
 		e.liveTailReady = true
 		a.ensureLiveTailSupervisionLocked()
 	}

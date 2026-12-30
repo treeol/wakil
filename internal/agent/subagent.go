@@ -1119,13 +1119,9 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 	a.stateMu.RUnlock()
 	authHeader := config.EndpointCredentialHeader(ep)
 	var authSource proxy.AuthSource
-	if a.isMainRoleEndpoint(epName, ep) {
+	if isMain, mainAuth := a.mainRoleAuth(epName, ep); isMain {
 		authHeader = a.Cfg.AuthHeaderFor(ep)
-		a.stateMu.RLock()
-		if a.Client != nil {
-			authSource = a.Client.AuthSource
-		}
-		a.stateMu.RUnlock()
+		authSource = mainAuth
 	}
 	v := subagentEndpointView{
 		name:            epName,

@@ -2604,13 +2604,9 @@ func (a *App) raterClient() *proxy.Client {
 	// fallback (mirrors the subagent rule and the CHANGELOG).
 	authHeader := config.EndpointCredentialHeader(ep)
 	var authSource proxy.AuthSource
-	if a.isMainRoleEndpoint(name, ep) {
+	if isMain, mainAuth := a.mainRoleAuth(name, ep); isMain {
 		authHeader = a.Cfg.AuthHeaderFor(ep)
-		a.stateMu.RLock()
-		if a.Client != nil {
-			authSource = a.Client.AuthSource
-		}
-		a.stateMu.RUnlock()
+		authSource = mainAuth
 	}
 	return &proxy.Client{
 		BaseURL:           strings.TrimRight(ep.BaseURL, "/"),

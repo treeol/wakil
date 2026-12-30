@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -85,7 +86,13 @@ func assertPragmas(t *testing.T, s *SQLiteStore) {
 // (resolved to absolute), :memory:, and paths through a symlinked directory.
 func TestDSNRelativeMemoryAndSymlink(t *testing.T) {
 	t.Run("relative", func(t *testing.T) {
-		for _, rel := range []string{"rel.db", "./dir with #?/rel.db"} {
+		// Pure DSN check: a "?" in a relative path must be percent-escaped,
+		// not treated as the query-string separator (Windows-valid name, so
+		// this needs no filesystem access).
+		if got := DSN("./rel?query.db", "cache=shared"); !strings.Contains(got, "%3F") || strings.Count(got, "?") != 1 {
+			t.Errorf("DSN relative ? escaping = %q, want %%3F-escaped path with one literal ? query separator", got)
+		}
+		for _, rel := range []string{"rel.db", "./dir with # %/rel.db"} {
 			t.Run(rel, func(t *testing.T) {
 				dir := t.TempDir()
 				t.Chdir(dir)
