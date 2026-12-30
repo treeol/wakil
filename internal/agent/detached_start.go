@@ -200,12 +200,15 @@ func (a *App) runDetachedShellWithDeadline(ctx context.Context, de exec.Detached
 				a.notifyDetachedShellExitDetached(bgID, notifyEntry)
 				a.announceShellDone(bgID, notifyEntry, statusLine+"\n"+tail, "")
 			}
-		} else if detachEntry != nil {
-			a.announceShellStart(bgID, detachEntry)
-			// Seed the newly created bgN tab with any output emitted during
-			// the pre-deadline synchronous window.
-			a.emitLiveJobTailSnapshot(bgID, detachEntry)
+			return fmt.Sprintf("command %s (\"%s\") %s — last output:\n%s\ncompletion notice queued", bgID, notifyEntry.cmdDigest, statusLine, tail)
 		}
+		if detachEntry == nil {
+			return fmt.Sprintf("entry %s no longer tracked — process status and output availability are unknown", bgID)
+		}
+		a.announceShellStart(bgID, detachEntry)
+		// Seed the newly created bgN tab with any output emitted during
+		// the pre-deadline synchronous window.
+		a.emitLiveJobTailSnapshot(bgID, detachEntry)
 		return fmt.Sprintf("id: %s\nlabel: auto-bg\nstarted: detached exec (exec_id: %s)\nThe command is still running. You will be notified when it finishes; use read_process_log(%s) to poll.",
 			bgID, execID, bgID)
 	}

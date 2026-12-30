@@ -176,9 +176,13 @@ func (a *App) checkBgShellLiveness(ctx context.Context, op *asyncOp) (string, bo
 	// Find the bgEntry for this op by pointer match. Hold bgMu only briefly.
 	a.bgMu.RLock()
 	var entry *bgEntry
+	var hasDetached bool
+	var logPath string
 	for _, e := range a.bgProcs {
 		if e.asyncOp == op {
 			entry = e
+			hasDetached = e.detachedExec != nil
+			logPath = e.logPath
 			break
 		}
 	}
@@ -186,10 +190,10 @@ func (a *App) checkBgShellLiveness(ctx context.Context, op *asyncOp) (string, bo
 	if entry == nil {
 		return "no log", false
 	}
-	if entry.detachedExec != nil {
+	if hasDetached {
 		return a.checkDetachedShellLiveness(ctx, op, entry)
 	}
-	if entry.logPath == "" {
+	if logPath == "" {
 		return "no log", false
 	}
 
@@ -289,7 +293,7 @@ func (a *App) checkDetachedShellLiveness(ctx context.Context, op *asyncOp, entry
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	_, _, _, total, _, err := de.DetachedOutputWindow(probeCtx, rec.ExecID, rec.Incarnation, 0, 1)
+	_, _, _, total, _, err := de.DetachedOutputWindow(probeCtx, rec.ExecID, rec.Incarnation, -1, 1)
 	cancel()
 	if err != nil {
 		return "log unreadable", false
@@ -344,6 +348,9 @@ func (a *App) checkDetachedShellLiveness(ctx context.Context, op *asyncOp, entry
 		}
 		if serr == nil && !running {
 			return fmt.Sprintf("process gone, op stuck %s", idle.Truncate(time.Second)), true
+		}
+		if ctx.Err() != nil {
+			return fmt.Sprintf("%s, idle %s", formatHeartbeatBytes(total), idle.Truncate(time.Second)), false
 		}
 		return fmt.Sprintf("%s, idle %s", formatHeartbeatBytes(total), idle.Truncate(time.Second)), true
 	}
