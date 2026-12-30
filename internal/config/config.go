@@ -1014,7 +1014,7 @@ type Config struct {
 	// ModelExplicit and AutoExplicit record whether THIS run's invocation
 	// explicitly set --model/ILM_MODEL or --auto, as opposed to picking up a
 	// default. Used by the per-repo terminal-settings restore feature
-	// (RestoreRepoState) to decide whether a remembered folder preference
+	// (RestoreRepoStateApply/RestoreRepoStateResumeApply) to decide whether a remembered folder preference
 	// may apply: an explicit flag or env var for this run always wins over a
 	// restored value. Computed once in LoadConfig from the same flagsSet map
 	// resolveEndpoint already uses for model/base-url override precedence.
@@ -2531,7 +2531,7 @@ func LoadConfig(argv []string) (Config, error) {
 	cfg.Image = resolveSandboxImage(cfg.Image)
 
 	// Record explicit-this-run overrides for the per-repo settings restore
-	// feature (RestoreRepoState): a --model/ILM_MODEL or --auto set for THIS
+	// feature (RestoreRepoStateApply/RestoreRepoStateResumeApply): a --model/ILM_MODEL or --auto set for THIS
 	// invocation always wins over a remembered folder preference.
 	cfg.ModelExplicit = flagsSet["model"] || os.Getenv("ILM_MODEL") != "" || os.Getenv("WAKIL_MODEL") != ""
 	cfg.EndpointExplicit = flagsSet["base-url"] || flagsSet["host"] || flagsSet["port"] ||

@@ -390,6 +390,7 @@ func (a *App) readerBuildClient(readerModel string) *proxy.Client {
 		ProviderOnly:      view.providerOnly,
 		ChatID:            a.chatID() + "-reader",
 		AuthHeader:        view.authHeader,
+		AuthSource:        view.authSource,
 		NoMemoryWrite:     true,
 		HTTP:              a.Client.HTTP,
 		Backend:           backend,

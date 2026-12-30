@@ -564,7 +564,6 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 	pid := e.pid
 	logPath := e.logPath
 	startedAt := e.startedAt
-	a.ensureLiveTailSupervisionLocked()
 	a.bgMu.Unlock()
 	a.sendEvent(AsyncJobStartMsg{
 		OpID:         "job-" + bgID,
@@ -577,6 +576,12 @@ func (a *App) announceShellStart(bgID string, e *bgEntry) {
 		LogPath:      logPath,
 		StartedAt:    startedAt,
 	})
+	a.bgMu.Lock()
+	if !e.tabDoneSent && !e.retired {
+		e.liveTailReady = true
+		a.ensureLiveTailSupervisionLocked()
+	}
+	a.bgMu.Unlock()
 }
 
 // announceShellDone emits the AsyncJobDoneMsg for a detached-shell TUI tab

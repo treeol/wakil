@@ -2603,8 +2603,14 @@ func (a *App) raterClient() *proxy.Client {
 	// the named endpoint IS the live main target, which keeps the main
 	// fallback (mirrors the subagent rule and the CHANGELOG).
 	authHeader := config.EndpointCredentialHeader(ep)
+	var authSource proxy.AuthSource
 	if a.isMainRoleEndpoint(name, ep) {
 		authHeader = a.Cfg.AuthHeaderFor(ep)
+		a.stateMu.RLock()
+		if a.Client != nil {
+			authSource = a.Client.AuthSource
+		}
+		a.stateMu.RUnlock()
 	}
 	return &proxy.Client{
 		BaseURL:           strings.TrimRight(ep.BaseURL, "/"),
@@ -2618,6 +2624,7 @@ func (a *App) raterClient() *proxy.Client {
 		CachePrompt:       ep.CachePrompt,
 		ChatID:            a.chatID(),
 		AuthHeader:        authHeader,
+		AuthSource:        authSource,
 		NoMemoryWrite:     true,
 		HTTP:              a.Client.HTTP,
 		MaxRequestBytes:   a.Client.MaxRequestBytes,

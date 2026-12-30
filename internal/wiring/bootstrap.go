@@ -85,7 +85,8 @@ type AppResources struct {
 //
 // The caller is responsible for:
 //   - Creating the executor (NewExecutor)
-//   - Resume/RestoreRepoState (TUI only)
+//   - Resume/repo-state restore via RestoreRepoStateRead +
+//     RestoreRepoStateApply/RestoreRepoStateResumeApply (TUI only)
 //   - Counsel mode defaults (TUI only)
 //   - OpenRouter cache priming (TUI only)
 //   - Setting Out/Confirm/EventSink (done per-turn or at run time)
@@ -323,7 +324,7 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	app.SetStyleGuideCatalog(guides)
 	// Data policy: wire the once-per-model zdr auto notice onto the
 	// session transport. The effective switches were set into the client
-	// at construction; RestoreRepoState later applies any per-repo
+	// at construction; RestoreRepoStateApply later applies any per-repo
 	// override on top.
 	app.WireNoZDRNotice()
 	// Bind the sandbox session to this conversation's chat (no-op for
@@ -334,7 +335,8 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	// skips all hook checks). Hooks run on the host, not the sandbox.
 	app.Hooks = agent.NewHookEngine(cfg.Hooks, exe.Cwd())
 
-	// Initialize consent state from the --auto flag. RestoreRepoState may
+	// Initialize consent state from the --auto flag.
+	// RestoreRepoStateApply/RestoreRepoStateResumeApply may
 	// override this later (TUI path only); that uses SetAutoApprove too.
 	// AllowDestructive and AllowReads start false — AllowDestructive is a
 	// separate explicit opt-in (/auto destructive) and AllowReads is granted
@@ -342,7 +344,8 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	// set it directly, so the bridge is this exported setter.
 	app.SetConsent(agent.ConsentSnapshot{AutoApprove: cfg.AutoApprove})
 
-	// Initialize context mode from config. RestoreRepoState may override
+	// Initialize context mode from config.
+	// RestoreRepoStateApply/RestoreRepoStateResumeApply may override
 	// this later (guarded by Cfg.ContextModeExplicit). Subagents force
 	// standard regardless (see subagent construction).
 	if err := app.SetContextMode(cfg.ContextMode); err != nil {
@@ -361,7 +364,8 @@ func BuildApp(cfg config.Config, exe exec.Executor, opts BuildAppOpts) (*agent.A
 	// with user overrides: the custom file IS the full prompt, and core
 	// mode falls back to it (AgentCorePrompt is left empty, so the
 	// preamble builder uses AgentPrompt).
-	// RestoreRepoState may override the mode later (guarded by
+	// RestoreRepoStateApply/RestoreRepoStateResumeApply may override the
+	// mode later (guarded by
 	// Cfg.PromptModeExplicit).
 	if err := app.SetPromptMode(cfg.PromptMode); err != nil {
 		// SetPromptMode normalises via NormalizePromptMode — an invalid value

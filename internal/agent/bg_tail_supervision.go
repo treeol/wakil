@@ -67,7 +67,7 @@ func (a *App) runLiveTailSupervision(ctx context.Context, sessionGen int) {
 			}
 			targets := make([]target, 0, len(a.bgProcs))
 			for id, entry := range a.bgProcs {
-				if entry != nil && entry.tabStarted && !entry.retired && !entry.tabDoneSent && entry.sessionGen == sessionGen {
+				if entry != nil && entry.liveTailReady && !entry.retired && !entry.tabDoneSent && entry.sessionGen == sessionGen {
 					targets = append(targets, target{id: id, entry: entry})
 				}
 			}

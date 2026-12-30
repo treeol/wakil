@@ -76,7 +76,7 @@ func withReaderTool(tools []proxy.Tool) []proxy.Tool {
 // mode). Bounds, enforced server-side: 400 lines max per call, 32 KiB max
 // per call (line-safe cut, marker notes the cut); end < start /
 // start < 1 rejected. Confinement is OwnToolCachePath (this session's
-// chat dir only) PLUS the os.Root read in ReadHostCacheFile — the same
+// chat dir only) PLUS the os.Root read in ReadHostCacheFileBounded — the same
 // two-layer confinement search_files uses. A dangling ref (pruned or
 // expired spill) is a clean ERROR, never a panic. Results carry line
 // numbers, so digest pointers resolve exactly.

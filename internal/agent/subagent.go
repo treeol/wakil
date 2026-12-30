@@ -964,6 +964,7 @@ type subagentEndpointView struct {
 	model           string
 	configuredModel string
 	authHeader      string
+	authSource      proxy.AuthSource
 	temperature     *float64
 	topP            *float64
 	maxTokens       *int
@@ -1088,6 +1089,7 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 			model:           a.Client.Model,
 			configuredModel: a.Client.ConfiguredModel,
 			authHeader:      a.Client.AuthHeader,
+			authSource:      a.Client.AuthSource,
 			temperature:     a.Client.Temperature,
 			topP:            a.Client.TopP,
 			maxTokens:       a.Client.MaxTokens,
@@ -1116,8 +1118,14 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 	modelOverride := a.SubagentModelOverride
 	a.stateMu.RUnlock()
 	authHeader := config.EndpointCredentialHeader(ep)
+	var authSource proxy.AuthSource
 	if a.isMainRoleEndpoint(epName, ep) {
 		authHeader = a.Cfg.AuthHeaderFor(ep)
+		a.stateMu.RLock()
+		if a.Client != nil {
+			authSource = a.Client.AuthSource
+		}
+		a.stateMu.RUnlock()
 	}
 	v := subagentEndpointView{
 		name:            epName,
@@ -1126,6 +1134,7 @@ func (a *App) resolveSubagentEndpointView(epName string) (subagentEndpointView, 
 		model:           ep.Model,
 		configuredModel: ep.Model,
 		authHeader:      authHeader,
+		authSource:      authSource,
 		temperature:     ep.Temperature,
 		topP:            ep.TopP,
 		maxTokens:       ep.MaxTokens,
@@ -1462,6 +1471,7 @@ func (a *App) dispatchSubagent(ctx context.Context, task string, progressOut io.
 		ProviderOnly:      view.providerOnly,
 		ChatID:            subChatID,
 		AuthHeader:        view.authHeader,
+		AuthSource:        view.authSource,
 		NoMemoryWrite:     true,
 		HTTP:              a.Client.HTTP, // shared transport pools per-host automatically; see discovery §6
 		Backend:           backend,       // propagate X-Ilm-Backend (the P31 bug fix) — gated above by the child's own kind
