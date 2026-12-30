@@ -56,7 +56,7 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, fmt.Errorf("sqlstore: open db: %w", err)
 	}
@@ -65,24 +65,15 @@ func NewSQLiteStore(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 	// embedded mode.
 	db.SetMaxOpenConns(1)
 
-	// Pragmas must be set per-connection before migrations. PRAGMA journal_mode
-	// is persistent (stored in the DB file); foreign_keys is per-connection and
-	// must be re-applied on every Open. busy_timeout arrives via the DSN above,
-	// so the WAL switch below runs under a busy-waiting connection (and is
-	// retried, see the Open comment, since busy_timeout alone does not wait
-	// on a SHARED→EXCLUSIVE upgrade).
-	// The WAL switch is retried on SQLITE_BUSY: busy_timeout alone does
-	// not wait when two SHARED connections race the SHARED→EXCLUSIVE
-	// upgrade (SQLite returns SQLITE_BUSY immediately for that), so a
-	// concurrent open would otherwise fail once and never retry.
-	for _, pragma := range []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA foreign_keys = ON",
-	} {
-		if err := ExecPragmaWithBusyRetry(ctx, db, pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("sqlstore: set pragma %q: %w", pragma, err)
-		}
+	// Per-connection pragmas (busy_timeout, foreign_keys, synchronous) arrive
+	// via the DSN above so every pooled connection inherits them across resets.
+	// PRAGMA journal_mode is persistent (stored in the DB file) and needs an
+	// exclusive lock; it is retried on SQLITE_BUSY because busy_timeout alone
+	// does not wait when two SHARED connections race the SHARED→EXCLUSIVE
+	// upgrade.
+	if err := ExecPragmaWithBusyRetry(ctx, db, "PRAGMA journal_mode = WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlstore: set pragma %q: %w", "PRAGMA journal_mode = WAL", err)
 	}
 
 	if err := migrations.Apply(ctx, db); err != nil {
