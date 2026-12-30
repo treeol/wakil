@@ -364,7 +364,7 @@ type tuiModel struct {
 	pendingAutoGrant        bool
 	pendingDestructiveGrant bool
 
-	vp    viewport.Model
+	vp    lineViewport
 	ta    textarea.Model
 	state agentState
 
@@ -547,8 +547,12 @@ type tuiModel struct {
 	// Prefix cache: the rendered + stripped committed items (everything except the
 	// live streaming tail). Rebuilt only when items change or the viewport resizes,
 	// not on every streaming chunk. prefixDirty marks that a full rebuild is needed.
-	prefixStyled string
-	prefixPlain  []string
+	prefixStyled     string
+	prefixLines      []string // pre-split lines of prefixStyled (rebuilt only with prefixStyled)
+	vpLinesBuf       []string // reusable backing slice for prefixLines + tail lines
+	plainLinesBuf    []string // reusable backing slice for prefixPlain + tailPlain
+	plainLinesNoBoxB []string // reusable backing slice for prefixPlainNoBox + tailPlainNoBox
+	prefixPlain      []string
 	// prefixPlainNoBox is the plain text mirror without box borders — used
 	// for clean clipboard copy. prefixPlain (with borders) is used for mouse
 	// coordinate mapping and highlighting.
@@ -830,7 +834,7 @@ func newBaseModel() tuiModel {
 	ta.BlurredStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
 	ta.Focus()
 
-	vp := viewport.New(80, 20)
+	vp := newLineViewport(80, 20)
 	// Restrict scroll keys to dedicated non-typing keys only. The default
 	// keymap binds space, f, b, u, d, j, k, h, l and arrows — these all
 	// conflict with normal textarea input when the user types while scrolled.
@@ -3009,6 +3013,7 @@ func (m *tuiModel) refreshViewport() {
 			plainSB.WriteString(ansi.Strip(content.String()))
 		}
 		m.prefixStyled = sb.String()
+		m.prefixLines = strings.Split(strings.ReplaceAll(m.prefixStyled, "\r\n", "\n"), "\n")
 		m.prefixPlain = strings.Split(ansi.Strip(m.prefixStyled), "\n")
 		m.prefixPlainNoBox = strings.Split(plainSB.String(), "\n")
 		m.prefixDirty = false
@@ -3102,14 +3107,16 @@ func (m *tuiModel) refreshViewport() {
 		if len(prefix) > 0 && prefix[len(prefix)-1] == "" {
 			prefix = prefix[:len(prefix)-1]
 		}
-		m.plainLines = append(prefix, tailPlain...)
+		m.plainLinesBuf = append(append(m.plainLinesBuf[:0], prefix...), tailPlain...)
+		m.plainLines = m.plainLinesBuf
 
 		// No-box mirror for clean clipboard copy.
 		prefixNB := m.prefixPlainNoBox
 		if len(prefixNB) > 0 && prefixNB[len(prefixNB)-1] == "" {
 			prefixNB = prefixNB[:len(prefixNB)-1]
 		}
-		m.plainLinesNoBox = append(prefixNB, tailPlainNoBox...)
+		m.plainLinesNoBoxB = append(append(m.plainLinesNoBoxB[:0], prefixNB...), tailPlainNoBox...)
+		m.plainLinesNoBox = m.plainLinesNoBoxB
 	} else {
 		m.plainLines = m.prefixPlain
 		m.plainLinesNoBox = m.prefixPlainNoBox
@@ -3180,13 +3187,16 @@ func (m *tuiModel) refreshViewport() {
 		sr, sc, er, ec := m.sel.ordered()
 		m.vp.SetContent(m.highlightedWindow(sr, sc, er, ec))
 		m.vpContentVer++
+	} else if len(tailStyled) == 0 {
+		m.vp.SetContentLines(m.prefixLines)
+		m.vpContentVer++
+	} else if len(m.prefixStyled) == 0 {
+		m.vp.SetContent(tailStyled)
+		m.vpContentVer++
 	} else {
-		styled := m.prefixStyled
-		if len(tailStyled) > 0 && len(m.prefixStyled) > 0 {
-			styled += "\n"
-		}
-		styled += tailStyled
-		m.vp.SetContent(styled)
+		tailLines := strings.Split(strings.ReplaceAll(tailStyled, "\r\n", "\n"), "\n")
+		m.vpLinesBuf = append(append(m.vpLinesBuf[:0], m.prefixLines...), tailLines...)
+		m.vp.SetContentLines(m.vpLinesBuf)
 		m.vpContentVer++
 	}
 	// While sel.active the swap above (else path) installed the
