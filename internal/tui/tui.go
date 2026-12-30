@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core"
@@ -3696,6 +3697,12 @@ func wrapAnsi(s string, width int) string {
 }
 
 func wrapAnsiLine(s string, width int) string {
+	// Fast path: pure printable ASCII + CSI SGR (\x1b[...m) sequences.
+	// Handles the common case in a single O(n) pass with zero lipgloss.Width
+	// calls and zero per-rune allocations.
+	if out, ok := wrapAnsiLineASCII(s, width); ok {
+		return out
+	}
 	if lipgloss.Width(s) <= width {
 		return s
 	}
@@ -3722,6 +3729,122 @@ func wrapAnsiLine(s string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
+// wrapAnsiLineASCII wraps s in a single O(n) pass when s contains only
+// printable ASCII bytes (0x20..0x7E) and CSI SGR sequences (\x1b[...m with
+// parameter bytes in '0'..'9', ';', ':'). Returns ("", false) if any other
+// byte or escape sequence is present so the caller falls back to the full
+// Unicode/ANSI path.
+func wrapAnsiLineASCII(s string, width int) (string, bool) {
+	// Quick scan: verify s is pure printable ASCII + SGR and compute its
+	// exact visible width. If it fits within width, return s unchanged.
+	vis := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b <= 0x7E {
+			vis++
+			i++
+			continue
+		}
+		if b == '\x1b' && i+2 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				i = j + 1
+				continue
+			}
+		}
+		return "", false
+	}
+	if vis <= width {
+		return s, true
+	}
+
+	prefix := leadingAnsiCodes(s)
+	var sb strings.Builder
+	sb.Grow(len(s) + (vis/width+1)*(len(prefix)+5))
+
+	first := true
+	pos := 0
+	remVis := vis
+	hasPrefix := false // true on continuation segments where prefix is prepended
+
+	for remVis > width {
+		// Find break point in s[pos:] at visual column width.
+		// On continuation segments, prefix is prepended before s[pos:], which
+		// shifts byte indices by len(prefix) for the lastSpace > 0 check:
+		// if prefix != "", any space at index 0 of s[pos:] would have index
+		// len(prefix) > 0, but TrimLeft already stripped leading spaces from
+		// s[pos:], so s[pos] != ' ' whenever hasPrefix is true.
+		segVis := 0
+		lastSpace := -1
+		cut := len(s)
+		cutVis := remVis
+		spaceVis := 0
+
+		for i := pos; i < len(s); {
+			b := s[i]
+			if b == '\x1b' {
+				// Validated SGR sequence: skip to 'm'.
+				j := i + 2
+				for s[j] != 'm' {
+					j++
+				}
+				i = j + 1
+				continue
+			}
+			if b == ' ' {
+				lastSpace = i
+				spaceVis = segVis + 1
+			}
+			segVis++
+			if segVis >= width {
+				if lastSpace > pos || (hasPrefix && lastSpace >= pos) {
+					cut = lastSpace + 1
+					cutVis = spaceVis
+				} else {
+					cut = i + 1
+					cutVis = segVis
+				}
+				break
+			}
+			i++
+		}
+
+		if !first {
+			sb.WriteByte('\n')
+		}
+		first = false
+		if hasPrefix {
+			sb.WriteString(prefix)
+		}
+		sb.WriteString(s[pos:cut])
+		if prefix != "" {
+			sb.WriteString("\x1b[0m")
+		}
+
+		remVis -= cutVis
+		pos = cut
+		for pos < len(s) && s[pos] == ' ' {
+			pos++
+			remVis--
+		}
+		hasPrefix = prefix != "" && pos < len(s)
+	}
+
+	if pos < len(s) {
+		if !first {
+			sb.WriteByte('\n')
+		}
+		if hasPrefix {
+			sb.WriteString(prefix)
+		}
+		sb.WriteString(s[pos:])
+	}
+	return sb.String(), true
+}
+
 // leadingAnsiCodes returns the leading ANSI SGR escape sequences of s (e.g.
 // "\x1b[2m" for dim). A reset sequence (\x1b[0m) terminates the prefix with
 // no codes to carry. Returns "" if s starts with non-ANSI text.
@@ -3746,32 +3869,61 @@ func leadingAnsiCodes(s string) string {
 
 // wrapPoint returns the byte index at which to break s at visual column width,
 // preferring a space boundary. Skips ANSI escape sequences when counting.
-// Uses lipgloss.Width for display-width correctness on CJK/emoji.
+// Uses an ASCII fast path and slices s directly for non-ASCII runes to avoid
+// per-rune heap allocations while preserving lipgloss.Width display semantics.
 func wrapPoint(s string, width int) int {
 	visual := 0
 	inEsc := false
 	lastSpace := -1
-	for i, r := range s {
-		if r == '\x1b' {
-			inEsc = true
-			continue
-		}
-		if inEsc {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-				inEsc = false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b == '\x1b' {
+				inEsc = true
+				i++
+				continue
 			}
+			if inEsc {
+				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+					inEsc = false
+				}
+				i++
+				continue
+			}
+			if b == ' ' {
+				lastSpace = i
+			}
+			if b >= 0x20 && b <= 0x7E {
+				visual++
+			} else {
+				visual += lipgloss.Width(s[i : i+1])
+			}
+			if visual >= width {
+				if lastSpace > 0 {
+					return lastSpace + 1
+				}
+				return i + 1
+			}
+			i++
 			continue
 		}
-		if r == ' ' {
-			lastSpace = i
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if inEsc {
+			i += size
+			continue
 		}
-		visual += lipgloss.Width(string(r))
+		if r == utf8.RuneError && size == 1 {
+			visual += lipgloss.Width("\uFFFD")
+		} else {
+			visual += lipgloss.Width(s[i : i+size])
+		}
 		if visual >= width {
 			if lastSpace > 0 {
 				return lastSpace + 1
 			}
-			return i + len(string(r))
+			return i + size
 		}
+		i += size
 	}
 	return len(s)
 }
