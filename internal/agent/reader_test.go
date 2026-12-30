@@ -187,7 +187,7 @@ func TestReader_DigestPlusRef(t *testing.T) {
 	if spillPath == "" {
 		t.Fatal("output must carry an extractable spill path")
 	}
-	content, err := wtools.ReadHostCacheFile(spillPath)
+	content, _, err := wtools.ReadHostCacheFileBounded(spillPath, 1<<20)
 	if err != nil {
 		t.Fatalf("spill must be readable: %v", err)
 	}

@@ -127,7 +127,7 @@ func toolCacheDir(chatID string) string {
 // workspace root (Docker: not bind-mounted; Direct: outside the workspace
 // root either way). The result: a tool result that was capped/spilled is a
 // GUARANTEED, deterministic dead end for the model to retry, every time,
-// until it exhausts its tool-call budget. IsToolCacheHostPath + ReadHostCacheFile
+// until it exhausts its tool-call budget. IsToolCacheHostPath + ReadHostCacheFileBounded
 // let the read_file/read_file_full handlers recognise and serve these paths
 // directly from the host filesystem, bypassing the executor round-trip
 // entirely — the content never needed to cross that boundary in the first
@@ -150,7 +150,7 @@ func ToolCacheRoot() string {
 // elsewhere (e.g. inside a legitimate workspace file) must not be
 // misidentified as a cache artifact. path is Clean'd but not symlink-resolved:
 // this is a fast CLASSIFIER only. The confinement guarantee lives in
-// ReadHostCacheFile/StatHostCacheFile, which re-verify containment after
+// ReadHostCacheFileBounded/StatHostCacheFile, which re-verify containment after
 // symlink resolution via os.Root before touching the file.
 func IsToolCacheHostPath(path string) bool {
 	root := ToolCacheRoot()
@@ -280,43 +280,21 @@ func isEscapeErr(err error) bool {
 	return false
 }
 
-// ReadHostCacheFile reads a toolcache spill file directly from the host
-// filesystem, bypassing the sandboxed Executor entirely. The path is
-// confinement-verified HERE (resolve under the canonical root via os.Root —
-// symlink escapes and traversal are rejected with ErrHostCacheEscape;
-// directories and other non-regular files with ErrHostCacheNotRegular), so
-// the guarantee holds regardless of caller diligence.
+// ReadHostCacheFileBounded reads at most maxBytes bytes from the start of a
+// toolcache spill file directly from the host filesystem, bypassing the
+// sandboxed Executor entirely (H4: bounded host-side allocation regardless
+// of file size). Truncated reports whether content continued past the cap.
+// The path is confinement-verified HERE (resolve under the canonical root
+// via os.Root — symlink escapes and traversal are rejected with
+// ErrHostCacheEscape; directories and other non-regular files with
+// ErrHostCacheNotRegular), so the guarantee holds regardless of caller
+// diligence.
 //
 // Boundary statement (impl review): this confines reads to the toolcache
 // TREE. It does not prove spill provenance (that a path was issued by
 // Wakil in a spill marker) — a path the model invents under the root still
 // reads, but can only contain Wakil-generated content, and the random
 // CreateTemp suffix makes guessing one infeasible.
-func ReadHostCacheFile(path string) (string, error) {
-	r, rel, fi, err := resolveHostCachePath(path)
-	if err != nil {
-		return "", err
-	}
-	defer r.Close()
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("%w: %s", ErrHostCacheNotRegular, path)
-	}
-	f, err := r.Open(rel)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	b, err := io.ReadAll(f)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
-// ReadHostCacheFileBounded reads at most maxBytes bytes from the start of a
-// toolcache spill file (H4: bounded host-side allocation regardless of file
-// size). Truncated reports whether content continued past the cap. Same
-// confinement as ReadHostCacheFile.
 func ReadHostCacheFileBounded(path string, maxBytes int64) (string, bool, error) {
 	if maxBytes <= 0 {
 		return "", false, fmt.Errorf("ReadHostCacheFileBounded: maxBytes must be > 0, got %d", maxBytes)
@@ -352,7 +330,7 @@ func ReadHostCacheFileBounded(path string, maxBytes int64) (string, bool, error)
 // StatHostCacheFile returns the byte size of a toolcache spill file directly
 // from the host filesystem (no Executor round-trip) — the toolcache-path
 // counterpart to Executor.StatFile, used by read_file/read_file_full's
-// pre-read size guards. Shares resolveHostCachePath with ReadHostCacheFile,
+// pre-read size guards. Shares resolveHostCachePath with ReadHostCacheFileBounded,
 // so the size guard measures the same confined entry the read will serve.
 func StatHostCacheFile(path string) (int64, error) {
 	r, _, fi, err := resolveHostCachePath(path)
@@ -456,12 +434,6 @@ var archiveIndexFailures atomic.Int64
 // IndexAppendFailures returns the number of failed index appends
 // since process start.
 func IndexAppendFailures() int64 { return archiveIndexFailures.Load() }
-
-// FailureCountFor is kept for test ergonomics: the counter is
-// process-global, so this is just IndexAppendFailures. (The per-chat
-// framing of the original test plan was dropped: one counter, one
-// process.)
-func FailureCountFor(_ string) int64 { return IndexAppendFailures() }
 
 // indexKind maps a spill toolName to its index kind. Unknown names
 // fall back to "misc" — still indexed, still findable.

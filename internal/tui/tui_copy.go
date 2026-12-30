@@ -69,6 +69,7 @@ func (m tuiModel) lastAssistantSource() string {
 func (m tuiModel) copyLastResponseCmd() (tuiModel, tea.Cmd) {
 	if m.subCur >= 0 && m.subCur < len(m.subTabs) {
 		tab := m.subTabs[m.subCur]
+		flushSubTab(tab)
 		var raw string
 		if tab.hasLiveTail && tab.tailText != "" {
 			raw = tab.tailText

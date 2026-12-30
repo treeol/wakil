@@ -138,6 +138,7 @@ func (m tuiModel) handleMouse(msg tea.MouseMsg) (tuiModel, bool, tea.Cmd) {
 					} else {
 						// Switch to this tab (running tabs ignore the × area).
 						m.subCur = k
+						flushSubTab(m.subTabs[k])
 					}
 					return m, true, nil
 				}

@@ -415,7 +415,6 @@ func runTUI(cfg config.Config, resumeID string, hooks tuiHooks) int {
 		endBoot := timeline.Begin("bootstrap tui (manager + first conversation)")
 		rt, cleanup, err := wiring.BootstrapTUI(cfg, exe, resumeID, nil, wiring.BootstrapTUIOpts{
 			AttachImages:        attach,
-			RestoreRepoState:    true,
 			CounselMode:         counselMode,
 			CounselMax:          counselMax,
 			ComposeStartupNotes: true,

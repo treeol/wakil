@@ -369,7 +369,7 @@ func TestSystemPromptNetworkMode(t *testing.T) {
 		Cfg:        config.Config{WorkDir: repoDir},
 		InjectDate: true,
 	}
-	RestoreRepoState(appRepo)
+	restoreRepoStateForTest(appRepo)
 	appRepo.ensurePreamble()
 	if ll := lastLine(DerefStr(appRepo.Conv[0].Content)); ll != wantOpen {
 		t.Errorf("per-repo restored open: last line = %q, want %q", ll, wantOpen)

@@ -376,7 +376,7 @@ func TestPruneArchiveContent(t *testing.T) {
 	if rec.Archive == "" {
 		t.Fatal("round 1 was not archived (prune may not have run)")
 	}
-	content, err := wtools.ReadHostCacheFile(rec.Archive)
+	content, _, err := wtools.ReadHostCacheFileBounded(rec.Archive, 1<<20)
 	if err != nil {
 		t.Fatalf("archive unreadable: %v", err)
 	}
@@ -605,7 +605,7 @@ func TestPruneArchiveMultiCallOnce(t *testing.T) {
 	if rec.Archive == "" {
 		t.Fatal("round 1 was not archived")
 	}
-	arch, err := wtools.ReadHostCacheFile(rec.Archive)
+	arch, _, err := wtools.ReadHostCacheFileBounded(rec.Archive, 1<<20)
 	if err != nil {
 		t.Fatalf("archive unreadable: %v", err)
 	}

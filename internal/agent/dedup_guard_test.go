@@ -549,7 +549,7 @@ func TestDedupHitWithSpillPathRecoverable(t *testing.T) {
 		t.Errorf("spill file should exist at %s: %v", entry.spillPath, err)
 	}
 	// The spill file should contain the original content.
-	content, err := wtools.ReadHostCacheFile(entry.spillPath)
+	content, _, err := wtools.ReadHostCacheFileBounded(entry.spillPath, 1<<20)
 	if err != nil {
 		t.Fatalf("failed to read spill file: %v", err)
 	}

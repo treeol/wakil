@@ -155,12 +155,12 @@ func TestIndexAppendFailureIsObservable(t *testing.T) {
 	if err := os.Symlink(target, IndexPathFor("chat-idx4")); err != nil {
 		t.Fatal(err)
 	}
-	before := FailureCountFor("chat-idx4")
+	before := IndexAppendFailures()
 	p := SpillToCache("chat-idx4", "search_files", "body text")
 	if p == "" {
 		t.Fatal("spill must succeed even when the index append is refused")
 	}
-	if got := FailureCountFor("chat-idx4"); got != before+1 {
+	if got := IndexAppendFailures(); got != before+1 {
 		t.Errorf("failure counter = %d, want %d (append refused must be counted)", got, before+1)
 	}
 	// The symlink target must be untouched: no write escaped.

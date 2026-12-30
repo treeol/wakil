@@ -57,7 +57,7 @@ type RepoState struct {
 	MaxParallelSubagents int `json:"max_parallel_subagents,omitempty"`
 
 	// AutoApprove is restored in the TUI only. cmd/wakil/run.go never reads
-	// or writes this field — see RestoreRepoState's doc comment.
+	// or writes this field — see RestoreRepoStateApply's doc comment.
 	AutoApprove bool `json:"auto_approve,omitempty"`
 
 	// InfoPanelOpen persists the TUI info panel's open/closed state (WP-9.1).
@@ -332,7 +332,7 @@ func updateRepoState(ws string, mutate func(*RepoState)) error {
 	return atomicWriteJSON(repoStatePath(ws), st)
 }
 
-// RestoreRepoStateResult carries the literal values RestoreRepoState applied
+// RestoreRepoStateResult carries the literal values RestoreRepoStateApply applied
 // this run, so the caller can re-resolve context limits using the exact
 // strings ApplyModelOverride/SelectedBackend received — never by reading
 // back through App state afterward. That distinction matters because
@@ -502,41 +502,6 @@ func RestoreRepoStateResumeApply(app *App, st *RepoState) RestoreRepoStateResult
 			" (folder: " + app.SessionWorkspace() + ")"
 	}
 	return result
-}
-
-// RestoreRepoState applies the stored settings for app's workspace, subject
-// to this-run precedence: an explicit --model/ILM_MODEL always beats a
-// restored model (app.Cfg.ModelExplicit), and an explicit --auto always
-// beats a restored auto-approve state (app.Cfg.AutoExplicit). Must be called
-// strictly after app is fully constructed (it reads app.Cfg.EndpointName,
-// app.SessionWorkspace(), etc.) and only on a fresh conversation — callers
-// resuming a saved session (--resume/--resume-id) must skip this entirely,
-// so a remembered folder preference never silently changes the model or
-// backend mid-transcript of a session that predates it.
-//
-// AutoApprove restore is meaningful only in the interactive TUI: headless
-// wakil run never routes tool confirmation through App.AutoApprove (it
-// checks RunFlags.Auto directly in headlessConfirmer — see cmd/wakil/run.go),
-// so cmd/wakil/run.go must never call this function. Restoring AutoApprove
-// there would silently create a new unattended-approval path that bypasses
-// --auto. This function does not itself distinguish TUI from headless
-// callers; the constraint is enforced by never wiring this call into
-// cmd/wakil/run.go, not by a runtime check here.
-//
-// AllowDestructive is never touched — RepoState has no field for it.
-//
-// Backward-compatible wrapper: Read + Apply (no ctxLimit). Callers that
-// need the network probe (bootstrap_tui) should use
-// RestoreRepoStateRead + ResolveContextLimitForBackendModel +
-// RestoreRepoStateApply directly.
-func RestoreRepoState(app *App) RestoreRepoStateResult {
-	st, err := RestoreRepoStateRead(app)
-	if err != nil || st == nil {
-		// Even with no saved state, apply the --think CLI flag so it works
-		// on a fresh workspace.
-		return app.applyThinkFlagOnly()
-	}
-	return RestoreRepoStateApply(app, st)
 }
 
 // restoreEndpointIndependentLocked applies endpoint-independent settings

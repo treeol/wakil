@@ -30,6 +30,7 @@ import (
 	"github.com/treeol/wakil/internal/lsp"
 	"github.com/treeol/wakil/internal/memory"
 	"github.com/treeol/wakil/internal/proxy"
+	"github.com/treeol/wakil/internal/safe"
 	"github.com/treeol/wakil/internal/sessionhistory"
 	"github.com/treeol/wakil/internal/staging"
 	"github.com/treeol/wakil/internal/styleguide"
@@ -732,7 +733,7 @@ func SweepToolCacheOnce(retentionDays int, keepChatIDs ...string) {
 				keep[id] = true
 			}
 		}
-		go func() {
+		safe.Go("toolcache-sweep", func() {
 			n, err := wtools.SweepToolCache(wtools.ToolCacheRoot(),
 				time.Duration(retentionDays)*24*time.Hour, time.Now(), keep)
 			if err != nil {
@@ -740,6 +741,6 @@ func SweepToolCacheOnce(retentionDays int, keepChatIDs ...string) {
 			} else if n > 0 {
 				diag.Printf("toolcache: pruned %d stale chat dir(s) older than %d days", n, retentionDays)
 			}
-		}()
+		})
 	})
 }

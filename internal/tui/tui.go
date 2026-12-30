@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treeol/wakil/internal/config"
 	"github.com/treeol/wakil/internal/core"
@@ -364,7 +365,7 @@ type tuiModel struct {
 	pendingAutoGrant        bool
 	pendingDestructiveGrant bool
 
-	vp    viewport.Model
+	vp    lineViewport
 	ta    textarea.Model
 	state agentState
 
@@ -547,8 +548,12 @@ type tuiModel struct {
 	// Prefix cache: the rendered + stripped committed items (everything except the
 	// live streaming tail). Rebuilt only when items change or the viewport resizes,
 	// not on every streaming chunk. prefixDirty marks that a full rebuild is needed.
-	prefixStyled string
-	prefixPlain  []string
+	prefixStyled     string
+	prefixLines      []string // pre-split lines of prefixStyled (rebuilt only with prefixStyled)
+	vpLinesBuf       []string // reusable backing slice for prefixLines + tail lines
+	plainLinesBuf    []string // reusable backing slice for prefixPlain + tailPlain
+	plainLinesNoBoxB []string // reusable backing slice for prefixPlainNoBox + tailPlainNoBox
+	prefixPlain      []string
 	// prefixPlainNoBox is the plain text mirror without box borders — used
 	// for clean clipboard copy. prefixPlain (with borders) is used for mouse
 	// coordinate mapping and highlighting.
@@ -706,7 +711,8 @@ type subTab struct {
 	startedAt     time.Time
 	exitCode      int
 	exitKnown     bool
-	contentRev    uint64 // incremented on every tail replacement, status append, or completion
+	contentRev    uint64 // incremented when buffered tail/status updates are flushed or on completion
+	contentDirty  bool   // buffered AsyncJobProgress waiting for next frame-pacer tick
 	lastTailRev   uint64 // highest Revision seen from event.AsyncJobProgress
 	hasLiveTail   bool
 	tailText      string
@@ -829,7 +835,7 @@ func newBaseModel() tuiModel {
 	ta.BlurredStyle.CursorLine = lipgloss.NewStyle().Foreground(tokenPaper)
 	ta.Focus()
 
-	vp := viewport.New(80, 20)
+	vp := newLineViewport(80, 20)
 	// Restrict scroll keys to dedicated non-typing keys only. The default
 	// keymap binds space, f, b, u, d, j, k, h, l and arrows — these all
 	// conflict with normal textarea input when the user types while scrolled.
@@ -1630,6 +1636,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		idx := int(msg.String()[4] - '2')
 		if idx < len(m.subTabs) {
 			m.subCur = idx
+			flushSubTab(m.subTabs[idx])
 		}
 		return m, nil, true
 
@@ -1638,6 +1645,7 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		if total := len(m.subTabs); total > 0 {
 			if m.subCur < total-1 {
 				m.subCur++
+				flushSubTab(m.subTabs[m.subCur])
 			} else {
 				m.subCur = -1
 			}
@@ -1649,10 +1657,12 @@ func (m tuiModel) handleKey(msg tea.KeyMsg) (tuiModel, []tea.Cmd, bool) {
 		if total := len(m.subTabs); total > 0 {
 			if m.subCur > 0 {
 				m.subCur--
+				flushSubTab(m.subTabs[m.subCur])
 			} else if m.subCur == 0 {
 				m.subCur = -1
 			} else {
 				m.subCur = total - 1
+				flushSubTab(m.subTabs[m.subCur])
 			}
 		}
 		return m, nil, true
@@ -2735,14 +2745,37 @@ type refreshTickMsg struct{ seq int }
 // direct refresh finds refreshDirty=false and becomes a no-op.
 func (m *tuiModel) refreshViewportThrottled() tea.Cmd {
 	m.refreshDirty = true
+	return m.armRefreshTick()
+}
+
+// armRefreshTick schedules a deferred refreshTickMsg if one is not already
+// pending, without marking the main viewport dirty.
+func (m *tuiModel) armRefreshTick() tea.Cmd {
 	if m.refreshArmed {
-		return nil // tick already pending — it will pick up the dirty flag
+		return nil // tick already pending — it will pick up any dirty flags
 	}
 	m.refreshArmed = true
 	seq := m.refreshSeq
 	return tea.Tick(refreshTickInterval, func(time.Time) tea.Msg {
 		return refreshTickMsg{seq: seq}
 	})
+}
+
+// flushSubTab immediately advances contentRev on a subtab with buffered
+// AsyncJobProgress updates so renders/copies never see stale cached lines.
+func flushSubTab(t *subTab) {
+	if t != nil && t.contentDirty {
+		t.contentRev++
+		t.contentDirty = false
+	}
+}
+
+// flushDirtySubTabs advances contentRev on all subtabs with buffered
+// AsyncJobProgress updates.
+func (m *tuiModel) flushDirtySubTabs() {
+	for _, t := range m.subTabs {
+		flushSubTab(t)
+	}
 }
 
 // refreshViewport re-renders the viewport. It separates committed items from the
@@ -2981,6 +3014,7 @@ func (m *tuiModel) refreshViewport() {
 			plainSB.WriteString(ansi.Strip(content.String()))
 		}
 		m.prefixStyled = sb.String()
+		m.prefixLines = strings.Split(strings.ReplaceAll(m.prefixStyled, "\r\n", "\n"), "\n")
 		m.prefixPlain = strings.Split(ansi.Strip(m.prefixStyled), "\n")
 		m.prefixPlainNoBox = strings.Split(plainSB.String(), "\n")
 		m.prefixDirty = false
@@ -3074,14 +3108,16 @@ func (m *tuiModel) refreshViewport() {
 		if len(prefix) > 0 && prefix[len(prefix)-1] == "" {
 			prefix = prefix[:len(prefix)-1]
 		}
-		m.plainLines = append(prefix, tailPlain...)
+		m.plainLinesBuf = append(append(m.plainLinesBuf[:0], prefix...), tailPlain...)
+		m.plainLines = m.plainLinesBuf
 
 		// No-box mirror for clean clipboard copy.
 		prefixNB := m.prefixPlainNoBox
 		if len(prefixNB) > 0 && prefixNB[len(prefixNB)-1] == "" {
 			prefixNB = prefixNB[:len(prefixNB)-1]
 		}
-		m.plainLinesNoBox = append(prefixNB, tailPlainNoBox...)
+		m.plainLinesNoBoxB = append(append(m.plainLinesNoBoxB[:0], prefixNB...), tailPlainNoBox...)
+		m.plainLinesNoBox = m.plainLinesNoBoxB
 	} else {
 		m.plainLines = m.prefixPlain
 		m.plainLinesNoBox = m.prefixPlainNoBox
@@ -3152,13 +3188,16 @@ func (m *tuiModel) refreshViewport() {
 		sr, sc, er, ec := m.sel.ordered()
 		m.vp.SetContent(m.highlightedWindow(sr, sc, er, ec))
 		m.vpContentVer++
+	} else if len(tailStyled) == 0 {
+		m.vp.SetContentLines(m.prefixLines)
+		m.vpContentVer++
+	} else if len(m.prefixStyled) == 0 {
+		m.vp.SetContent(tailStyled)
+		m.vpContentVer++
 	} else {
-		styled := m.prefixStyled
-		if len(tailStyled) > 0 && len(m.prefixStyled) > 0 {
-			styled += "\n"
-		}
-		styled += tailStyled
-		m.vp.SetContent(styled)
+		tailLines := strings.Split(strings.ReplaceAll(tailStyled, "\r\n", "\n"), "\n")
+		m.vpLinesBuf = append(append(m.vpLinesBuf[:0], m.prefixLines...), tailLines...)
+		m.vp.SetContentLines(m.vpLinesBuf)
 		m.vpContentVer++
 	}
 	// While sel.active the swap above (else path) installed the
@@ -3658,6 +3697,15 @@ func wrapAnsi(s string, width int) string {
 }
 
 func wrapAnsiLine(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	// Fast path: pure printable ASCII + CSI SGR (\x1b[...m) sequences.
+	// Handles the common case in a single O(n) pass with zero lipgloss.Width
+	// calls and zero per-rune allocations.
+	if out, ok := wrapAnsiLineASCII(s, width); ok {
+		return out
+	}
 	if lipgloss.Width(s) <= width {
 		return s
 	}
@@ -3684,6 +3732,125 @@ func wrapAnsiLine(s string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
+// wrapAnsiLineASCII wraps s in a single O(n) pass when s contains only
+// printable ASCII bytes (0x20..0x7E) and CSI SGR sequences (\x1b[...m with
+// parameter bytes in '0'..'9', ';', ':'). Returns ("", false) if any other
+// byte or escape sequence is present so the caller falls back to the full
+// Unicode/ANSI path.
+func wrapAnsiLineASCII(s string, width int) (string, bool) {
+	if width <= 0 {
+		return s, true
+	}
+	// Quick scan: verify s is pure printable ASCII + SGR and compute its
+	// exact visible width. If it fits within width, return s unchanged.
+	vis := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b >= 0x20 && b <= 0x7E {
+			vis++
+			i++
+			continue
+		}
+		if b == '\x1b' && i+2 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';' || s[j] == ':') {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				i = j + 1
+				continue
+			}
+		}
+		return "", false
+	}
+	if vis <= width {
+		return s, true
+	}
+
+	prefix := leadingAnsiCodes(s)
+	var sb strings.Builder
+	sb.Grow(len(s) + (vis/width+1)*(len(prefix)+5))
+
+	first := true
+	pos := 0
+	remVis := vis
+	hasPrefix := false // true on continuation segments where prefix is prepended
+
+	for remVis > width {
+		// Find break point in s[pos:] at visual column width.
+		// On continuation segments, prefix is prepended before s[pos:], which
+		// shifts byte indices by len(prefix) for the lastSpace > 0 check:
+		// if prefix != "", any space at index 0 of s[pos:] would have index
+		// len(prefix) > 0, but TrimLeft already stripped leading spaces from
+		// s[pos:], so s[pos] != ' ' whenever hasPrefix is true.
+		segVis := 0
+		lastSpace := -1
+		cut := len(s)
+		cutVis := remVis
+		spaceVis := 0
+
+		for i := pos; i < len(s); {
+			b := s[i]
+			if b == '\x1b' {
+				// Validated SGR sequence: skip to 'm'.
+				j := i + 2
+				for s[j] != 'm' {
+					j++
+				}
+				i = j + 1
+				continue
+			}
+			if b == ' ' {
+				lastSpace = i
+				spaceVis = segVis + 1
+			}
+			segVis++
+			if segVis >= width {
+				if lastSpace > pos || (hasPrefix && lastSpace >= pos) {
+					cut = lastSpace + 1
+					cutVis = spaceVis
+				} else {
+					cut = i + 1
+					cutVis = segVis
+				}
+				break
+			}
+			i++
+		}
+
+		if !first {
+			sb.WriteByte('\n')
+		}
+		first = false
+		if hasPrefix {
+			sb.WriteString(prefix)
+		}
+		sb.WriteString(s[pos:cut])
+		if prefix != "" {
+			sb.WriteString("\x1b[0m")
+		}
+
+		remVis -= cutVis
+		pos = cut
+		for pos < len(s) && s[pos] == ' ' {
+			pos++
+			remVis--
+		}
+		hasPrefix = prefix != "" && pos < len(s)
+	}
+
+	if pos < len(s) {
+		if !first {
+			sb.WriteByte('\n')
+		}
+		if hasPrefix {
+			sb.WriteString(prefix)
+		}
+		sb.WriteString(s[pos:])
+	}
+	return sb.String(), true
+}
+
 // leadingAnsiCodes returns the leading ANSI SGR escape sequences of s (e.g.
 // "\x1b[2m" for dim). A reset sequence (\x1b[0m) terminates the prefix with
 // no codes to carry. Returns "" if s starts with non-ANSI text.
@@ -3708,32 +3875,61 @@ func leadingAnsiCodes(s string) string {
 
 // wrapPoint returns the byte index at which to break s at visual column width,
 // preferring a space boundary. Skips ANSI escape sequences when counting.
-// Uses lipgloss.Width for display-width correctness on CJK/emoji.
+// Uses an ASCII fast path and slices s directly for non-ASCII runes to avoid
+// per-rune heap allocations while preserving lipgloss.Width display semantics.
 func wrapPoint(s string, width int) int {
 	visual := 0
 	inEsc := false
 	lastSpace := -1
-	for i, r := range s {
-		if r == '\x1b' {
-			inEsc = true
-			continue
-		}
-		if inEsc {
-			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-				inEsc = false
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b == '\x1b' {
+				inEsc = true
+				i++
+				continue
 			}
+			if inEsc {
+				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+					inEsc = false
+				}
+				i++
+				continue
+			}
+			if b == ' ' {
+				lastSpace = i
+			}
+			if b >= 0x20 && b <= 0x7E {
+				visual++
+			} else {
+				visual += lipgloss.Width(s[i : i+1])
+			}
+			if visual >= width {
+				if lastSpace > 0 {
+					return lastSpace + 1
+				}
+				return i + 1
+			}
+			i++
 			continue
 		}
-		if r == ' ' {
-			lastSpace = i
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if inEsc {
+			i += size
+			continue
 		}
-		visual += lipgloss.Width(string(r))
+		if r == utf8.RuneError && size == 1 {
+			visual += lipgloss.Width("\uFFFD")
+		} else {
+			visual += lipgloss.Width(s[i : i+size])
+		}
 		if visual >= width {
 			if lastSpace > 0 {
 				return lastSpace + 1
 			}
-			return i + len(string(r))
+			return i + size
 		}
+		i += size
 	}
 	return len(s)
 }

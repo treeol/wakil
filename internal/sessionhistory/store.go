@@ -122,7 +122,7 @@ func Open(dbPath string) (*Store, error) {
 	// upgrade to EXCLUSIVE together, so SQLite returns SQLITE_BUSY
 	// immediately — so the switch is retried until the peer's close
 	// releases the lock.
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", sqlstore.DSN(dbPath, "_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"))
 	if err != nil {
 		return nil, fmt.Errorf("sessionhistory: open db: %w", err)
 	}
@@ -131,13 +131,9 @@ func Open(dbPath string) (*Store, error) {
 	// on an explicit user command, not a hot path, so contention is a non-issue.
 	db.SetMaxOpenConns(1)
 
-	for _, pragma := range []string{
-		"PRAGMA journal_mode = WAL",
-	} {
-		if err := sqlstore.ExecPragmaWithBusyRetry(context.Background(), db, pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("sessionhistory: set pragma %q: %w", pragma, err)
-		}
+	if err := sqlstore.ExecPragmaWithBusyRetry(context.Background(), db, "PRAGMA journal_mode = WAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sessionhistory: set pragma %q: %w", "PRAGMA journal_mode = WAL", err)
 	}
 
 	if err := createSchema(db); err != nil {
@@ -191,6 +187,7 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_turns_chat ON turns(chat_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace)`,
+	`CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated_chat ON sessions(workspace, updated DESC, chat_id ASC)`,
 	// FTS5 external-content index over turn text, kept in sync via triggers.
 	`CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
 		text, content='turns', content_rowid='id',

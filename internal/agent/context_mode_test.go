@@ -194,7 +194,7 @@ func TestRestoreRepoStateContextModeApplies(t *testing.T) {
 		Cfg:    config.Config{ExecMode: "direct", WorkDir: ws},
 		Client: repoStateTestClient("m"),
 	}
-	RestoreRepoState(app)
+	restoreRepoStateForTest(app)
 	if app.ContextMode() != "long-session" {
 		t.Errorf("ContextMode() = %q, want long-session after restore", app.ContextMode())
 	}
@@ -215,7 +215,7 @@ func TestRestoreRepoStateContextModeSkippedWhenExplicit(t *testing.T) {
 		Client: repoStateTestClient("m"),
 	}
 	app.SetContextMode("standard") // simulate bootstrap init from Cfg
-	RestoreRepoState(app)
+	restoreRepoStateForTest(app)
 	if app.ContextMode() != "standard" {
 		t.Errorf("ContextMode() = %q, want standard (explicit flag should suppress restore)", app.ContextMode())
 	}

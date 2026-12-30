@@ -259,9 +259,8 @@ type NewConvMsg struct {
 // message carries no sessions; Hidden is how many sessions the scope filtered
 // out, for the picker's "N hidden — press a" hint.
 type OpenResumePickerMsg struct {
-	Sessions []Session // unused since the resume index; kept for message compatibility
-	Scope    SessionScope
-	Hidden   int
+	Scope  SessionScope
+	Hidden int
 }
 
 // SideQuestionChunkMsg delivers a chunk of the side-question stream to the TUI.

@@ -641,8 +641,9 @@ func IsSubagentResult(name string) bool {
 // internal/agent/tool_handlers.go, skill_handlers.go, skill_template_handlers.go,
 // and app.go call a.Confirm with these tool names. The docs parity test
 // (internal/tools/toolsmd_parity_test.go) reads this map to keep the
-// user-facing tools.md table honest. MCP tools are gated dynamically by the
-// MCP manager (IsGatedTool checks at dispatch time), so they are not listed here.
+// user-facing tools.md table honest. IsGatedTool only checks gatedToolList
+// (built-in tools); MCP tools are gated dynamically by the MCP manager at
+// dispatch time, so they are not listed here.
 var gatedToolList = map[string]bool{
 	"run_shell":              true,
 	"write_file":             true,

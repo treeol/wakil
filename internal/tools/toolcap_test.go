@@ -10,6 +10,12 @@ import (
 	"testing"
 )
 
+// readHostCacheFileForTest is a test-only unbounded-ish read via the bounded API.
+func readHostCacheFileForTest(path string) (string, error) {
+	s, _, err := ReadHostCacheFileBounded(path, 1<<20)
+	return s, err
+}
+
 // TestToolCacheRootUsesXDGDataHome verifies ToolCacheRoot resolves under
 // XDG_DATA_HOME/wakil/toolcache, matching toolCacheDir's own precedence so
 // the two never point at different directories.
@@ -74,7 +80,7 @@ func TestReadHostCacheFileRoundTrip(t *testing.T) {
 		t.Fatal("SpillToCache returned empty path")
 	}
 
-	got, err := ReadHostCacheFile(path)
+	got, err := readHostCacheFileForTest(path)
 	if err != nil {
 		t.Fatalf("ReadHostCacheFile error: %v", err)
 	}
@@ -173,7 +179,7 @@ func TestReadHostCacheFileMissing(t *testing.T) {
 	t.Setenv("WAKIL_SESSIONS_DIR", "")
 
 	missing := filepath.Join(ToolCacheRoot(), "nonexistent-chat", "nope.txt")
-	if _, err := ReadHostCacheFile(missing); err == nil {
+	if _, err := readHostCacheFileForTest(missing); err == nil {
 		t.Error("expected an error reading a nonexistent toolcache file")
 	}
 	if _, err := StatHostCacheFile(missing); err == nil {
@@ -214,7 +220,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	}
 
 	// Ordinary spill read still works.
-	got, err := ReadHostCacheFile(spill)
+	got, err := readHostCacheFileForTest(spill)
 	if err != nil || got != "spill content" {
 		t.Fatalf("ordinary spill read: got %q, err %v", got, err)
 	}
@@ -223,24 +229,24 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	}
 
 	// Root itself and directories are non-regular.
-	if _, err := ReadHostCacheFile(root); !errors.Is(err, ErrHostCacheNotRegular) {
+	if _, err := readHostCacheFileForTest(root); !errors.Is(err, ErrHostCacheNotRegular) {
 		t.Errorf("read(root) err = %v, want ErrHostCacheNotRegular", err)
 	}
-	if _, err := ReadHostCacheFile(chatDir); !errors.Is(err, ErrHostCacheNotRegular) {
+	if _, err := readHostCacheFileForTest(chatDir); !errors.Is(err, ErrHostCacheNotRegular) {
 		t.Errorf("read(dir) err = %v, want ErrHostCacheNotRegular", err)
 	}
 
 	// Lexical traversal escapes (constructed by hand — filepath.Join would
 	// Clean the .. away before the classifier could reject it).
 	traversal := root + "/../wakil-secret.txt"
-	if _, err := ReadHostCacheFile(traversal); !errors.Is(err, ErrHostCacheEscape) {
+	if _, err := readHostCacheFileForTest(traversal); !errors.Is(err, ErrHostCacheEscape) {
 		t.Errorf("read(traversal) err = %v, want ErrHostCacheEscape", err)
 	}
 	if _, err := StatHostCacheFile(traversal); !errors.Is(err, ErrHostCacheEscape) {
 		t.Errorf("stat(traversal) err = %v, want ErrHostCacheEscape", err)
 	}
 	// An outside path that never classified inside at all.
-	if _, err := ReadHostCacheFile(otherFile); !errors.Is(err, ErrHostCacheEscape) {
+	if _, err := readHostCacheFileForTest(otherFile); !errors.Is(err, ErrHostCacheEscape) {
 		t.Errorf("read(outside) err = %v, want ErrHostCacheEscape", err)
 	}
 
@@ -254,7 +260,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	if err := os.Symlink(outside, leafEscape); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadHostCacheFile(leafEscape); !errors.Is(err, ErrHostCacheEscape) {
+	if _, err := readHostCacheFileForTest(leafEscape); !errors.Is(err, ErrHostCacheEscape) {
 		t.Errorf("read(leaf symlink escape) err = %v, want ErrHostCacheEscape", err)
 	}
 	if _, err := StatHostCacheFile(leafEscape); !errors.Is(err, ErrHostCacheEscape) {
@@ -267,7 +273,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	if err := os.Symlink(otherTree, interEscape); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadHostCacheFile(filepath.Join(interEscape, "victim.txt")); !errors.Is(err, ErrHostCacheEscape) {
+	if _, err := readHostCacheFileForTest(filepath.Join(interEscape, "victim.txt")); !errors.Is(err, ErrHostCacheEscape) {
 		t.Errorf("read(intermediate symlink escape) err = %v, want ErrHostCacheEscape", err)
 	}
 
@@ -276,7 +282,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	if err := os.Symlink(filepath.Join(otherTree, "nope"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadHostCacheFile(dangling); err == nil {
+	if _, err := readHostCacheFileForTest(dangling); err == nil {
 		t.Error("read(dangling) should error")
 	}
 
@@ -287,7 +293,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 		t.Fatal(err)
 	}
 	viaLink := filepath.Join(linkParent, "wakil", "toolcache", "chat-h2", "spill-abc123.txt")
-	if got, err := ReadHostCacheFile(viaLink); err != nil || got != "spill content" {
+	if got, err := readHostCacheFileForTest(viaLink); err != nil || got != "spill content" {
 		t.Fatalf("read via symlinked parent: got %q err %v", got, err)
 	}
 
@@ -300,7 +306,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	if err := os.Symlink(loopA, loopB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadHostCacheFile(loopA); err == nil {
+	if _, err := readHostCacheFileForTest(loopA); err == nil {
 		t.Error("read(symlink loop) should error")
 	}
 
@@ -309,13 +315,13 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 	if err := os.WriteFile(dotdot, []byte("dotdot"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ReadHostCacheFile(dotdot); err != nil || got != "dotdot" {
+	if got, err := readHostCacheFileForTest(dotdot); err != nil || got != "dotdot" {
 		t.Errorf("read('..spill.txt'): got %q err %v — names starting with .. are legal", got, err)
 	}
 
 	// A missing file whose NAME contains "escapes" is not-found, not an
 	// escape refusal (guards the sentinel mapping against name collisions).
-	if _, err := ReadHostCacheFile(filepath.Join(chatDir, "escapes-abc.txt")); errors.Is(err, ErrHostCacheEscape) {
+	if _, err := readHostCacheFileForTest(filepath.Join(chatDir, "escapes-abc.txt")); errors.Is(err, ErrHostCacheEscape) {
 		t.Error("missing file named *escapes* must not classify as escape")
 	}
 
@@ -350,7 +356,7 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Lexical form via the alias works...
-		if got, err := ReadHostCacheFile(spill2); err != nil || got != "canonical-root" {
+		if got, err := readHostCacheFileForTest(spill2); err != nil || got != "canonical-root" {
 			t.Fatalf("read via symlinked XDG root: got %q err %v", got, err)
 		}
 		// ...and the canonical form (EvalSymlinks of the same path) reads too.
@@ -358,12 +364,12 @@ func TestReadHostCacheFileConfinement(t *testing.T) {
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
-		if got, err := ReadHostCacheFile(canSpill); err != nil || got != "canonical-root" {
+		if got, err := readHostCacheFileForTest(canSpill); err != nil || got != "canonical-root" {
 			t.Fatalf("read canonical-form path under symlinked root: got %q err %v", got, err)
 		}
 		// Traversal out of the symlinked root still refused.
 		out2 := filepath.Join(root2, "toolcache", "..", "escape.txt")
-		if _, err := ReadHostCacheFile(out2); !errors.Is(err, ErrHostCacheEscape) &&
+		if _, err := readHostCacheFileForTest(out2); !errors.Is(err, ErrHostCacheEscape) &&
 			!errors.Is(err, os.ErrNotExist) {
 			t.Errorf("traversal via symlinked root: err %v, want escape/not-exist", err)
 		}

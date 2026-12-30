@@ -1092,12 +1092,71 @@ func emergencyCandidates(rounds map[int]RoundRecord, order []int, collapsedTurns
 	return out
 }
 
+// pruneSizeTracker tracks the projected sent size incrementally for one
+// pruneCheck pass, so the prune loops do not recompute
+// sentSize(contextProjection()) after every pruned round. It is pass-local:
+// never stored on App. size starts at the full sentSize of the projection
+// and is adjusted by each prune with the exact byte delta of the stub
+// replacement (per tool-result name), which is precisely what the
+// projection changes. Callers fall back to a full recomputation when the
+// tracker is nil.
+type pruneSizeTracker struct {
+	size       int
+	roundBytes map[int]int
+	roundNames map[int][]string
+}
+
+func newPruneSizeTracker(proj []proxy.Message, totalSize int, rounds map[int]RoundRecord) *pruneSizeTracker {
+	callToRound := make(map[string]int, len(rounds))
+	for id, rec := range rounds {
+		for _, cid := range rec.CallIDs {
+			callToRound[cid] = id
+		}
+	}
+	t := &pruneSizeTracker{
+		size:       totalSize,
+		roundBytes: map[int]int{},
+		roundNames: map[int][]string{},
+	}
+	for _, m := range proj {
+		if m.Role == "tool" && m.ToolCallID != "" {
+			if id, ok := callToRound[m.ToolCallID]; ok {
+				t.roundBytes[id] += len(DerefStr(m.Content))
+				t.roundNames[id] = append(t.roundNames[id], m.Name)
+			}
+		}
+	}
+	return t
+}
+
+// onPruned adjusts the tracked size for round id having just been pruned
+// with rec (whose Archive must already be set): the projection replaces
+// each of the round's tool-result contents with one stub line, so the new
+// contribution is the sum of stub lengths over the round's results.
+func (t *pruneSizeTracker) onPruned(id int, rec RoundRecord) {
+	if t == nil {
+		return
+	}
+	newBytes := 0
+	for _, name := range t.roundNames[id] {
+		newBytes += len(stubLine(rec, name, rec.Archive))
+	}
+	t.size += newBytes - t.roundBytes[id]
+	t.roundBytes[id] = newBytes
+}
+
 // pruneCandidatesLoop archives and prunes the candidate rounds until the
 // projected size is ≤ target or no candidates remain. It shares the loop
 // used both before and after the rating pass.
-func (a *App) pruneCandidatesLoop(candidates []int, rounds map[int]RoundRecord, convSnap []proxy.Message, target int) {
+func (a *App) pruneCandidatesLoop(candidates []int, rounds map[int]RoundRecord, convSnap []proxy.Message, target int, tracker *pruneSizeTracker) {
 	for _, id := range candidates {
-		if size := a.sentSize(a.contextProjection()); size <= target {
+		size := 0
+		if tracker != nil {
+			size = tracker.size
+		} else {
+			size = a.sentSize(a.contextProjection())
+		}
+		if size <= target {
 			break
 		}
 		rec := rounds[id]
@@ -1148,6 +1207,7 @@ func (a *App) pruneCandidatesLoop(candidates []int, rounds map[int]RoundRecord, 
 		a.pruneBytesSaved += rec.BytesLost
 		a.stateMu.Unlock()
 		rounds[id] = rec
+		tracker.onPruned(id, rec)
 		kind := "stub"
 		switch {
 		case rec.Rating == RatingDrop && !rec.Write:
@@ -1164,16 +1224,22 @@ func (a *App) pruneCandidatesLoop(candidates []int, rounds map[int]RoundRecord, 
 
 // pruneEmergency prunes emergency candidates until below target. Called
 // only after pruneCheck's candidates loop when size ≥ 90% of hard max.
-func (a *App) pruneEmergency(convSnap []proxy.Message, rounds map[int]RoundRecord, order []int, turnOfRound map[int]int, collapsedTurns, keepTurns, pinnedRounds map[int]bool, target int) {
+func (a *App) pruneEmergency(convSnap []proxy.Message, rounds map[int]RoundRecord, order []int, turnOfRound map[int]int, collapsedTurns, keepTurns, pinnedRounds map[int]bool, target int, tracker *pruneSizeTracker) {
 	_, _, hardMax := a.activeThresholds()
+	currentSize := func() int {
+		if tracker != nil {
+			return tracker.size
+		}
+		return a.sentSize(a.contextProjection())
+	}
 	// Emergency gate: only when still ≥ 90% of hard max.
-	if a.sentSize(a.contextProjection()) < int(float64(hardMax)*emergencyFrac) {
+	if currentSize() < int(float64(hardMax)*emergencyFrac) {
 		return
 	}
 	protect := a.Cfg.ContextPruneProtect
 	candidates := emergencyCandidates(rounds, order, collapsedTurns, keepTurns, turnOfRound, protect, pinnedRounds)
 	for _, id := range candidates {
-		if a.sentSize(a.contextProjection()) <= target {
+		if currentSize() <= target {
 			break
 		}
 		rec := rounds[id]
@@ -1208,6 +1274,7 @@ func (a *App) pruneEmergency(convSnap []proxy.Message, rounds map[int]RoundRecor
 		a.pruneBytesSaved += rec.BytesLost
 		a.stateMu.Unlock()
 		rounds[id] = rec
+		tracker.onPruned(id, rec)
 		fmt.Fprintln(a.Out, Dim(fmt.Sprintf("· pruned r%d (emergency, %s)", id, formatKB(rec.BytesLost))))
 	}
 }
@@ -1295,27 +1362,36 @@ const (
 // mark yet: pending drops, and pending stubs only if the size is still at
 // the emergency level after the drops. Below the emergency level pending
 // marks stay held.
-func (a *App) releasePendingMarksForEmergency(target int) {
+func (a *App) releasePendingMarksForEmergency(target int, tracker *pruneSizeTracker) {
 	if !a.pruneMarksImmediate() {
 		return
 	}
 	_, _, hardMax := a.activeThresholds()
 	atEmergency := func() bool {
-		size := a.sentSize(a.contextProjection())
+		size := 0
+		if tracker != nil {
+			size = tracker.size
+		} else {
+			size = a.sentSize(a.contextProjection())
+		}
 		return size >= int(float64(hardMax)*emergencyFrac) && size > target
 	}
 	if !atEmergency() {
 		return
 	}
-	a.applyContextMarks(marksPendingDrops)
+	a.applyContextMarksWithTracker(marksPendingDrops, tracker)
 	if atEmergency() {
-		a.applyContextMarks(marksPendingAll)
+		a.applyContextMarksWithTracker(marksPendingAll, tracker)
 	}
 }
 
 // applyContextMarks is pruneImmediateMarks with a switch: which also applies
 // marks that have not taken effect yet (emergency only).
 func (a *App) applyContextMarks(which int) {
+	a.applyContextMarksWithTracker(which, nil)
+}
+
+func (a *App) applyContextMarksWithTracker(which int, tracker *pruneSizeTracker) {
 	a.convMu.RLock()
 	convSnap := append([]proxy.Message(nil), a.Conv...)
 	a.convMu.RUnlock()
@@ -1405,6 +1481,7 @@ func (a *App) applyContextMarks(which int) {
 		a.pruneBytesSaved += rec.BytesLost
 		a.stateMu.Unlock()
 		rounds[id] = rec
+		tracker.onPruned(id, rec)
 		kind := "stub"
 		if rec.Rating == RatingDrop && !rec.Write {
 			kind = "drop"
@@ -1447,7 +1524,9 @@ func (a *App) pruneCheck() {
 	if at <= 0 || target <= 0 {
 		return
 	}
-	if size := a.sentSize(a.contextProjection()); size <= at {
+	proj := a.contextProjection()
+	initSize := a.sentSize(proj)
+	if initSize <= at {
 		return
 	}
 	a.convMu.RLock()
@@ -1473,6 +1552,7 @@ func (a *App) pruneCheck() {
 	}
 	a.stateMu.RUnlock()
 
+	tracker := newPruneSizeTracker(proj, initSize, rounds)
 	order, turnOfRound := roundOrderFromConv(convSnap, rounds)
 	// Pinned rounds: any round carrying a Pinned tool result is ineligible
 	// (the breadcrumb must survive, per turn_phases.go + eviction). Filter
@@ -1507,8 +1587,8 @@ func (a *App) pruneCheck() {
 		for _, id := range preCandidates {
 			total += rounds[id].BytesLost
 		}
-		if a.sentSize(a.contextProjection())-total <= target {
-			a.pruneCandidatesLoop(preCandidates, rounds, convSnap, target)
+		if tracker.size-total <= target {
+			a.pruneCandidatesLoop(preCandidates, rounds, convSnap, target, tracker)
 			return
 		}
 	}
@@ -1555,15 +1635,17 @@ func (a *App) pruneCheck() {
 					len(ratings), drop, stub, keep, elapsed.Seconds(), model)))
 				// The pass changed ratings in the store; refresh candidates.
 				candidates := pruneCandidates(rounds, order, collapsedTurns, keepTurns, turnOfRound, a.Cfg.ContextPruneProtect, pinnedRounds)
-				a.pruneCandidatesLoop(candidates, rounds, convSnap, target)
+				proj = a.contextProjection()
+				tracker = newPruneSizeTracker(proj, a.sentSize(proj), rounds)
+				a.pruneCandidatesLoop(candidates, rounds, convSnap, target, tracker)
 				// Re-run superseded/emergency after the pass candidates so
 				// any newly rated rounds are honored and unrated-skipped
 				// rounds fall back to existing rules.
-				if a.sentSize(a.contextProjection()) > target {
-					a.releasePendingMarksForEmergency(target)
+				if tracker.size > target {
+					a.releasePendingMarksForEmergency(target, tracker)
 					_, _, hardMax2 := a.activeThresholds()
-					if a.sentSize(a.contextProjection()) >= int(float64(hardMax2)*emergencyFrac) {
-						a.pruneEmergency(convSnap, rounds, order, turnOfRound, collapsedTurns, keepTurns, pinnedRounds, target)
+					if tracker.size >= int(float64(hardMax2)*emergencyFrac) {
+						a.pruneEmergency(convSnap, rounds, order, turnOfRound, collapsedTurns, keepTurns, pinnedRounds, target, tracker)
 					}
 				}
 				return
@@ -1576,14 +1658,14 @@ func (a *App) pruneCheck() {
 	}
 	candidates := pruneCandidates(rounds, order, collapsedTurns, keepTurns, turnOfRound, a.Cfg.ContextPruneProtect, pinnedRounds)
 
-	a.pruneCandidatesLoop(candidates, rounds, convSnap, target)
+	a.pruneCandidatesLoop(candidates, rounds, convSnap, target, tracker)
 	// Emergency: all rated/superseded candidates exhausted. Only prune
 	// oldest unrated rounds when still ≥90% of hard max, and only after the
 	// rounds the model marked itself (pending marks) have gone first.
-	a.releasePendingMarksForEmergency(target)
+	a.releasePendingMarksForEmergency(target, tracker)
 	_, _, hardMax2 := a.activeThresholds()
-	if a.sentSize(a.contextProjection()) >= int(float64(hardMax2)*emergencyFrac) && a.sentSize(a.contextProjection()) > target {
-		a.pruneEmergency(convSnap, rounds, order, turnOfRound, collapsedTurns, keepTurns, pinnedRounds, target)
+	if tracker.size >= int(float64(hardMax2)*emergencyFrac) && tracker.size > target {
+		a.pruneEmergency(convSnap, rounds, order, turnOfRound, collapsedTurns, keepTurns, pinnedRounds, target, tracker)
 	}
 }
 

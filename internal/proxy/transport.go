@@ -272,7 +272,7 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	var finishReason string
 	gotTerminal := false
 	var dataLines []string
-	toolAcc := map[int]*ToolCall{}
+	toolAcc := map[int]*toolCallAcc{}
 	var toolOrder []int
 	var bytesRead int
 
@@ -329,20 +329,20 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 			for _, tc := range choice.Delta.ToolCalls {
 				e, ok := toolAcc[tc.Index]
 				if !ok {
-					e = &ToolCall{Type: "function"}
+					e = &toolCallAcc{call: ToolCall{Type: "function"}}
 					toolAcc[tc.Index] = e
 					toolOrder = append(toolOrder, tc.Index)
 				}
 				if tc.ID != "" {
-					e.ID = tc.ID
+					e.call.ID = tc.ID
 				}
 				if tc.Type != "" {
-					e.Type = tc.Type
+					e.call.Type = tc.Type
 				}
 				if tc.Function.Name != "" {
-					e.Function.Name = tc.Function.Name
+					e.call.Function.Name = tc.Function.Name
 				}
-				e.Function.Arguments += tc.Function.Arguments
+				e.args.WriteString(tc.Function.Arguments)
 			}
 		}
 		return nil
@@ -411,9 +411,17 @@ func (c *Client) sendOnce(ctx context.Context, req ChatRequest, body []byte, tar
 	return res, nil
 }
 
+// toolCallAcc accumulates streamed tool-call metadata and argument fragments
+// in a strings.Builder so fragmented tool calls assemble in O(A) time instead
+// of O(A^2) string concatenation. Always store by pointer; never copy by value.
+type toolCallAcc struct {
+	call ToolCall
+	args strings.Builder
+}
+
 // partialResult assembles the collected fields into a ChatResult. Usage is
 // kept verbatim (Exact is set by the caller once the stream terminated).
-func partialResult(status int, content, finishReason string, usage UsageStat, usageSeen bool, toolAcc map[int]*ToolCall, toolOrder []int) ChatResult {
+func partialResult(status int, content, finishReason string, usage UsageStat, usageSeen bool, toolAcc map[int]*toolCallAcc, toolOrder []int) ChatResult {
 	res := ChatResult{
 		Content:      content,
 		FinishReason: finishReason,
@@ -421,7 +429,10 @@ func partialResult(status int, content, finishReason string, usage UsageStat, us
 		StatusCode:   status,
 	}
 	for _, i := range toolOrder {
-		res.ToolCalls = append(res.ToolCalls, *toolAcc[i])
+		a := toolAcc[i]
+		call := a.call
+		call.Function.Arguments = a.args.String()
+		res.ToolCalls = append(res.ToolCalls, call)
 	}
 	return res
 }
