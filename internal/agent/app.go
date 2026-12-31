@@ -597,8 +597,9 @@ type App struct {
 	counselState
 
 	// StartupNote, when non-empty, is a message the TUI's Init() should emit
-	// as a SysNoteMsg on the very first update — used by RestoreRepoState
-	// (repostate.go) to surface "restored from last session in this folder"
+	// as a SysNoteMsg on the very first update — used by
+	// RestoreRepoStateApply/RestoreRepoStateResumeApply (repostate.go, via
+	// wiring's restoreRepoState) to surface "restored from last session in this folder"
 	// through the normal message pipeline instead of stderr, which would be
 	// invisible once the TUI's alt-screen engages. Consumed (cleared) by
 	// tuiModel.Init() so it never re-fires. Unused headless.
@@ -830,10 +831,11 @@ type bgEntry struct {
 	// async, so they must never read the current ChatID) and carried in both the
 	// Start and Done tab events for the post-rotation guard. toolName reflects
 	// the originating tool (run_shell for auto-bg, run_background for explicit).
-	tabStarted   bool
-	tabDoneSent  bool
-	originChatID string
-	toolName     string
+	tabStarted    bool
+	tabDoneSent   bool
+	liveTailReady bool
+	originChatID  string
+	toolName      string
 
 	// done is closed by a reaper goroutine when the process exits. Used by
 	// StopAllBackgroundProcs to wait for clean shutdown without a fixed sleep.
@@ -4362,7 +4364,7 @@ func formatResult(out string, err error) string {
 }
 
 // hostCacheReadResult reads a wakil toolcache spill file directly from the
-// host filesystem (see wtools.IsToolCacheHostPath / ReadHostCacheFile) and
+// host filesystem (see wtools.IsToolCacheHostPath / ReadHostCacheFileBounded) and
 // applies the same size-guard and binary-sniff checks the executor-backed
 // read_file/read_file_full paths apply, so a spilled artifact is held to the
 // same guarantees as a normal workspace file. Returns (content, "") on

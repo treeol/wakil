@@ -878,8 +878,14 @@ func (m *MCPManager) Reconnect(ctx context.Context, name string) error {
 	// resurrect the server — close the new session instead.
 	m.mu.Lock()
 	if srv.Status == "closed" {
-		_ = tmp.Session.Close()
+		closeHandle := tmp.handle
+		closeSess := tmp.Session
 		m.mu.Unlock()
+		if closeHandle != nil {
+			closeHandle.closeSession()
+		} else if closeSess != nil {
+			_ = closeSess.Close()
+		}
 		return fmt.Errorf("MCP server %q is closed", name)
 	}
 	srv.Session = tmp.Session

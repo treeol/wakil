@@ -63,9 +63,12 @@ type BootstrapTUIOpts struct {
 // delivery when the caller is ready). nil deliver means the caller subscribes
 // later (tests).
 //
-// opts runs the TUI-specific post-construction steps (repo-state restore,
-// counsel, attach-images, startup-note composition) — the pieces main.go
-// used to do inline before the cut.
+// opts runs the TUI-specific post-construction steps (counsel,
+// attach-images, startup-note composition) — the pieces main.go used to do
+// inline before the cut. Repo-state restore itself is not an opts step: it
+// runs inside NewConversation/ResumeConversation via the manager's
+// restoreRepoState (RestoreRepoStateRead +
+// RestoreRepoStateApply/RestoreRepoStateResumeApply).
 //
 // The returned cleanup function must be deferred by the caller: it closes the
 // facade (stopping the pump, cancelling detached jobs) and releases the

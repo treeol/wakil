@@ -258,6 +258,7 @@ func (a *App) handleGoogleToolRole(ctx context.Context, tc proxy.ToolCall) strin
 	client.Model = rc.Model
 	client.ConfiguredModel = rc.Model
 	client.AuthHeader = view.authHeader
+	client.AuthSource = view.authSource
 	client.NoMemoryWrite = true
 	client.OutputTokenLimit = 0
 	client.Temperature = nil

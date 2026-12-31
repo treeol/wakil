@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,98 @@ func TestDSNPathEscaping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertPragmas(t *testing.T, s *SQLiteStore) {
+	t.Helper()
+	var busyTimeout, foreignKeys, synchronous int
+	if err := s.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Errorf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+	if err := s.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Errorf("foreign_keys = %d, want 1", foreignKeys)
+	}
+	if err := s.db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if synchronous != 1 { // NORMAL
+		t.Errorf("synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+}
+
+// TestDSNRelativeMemoryAndSymlink covers DSN handling for relative paths
+// (resolved to absolute), :memory:, and paths through a symlinked directory.
+func TestDSNRelativeMemoryAndSymlink(t *testing.T) {
+	t.Run("relative", func(t *testing.T) {
+		// Pure DSN check: a "?" in a relative path must be percent-escaped,
+		// not treated as the query-string separator (Windows-valid name, so
+		// this needs no filesystem access).
+		if got := DSN("./rel?query.db", "cache=shared"); !strings.Contains(got, "%3F") || strings.Count(got, "?") != 1 {
+			t.Errorf("DSN relative ? escaping = %q, want %%3F-escaped path with one literal ? query separator", got)
+		}
+		for _, rel := range []string{"rel.db", "./dir with # %/rel.db"} {
+			t.Run(rel, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Chdir(dir)
+				want := filepath.Join(dir, filepath.FromSlash(rel))
+				s, err := NewSQLiteStore(context.Background(), rel)
+				if err != nil {
+					t.Fatalf("NewSQLiteStore(%q): %v", rel, err)
+				}
+				defer s.Close()
+				if _, err := os.Stat(want); err != nil {
+					t.Fatalf("os.Stat(%q): %v", want, err)
+				}
+				assertPragmas(t, s)
+			})
+		}
+	})
+
+	t.Run("memory", func(t *testing.T) {
+		if got, want := DSN(":memory:", ""), ":memory:"; got != want {
+			t.Errorf("DSN(:memory:, \"\") = %q, want %q", got, want)
+		}
+		dsn := DSN(":memory:", "_pragma=busy_timeout(5000)")
+		if want := "file::memory:?_pragma=busy_timeout(5000)"; dsn != want {
+			t.Fatalf("DSN(:memory:, query) = %q, want %q", dsn, want)
+		}
+		s, err := NewSQLiteStore(context.Background(), ":memory:")
+		if err != nil {
+			t.Fatalf("NewSQLiteStore(:memory:): %v", err)
+		}
+		defer s.Close()
+		var busyTimeout int
+		if err := s.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+			t.Fatalf("PRAGMA busy_timeout: %v", err)
+		}
+		if busyTimeout != 5000 {
+			t.Errorf("busy_timeout = %d, want 5000", busyTimeout)
+		}
+	})
+
+	t.Run("symlinked directory", func(t *testing.T) {
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Skipf("os.Symlink: %v", err)
+		}
+		dbPath := filepath.Join(linkDir, "symlink.db")
+		s, err := NewSQLiteStore(context.Background(), dbPath)
+		if err != nil {
+			t.Fatalf("NewSQLiteStore(%q): %v", dbPath, err)
+		}
+		defer s.Close()
+		if _, err := os.Stat(filepath.Join(realDir, "symlink.db")); err != nil {
+			t.Fatalf("os.Stat(symlink target): %v", err)
+		}
+		assertPragmas(t, s)
+	})
 }
 
 // newTestStore returns a SQLiteStore backed by a temp file and a cleanup func.

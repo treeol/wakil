@@ -189,7 +189,7 @@ func listEndpoints(app *App) string {
 
 // ApplyModelOverride sets the effective model for the session, branching on
 // endpoint kind exactly as the live /model command does. Shared by the
-// /model command handler and RestoreRepoState (repostate.go) so both paths
+// /model command handler and RestoreRepoStateApply (repostate.go) so both paths
 // stay in sync — a behavior-preserving extraction of what was previously
 // inlined in the /model case.
 //
@@ -468,8 +468,9 @@ func HandleTUICommand(line string, app *App) (handled, quit bool, cmd Cmd) {
 		}
 		newAuto := !app.Consent().AutoApprove
 		// Persist the toggle (TUI-only: HandleTUICommand is never invoked from
-		// the headless "wakil run" path — see repostate.go's RestoreRepoState
-		// doc comment for why AutoApprove restore must stay TUI-only).
+		// the headless "wakil run" path — see repostate.go's
+		// RestoreRepoStateApply/RestoreRepoStateResumeApply doc comments for
+		// why AutoApprove restore must stay TUI-only).
 		// Deliberately NOT reached from the /auto destructive branch above,
 		// and RepoState has no field for AllowDestructive regardless — that
 		// grant can never be written to disk from here.

@@ -74,15 +74,18 @@ func (a *App) StartSideQuestion(ctx context.Context, question string) context.Ca
 // backend as the parent, sharing only the goroutine-safe *http.Client transport.
 // Same pattern as dispatchSubagent (subagent.go:810-829).
 func (a *App) cloneClientForSideQuestion() *proxy.Client {
+	a.stateMu.RLock()
 	if a.Client == nil {
+		a.stateMu.RUnlock()
 		return nil
 	}
-	return &proxy.Client{
+	client := &proxy.Client{
 		BaseURL:           a.Client.BaseURL,
 		HTTP:              a.Client.HTTP,
 		Model:             a.Client.Model,
 		Cwd:               a.Client.Cwd,
 		AuthHeader:        a.Client.AuthHeader,
+		AuthSource:        a.Client.AuthSource,
 		Backend:           a.Client.Backend,
 		Kind:              a.Client.Kind,
 		ConfiguredModel:   a.Client.ConfiguredModel,
@@ -103,4 +106,6 @@ func (a *App) cloneClientForSideQuestion() *proxy.Client {
 		TrustedLocalHosts: a.Client.TrustedLocalHosts,
 		ChatID:            NewChatID(),
 	}
+	a.stateMu.RUnlock()
+	return client
 }

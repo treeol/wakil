@@ -34,7 +34,9 @@ import (
 
 // DSN builds a SQLite DSN for dbPath with the given raw query (e.g.
 // _pragma entries), escaping path characters that would otherwise be
-// interpreted as URI syntax (?, #, %, spaces).
+// interpreted as URI syntax (?, #, %, spaces). Relative paths are
+// resolved to absolute paths via filepath.Abs so later
+// working-directory changes cannot redirect the database.
 func DSN(dbPath, rawQuery string) string {
 	if dbPath == ":memory:" {
 		if rawQuery == "" {
@@ -52,7 +54,16 @@ func DSN(dbPath, rawQuery string) string {
 		}
 		return dbPath + sep + rawQuery
 	}
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath), RawQuery: rawQuery}).String()
+	if dbPath != "" {
+		if absPath, err := filepath.Abs(dbPath); err == nil {
+			dbPath = absPath
+		}
+	}
+	slashPath := filepath.ToSlash(dbPath)
+	if slashPath != "" && !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	return (&url.URL{Scheme: "file", Path: slashPath, RawQuery: rawQuery}).String()
 }
 
 // SQLiteStore implements sessionhost.Store backed by SQLite.
