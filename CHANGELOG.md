@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.49] - 2026-12-31
+
+Propagate OAuth `AuthSource` across derived role clients and harden live-tail start ordering, MCP reconnect teardown, and relative SQLite DSN normalization.
+
+### Fixed
+- **OAuth `AuthSource` Propagation Across Derived Role Clients (`internal/agent/role_endpoint.go`, `subagent.go`, `reader.go`, `writer.go`, `side_question.go`, `prune.go`, `google_tools_role.go`).**
+  - Propagated `AuthSource` atomically (`mainRoleAuth`) to inherited and same-as-main `subagent`, `reader`, `writer`, `side_question`, and prune-rater clients while preventing credential leakage onto distinct non-main endpoints.
+- **Live-Tail Start Ordering, MCP Reconnect Teardown & Relative SQLite DSN Normalization (`internal/agent/tool_handlers.go`, `bg_tail_supervision.go`, `mcp_manager.go`, `internal/core/sessionhost/sqlstore/sqlstore.go`).**
+  - Gated live-tail supervision emission on `liveTailReady` (set after `AsyncJobStartMsg` delivery with a `bgSessionGen` rotation check) so initial tail chunks are not dropped ahead of subtab creation.
+  - Made closed-server teardown in `MCPManager.Reconnect` nil-safe and lock-free.
+  - Resolved relative paths with `filepath.Abs` (and Windows drive-letter slash normalization) in `sqlstore.DSN`.
+  - Refreshed stale doc comments referencing symbols removed in `v0.8.47`.
+
 ## [0.8.48] - 2026-12-30
 
 Restore live-streaming `bgN` subtabs and accurate heartbeat liveness reporting for `hisn` auto-backgrounded `run_shell` jobs.
